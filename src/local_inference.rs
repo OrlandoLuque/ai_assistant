@@ -8,19 +8,21 @@
 //!
 //! # If what you want is to start `llama-server` and talk to it over HTTP
 //!
-//! That is a different module: `crate::embedded_server`, which spawns and
+//! That is a different module: [`crate::embedded_server`], which spawns and
 //! supervises the process and hands back a base URL. **In process** (here)
 //! versus **a server of its own** (there) is the whole distinction, and it is
-//! worth saying out loud because the second one is behind the `vision`
-//! feature for a reason that has nothing to do with either: it validates a
-//! multimodal projector. Someone looking for it under a name like this one
-//! will not find it, which has already cost a consumer of this crate a
-//! launcher of its own.
+//! worth saying out loud because until V500 that module was reachable only
+//! through the `vision` feature --- for a reason that had nothing to do with
+//! either of them: it validates a multimodal projector. Nobody looking for a
+//! launcher under a name like this one found it there, and that cost a
+//! consumer of this crate a launcher of its own, 1.282 lines long.
 //!
-//! Written as a code span and not an intra-doc link on purpose: that module
-//! is behind a feature this one does not imply, so a link would resolve in
-//! the set CI documents and dangle in any build with `local-inference` and
-//! without `vision`.
+//! It is now gated on `any(feature = "vision", feature = "local-inference")`,
+//! so this module's own feature is enough to reach it --- which is why the
+//! reference above is a real intra-doc link and no longer a code span. The
+//! implication runs one way only: that module also exists in a `vision` build
+//! that does not enable this one, so its own pointer back here stays a code
+//! span.
 //!
 //! # What is done and what is not, as of 2026-09-19
 //!

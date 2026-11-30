@@ -5,6 +5,89 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v384 (2026-12-01) - V500: las dos salidas que escribi para sacar el lanzador de `vision` costaban una API publica o un barrido de veinte cifras, y habia una tercera que no cuesta ninguna de las dos (0.2.467)
+
+V499 documento que `src/embedded_server.rs` ---683 lineas que arrancan y supervisan un
+`llama-server`--- solo se alcanzaba con el feature `vision`, dejo escrito el coste medido
+(`ai_portable_kit` escribio su propio lanzador de 1.282 lineas) y **no movio el gate**,
+porque las dos formas que encontre de moverlo eran decisiones del autor. Esta version lo
+mueve, y lo que falla aqui es mi enumeracion: eran tres, no dos.
+
+### Las tres salidas, con su precio
+
+| | que cuesta | por que |
+|---|---|---|
+| sacar el modulo de `vision` | **una API publica** | `LaunchError` no es `#[non_exhaustive]` y su variante `MmprojValidation` lleva un `crate::mmproj::MmprojValidationError`: hacerla condicional parte un `match` exhaustivo de fuera segun como se compilo el crate |
+| crear un feature `embedded-server` | **veinte lineas de cifra en dos repositorios** | mueve `len(manifest["features"])` de 99 a 100, y esa cifra la exigen dos puertas en el README, `CLAUDE.md`, `docs/CAPABILITIES.md` y cuatro paginas de la web |
+| **ensanchar el gate a `local-inference`** | **nada de lo anterior** | es la que entro |
+
+Lo que me faltaba por medir era una linea del manifiesto: **`local-inference = []`**. No
+enciende ninguna dependencia, exactamente igual que `vision`; las bibliotecas pesadas estan
+en `local-inference-llama-cpp` y `local-inference-candle`. Lo di por caro sin mirarlo.
+
+### El cambio: cuatro atributos
+
+`src/lib.rs`, de `#[cfg(feature = "vision")]` a
+`#[cfg(any(feature = "vision", feature = "local-inference"))]` en `pub mod mmproj`, su
+`pub use`, `pub mod embedded_server` y su `pub use`. `Cargo.toml` **no se toca**.
+
+**Ensanchar y no mudar** es lo que hace que no haya rotura: ningun conjunto de features que
+compilaba antes deja de compilar, ningun item publico se vuelve condicional, y
+`local-inference` es una puerta de mas y no otra. `crate::mmproj` va igual y por lo mismo:
+importa solo `std` ---medido, tres `use` y los tres de `std`--- asi que a una compilacion
+con `local-inference` no le cuesta nada.
+
+### Por que `local-inference` y no un feature propio
+
+- Es `[]`, o sea que el consumidor no paga ni una dependencia por entrar.
+- Esta en `FEATURES_STD` **por nombre propio**, asi que CI ya lintaba y testeaba este modulo.
+- `src/local_inference.rs` vive detras de ese feature, y es donde se contesta la otra mitad
+  de la pregunta: **en proceso** (alli) contra **un servidor propio** (aqui).
+- Y el consumidor externo lo compila con `default-features = false` y tres features, asi que
+  para el esto es una palabra mas, no un arbol de dependencias.
+
+### Lo que ahora comprueba CI, y lo que no
+
+Un paso nuevo en el job `Clippy` ---un paso, no un job: la forma de 60 trabajos no se mueve---
+con el conjunto **exacto** del consumidor externo:
+`model-recommender,hardware-detection,hardware-nvml,local-inference`, con `--lib` y
+`-D warnings`. Es el unico paso de clippy sin `vision` ni `full`, o sea el unico que
+contesta «se alcanza sin `vision`». Si alguien vuelve a estrechar el gate, se pone rojo.
+
+**Donde NO lo mete, y es deliberado:** el paso «clippy sobre las once» ya existia sin
+`vision`, pero sus once son una poblacion historica ---las features que no compilaba nadie
+en V457--- y `local-inference` no es una de ellas. Meterla ahi habria mezclado dos
+poblaciones y obligado a cambiar la cifra once en ocho sitios del mismo fichero.
+
+**Y una asimetria que se queda:** el binario `mock_llama_server` y
+`tests/embedded_server_integration.rs` siguen con `required-features = ["vision"]`.
+`required-features` de cargo es un AND de su lista y no sabe expresar este OR, asi que se
+quedan en la mas estrecha de las dos puertas. `FEATURES_STD` tiene las dos, asi que CI los
+construye y los corre igual que antes.
+
+### Lo que NO es
+
+- **No hace que el prototipo lo use.** Las 1.282 lineas duplicadas siguen ahi; esto es lo que
+  desbloquea el cambio, no el cambio. Retirarlas es un commit del otro repositorio y hay que
+  verificarlo con el pendrive enchufado.
+- **No mueve ninguna cifra publica**: features 99, ficheros fuente 579, puertas de CI 16,
+  tests de `FEATURES_STD` 9.216. Las dos puertas de numeros corridas y verdes.
+- **No cambia una linea ejecutable.** Cambia que items existen en una compilacion, que no es
+  lo mismo que cambiar lo que hacen.
+- **No toca `validated_mmproj` de `src/config.rs`**, que sigue detras de `vision` sola: es
+  una pregunta sobre un proyector configurado, no sobre arrancar un servidor.
+
+### Y una correccion a la documentacion que escribio V499
+
+Tres rustdoc afirmaban por que el modulo estaba detras de `vision`, y este cambio las vuelve
+falsas. Reescritas las dos que lo afirmaban (`embedded_server.rs` y `local_inference.rs`);
+la de `llamacpp_capability.rs` seguia siendo verdad y no se toca. De paso, el puntero de
+`local_inference.rs` **pasa de code span a enlace intra-doc de verdad**: lo escribi como
+code span porque el modulo estaba detras de un feature que este no implicaba, y ahora si lo
+implica. La implicacion va en un solo sentido ---`embedded_server` tambien existe en una
+compilacion con `vision` y sin `local-inference`--- asi que el puntero de vuelta se queda
+como code span, y eso esta escrito al lado.
+
 ## [Unreleased] - v383 (2026-11-27) - V499: la capacidad de lanzar `llama-server` llevaba meses escrita y estaba detras de un feature llamado `vision`, asi que el unico consumidor externo de este crate escribio la suya de 1.282 lineas (0.2.466)
 
 `src/embedded_server.rs` son **683 lineas** que arrancan y supervisan un `llama-server`, con

@@ -213,6 +213,22 @@ jobs:
         # and three items were dead once their feature was absent. `cargo check`
         # alone would not have caught the latter — they are warnings, not errors.
         run: cargo clippy --no-default-features --features "$FEATURES_MIN" -- -D warnings
+      - name: Run clippy (external consumer's feature set)
+        # El conjunto EXACTO con el que `ai_portable_kit` ---el unico
+        # consumidor externo de este crate--- lo compila, mas
+        # `local-inference`, que desde V500 es la segunda puerta de
+        # `embedded_server` y de `mmproj`.
+        #
+        # Es el unico paso de clippy sin `vision` ni `full`, asi que es el
+        # que convierte «el lanzador se alcanza sin vision» en algo
+        # comprobado y no afirmado: si alguien vuelve a estrechar ese gate,
+        # esto se pone rojo. No sustituye al paso de features minimas: ese
+        # pregunta por el suelo soportado, este por un consumidor real.
+        #
+        # `--lib` y no `--all-targets`, por lo mismo que el de arriba: con
+        # un conjunto estrecho los binarios y los ejemplos piden features
+        # que aqui no estan.
+        run: cargo clippy --no-default-features --features "model-recommender,hardware-detection,hardware-nvml,local-inference" --lib -- -D warnings
 
   clippy-gui:
     name: Clippy (GUI binaries)

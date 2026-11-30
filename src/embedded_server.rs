@@ -9,28 +9,52 @@
 //! vision setups: a validated `MultimodalProjector` is passed straight
 //! through to `--mmproj` on the spawned argv.
 //!
-//! # Why this is behind the `vision` feature, which is where nobody looks
+//! # Which feature this lives behind, and why it is two of them
 //!
-//! Only because of that projector: the gate is about [`crate::mmproj`] and
-//! nothing else here needs it. Spawning a server is not a vision capability,
-//! and putting it behind a feature named for one made it invisible --- somebody
-//! asking "how do I start a local `llama-server` with this crate?" will not
-//! guess `vision`.
+//! `any(feature = "vision", feature = "local-inference")`. The second one
+//! is the answer to a question this module used to get wrong: somebody
+//! asking "how do I start a local `llama-server` with this crate?" does not
+//! guess `vision`, and until V500 that was the only way in. Spawning a
+//! server is not a vision capability --- the only thing vision-shaped here
+//! is the optional projector passed through to `--mmproj`.
 //!
-//! **That cost is measured, not hypothetical.** `ai_portable_kit`, the only
-//! thing that consumes this crate from outside, compiles it with three features
-//! and no `vision`, so this module does not exist for it. It wrote its own
-//! launcher: 1.282 lines against the 683 here, with `start`,
-//! `wait_until_ready`, `base_url`, `port`, `is_running`, `stop` and output
-//! capture --- one for one.
+//! **The cost of the old gate was measured, not hypothetical.**
+//! `ai_portable_kit`, the only thing that consumes this crate from outside,
+//! compiles it with `default-features = false` and no `vision`, so this
+//! module did not exist for it. It wrote its own launcher: 1.282 lines
+//! against the 683 here, with `start`, `wait_until_ready`, `base_url`,
+//! `port`, `is_running`, `stop` and output capture --- one for one.
 //!
-//! The gate was left where it is on purpose. [`LaunchError`] is **not**
-//! `#[non_exhaustive]` and its `MmprojValidation` variant carries an
-//! [`crate::mmproj::MmprojValidationError`], so moving this module out of
-//! `vision` means either making a public variant conditional on a feature
-//! ---which breaks exhaustive `match`es depending on how the crate was
-//! compiled--- or changing that variant's type. Both are public API decisions
-//! and neither is a tidy-up.
+//! ## Why widened and not moved
+//!
+//! Moving the module out of `vision` would make a **public** item
+//! conditional: [`LaunchError`] is not `#[non_exhaustive]` and its
+//! `MmprojValidation` variant carries an
+//! [`crate::mmproj::MmprojValidationError`], so an exhaustive `match` in a
+//! caller would compile or not depending on how the crate was built.
+//! Widening removes nothing: every feature set that compiled before this
+//! change compiles identically, and `local-inference` is strictly an extra
+//! door. [`crate::mmproj`] is widened the same way and for the same reason;
+//! it imports only `std`, so it costs a `local-inference` build nothing.
+//!
+//! ## Why `local-inference` and not a feature of its own
+//!
+//! `local-inference = []` --- it enables no dependency, exactly like
+//! `vision`; the engine bindings live in `local-inference-llama-cpp` and
+//! `local-inference-candle`. It is already in `FEATURES_STD` by name, so CI
+//! lints and tests this module today, and the `local_inference` module sits
+//! behind it, which is where the in-process half of this question is
+//! answered. A new `embedded-server` feature would have moved the public
+//! feature count from 99 to 100 in twenty places across two repositories,
+//! and bought nothing this does not.
+//!
+//! ## One asymmetry left on purpose
+//!
+//! The `mock_llama_server` binary and `tests/embedded_server_integration.rs`
+//! still carry `required-features = ["vision"]`. Cargo's `required-features`
+//! is an AND of its list and cannot express this module's OR, so they stay
+//! on the narrower of the two gates --- `FEATURES_STD` has both, so CI
+//! builds and runs them exactly as before.
 //!
 //! ## Lifecycle
 //!

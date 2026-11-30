@@ -1394,16 +1394,16 @@ pub use vision::{
     VisionMessage,
 };
 
-#[cfg(feature = "vision")]
+#[cfg(any(feature = "vision", feature = "local-inference"))]
 pub mod mmproj;
 
-#[cfg(feature = "vision")]
+#[cfg(any(feature = "vision", feature = "local-inference"))]
 pub use mmproj::{MmprojValidationError, MultimodalProjector, GGUF_MAGIC, MIN_PROJECTOR_BYTES};
 
-#[cfg(feature = "vision")]
+#[cfg(any(feature = "vision", feature = "local-inference"))]
 pub mod embedded_server;
 
-#[cfg(feature = "vision")]
+#[cfg(any(feature = "vision", feature = "local-inference"))]
 pub use embedded_server::{
     build_command_args, EmbeddedLlamaServer, LaunchError, LlamaServerConfig,
     LlamaServerConfigBuilder,
