@@ -5,6 +5,116 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v385 (2026-12-01) - V501: el modulo que dice tener SHA-256 en un solo sitio no era dueno del caso fichero, asi que habia tres implementaciones de hashear uno y la publica se lo cargaba entero en memoria (0.2.468)
+
+Esto salio buscando la pieza que necesita el manifiesto del pendrive ---registrar lo que hay
+en una unidad con su SHA-256---, y la regla del autor es que lo que necesite el prototipo
+salga de esta biblioteca y no se escriba alli. La pieza existia tres veces:
+
+| donde | implementacion | publica |
+|---|---|---|
+| `gguf_downloader::hash_file` | **en flujo**, buffer de 64 KiB | no, privada |
+| `binary_integrity::hash_file` | `read_to_end` del fichero completo | **si**, y reexportada en `lib.rs` |
+| `IntegrityChecker::calculate_sha256` | `read_to_end` del fichero completo | no, metodo privado |
+
+La unica que lo hacia bien era la **privada**. Y `src/sha256.rs`, cuyo rustdoc empieza con
+«SHA-256, in one place», solo ofrecia el caso rebanada: `sha256(&[u8])`. **Esa ausencia es la
+causa de las tres**, no una casualidad: quien necesita hashear un fichero y no encuentra la
+funcion, la escribe.
+
+### El coste, que no es de estilo
+
+Un GGUF de 7 GB hasheado por la funcion **publica** pedia 7 GB de memoria. El consumidor de
+esta biblioteca que vive en un pendrive apunta a maquinas de 2 GB ---es el numero con el que
+decide sus niveles---, asi que ahi no es lento: no termina.
+
+### El arreglo
+
+`src/sha256.rs` pasa a ser dueno del caso fichero, que es lo que decia ser:
+
+- `sha256_reader<R: Read>(&mut R) -> io::Result<[u8; 32]>`, en flujo.
+- `sha256_file_hex(&Path) -> io::Result<String>`, que es lo que pide un manifiesto.
+
+El buffer son 64 KiB, que es el tamano que ya usaba la copia del descargador: no se elige un
+numero nuevo cuando hay uno medido al lado. Las tres implementaciones pasan a delegar, y la
+memoria deja de depender del tamano del fichero en las tres.
+
+**Y la copia que sobrevive es la mejor, que es la parte que una consolidacion suele hacer
+mal.** El `hex_lower` del descargador empuja dos caracteres en una cadena dimensionada una
+vez; el de `sha256.rs` hacia un `format!("{b:02x}")` por byte, o sea una asignacion por byte.
+Se queda el del descargador, y se trae su test con el. Consolidar solo es una mejora si lo
+que sobrevive es lo bueno.
+
+### El guardian, que es la parte que no caduca
+
+Lo que cuesta romper esta regla es **memoria**, y ninguna asercion sobre un digest ve eso.
+Asi que `nobody_hashes_a_file_by_loading_it` lee los dos fuentes con `include_str!` y exige
+que ninguno contenga `read_to_end` ni `Sha256::new()`, y que los dos llamen a
+`sha256::sha256_file_hex`. Afirma primero que leyo algo (`src.len() > 1_000`), porque un
+`include_str!` vacio haria pasar los tres «no contiene» por el motivo equivocado.
+
+Y `the_chunk_boundary_does_not_change_the_digest` usa a proposito una longitud que **no** es
+multiplo del buffer (`64*1024*2 + 7`), con un `assert_ne!` al lado que exige que la fixture
+cruce el limite: un hash incremental que trata mal el ultimo trozo parcial pasa cualquier
+test cuyo fichero quepa en una lectura.
+
+### Lo que NO es
+
+- **No cambia ningun digest.** Los vectores publicados de `matches_published_vectors` siguen
+  pasando sin tocarlos, y el test nuevo del caso fichero usa el mismo digest de `abc` que el
+  de la rebanada. Si algun digest hubiera cambiado, el defecto seria este commit.
+- **No construye el manifiesto**, ni hace que el prototipo llame a esto. Es la pieza que
+  faltaba para poder hacerlo sin escribir SHA-256 en el kit.
+- **No toca `request_signing`**, que construye HMAC-SHA256 encima de este modulo y tiene su
+  propia pregunta abierta sobre comparacion en tiempo constante.
+- **No mueve ninguna cifra publica**: features 99, ficheros fuente 579, puertas de CI 16.
+
+### Y las cifras de tests se movieron, con una que ya estaba atrasada
+
+Las tres medidas con su comando al lado, que es la unica forma en que significan algo:
+
+| conjunto | decia | medido | de quien es el delta |
+|---|---|---|---|
+| `FEATURES_STD` | 9.216 | **9.219** | +3: cuatro tests nuevos menos uno que se mudo de `gguf_downloader` a `sha256` |
+| `--features full` a solas | 7.405 | **7.415** | **+10, y solo 3 son de este cambio** |
+| el minimo de ocho | 5.364 | **5.368** | +4: los nuevos estan en un modulo sin gate, y `auto-download` no entra en el minimo |
+
+**La de `full` llevaba 7 de retraso antes de que yo tocara nada.** Ninguna puerta mira el
+recuento de tests ---hace falta correr la suite---, asi que se queda vieja en silencio y
+hacia abajo. Infraestimar no es modestia: es un numero que no es verdad.
+
+Barrido: **25 ocurrencias** del recuento en la web (14 en `framework_comparison.html`, 5 en
+`index.html`, 3 en `product_overview.html` y 3 en `ai_assistant_overview.html`, estas con
+punto en vez de coma) y **5 en el README**. Inventariadas contando sin tope, porque una
+lista capada es una cota inferior y no un inventario. Y las dos frases con fecha de
+`CLAUDE.md` se han **remedido enteras** en vez de parchearles un numero, que es lo que
+produce una frase internamente falsa con una fecha nueva avalandola.
+
+### Verificacion
+
+Bateria local: **35 puertas, 34 en verde a la primera**. La que fallo fue `py_mutate`, y
+fallo diciendo la verdad: **cuatro especificaciones de mutacion apuntaban a la linea del
+`format!` que este cambio quita**, asi que no probaban nada. Re-ancladas sobre
+`hex_lower`/`nybble` ---mismo invariante, ahora cubriendo las dos entradas--- y anadidas dos
+mas para el trozo final parcial del lector en flujo. Dry-run despues: **107 de 107 cuadran**,
+y la autoprueba de la puerta en verde.
+
+Las cuatro afirmaciones nuevas o re-ancladas **corridas de verdad**, no declaradas:
+
+| | veredicto | quien la mata |
+|---|---|---|
+| M1 (los dos nybbles) | **DIED**, como dice la spec | `matches_published_vectors`, `hex_is_lowercase_and_sixty_four_characters` |
+| M2 (minuscula) | **DIED** | las mismas dos |
+| M4 (trozo final parcial) | **DIED** | `a_file_hashes_to_its_published_digest` y `the_chunk_boundary_does_not_change_the_digest`, o sea los dos tests nuevos |
+| M4b (los tests de rebanada son ciegos a esto) | **SURVIVED**, como dice la spec | ninguno: por eso hacian falta los de fichero |
+
+Mas las tres puertas de cifras: README OK, web **25 paginas y 14 cifras con 0
+discrepancias**, y los ejemplos de la web OK.
+
+Lo que **no** he vuelto a correr: las 34 puertas de la bateria despues de re-anclar las
+especificaciones, porque ese cambio es un `.toml` que ninguna compilacion lee. Corri
+`py_mutate` y su autoprueba, y lo digo asi en vez de llamarlo bateria nueva.
+
 ## [Unreleased] - v384 (2026-12-01) - V500: las dos salidas que escribi para sacar el lanzador de `vision` costaban una API publica o un barrido de veinte cifras, y habia una tercera que no cuesta ninguna de las dos (0.2.467)
 
 V499 documento que `src/embedded_server.rs` ---683 lineas que arrancan y supervisan un

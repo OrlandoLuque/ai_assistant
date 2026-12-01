@@ -19,11 +19,22 @@
 # ---------------------
 # Two things, both thin and both load-bearing:
 #
-#   1. `sha256_hex`'s formatting. `sha2` does not provide hex, so this is ours.
-#      A digest formatted without zero-padding, or in uppercase, is the SAME
+#   1. The hex formatting. `sha2` does not provide hex, so this is ours. A
+#      digest formatted without both nybbles, or in uppercase, is the SAME
 #      BYTES and compares unequal to every published value and to every peer
 #      that sends a lowercase hex digest. That is a wire-format defect wearing
 #      the costume of a cosmetic one.
+#
+#      V501 moved this out of `sha256_hex` and into `hex_lower`/`nybble`, which
+#      came from `gguf_downloader` when the three file-hash implementations
+#      were collapsed -- it pushes two chars into a string sized once instead
+#      of a `format!` per byte. So M1 and M2 are re-anchored, NOT weakened:
+#      the invariant is the same and now covers BOTH the slice and the file
+#      entry points, because both go through this one formatter.
+#   3. The partial final chunk of the streaming path (V501). `sha256_reader`
+#      hashes `&buf[..read]`; hashing all of `buf` folds in whatever the
+#      previous iteration left there, which only shows up when the file does
+#      not end exactly on a buffer boundary.
 #   2. The one-shot wrapper over an incremental API. `sha2` wants
 #      new/update/finalize; this module hides that behind a function. Feeding the
 #      data twice, or not at all, is a one-token slip that produces a perfectly
@@ -70,9 +81,9 @@ filter = "sha256::tests"
 [[mutation]]
 id = "M1"
 file = "src/sha256.rs"
-invariant = "hex digits are zero-padded, so the digest is always 64 characters and matches what every peer and every published vector uses"
-before = '        .map(|b| format!("{b:02x}"))'
-after = '        .map(|b| format!("{b:x}"))'
+invariant = "both nybbles of every byte are emitted, so the digest is always 64 characters and matches what every peer and every published vector uses"
+before = "        out.push(nybble(b >> 4));"
+after = ""
 occurrences = 1
 
 [[mutation]]
@@ -82,8 +93,8 @@ filter = "compute_proof::tests::test_"
 expect = "survives"
 note = "NOT equivalent -- M1 proves the same change is caught by the known-answer test. This entry records that compute_proof's three tests cannot catch it, because they format with the mutated function on both sides of every comparison."
 invariant = "compute_proof's three tests are blind to a malformed hex digest"
-before = '        .map(|b| format!("{b:02x}"))'
-after = '        .map(|b| format!("{b:x}"))'
+before = "        out.push(nybble(b >> 4));"
+after = ""
 occurrences = 1
 
 # ---------------------------------------------------------------------------
@@ -97,8 +108,8 @@ occurrences = 1
 id = "M2"
 file = "src/sha256.rs"
 invariant = "hex is lowercase, which is what the published vectors and the wire format use"
-before = '        .map(|b| format!("{b:02x}"))'
-after = '        .map(|b| format!("{b:02X}"))'
+before = "        10..=15 => (b'a' + n - 10) as char,"
+after = "        10..=15 => (b'A' + n - 10) as char,"
 occurrences = 1
 
 [[mutation]]
@@ -108,8 +119,8 @@ filter = "compute_proof::tests::test_"
 expect = "survives"
 note = "NOT equivalent -- M2 proves the same change is caught. Recorded because case is the kind of difference that survives a shape-only assertion: 64 characters, all hex digits, and wrong."
 invariant = "compute_proof's three tests are blind to the digest's case"
-before = '        .map(|b| format!("{b:02x}"))'
-after = '        .map(|b| format!("{b:02X}"))'
+before = "        10..=15 => (b'a' + n - 10) as char,"
+after = "        10..=15 => (b'A' + n - 10) as char,"
 occurrences = 1
 
 # ---------------------------------------------------------------------------
@@ -136,4 +147,33 @@ note = "NOT equivalent -- M3 proves the same change is caught by the known-answe
 invariant = "compute_proof's three tests are blind to the input being hashed twice"
 before = "    hasher.update(data);"
 after = "    hasher.update(data);\n    hasher.update(data);"
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M4 -- the partial final chunk of the streaming reader, new in V501. Hashing
+# all of `buf` instead of `&buf[..read]` folds in whatever bytes the previous
+# iteration left in the buffer. It is invisible for any file whose length is a
+# multiple of 64 KiB, and for any file that fits in one read it is invisible
+# unless the buffer was dirty -- which is why the fixture that catches it is
+# 64*1024*2 + 7 bytes and says so in its own assertion.
+# ---------------------------------------------------------------------------
+
+[[mutation]]
+id = "M4"
+file = "src/sha256.rs"
+filter = "sha256::file_tests"
+invariant = "only the bytes actually read are hashed, so the digest of a file matches the digest of its contents"
+before = "        hasher.update(&buf[..read]);"
+after = "        hasher.update(&buf);"
+occurrences = 1
+
+[[mutation]]
+id = "M4b"
+file = "src/sha256.rs"
+filter = "sha256::tests"
+expect = "survives"
+note = "NOT equivalent -- M4 proves the same change is caught by the file tests. This entry records that the slice-only test set cannot catch it, because nothing in `sha256::tests` reads a file: the streaming path has no caller there."
+invariant = "the slice-only tests are blind to the streaming path's buffer handling"
+before = "        hasher.update(&buf[..read]);"
+after = "        hasher.update(&buf);"
 occurrences = 1

@@ -23,8 +23,7 @@
 //! }
 //! ```
 
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 /// Result of integrity verification
@@ -240,10 +239,7 @@ impl IntegrityChecker {
     /// Calculate SHA256 hash of a file (used in release builds only)
     #[cfg_attr(debug_assertions, allow(dead_code))]
     fn calculate_sha256(&self, path: &Path) -> io::Result<String> {
-        let mut file = File::open(path)?;
-        let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
-        Ok(sha256_hex(&buffer))
+        crate::sha256::sha256_file_hex(path)
     }
 
     /// Verify and abort if failed (for use in main())
@@ -266,10 +262,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 /// Hash a file and return hex string
 pub fn hash_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer)?;
-    Ok(sha256_hex(&buffer))
+    crate::sha256::sha256_file_hex(path)
 }
 
 /// Hash bytes and return hex string

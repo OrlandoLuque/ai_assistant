@@ -13,8 +13,7 @@
 //! Feature-gated under `auto-download` so callers who only need the
 //! existing provider dispatch keep a minimal dependency surface.
 
-use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -412,36 +411,10 @@ fn part_path(dest: &Path) -> PathBuf {
 }
 
 fn hash_file(p: &Path) -> Result<String, String> {
-    let mut f = File::open(p).map_err(|e| format!("open {}: {}", p.display(), e))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("read {}: {}", p.display(), e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex_lower(&hasher.finalize()))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(nybble(b >> 4));
-        out.push(nybble(b & 0x0f));
-    }
-    out
-}
-
-fn nybble(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'a' + n - 10) as char,
-        _ => '?',
-    }
+    // Era una copia en flujo, y la unica de las tres del crate que lo hacia
+    // bien. V501 la movio a `crate::sha256`, que es el modulo que dice tener
+    // SHA-256 en un solo sitio y no era dueno del caso fichero.
+    crate::sha256::sha256_file_hex(p).map_err(|e| format!("hash {}: {}", p.display(), e))
 }
 
 #[cfg(test)]
@@ -473,12 +446,6 @@ mod tests {
     fn part_path_adds_part_suffix() {
         let p = part_path(Path::new("/tmp/x.gguf"));
         assert_eq!(p.to_string_lossy(), "/tmp/x.gguf.part");
-    }
-
-    #[test]
-    fn hex_lower_encodes_bytes() {
-        assert_eq!(hex_lower(&[0xde, 0xad, 0xbe, 0xef]), "deadbeef");
-        assert_eq!(hex_lower(&[0x00, 0x01, 0x0f, 0xff]), "00010fff");
     }
 
     #[test]
