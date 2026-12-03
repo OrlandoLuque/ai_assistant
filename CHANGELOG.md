@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v386 (2026-12-03) - V502: un fichero en el pendrive no tenia procedencia, asi que tres de los cuatro verbos que el prototipo promete no se podian ni escribir (0.2.469)
+
+### El hallazgo
+
+Un fichero en `models/` de un pendrive no dice de donde salio. No hay nada que distinga
+«lo copio quien monto el pendrive» de «lo bajo el kit despues», ni cuando, ni de donde, ni
+si los bytes siguen siendo los que llegaron. Sin ese dato, cuatro operaciones que el
+prototipo promete no se pueden ni empezar:
+
+| operacion | que le falta |
+|---|---|
+| listar | no puede decir de donde salio nada |
+| desinstalar | no distingue «quita lo que trajiste» de «quita lo que vino con el pendrive» |
+| actualizar | no sabe que esta reemplazando |
+| verificar | es imposible, sin un digest de referencia |
+
+La segunda es la que hace dano hoy: `remove --all` borra todo lo que haya en `models/`,
+incluido el modelo con el que el pendrive se monto, y deja el pendrive peor de como llego.
+El `CAPABILITIES.md` del prototipo ya lo tenia registrado como hueco --- «Tell a carried
+model from a downloaded one: **no**» --- y mientras no se pueda distinguir, la frase de la
+ayuda afirma algo que el codigo no sabe.
+
+### Lo que se anade
+
+`src/drive_manifest.rs`, dueno de un fichero (`drive_manifest.json`, en el pendrive al lado
+del binario) y de las dos operaciones sobre el:
+
+- **rellenar por descubrimiento.** El primer manifiesto se escribe para un pendrive montado
+  antes de que existiera ningun registro, asi que no hay nada que leer. Todo lo que
+  encuentra se registra como `CameOnTheDrive`, que no es una suposicion sobre el origen sino
+  la afirmacion mas fuerte que es verdad: estaba aqui antes de que nadie llevara la cuenta.
+  Este modulo **nunca** escribe `Downloaded` por su cuenta; solo puede decirlo quien hizo la
+  descarga.
+- **comprobar contra el disco.** Por entrada: coincide, cambio (con los dos digests),
+  no esta, o no se pudo leer --- cuatro estados distintos, porque «cambio» y «no esta» piden
+  cosas distintas al usuario. Y aparte, los ficheros que hay en el pendrive **sin** entrada
+  en el manifiesto, que es como un manifiesto desviado se delata en la primera ejecucion.
+
+### La trampa que mas importaba, y que tiene test propio
+
+Una segunda pasada de descubrimiento podria reetiquetar un fichero descargado como «vino en
+el pendrive», y eso **destruiria el unico registro de procedencia que existe** --- mientras
+el manifiesto sigue describiendo el disco perfectamente, o sea pareciendo correcto. Una
+entrada cuyo fichero no ha cambiado se arrastra intacta, con su origen y su fecha original.
+Y un fichero que si cambio conserva el origen y vuelve a registrar tamano, digest y fecha:
+un fichero descargado que cambio en disco sigue estando descargado.
+
+Tres mas de la misma familia, todas con test:
+
+- **mirar un area no puede olvidar la otra.** Descubrir solo `models/` conservaba entradas de
+  `engine/`, porque tirarlas perderia la procedencia de todo lo que esta pasada no mira. Se
+  reportan aparte (`untouched`) de las que de verdad desaparecieron (`gone`).
+- **el prefijo del area se compara por componentes**, no por texto: `models` no se queda con
+  los ficheros de `models_backup/`.
+- **la entrada del area se rechaza si no nombra un fichero dentro del pendrive.** Un
+  manifiesto llega en un medio extraible, o sea de fuera, asi que es dato y no instruccion:
+  se rechazan rutas absolutas, `..`, letras de unidad, barras invertidas y dos puntos, y
+  **una sola mala rechaza el fichero entero** en vez de saltarsela. Un manifiesto con
+  `../../etc/passwd` no es un manifiesto con una fila rara. Asi, toda ruta de un
+  `DriveManifest` cargado se sabe dentro de su raiz y nada aguas abajo tiene que re-mirarlo.
+
+### Lo que NO es
+
+No es una comprobacion de integridad de este programa --- eso es `binary_integrity`, que
+sigue donde estaba --- y no es un descargador. No juzga si un fichero **deberia** estar en el
+pendrive: el veredicto de redistribucion vive con el catalogo, en `curated_models`. Este
+modulo informa y quien llama decide.
+
+Y no lleva feature propio: `serde`, `serde_json`, `chrono` y `sha2` son dependencias fijas de
+este crate, asi que el modulo va sin puerta de features, como `sha256`. **Las features siguen
+siendo 99** y el consumidor externo no paga nada por tenerlo --- que es la leccion de V500
+aplicada antes de equivocarse, no despues.
+
+### Lo que usa de lo que ya habia
+
+`sha256::sha256_file_hex`, que V501 creo dos dias antes para esto mismo. Hashear por bloques
+de 64 KiB es la diferencia entre poder recorrer un pendrive y cargarse un modelo de 4 GB en
+memoria para mirarlo.
+
+### Verificacion
+
+| puerta | resultado |
+|---|---|
+| `clippy --no-default-features --features "model-recommender,hardware-detection,hardware-nvml,local-inference" --lib` | limpio |
+| bateria local completa | **35 puertas, todas verdes** (los 8 clippy, los 3 conjuntos de tests, `doc_links` y las dos de mutacion) |
+| tests del modulo | 19, verdes |
+
+Las tres cifras de tests, cada una con el comando que la produjo:
+
+| conjunto | antes | ahora | comando |
+|---|---|---|---|
+| `FEATURES_STD` | 9.219 | **9.238** | `cargo test --features "$FEATURES_STD" --lib` |
+| `full` a solas | 7.415 | **7.434** | `cargo test --features full --lib` |
+| minimo de ocho | 5.368 | **5.387** | `cargo test --no-default-features --features "$FEATURES_MIN"` |
+
+Las tres suben **19**, que es lo que tiene que pasar con un modulo sin puerta de features: entra
+en los tres conjuntos. La que de verdad habia que vigilar es otra, porque es **exacta** y una
+puerta la compara: **ficheros fuente, de 579 a 580**. Y con ella, las LOC medidas pasan de
+570.615 a **571.614** --- el badge sigue diciendo 568K, que entra en el 1 % que la puerta
+tolera a proposito.
+
+Sitios tocados: README (las cinco del recuento, las dos companeras y las dos de ficheros),
+`CLAUDE.md` (con las dos frases fechadas re-medidas enteras, no parcheadas numero a numero) y
+25 paginas de la web. **Una sola 579 se queda**: la de `feature_matrix.html`, dentro de una
+frase fechada que dice «2026-09 (v0.2.244) --- 9.171 tests», donde moverla haria falsa una
+afirmacion que avala lo que era verdad entonces.
+
+---
+
 ## [Unreleased] - v385 (2026-12-01) - V501: el modulo que dice tener SHA-256 en un solo sitio no era dueno del caso fichero, asi que habia tres implementaciones de hashear uno y la publica se lo cargaba entero en memoria (0.2.468)
 
 Esto salio buscando la pieza que necesita el manifiesto del pendrive ---registrar lo que hay
