@@ -5,6 +5,113 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v387 (2026-12-04) - V503: el unico rango parcheado de la advisory estaba dos majors por delante, y nadie habia comprobado si una firma ya escrita en disco sobrevive al salto (0.2.470)
+
+### El hallazgo
+
+`RUSTSEC-2026-0620` (bug de multiplicacion escalar en el backend AVX-512 de
+`curve25519-dalek`) dejo CI en rojo el 2026-11-30 y siguio rojo cuatro dias y cuatro
+commits. El rojo lo encontro una ejecucion **programada** de `Supply Chain`, que no
+interrumpe a nadie --- el mismo patron de noviembre.
+
+Lo que hace interesante a esta advisory es su campo `patched`:
+
+```toml
+patched = [">= 5.1.0"]
+unaffected = ["< 1.1.0"]
+```
+
+**Un solo rango, y dos majors por delante del 4.1.3 del lock.** No existe arreglo en 4.x, asi
+que la unica manera de tener un grafo de verdad parcheado es subir `ed25519-dalek` de 2.2.0 a
+3.0.0, que es lo que pide `curve25519-dalek ^5.0.0`. La salida barata --- escribir una
+supresion --- tenia una razon verdadera y comprobable, y aun asi se descarto: la decidio el
+autor con los dos precios delante.
+
+### Lo que nadie habia medido
+
+Las dos rutas que usan esta dependencia **persisten la firma**:
+
+| donde | que escribe |
+|---|---|
+| `secure_backup.rs:428` | `sig.to_bytes()` a un fichero al lado del archivo, que `verify_backup` vuelve a leer |
+| `skill_forge/ledger.rs` | la firma en hex, dentro del registro |
+
+O sea que un backup firmado por una compilacion anterior tiene que seguir verificando
+despues del salto, y eso no lo decide leer un changelog. Se anade un testigo:
+`signature_format_survives_dependency_bumps`, con la clave y la firma de una semilla fija
+**capturadas bajo 2.2.0 antes de tocar el manifiesto**. Ese orden es el fondo del asunto:
+un valor dorado escrito despues de un salto solo prueba que la version nueva esta de acuerdo
+consigo misma.
+
+Las tres afirmaciones del testigo: la clave derivada de la semilla no se movio, firmar el
+mismo mensaje da los mismos bytes, y una firma escrita por la version vieja sigue
+verificando. La tercera es la que habla por un backup que ya esta en disco, y es la unica que
+no se deduce de las otras dos: una version podria producir los mismos bytes y rechazarlos al
+parsearlos.
+
+### Lo que NO es
+
+- **No es una vulnerabilidad que afectara a las compilaciones de este crate.** La tabla de la
+  propia advisory dice que en `4.0.0-4.1.3` el backend AVX-512 solo se alcanza compilando con
+  **nightly** y sobre una CPU con `avx512ifma`/`avx512vl`; este repositorio fija
+  `channel = "1.98.0"` en `rust-toolchain.toml` y no hay `target-cpu`, `target_feature` ni
+  `RUSTFLAGS` en `.cargo/` ni en los workflows. El workaround que la advisory escribe para
+  nuestro rango es, literalmente, «compile on stable». El rojo era real; el riesgo, cero.
+- **No cambia que se firma ni como.** Mismos bytes, mismo formato, misma longitud.
+- **No toca una linea de los 12 usos de `ed25519_dalek`.** El unico cambio en el manifiesto,
+  aparte de la version, es quitar la feature `std`, que 3.0 elimino al mudarse `error::Error`
+  a `core`: nombrarla ya no es inocuo, es un error de resolucion.
+
+### El otro rojo del mismo trabajo
+
+`cargo audit` fallaba por **dos** cosas, no una: `1 vulnerability found!` y
+`1 denied warning found!`. La segunda era `pin-project-lite 0.2.17`, **yanked**, con 28
+dependientes transitivos y todos en `^0.2`. La 0.2.18 tambien esta yanked; la 0.2.19 no. Es
+un cambio de una linea del lock, y sin el CI seguiria en rojo aunque la advisory estuviera
+resuelta.
+
+### Lo que el lock gano y perdio
+
+| crate | antes | ahora |
+|---|---|---|
+| `curve25519-dalek` | 4.1.3 | **5.1.0** |
+| `ed25519-dalek` | 2.2.0 | 3.0.0 |
+| `ed25519` | 2.2.3 | 3.0.0 (sustituido, no duplicado) |
+| `signature` | 2.2.0 | 3.0.0 (sustituido, no duplicado) |
+| `fiat-crypto` | 0.2.9 | 0.3.0 |
+| `pin-project-lite` | 0.2.17 (yanked) | 0.2.19 |
+
+`ed25519-dalek` 3.0 pide `sha2 ^0.11` y `rand_core ^0.10`, y las dos generaciones **ya
+estaban en el lock** (`sha2 0.11.0` por `datafusion-functions` y `polars-plan`,
+`rand_core 0.10.1` por `rand 0.10.1`), asi que el salto no anade ningun duplicado nuevo. El
+grafo baja de 1.078 a 1.073 crates.
+
+### Verificacion
+
+- `cargo audit` con la lista de ignorados de CI y una base de advisories **traida hoy**,
+  contra los dos locks: el de `b97a394` da `1 vulnerability` + `1 denied warning` y sale con
+  1; el de ahora sale limpio con 1.597 advisories cargadas. Reproducir el rojo antes de
+  declararlo arreglado es lo que distingue esto de «deberia pasar».
+- `cargo deny check` completo: `advisories ok, bans ok, licenses ok, sources ok`. Importa
+  porque el salto trae tres crates nuevos y la puerta mira sus licencias.
+- Bateria local de puertas: 35 puertas, todas en verde (8 de clippy, 3 conjuntos de tests, 20
+  de python, 2 de la web). `fmt` salio rojo en la primera pasada por una constante que
+  rustfmt queria en una linea; corregido y re-comprobado.
+- Tests: **9.239** en `FEATURES_STD` (antes 9.238), **7.435** con `--features full` a solas
+  (antes 7.434) y **5.387** en el minimo de ocho, que no se mueve porque `backup` no esta en
+  ese conjunto.
+- El testigo discrimina: cuatro mutaciones --- un byte de la firma, un byte de la clave, el
+  mensaje firmado, y el mensaje que se le pasa a `verify` --- y las cuatro las caza su
+  asercion nombrada. La cuarta hizo falta aparte, porque las dos primeras fallan antes de
+  llegar a la tercera asercion.
+
+### Una trampa de instrumento, apuntada
+
+Las dos bases locales de `advisory-db` estaban en el **2026-11-23**, y la advisory es del
+**29**: ninguna la contenia. El primer `advisories ok` que leyo `cargo deny` en esta maquina
+no significaba nada, y se parecia exactamente al veredicto que se esperaba. Hubo que traerlas
+a mano antes de que cualquier comprobacion local valiera algo.
+
 ## [Unreleased] - v386 (2026-12-03) - V502: un fichero en el pendrive no tenia procedencia, asi que tres de los cuatro verbos que el prototipo promete no se podian ni escribir (0.2.469)
 
 ### El hallazgo

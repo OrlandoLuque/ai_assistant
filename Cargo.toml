@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.469"
+version = "0.2.470"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -803,7 +803,14 @@ bytes = { version = "1", optional = true }
 wasmtime = { version = "49.0.2", optional = true, default-features = false, features = ["cranelift", "runtime"] }
 wasmtime-wasi = { version = "49.0.2", optional = true }
 # Ed25519 signatures for skill integrity and ledger event attestation
-ed25519-dalek = { version = "2", optional = true, default-features = false, features = ["std", "rand_core"] }
+# 3.0.0 and not 2.x on purpose: RUSTSEC-2026-0620 (AVX-512 scalar
+# multiplication) lists `>= 5.1.0` of `curve25519-dalek` as its ONLY patched
+# range --- there is no fix in 4.x --- and 5.x is reachable only through this
+# major bump, which requires `curve25519-dalek ^5.0.0`.
+#
+# `std` is gone from this crate's features in 3.0 (`error::Error` moved to
+# core), so naming it is now a hard resolution error, not a no-op.
+ed25519-dalek = { version = "3", optional = true, default-features = false, features = ["rand_core"] }
 # Blake3 for hash-chained ledger prev_hash and content hashing
 blake3 = { version = "1", optional = true }
 # HKDF per-tenant key derivation from master Ed25519 key

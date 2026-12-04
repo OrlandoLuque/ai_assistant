@@ -822,4 +822,66 @@ mod tests {
         let k3 = derive_key("different", &salt);
         assert_ne!(k1, k3);
     }
+
+    /// Fixed message of the cross-version signature witness below.
+    const GOLDEN_MESSAGE: &[u8] = b"ai_assistant secure_backup golden v1";
+
+    /// Witness that the Ed25519 wire format did not move under us.
+    ///
+    /// `create_backup` writes `sig.to_bytes()` to a file beside the archive and
+    /// `verify_backup` reads that file back, so a signature produced by an
+    /// earlier build of this crate has to keep verifying after a dependency
+    /// bump. The failure this guards against is silent and only shows up on
+    /// somebody's old backup, which is the worst place to find it.
+    ///
+    /// The three values were captured on 2026-12-04 under **ed25519-dalek
+    /// 2.2.0** (crate 0.2.469), BEFORE the move to 3.0.0. That order is the
+    /// whole point: a golden written after a bump only proves the new version
+    /// agrees with itself.
+    ///
+    /// Ed25519 signing is deterministic (RFC 8032), so each of these is an
+    /// exact value and not a property --- the one case where this repository's
+    /// "test the property, not the constant" rule does not apply, because the
+    /// constant IS the compatibility claim.
+    #[test]
+    fn signature_format_survives_dependency_bumps() {
+        const SEED: [u8; 32] = [7u8; 32];
+        const GOLDEN_VK: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+        const GOLDEN_SIG: &str = concat!(
+            "568618877fef0c85065ee0b9e17f8c03d30eb4d4ee380ce328df3d20da7c2b03",
+            "aeca2769679b7563492f36b21084d37ca7c22df5a501771f8b973c709fd7a80b"
+        );
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("golden is hex"))
+                .collect()
+        }
+
+        let sk = SigningKey::from_bytes(&SEED);
+        let vk = sk.verifying_key();
+        assert_eq!(
+            hex(&vk.to_bytes()),
+            GOLDEN_VK,
+            "deriving a verifying key from a seed moved: every stored public key is now wrong"
+        );
+
+        let sig: Signature = sk.sign(GOLDEN_MESSAGE);
+        assert_eq!(
+            hex(&sig.to_bytes()),
+            GOLDEN_SIG,
+            "signing the same message with the same key produced different bytes"
+        );
+
+        // The assertion that speaks for a backup already on disk: bytes written
+        // by the older build, verified by whatever is linked today.
+        let written_earlier = <[u8; SIGNATURE_LENGTH]>::try_from(unhex(GOLDEN_SIG).as_slice())
+            .expect("golden signature is 64 bytes");
+        vk.verify(GOLDEN_MESSAGE, &Signature::from_bytes(&written_earlier))
+            .expect("a signature written by an earlier build of this crate no longer verifies");
+    }
 }
