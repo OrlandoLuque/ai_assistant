@@ -5,6 +5,101 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v388 (2026-12-04) - V504: la condicion de cierre de las dos supresiones de quick-xml ya se habia cumplido y el rojo seguia, porque cada re-chequeo escribio como condicion el bloqueo que tenia delante y no el ultimo de la cadena (0.2.471)
+
+### El hallazgo
+
+`RUSTSEC-2026-0194` y `RUSTSEC-2026-0195` ---los dos DoS de `quick-xml`--- vencian el
+**2026-12-15**, once dias despues de este commit, y CI se habria puesto rojo solo, sin que
+nadie tocara una linea. Eso era deliberado: la entrada decia «la fecha NO se toca, para que
+el rojo llegue cuando estaba previsto y lo decida el autor».
+
+Al medirlo, la condicion escrita ya se habia cumplido:
+
+| | |
+|---|---|
+| condicion de V486 (2026-11-22) | «cuando DATAFUSION admita object_store 0.14+» |
+| medido hoy | `datafusion 56.0.0` pide `object_store ^0.14.2` |
+| y el rojo | **sigue** |
+
+Quien clava el 0.13 ahora es **polars**, que no aparecia en ninguna version anterior de la
+condicion: `polars-error 0.55.2` pide `object_store ^0.13.1`, `object_store 0.13.2` topa
+`quick-xml` en `^0.39.0`, y la 0.55.2 es la **ultima** polars publicada (2026-08-06).
+
+**Es la cuarta correccion de este mismo trigger, y por fin tiene nombre la causa**: cada
+re-chequeo midio el bloqueo que tenia delante y escribio ESE como condicion, sin comprobar
+que fuera el ultimo de la cadena. Una condicion que nombra un eslabon intermedio se cumple
+sin que el rojo se vaya, lo cual se lee como que la medida estaba mal cuando lo que estaba
+mal era el alcance de la pregunta.
+
+### Las tres raices, por feature y sobre el grafo de linux
+
+Ninguna entrada anterior las habia separado asi:
+
+| raiz | entra con | movible hoy |
+|---|---|---|
+| `polars-error 0.55.2` | `tabular-polars` | **no**: es la ultima release |
+| `datafusion 54.2.0`, via lance/lancedb | `lancedb 0.41` | si, pero es cambio de manifiesto |
+| `wayland-scanner 0.31.10` | `gui-pro`, solo linux | si, bump de parche a 0.31.11 |
+
+Y ninguna de las dos movibles quita el rojo por si sola: polars mantiene la 0.39.4 en el
+lock, y estas puertas leen el **lock**, no el grafo que se compila. Para un crate `0.x` los
+rangos `^0.39` y `^0.41` son disjuntos, asi que mover una raiz **anade** una segunda
+`quick-xml` al lado de la vulnerable en vez de sustituirla.
+
+### El alcance, medido por feature por primera vez
+
+`quick-xml` **no esta en el grafo de `FEATURES_STD`**:
+
+```
+cargo tree --target x86_64-unknown-linux-gnu --features full -i quick-xml
+  -> error: package ID specification `quick-xml` did not match any packages
+```
+
+Entra solo por dos puertas, y las dos son mas estrechas de lo que «DoS en un parser XML»
+sugiere. `wayland-scanner` es un **proc-macro** que parsea en tiempo de compilacion los
+ficheros de protocolo que trae el propio crate: no hay entrada de nadie ahi. Y por el lado
+de polars no se enciende ninguna feature de nube ---`lazy`, `csv`, `parquet`, `sql`,
+`dtype-full`---, asi que `object_store` llega por el tipo de error y no por parsear XML
+ajeno.
+
+### Lo que cambia la naturaleza de la supresion
+
+El arreglo **ya esta escrito arriba**, en la rama `main` de `pola-rs/polars`, y por dos
+sitios a la vez: el `Cargo.toml` del workspace pide `object_store 0.14.2` con
+`features = ["fs"]` solamente, y `crates/polars-error/Cargo.toml` **ya no declara**
+`object_store`. Cuando polars publique, esta raiz cae dos veces.
+
+No se consume `main`, con tres razones medidas: meter una fuente git exige tocar un
+`deny.toml` que hoy dice `unknown-git = "deny"` y `allow-git = []`, o sea **debilitar un
+control de cadena de suministro**; hay **26 crates `polars-*`** en el lock que habria que
+redirigir con `[patch.crates-io]`; y seria clavarse a una rama cuyo workspace dice
+`version = "0.55.1"`, por detras de la publicada.
+
+Asi que la fecha nueva ---**2027-01-04**, un mes--- es de **revision y no de
+aplazamiento**: ya no se espera a que alguien decida arreglarlo, se espera a que lo
+publiquen.
+
+### Lo que NO es
+
+- **No es un cambio de dependencias.** El lock no se mueve. Lo unico que cambia es la razon
+  escrita y la fecha.
+- **No es quitar la exposicion.** La supresion sigue ahi y el DoS sigue en el lock. Lo que
+  cambia es que la condicion de cierre por fin nombra al ultimo eslabon.
+- **No se quita `tabular-polars`**, que era la otra salida. Se midio y cuesta 715 lineas con
+  15 tests, una de las 99 features, su trabajo de CI y la unica forma que el proyecto tiene
+  de leer Parquet ---`CAPABILITIES.md` lo registra como **parcial**, con +49,3 MiB y 397
+  crates---, a cambio de cerrar un DoS que no alcanza ninguna ruta que se ejecute.
+
+### Verificacion
+
+- `scripts/check_recheck_dates.py`: de dos avisos de vencimiento a **OK, 11 supresiones con
+  re-chequeo vigente**. La puerta toma la **ultima** linea `Re-check by:` del bloque, que es
+  por lo que el re-chequeo se anade debajo del historial en vez de reescribirlo.
+- `scripts/check_rustsec_ignores.py`: **11 supresiones identicas** en los tres ficheros que
+  llevan la lista (`deny.toml`, `ci.yml`, `supply-chain.yml`), cada una con razon.
+- `cargo deny check` completo: `advisories ok, bans ok, licenses ok, sources ok`.
+
 ## [Unreleased] - v387 (2026-12-04) - V503: el unico rango parcheado de la advisory estaba dos majors por delante, y nadie habia comprobado si una firma ya escrita en disco sobrevive al salto (0.2.470)
 
 ### El hallazgo

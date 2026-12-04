@@ -335,6 +335,86 @@ ignore = [
     #
     # Y la fecha NO se toca: sigue el 2026-12-15 a proposito, para que el rojo de CI
     # llegue cuando estaba previsto y lo decida el autor.
+    #
+    # V504 re-chequeo (2026-12-04, 11 dias antes de vencer): LA SUPRESION SIGUE
+    # SIENDO NECESARIA, y la condicion de arriba vuelve a nombrar al crate
+    # equivocado. Es la cuarta correccion de este trigger, y esta vez la causa
+    # tiene nombre: cada re-chequeo midio el bloqueo que tenia delante y escribio
+    # ESE como condicion, sin comprobar que fuera el ULTIMO de la cadena.
+    #
+    # La condicion de V486 ---«cuando DATAFUSION admita object_store 0.14+»--- YA
+    # SE CUMPLIO, y el rojo sigue. Medido hoy en el indice:
+    #
+    #     datafusion 56.0.0  ->  object_store ^0.14.2
+    #
+    # Quien clava ahora el 0.13 es POLARS, que no aparece en ninguna version
+    # anterior de esta condicion:
+    #
+    #     polars-error 0.55.2  ->  object_store ^0.13.1  (opcional, activada aqui)
+    #     object_store 0.13.2  ->  quick-xml ^0.39.0
+    #
+    # y la 0.55.2 es la ULTIMA polars publicada (2026-08-06). El pin no es deuda
+    # nuestra ni de datafusion: es una release que no ha salido.
+    #
+    # LAS TRES RAICES DE HOY, por feature y sobre el grafo de linux, que es lo que
+    # ninguna entrada anterior separo:
+    #
+    #   | raiz                    | entra con      | movible hoy?                 |
+    #   |-------------------------|----------------|------------------------------|
+    #   | polars-error 0.55.2     | tabular-polars | NO: es la ultima release     |
+    #   | datafusion 54.2.0       | lancedb 0.41   | si, pero es cambio de        |
+    #   |   (via lance/lancedb)   |                | MANIFIESTO (0.41 -> 0.42)    |
+    #   | wayland-scanner 0.31.10 | gui-pro, linux | si, bump de PARCHE a 0.31.11 |
+    #
+    # Y NINGUNA de las dos movibles quita el rojo por si sola, porque polars
+    # mantiene la 0.39.4 en el lock y estas puertas leen el LOCK, no el grafo que
+    # se compila. Para un crate 0.x, ^0.39 y ^0.41 son rangos disjuntos: mover una
+    # raiz ANADE una segunda quick-xml al lado de la vulnerable, no la sustituye.
+    # Medido en V486 para wayland-scanner; se repite aqui para que no se reintente.
+    #
+    # ALCANCE, medido por feature por primera vez: `quick-xml` NO esta en el grafo
+    # de FEATURES_STD. No aparece con `full`, y entra solo por dos puertas:
+    #
+    #     cargo tree --target x86_64-unknown-linux-gnu --features full -i quick-xml
+    #       -> error: package ID specification `quick-xml` did not match any packages
+    #     ... --features tabular,tabular-polars -i quick-xml -> object_store 0.13.2
+    #     ... --features gui-pro                -i quick-xml -> wayland-scanner
+    #
+    # La segunda raiz es un PROC-MACRO que parsea en tiempo de compilacion los
+    # ficheros de protocolo que trae el propio crate: no hay entrada de nadie ahi.
+    # Por el lado de polars no se enciende ninguna feature de nube ---encendemos
+    # lazy, csv, parquet, sql, dtype-full---, asi que object_store entra por el
+    # tipo de error, no por parsear XML ajeno. El analisis de arriba sobre
+    # polars_engine.rs y `s3://` sigue siendo el caso peor, y sigue necesitando que
+    # el llamante apunte el motor tabular a un object store hostil.
+    #
+    # LO QUE CAMBIA LA NATURALEZA DE ESTA ENTRADA: el arreglo ya esta escrito
+    # arriba, en la rama `main` de pola-rs/polars, y por dos sitios a la vez:
+    #
+    #     Cargo.toml (workspace):  object_store = { version = "0.14.2",
+    #                                default-features = false, features = ["fs"] }
+    #     crates/polars-error/Cargo.toml:  ya NO declara object_store
+    #
+    # `features = ["fs"]` importa: en object_store, quick-xml es opcional y entra
+    # por la parte de S3/XML, que ahi no se enciende. Cuando polars publique, esta
+    # raiz cae dos veces.
+    #
+    # No se consume `main`, y las tres razones estan medidas: (a) meter una fuente
+    # git exige tocar un deny.toml que hoy dice `unknown-git = "deny"` y
+    # `allow-git = []`, o sea DEBILITAR un control de cadena de suministro; (b) hay
+    # 26 crates `polars-*` en el lock que habria que redirigir con
+    # [patch.crates-io]; y (c) seria clavarse a una rama de desarrollo cuyo
+    # workspace dice `version = "0.55.1"`, por DETRAS de la publicada.
+    #
+    # Por eso la fecha es corta y de REVISION, no de aplazamiento: ya no se espera
+    # a que alguien decida arreglarlo, se espera a que lo publiquen.
+    #
+    # Re-check by: 2027-01-04 OR cuando polars publique una release cuyo
+    # polars-error no declare object_store, o lo declare >= 0.14.
+    # Comprobar en este orden:
+    #   1. la ultima polars publicada  (crates.io/api/v1/crates/polars)
+    #   2. si su polars-error declara object_store, y a que version
+    #   3. cargo update -p quick-xml --precise 0.41.0   # debe dejar de fallar
     "RUSTSEC-2026-0194",
     # quick-xml, same crate and version, second DoS: unbounded namespace-
     # declaration allocation in NsReader. Same chain, same reachability, same
@@ -350,6 +430,14 @@ ignore = [
     # V486 re-chequeo (2026-11-22): re-medida en la entrada de RUSTSEC-2026-0194,
     # donde la condicion cambio de raiz ---el bloqueo es datafusion, no
     # object_store ni wayland-scanner---. Aqui sigue sin duplicarse a proposito.
+    # V504 re-chequeo (2026-12-04): sigue siendo necesaria. La condicion cambio de
+    # raiz OTRA VEZ ---de datafusion a polars--- y la medicion completa esta en la
+    # entrada de RUSTSEC-2026-0194, incluida la novedad que importa: el arreglo ya
+    # existe en la rama `main` de polars, sin publicar. Aqui no se duplica, pero
+    # SI lleva su propia fecha, porque heredar una razon sin heredar un plazo es
+    # exactamente como esta entrada sobrevivio a todas las revisiones.
+    # Re-check by: 2027-01-04 OR cuando polars publique una release cuyo
+    # polars-error no declare object_store, o lo declare >= 0.14.
     "RUSTSEC-2026-0195",
     # ttf-parser 0.25.1 unmaintained. cargo-deny denies unmaintained where
     # cargo-audit only warns, which is why this is here at all.
