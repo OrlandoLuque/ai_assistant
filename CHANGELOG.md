@@ -5,6 +5,59 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v390 (2026-12-05) - V506: catorce advisories nuevas de wasmtime en una noche, y la rama que arrastrabamos no esta entre las que upstream parchea (0.2.473)
+
+### El hallazgo
+
+`Supply Chain` se puso rojo sobre V505 con **14 vulnerabilidades**, y las catorce son la
+misma caja: **`wasmtime 49.0.7`**. No las causo V505, que solo cambia comentarios y una
+celda de una tabla: es el lote `RUSTSEC-2026-0633` a `-0648`, publicado el mismo dia.
+
+Lo que decide que hacer no es el numero, es **que rangos declaran parcheados**:
+
+| rama | parcheada |
+|---|---|
+| 36.x | si, `>= 36.0.24` |
+| 48.x | si, `>= 48.0.11` |
+| **49.x** | **NO aparece en ninguna de las catorce** |
+| 50.x | si, `>= 50.0.4` |
+| 51.x | si, `>= 51.0.1` |
+
+O sea que la 49 es una rama sin mantener y **no existe una 49 a la que subir**. De las dos
+vivas se elige la mas nueva ---50.0.4 tambien valdria hoy, pero es la que recibira el
+siguiente lote---.
+
+### Lo que se hizo
+
+`wasmtime` y `wasmtime-wasi`, de `49.0.2` a **`51.0.1`**. Es el metodo que el propio
+`Cargo.toml` tenia escrito para este caso desde antes: «Wasmtime publica avisos a menudo:
+ESPERAR un rojo de Supply Chain cada pocas semanas aqui, y arreglarlo subiendo la version.
+**Nunca con `--ignore`**».
+
+Dos majors de salto y **ni una linea de codigo nuestro**: `cargo check --features
+skill-forge --lib` ---el comando exacto del trabajo de CI--- pasa limpio.
+
+### Lo que NO es
+
+No es una supresion: no se anade nada a la lista de ignorados, que sigue con las mismas 22
+entradas. Y no toca la exposicion real de `skill-forge`, que sigue fuera de `full` y por
+tanto fuera de lo que CI compila en sus trabajos principales; lo que cambia es que la caja
+que ejecuta WASM de invitado deja de tener catorce formas conocidas de que el invitado
+tumbe al anfitrion, que es exactamente lo que ese modulo hace.
+
+### Verificacion
+
+- Auditoria local contra la base de advisories **del mismo dia**: de **14** a **0** sin
+  suprimir. Las 11 que siguen apareciendo estan todas en `deny.toml`, comparadas una a una.
+- El lock mueve **46 paquetes** y **45 son de la familia wasmtime/cranelift/wit**. El unico
+  compartido es `libc`, de `0.2.186` a `0.2.191`, y por eso se corrieron igual las puertas
+  de `FEATURES_STD` en vez de fiarse de que un dep opcional no puede romper nada.
+- Puertas locales: todas menos `check_doc_links.py`, saltada a proposito porque un cambio de
+  lock no mueve un enlace de rustdoc y la pasada anterior sobre este mismo arbol la dio
+  verde.
+
+---
+
 ## [Unreleased] - v389 (2026-12-05) - V505: tres comentarios describian una SHA-256 escrita a mano que ya no existe, y uno de ellos justificaba evitar una dependencia que lleva seis semanas siendo obligatoria (0.2.472)
 
 ### El hallazgo

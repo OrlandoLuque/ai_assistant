@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.472"
+version = "0.2.473"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -800,8 +800,13 @@ bytes = { version = "1", optional = true }
 #             a la memoria del invitado en fd_readdir).
 # Wasmtime publica avisos a menudo: ESPERAR un rojo de Supply Chain cada pocas
 # semanas aqui, y arreglarlo subiendo la version. Nunca con --ignore.
-wasmtime = { version = "49.0.2", optional = true, default-features = false, features = ["cranelift", "runtime"] }
-wasmtime-wasi = { version = "49.0.2", optional = true }
+# 51 y no 49.x ni 50.x: el lote de catorce advisories del 2026-12-05
+# (RUSTSEC-2026-0633 a -0648) parchea las ramas 36, 48, 50 y 51, y **la 49 no
+# esta entre ellas** --- o sea que 49.x es una rama sin mantener y no hay
+# ninguna 49 a la que subir. De las dos vivas se elige la mas nueva: 50.0.4
+# tambien valdria hoy, pero es la que recibira el siguiente lote.
+wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime"] }
+wasmtime-wasi = { version = "51.0.1", optional = true }
 # Ed25519 signatures for skill integrity and ledger event attestation
 # 3.0.0 and not 2.x on purpose: RUSTSEC-2026-0620 (AVX-512 scalar
 # multiplication) lists `>= 5.1.0` of `curve25519-dalek` as its ONLY patched
