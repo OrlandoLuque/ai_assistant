@@ -8,9 +8,16 @@ use serde::{Deserialize, Serialize};
 
 /// SHA-256 hash (FIPS 180-4). Returns 32-byte digest.
 ///
-/// Pure-Rust implementation so we do not require the `sha2` crate (which is
-/// only available behind the `distributed-network` feature flag).
-/// Delegates to [`crate::sha256::sha256`] (N141).
+/// Delegates to [`crate::sha256::sha256`] (N141), which is `sha2`.
+///
+/// Two sentences stood here until V505 and both were false, next to the line
+/// that contradicts them: «Pure-Rust implementation so we do not require the
+/// `sha2` crate (which is only available behind the `distributed-network`
+/// feature flag)». It is not an implementation, it is a delegation; and
+/// `sha2` has been an **unconditional** dependency since V404, measured there
+/// at one added crate and 0.57 s of compile time. A reason to avoid a
+/// dependency, kept after the dependency arrived, is how the next person
+/// re-derives a constraint that no longer exists.
 ///
 /// PKCE's `S256` challenge is a SHA-256, so this is the same function the rest
 /// of the crate uses and not a protocol-specific variant.

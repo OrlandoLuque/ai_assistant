@@ -253,9 +253,17 @@ impl IntegrityChecker {
     }
 }
 
-/// Simple SHA256 implementation (no external dependencies)
+/// SHA-256 of a slice, from the one place this crate implements it.
 ///
-/// Based on FIPS 180-4 specification
+/// The comment here said «Simple SHA256 implementation (no external
+/// dependencies) --- Based on FIPS 180-4 specification» until V505. It
+/// described a hand-written implementation that used to live in this file and
+/// was already gone: V404 moved the crate to the `sha2` crate and V501 left
+/// this function as the one-line delegation it is. So the comment named the
+/// wrong mechanism AND claimed an absence of dependencies that had stopped
+/// being true --- and it did it in a module about integrity, which is where a
+/// reader is least able to afford a false statement about how a hash is
+/// computed.
 fn sha256_hex(data: &[u8]) -> String {
     crate::sha256::sha256_hex(data)
 }

@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v389 (2026-12-05) - V505: tres comentarios describian una SHA-256 escrita a mano que ya no existe, y uno de ellos justificaba evitar una dependencia que lleva seis semanas siendo obligatoria (0.2.472)
+
+### El hallazgo
+
+Tres sitios del crate describen como se calcula una SHA-256. Los tres describen el codigo
+que **habia antes** de V404, que cambio la implementacion a mano por `sha2`:
+
+| donde | lo que decia | por que es falso |
+|---|---|---|
+| `binary_integrity.rs:255` | «Simple SHA256 implementation (no external dependencies) --- Based on FIPS 180-4 specification» | es una delegacion de una linea a `crate::sha256`, y `sha2` es dependencia desde V404 |
+| `request_signing.rs:7` | «Pure-Rust SHA-256 and HMAC-SHA256 implementation» | la mitad SHA-256 delega desde N141. La de HMAC sigue siendo suya, y es la que el nombre debia conservar |
+| `mcp_protocol/v2_oauth.rs:9` | «Pure-Rust implementation so we do not require the `sha2` crate (which is only available behind the `distributed-network` feature flag)» | ni es una implementacion ni `sha2` esta detras de una feature: **la linea de debajo ya decia que delega**, asi que el bloque se contradecia a si mismo |
+
+El tercero es el que mas cuesta, y no por la frase: es una **razon para evitar una
+dependencia, conservada despues de que la dependencia llegara**. Quien lo lea re-deriva una
+restriccion que no existe --- y `sha2` paso a ser incondicional en V404 con la medicion al
+lado: **una** caja anadida y **0,57 s** de compilacion.
+
+### Como se encontro
+
+Buscando las dos frases a proposito (`no external dependencies`, `FIPS 180-4`) despues de
+que el primero apareciera en la cola de un traspaso. No por casualidad: es la clase de
+defecto que este repositorio ya tiene catalogada ---una promesa que el codigo no cumple---
+y la receta de busqueda estaba escrita.
+
+`repl.rs:4` dice lo mismo («no external dependencies beyond `std` and `serde`») y **si es
+cierto**: medido sobre sus `use`, no importa nada mas. Se queda como esta.
+
+### Y una fila de `docs/CAPABILITIES.md`
+
+`tabular::polars_engine` tenia la columna MCP en `no`. `mcp_protocol/table_tools.rs` lleva
+desde el 2026-09-27 dos tests `#[cfg(feature = "tabular-polars")]` que mueven las tres
+herramientas sobre ese motor y comprueban el nombre de motor que reportan. Las herramientas
+llegan, asi que la columna es `si`. La fila sigue **parcial** por el CLI y la GUI, que no.
+
+### Lo que NO es
+
+No cambia una linea de comportamiento: son comentarios y una celda de una tabla. No toca
+`sha256.rs` ni la decision de V404. Y no es una auditoria completa de afirmaciones del
+crate ---se buscaron dos frases concretas---, asi que no dice nada sobre las demas.
+
+### Verificacion
+
+- `scripts/check_readme_numbers.py --self-test` y la bateria de puertas locales.
+- Los recuentos de tests **no se mueven**: no hay comportamiento nuevo, y decirlo es mas
+  fuerte que una cifra.
+
+---
+
 ## [Unreleased] - v388 (2026-12-04) - V504: la condicion de cierre de las dos supresiones de quick-xml ya se habia cumplido y el rojo seguia, porque cada re-chequeo escribio como condicion el bloqueo que tenia delante y no el ultimo de la cadena (0.2.471)
 
 ### El hallazgo

@@ -4,7 +4,13 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Pure-Rust SHA-256 and HMAC-SHA256 implementation (FIPS 180-4 / RFC 2104).
+/// HMAC-SHA256 (RFC 2104), over the crate's one SHA-256.
+///
+/// It said «Pure-Rust SHA-256 and HMAC-SHA256 implementation (FIPS 180-4 /
+/// RFC 2104)» until V505, and the first half had been false since N141: the
+/// SHA-256 here is a delegation to [`crate::sha256`], which is `sha2`. What
+/// this module still implements is the HMAC construction, which is the half
+/// the name should have kept.
 pub(crate) mod sha256 {
     // The round constants and the six bit-mixing helpers that used to live
     // here went with the compression function (N141): `sha256` below delegates
