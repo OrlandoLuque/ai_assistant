@@ -153,7 +153,7 @@ fn run_one_test_gen(
                   your tests must prove it, and must be strong enough to FAIL if someone \
                   later broke the behaviour. Cover the edge cases, not just one obvious \
                   case.";
-    let outcome = agent.run(prompt);
+    let outcome = crate::bench_stats::run_agent(&mut agent, prompt);
 
     if std::env::var("AGENTIC_DEBUG").is_ok() {
         let (iters, tools) = match &outcome {

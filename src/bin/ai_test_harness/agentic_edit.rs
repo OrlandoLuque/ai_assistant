@@ -548,7 +548,7 @@ fn run_one_edit(cargo: &'static str, task: &EditTask) -> Result<(), String> {
         .mode(OperationMode::Autonomous)
         .build();
 
-    let _ = agent.run(task.prompt);
+    let _ = crate::bench_stats::run_agent(&mut agent, task.prompt);
 
     if let Some(detail) = crate::agentic_code::backend_failure(&agent) {
         let _ = std::fs::remove_dir_all(&ws);

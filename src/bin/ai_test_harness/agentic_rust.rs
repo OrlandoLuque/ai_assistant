@@ -1007,7 +1007,7 @@ fn run_rust_task_once(cargo: &'static str, task: &RustTask) -> Result<(), String
         } else {
             retry_prompt(&last_out)
         };
-        match agent.run(&prompt) {
+        match crate::bench_stats::run_agent(&mut agent, &prompt) {
             Ok(r) => iters += r.iterations,
             Err(_) => iters += MAX_ITERS,
         }
@@ -1356,7 +1356,7 @@ fn run_rust_multi_task(cargo: &'static str, task: &RustMultiTask) -> Result<(), 
     let mut total_iters = 0usize;
     for (i, step) in task.steps.iter().enumerate() {
         let prompt = format!("Step {}/{}: {}", i + 1, task.steps.len(), step);
-        match agent.run(&prompt) {
+        match crate::bench_stats::run_agent(&mut agent, &prompt) {
             Ok(r) => total_iters += r.iterations,
             Err(_) => total_iters += MAX_ITERS,
         }

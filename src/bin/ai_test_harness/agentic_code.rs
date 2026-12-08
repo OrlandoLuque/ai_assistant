@@ -667,7 +667,7 @@ fn run_one_task(py: &'static str, task: &AgenticTask) -> Result<(), String> {
 
     // Run to completion (or max-iters); we care about the ARTIFACT regardless of
     // how the agent decided to terminate.
-    let outcome = agent.run(task.prompt);
+    let outcome = crate::bench_stats::run_agent(&mut agent, task.prompt);
     let iters = match &outcome {
         Ok(r) => r.iterations,
         Err(_) => MAX_ITERS,
@@ -1055,7 +1055,7 @@ fn run_multi_task(py: &'static str, task: &MultiStepTask) -> Result<(), String> 
     let mut total_iters = 0usize;
     for (i, step) in task.steps.iter().enumerate() {
         let prompt = format!("Step {}/{}: {}", i + 1, task.steps.len(), step);
-        let outcome = agent.run(&prompt);
+        let outcome = crate::bench_stats::run_agent(&mut agent, &prompt);
         let (it, tools) = match &outcome {
             Ok(r) => (r.iterations, r.tools_called.join(",")),
             Err(e) => (MAX_ITERS, format!("<err: {e}>")),

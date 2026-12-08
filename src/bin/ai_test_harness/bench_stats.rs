@@ -32,6 +32,32 @@ pub(crate) const BACKEND_CRASH_PREFIX: &str = "BACKEND CRASH";
 /// out of the library.
 pub(crate) const BACKEND_TIMEOUT_PREFIX: &str = "BACKEND TIMEOUT";
 
+/// Tool calls sent back to the model across a category's runs, because one
+/// closer was missing before the final `]` (V511). Reported in the summary so
+/// a score reached by asking twice does not read like one reached first time.
+static REASKED_TOOL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run an agent and count the calls it had to ask for again during THIS run.
+/// The difference and not the total: the multi-step categories run one agent
+/// several times, and its counter is cumulative.
+pub(crate) fn run_agent(
+    agent: &mut ai_assistant::autonomous_loop::AutonomousAgent,
+    task: &str,
+) -> Result<ai_assistant::autonomous_loop::AgentResult, String> {
+    let before = agent.reasked_tool_calls();
+    let outcome = agent.run(task);
+    REASKED_TOOL_CALLS.fetch_add(
+        agent.reasked_tool_calls() - before,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    outcome
+}
+
+/// The calls asked for again since the last summary, which resets the count.
+fn take_reasked_tool_calls() -> usize {
+    REASKED_TOOL_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a failure is a run the backend never completed, for either reason.
 pub(crate) fn is_lost_run(msg: &str) -> bool {
     msg.starts_with(BACKEND_CRASH_PREFIX) || msg.starts_with(BACKEND_TIMEOUT_PREFIX)
@@ -286,6 +312,14 @@ pub(crate) fn print_summary(
     let timed: usize = outcomes.iter().map(|o| o.timeouts).sum();
     if let Some(line) = lost_line(crashed, timed, outcomes, repeats, unit) {
         println!("  {} {line}", yellow("LOST"));
+    }
+    let reasked = take_reasked_tool_calls();
+    if reasked > 0 {
+        println!(
+            "  {} {reasked} tool call(s) were sent back to the model because a closer was \
+             missing before the final `]`; each cost an iteration",
+            yellow("ASKED")
+        );
     }
 
     print_distribution(&rates);

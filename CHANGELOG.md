@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v395 (2026-12-08) - V511: las cuatro ejecuciones perdidas de V492 tenian UNA forma, no tres, y el agente tomaba una llamada completa por la respuesta final (0.2.478)
+
+P3' de la cola, aprobado por el autor, que pidio **medir primero**. Medido hoy con el mismo
+14B (qwen2.5-coder:14b), temp=0.5, seed=42, 3 repeticiones, sobre las cuatro tareas de V492:
+**las cuatro ejecuciones perdidas se reproducen byte a byte** (842, 853, 1103 y 706 bytes;
+la de 842 es la de V487) y las cuatro tienen la misma forma:
+
+| tarea | lo que dijo serde | lo que falta de verdad |
+|---|---|---|
+| `divide returning Option` | `expected , or }` | una `}` antes del `]` final |
+| `explicit lifetimes` | `invalid escape` | una `}` antes del `]` final |
+| `enum + match evaluator` | `control character` | una `}` antes del `]` final |
+| `implement the Iterator trait` | `control character` | la `"` que cierra el contenido |
+
+**V492 vio tres formas donde habia una.** serde nombra lo primero en que tropieza; la
+reparacion de V498 ya arregla escapes y caracteres de control, pero la llave seguia faltando
+debajo y la biblioteca sacaba 0 llamadas. Medido contando la estructura FUERA de las
+cadenas: `[{{}]`. Y como no habia ninguna llamada, el bucle tomaba la respuesta por **la
+respuesta final**: el modelo habia escrito el fichero entero y la ejecucion terminaba como si
+hubiera decidido parar.
+
+**Lo que hace ahora, por decision del autor**: `diagnose_unclosed_tool_call` reconoce esa
+forma ---solo si el `]` final esta: una generacion cortada no llega a escribirlo, y asi nunca
+se ejecuta un fichero truncado--- y, **por defecto, se le devuelve al modelo el defecto real**
+(«one closing `}` is missing before the final `]`»), no el de serde, que le mandaria a buscar
+otro error. Gasta una iteracion. Cerrarlo el agente mismo queda como **opcion apagada**,
+`repair_unclosed_tool_calls`: el autor dijo que poner el cierre por su cuenta «huele mal». Los
+recuentos van en metodos del agente (`reasked_tool_calls`, `repaired_tool_calls`) y no en
+`AgentResult`, que tiene campos publicos sin `#[non_exhaustive]`. El harness los suma: linea
+`ASKED` en el resumen.
+
+**Probado con las cuatro respuestas reales** (en una prueba temporal, retirada): el
+diagnostico acierta las cuatro, y el cierre colocado deja una llamada legible en cada una.
+
+**Lo que la medicion con el mecanismo puesto dijo, y lo que no puede decir todavia**: se
+pidio de nuevo la llamada 2 veces en `divide` y 2 en `explicit lifetimes`, y en esta el
+ultimo fallo paso a ser «rejected valid code» ---el modelo llego mas lejos, a un fallo suyo---.
+Pero la tarde no era comparable: `ollama ps` dijo **36 % del modelo en CPU** porque otra cosa
+ocupaba 8 GB de la GPU, las generaciones pasaron de 120 s, y con V509 cada una reintentada
+costo unos 8 minutos. Ninguna cifra de score de esta entrada se puede comparar con V492. La
+medicion limpia, con la GPU libre, esta pendiente.
+
+Lo que esto **no** es: no cambia ninguna cifra historica por si mismo; las cambiara la
+siguiente pasada de benchmark, y por eso el resumen ahora dice cuantas llamadas hubo que pedir.
+
+**Cifras publicas**: 9.243 -> **9.249** tests bajo `FEATURES_STD`; `full` (7.439) y el minimo
+de ocho (5.391) no se mueven, porque `autonomous_loop` esta detras de `autonomous`, que esta en
+`FEATURES_STD` y no en `full`. README y web al dia.
+
+Verificacion: bateria completa de puertas; 6 tests nuevos en `autonomous_loop`.
+
 ## [Unreleased] - v394 (2026-12-08) - V510: trece cadenas llevaban dentro la sangria de una linea que cargo fmt junto, y dos de ellas las lee quien usa la biblioteca (0.2.477)
 
 Una cadena continuada con `\` y despues juntada por `cargo fmt` conserva la sangria de la

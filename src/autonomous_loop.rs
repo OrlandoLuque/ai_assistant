@@ -196,6 +196,16 @@ pub struct AutonomousAgentConfig {
     /// existing call orderings are preserved exactly when the runner is
     /// embedded in pipelines that depend on them.
     pub parallel_read_only_tools: bool,
+    /// V511: close a tool call that was written out whole but left one closer
+    /// open before its final `]` --- see [`diagnose_unclosed_tool_call`] ---
+    /// and run it, instead of asking the model to send it again.
+    ///
+    /// **Off by default, by the author's decision (2026-12-08).** Supplying the
+    /// missing `}` or `"` ourselves hides the slip from the model and from
+    /// whoever reads the score; asking costs one iteration and keeps both
+    /// honest. Measured on qwen2.5-coder:14b, all four lost runs of the
+    /// benchmark tasks that V492 measured had exactly this shape.
+    pub repair_unclosed_tool_calls: bool,
 }
 
 impl Default for AutonomousAgentConfig {
@@ -206,6 +216,7 @@ impl Default for AutonomousAgentConfig {
             system_prompt: String::new(),
             cost_config: CostConfig::default(),
             parallel_read_only_tools: false,
+            repair_unclosed_tool_calls: false,
         }
     }
 }
@@ -380,6 +391,11 @@ pub struct AutonomousAgent {
     total_cost: f64,
     start_time: u64,
     tools_called_log: Vec<String>,
+    /// V511: tool calls sent back to the model because a closer was missing.
+    reasked_tool_calls: usize,
+    /// V511: tool calls closed by the agent itself (opt-in, see
+    /// [`AutonomousAgentConfig::repair_unclosed_tool_calls`]).
+    repaired_tool_calls: usize,
     /// Cancellation token — if set to true, agent stops at next iteration.
     cancellation_token: Option<Arc<AtomicBool>>,
     /// Mailbox for receiving inter-agent messages (checked between iterations).
@@ -701,7 +717,42 @@ impl AutonomousAgent {
         });
 
         // 3. Parse tool calls
-        let parsed = parse_tool_calls(&response);
+        let mut parsed = parse_tool_calls(&response);
+
+        // 3b. A call written out whole that left one closer open before its
+        // final `]` (V511). Without this the reply fell through to step 4 and
+        // was taken as the FINAL ANSWER: the model had done the work, and the
+        // run ended as if it had decided to stop.
+        if parsed.is_empty() {
+            if let Some(unclosed) = diagnose_unclosed_tool_call(&response) {
+                if self.config.repair_unclosed_tool_calls {
+                    if let Some(repaired) = &unclosed.repaired {
+                        parsed = parse_tool_calls(repaired);
+                    }
+                    if !parsed.is_empty() {
+                        self.repaired_tool_calls += 1;
+                    }
+                }
+                // Asked when the repair is off, and also when it is on but the
+                // closer could not be placed without guessing.
+                if parsed.is_empty() {
+                    // The REAL error, not serde's: serde reports the first
+                    // thing it trips on --- an escape, a control character ---
+                    // which the repair pass already fixes, and which would send
+                    // the model looking for the wrong mistake.
+                    self.reasked_tool_calls += 1;
+                    self.conversation.push(LoopMessage {
+                        role: LoopRole::Tool,
+                        content: unclosed.feedback(),
+                        tool_calls: None,
+                        tool_results: None,
+                        #[cfg(feature = "vision")]
+                        images: Vec::new(),
+                    });
+                    return IterationOutcome::Continue;
+                }
+            }
+        }
 
         // 4. If no tool calls, treat response as final answer
         if parsed.is_empty() {
@@ -1157,6 +1208,22 @@ impl AutonomousAgent {
     fn collect_tools_called(&self) -> Vec<String> {
         self.tools_called_log.clone()
     }
+
+    /// V511: how many tool calls, since this agent was built, were sent back
+    /// to the model because a closer was missing before the final `]`.
+    ///
+    /// A method and not a field of [`AgentResult`]: that struct has public
+    /// fields and no `#[non_exhaustive]`, so a new field would break whoever
+    /// builds one outside this crate.
+    pub fn reasked_tool_calls(&self) -> usize {
+        self.reasked_tool_calls
+    }
+
+    /// V511: how many such calls the agent closed itself, which only happens
+    /// with [`AutonomousAgentConfig::repair_unclosed_tool_calls`] on.
+    pub fn repaired_tool_calls(&self) -> usize {
+        self.repaired_tool_calls
+    }
 }
 
 // ============================================================================
@@ -1339,6 +1406,146 @@ fn matching_close(text: &str, from: usize, open: char, close: char) -> Option<us
         }
     }
     None
+}
+
+/// A tool call written out whole that left one closer open before its final
+/// `]` (V511).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnclosedToolCall {
+    /// What is missing: one or more `}`, or the `"` that closes an argument's
+    /// text.
+    pub missing: String,
+    /// The response with the missing closer put back, when where it goes is
+    /// unambiguous and the result parses. `None` means the shape was
+    /// recognised but the agent cannot place the closer itself --- asking the
+    /// model is then the only way.
+    pub repaired: Option<String>,
+}
+
+impl UnclosedToolCall {
+    /// What the model is told. The real defect, in words a model can act on.
+    pub fn feedback(&self) -> String {
+        let what = if self.missing.starts_with('"') {
+            "the text of an argument is never closed with `\"`".to_string()
+        } else if self.missing.len() == 1 {
+            "one closing `}` is missing".to_string()
+        } else {
+            format!("{} closing `}}` are missing", self.missing.len())
+        };
+        format!(
+            "[Tool call error] Your tool call could not be read: {what} before the final `]`, \
+             so nothing was run. Send the complete call again, closing every `{{` with `}}` \
+             and every string with `\"`."
+        )
+    }
+}
+
+/// Recognise a tool call that is complete except for one closer.
+///
+/// Measured on qwen2.5-coder:14b (2026-12-08): the four runs lost in the four
+/// benchmark tasks V492 measured were all this shape --- three missing the `}`
+/// of the outer object (`[{"name": .., "arguments": {..}]`) and one missing
+/// the `"` that closes the file content, with the `}}]` the model meant to
+/// follow it swallowed into the string. serde reported something else for
+/// three of them (an invalid escape, a control character): the FIRST thing it
+/// tripped on, which the repair pass (`repair_model_json`, private) already
+/// fixes, with the missing
+/// closer still underneath.
+///
+/// **Only when the final `]` is there.** A generation cut off by a token limit
+/// never writes it, so requiring it is what keeps a truncated file from being
+/// taken for a finished one. Anything else --- prose, a valid call, a call
+/// with stray text after its `]` --- is `None`.
+pub fn diagnose_unclosed_tool_call(response: &str) -> Option<UnclosedToolCall> {
+    let cleaned = repair_model_json(response);
+    let text: &str = &cleaned;
+    let end = text.rfind(']')?;
+    if !text[end + 1..].trim().is_empty() {
+        return None;
+    }
+    let start = text
+        .char_indices()
+        .find(|&(i, c)| c == '[' && text[i + 1..].trim_start().starts_with('{'))
+        .map(|(i, _)| i)?;
+    if start >= end {
+        return None;
+    }
+    let body = &text[start..end];
+    if !body.contains("\"name\"") {
+        return None;
+    }
+
+    let mut stack: Vec<char> = Vec::new();
+    let (mut in_str, mut escaped) = (false, false);
+    for c in body.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '[' | '{' => stack.push(c),
+            ']' | '}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    // The outer array and nothing but objects above it: any other shape is
+    // not the one measured, and guessing at it is how a repair edits an answer.
+    if stack.first() != Some(&'[') || stack[1..].iter().any(|c| *c != '{') {
+        return None;
+    }
+    let open_braces = stack.len() - 1;
+    if !in_str && open_braces == 0 {
+        return None;
+    }
+
+    if !in_str {
+        let closers = "}".repeat(open_braces);
+        let repaired = format!("{}{}{}", &text[..end], closers, &text[end..]);
+        let repaired = (!parse_tool_calls(&repaired).is_empty()).then_some(repaired);
+        return Some(UnclosedToolCall {
+            missing: closers,
+            repaired,
+        });
+    }
+
+    // The string is open, so the `}` the model wrote to close the object were
+    // read as text. They are the last `open_braces` braces of the body; the
+    // `"` goes right before them. If they are not there, the closer cannot be
+    // placed without guessing --- report, do not repair.
+    let mut seen = 0;
+    let mut place = None;
+    for (i, c) in body.char_indices().rev() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '}' {
+            seen += 1;
+            if seen == open_braces {
+                place = Some(start + i);
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let repaired = place.and_then(|p| {
+        let candidate = format!("{}\"{}", &text[..p], &text[p..]);
+        (!parse_tool_calls(&candidate).is_empty()).then_some(candidate)
+    });
+    Some(UnclosedToolCall {
+        missing: "\"".to_string(),
+        repaired,
+    })
 }
 
 /// Parse tool calls from the LLM response text.
@@ -1532,6 +1739,7 @@ pub struct AutonomousAgentBuilder {
     system_prompt: String,
     cost_config: CostConfig,
     parallel_read_only_tools: bool,
+    repair_unclosed_tool_calls: bool,
     policy: AgentPolicy,
     sandbox: Option<Arc<RwLock<SandboxValidator>>>,
     tool_registry: ToolRegistry,
@@ -1563,6 +1771,7 @@ impl AutonomousAgentBuilder {
             system_prompt: String::new(),
             cost_config: CostConfig::default(),
             parallel_read_only_tools: false,
+            repair_unclosed_tool_calls: false,
             policy: AgentPolicy::default(),
             sandbox: None,
             tool_registry: ToolRegistry::new(),
@@ -1654,6 +1863,14 @@ impl AutonomousAgentBuilder {
         self
     }
 
+    /// V511: close a tool call that left one closer open before its final `]`
+    /// and run it, instead of asking the model again. Off by default --- see
+    /// [`AutonomousAgentConfig::repair_unclosed_tool_calls`] for why.
+    pub fn repair_unclosed_tool_calls(mut self, on: bool) -> Self {
+        self.repair_unclosed_tool_calls = on;
+        self
+    }
+
     pub fn policy(mut self, policy: AgentPolicy) -> Self {
         self.policy = policy;
         self
@@ -1725,6 +1942,7 @@ impl AutonomousAgentBuilder {
                 system_prompt: self.system_prompt,
                 cost_config: self.cost_config,
                 parallel_read_only_tools: self.parallel_read_only_tools,
+                repair_unclosed_tool_calls: self.repair_unclosed_tool_calls,
             },
             policy: self.policy,
             sandbox,
@@ -1740,6 +1958,8 @@ impl AutonomousAgentBuilder {
             total_cost: 0.0,
             start_time: 0,
             tools_called_log: Vec::new(),
+            reasked_tool_calls: 0,
+            repaired_tool_calls: 0,
             cancellation_token: self.cancellation_token,
             mailbox: self.mailbox,
             control: self.control,
@@ -1935,6 +2155,151 @@ mod tests {
         assert_eq!(result.iterations, 2);
         assert!(result.tools_called.contains(&"calculate".to_string()));
         assert!(result.cost > 0.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // V511: a tool call that left one closer open before its final `]`
+    // -----------------------------------------------------------------------
+
+    /// The `}` of the outer object, missing: three of the four lost runs
+    /// measured on qwen2.5-coder:14b.
+    const MISSING_BRACE: &str =
+        "[\n    {\"name\": \"calculate\", \"arguments\": {\"expression\": \"2+2\"}\n]";
+    /// The `"` closing an argument's text, missing, with the `}}` the model
+    /// meant to follow it read as text: the fourth.
+    const MISSING_QUOTE: &str =
+        "[{\"name\": \"calculate\", \"arguments\": {\"expression\": \"fn f() {\n}\n}}\n]";
+
+    #[test]
+    fn a_missing_brace_before_the_final_bracket_is_recognised_and_placed() {
+        let found = diagnose_unclosed_tool_call(MISSING_BRACE).expect("recognised");
+        assert_eq!(found.missing, "}");
+        let repaired = found.repaired.expect("placeable");
+        let calls = parse_tool_calls(&repaired);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].arguments.get("expression").map(String::as_str),
+            Some("2+2")
+        );
+        assert!(found_feedback_names(
+            "one closing `}` is missing",
+            MISSING_BRACE
+        ));
+    }
+
+    #[test]
+    fn a_missing_quote_goes_before_the_braces_the_model_meant_to_close_with() {
+        let found = diagnose_unclosed_tool_call(MISSING_QUOTE).expect("recognised");
+        assert_eq!(found.missing, "\"");
+        let calls = parse_tool_calls(&found.repaired.expect("placeable"));
+        assert_eq!(calls.len(), 1);
+        // The file's own closing brace stays in the file; the two after it
+        // close the object.
+        assert_eq!(
+            calls[0].arguments.get("expression").map(String::as_str),
+            Some("fn f() {\n}\n")
+        );
+        assert!(found_feedback_names(
+            "is never closed with `\"`",
+            MISSING_QUOTE
+        ));
+    }
+
+    /// serde names the first thing it trips on. With an invalid escape in
+    /// front, it said «invalid escape» about a call whose real defect was the
+    /// missing brace --- which is what this must report.
+    #[test]
+    fn an_escape_slip_in_front_does_not_hide_the_missing_closer() {
+        let with_escape = MISSING_BRACE.replace("2+2", "it\\'s 2+2");
+        let found = diagnose_unclosed_tool_call(&with_escape).expect("recognised");
+        assert_eq!(found.missing, "}");
+    }
+
+    #[test]
+    fn only_the_measured_shape_is_recognised() {
+        // A generation cut off before its `]` is NOT a finished call.
+        let truncated = "[{\"name\": \"calculate\", \"arguments\": {\"expression\": \"fn f() {";
+        for text in [
+            r#"[{"name": "calculate", "arguments": {"expression": "2+2"}}]"#,
+            "The result is 4.",
+            truncated,
+            "[{\"name\": \"calculate\", \"arguments\": {\"expression\": \"2+2\"}\n] and then more",
+        ] {
+            assert_eq!(diagnose_unclosed_tool_call(text), None, "{text:?}");
+        }
+    }
+
+    fn found_feedback_names(words: &str, text: &str) -> bool {
+        diagnose_unclosed_tool_call(text)
+            .map(|f| f.feedback().contains(words))
+            .unwrap_or(false)
+    }
+
+    /// The agent the two loop tests share: a `calculate` tool and a generator
+    /// that says `replies` in order.
+    fn agent_saying(replies: Vec<&'static str>, repair: bool) -> AutonomousAgent {
+        let n = Arc::new(AtomicUsize::new(0));
+        let gen: Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> = Arc::new(move |_| {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            replies.get(i).copied().unwrap_or("done").to_string()
+        });
+        let mut registry = ToolRegistry::new();
+        let def = ToolBuilder::new("calculate", "Evaluate math")
+            .required_string("expression", "Math expression")
+            .build();
+        registry.register(
+            def,
+            Arc::new(|call: &ToolCall| {
+                Ok(ToolOutput::text(format!(
+                    "Result: {}",
+                    call.get_string("expression").unwrap_or("0")
+                )))
+            }),
+        );
+        let policy = AgentPolicy::autonomous();
+        let sandbox = Arc::new(RwLock::new(SandboxValidator::with_approval(
+            policy.clone(),
+            Arc::new(AutoApproveAll),
+        )));
+        AutonomousAgent::builder("v511", gen)
+            .max_iterations(10)
+            .policy(policy)
+            .sandbox(sandbox)
+            .tool_registry(registry)
+            .repair_unclosed_tool_calls(repair)
+            .build()
+    }
+
+    /// By default the model is told the real defect and sends the call again.
+    /// Before V511 the first reply was taken as the FINAL ANSWER and the run
+    /// ended there, with the work done and nothing run.
+    #[test]
+    fn by_default_the_model_is_asked_again_with_the_real_defect() {
+        let good = r#"[{"name": "calculate", "arguments": {"expression": "2+2"}}]"#;
+        let mut agent = agent_saying(vec![MISSING_BRACE, good, "The result is 4."], false);
+        let result = agent.run("What is 2+2?").expect("run");
+        assert_eq!(result.output, "The result is 4.");
+        assert_eq!(result.tools_called, vec!["calculate".to_string()]);
+        assert_eq!(agent.reasked_tool_calls(), 1);
+        assert_eq!(agent.repaired_tool_calls(), 0);
+        assert!(
+            agent
+                .conversation()
+                .iter()
+                .any(|m| m.content.contains("one closing `}` is missing")),
+            "the model was not told what was wrong"
+        );
+    }
+
+    /// With the option on, the call is closed and run without asking.
+    #[test]
+    fn with_the_option_on_the_call_is_closed_and_run() {
+        let mut agent = agent_saying(vec![MISSING_BRACE, "The result is 4."], true);
+        let result = agent.run("What is 2+2?").expect("run");
+        assert_eq!(result.tools_called, vec!["calculate".to_string()]);
+        assert_eq!(agent.repaired_tool_calls(), 1);
+        assert_eq!(agent.reasked_tool_calls(), 0);
+        assert_eq!(result.iterations, 2);
     }
 
     // -----------------------------------------------------------------------
