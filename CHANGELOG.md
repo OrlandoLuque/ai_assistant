@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v392 (2026-12-08) - V508: dos advisories nuevas de serde_json pusieron rojo el Supply Chain programado, y la de desbordar la pila parseando entrada no fiable nos toca (0.2.475)
+
+El *Supply Chain* programado del 2026-12-07 (18:02) fallo sobre V506: `cargo-audit` y `cargo-deny`
+en rojo por **RUSTSEC-2026-0649** (deserializar `RawValue` desde un `Map` se salta la validacion
+del JSON) y **RUSTSEC-2026-0650** (parsear un `Value` de entrada no fiable puede desbordar la
+pila). La segunda nos alcanza: la biblioteca parsea JSON escrito por modelos. Ningun aviso
+interrumpio a nadie: es un rojo de `schedule`, y se vio leyendo el estado de CI antes de cerrar
+la noche.
+
+**El arreglo es un paquete en el lock**: `serde_json` 1.0.149 -> 1.0.157 (`cargo update -p
+serde_json`). `Cargo.toml` pide `"1"` y no cambia. La version nueva declara `foldhash 0.2.0`, que
+ya estaba en el grafo: ningun crate nuevo.
+
+**Comprobado que el instrumento discrimina**, con las dos bases locales de advisories puestas al
+dia antes (hay dos clones anidados y uno solo da un verde falso): `cargo audit --no-fetch` con
+las mismas supresiones que CI carga 1627 advisories sobre 1065 dependencias ---las cifras del log
+de CI--- y da **0** con el lock nuevo y **exactamente las dos** con el viejo. `cargo deny check
+advisories`: ok.
+
+Verificacion: bateria completa de puertas.
+
 ## [Unreleased] - v391 (2026-12-08) - V507: la causa de un error de proveedor se perdia en tres capas camino del que llama, asi que el harness no podia distinguir un timeout de una caida (0.2.474)
 
 La otra mitad de V485 que V489 dejo abierta ---que el harness informe de *timeout* y de
