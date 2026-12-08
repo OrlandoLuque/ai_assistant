@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v396 (2026-12-08) - V512: el Supply Chain programado solo corria los lunes, asi que una advisory publicada un martes esperaba seis dias a que alguien la viera (0.2.479)
+
+Decidido por el autor el 2026-12-08: `supply-chain.yml` pasa de `0 6 * * 1` a `0 6 * * *`.
+
+Las advisories se publican cualquier dia y el `Cargo.lock` solo cambia con un push, asi que entre
+dos pushes lo UNICO que se entera de una nueva es la ejecucion programada. Las dos de
+`serde_json` (RUSTSEC-2026-0649 y 0650) las encontro la del lunes 7 y las arreglo V508. Desde hoy
+una raspi del autor lee el resultado de este workflow por la API de GitHub; no puede saber antes
+de lo que GitHub ejecuta, asi que su utilidad dependia de este calendario.
+
+Lo que esto **no** cambia: ningun job ni ninguna supresion; solo cuando corre. GitHub puede
+arrancar una ejecucion programada con horas de retraso (la del 2026-12-07 empezo a las 18:02).
+Un repositorio publico no paga minutos de Actions.
+
+Verificacion: bateria de puertas sin `check_doc_links` (`SKIP_DOC_LINKS=1`): el cambio no toca
+codigo ni documentacion de Rust. El workflow se valida en el propio push.
+
 ## [Unreleased] - v395 (2026-12-08) - V511: las cuatro ejecuciones perdidas de V492 tenian UNA forma, no tres, y el agente tomaba una llamada completa por la respuesta final (0.2.478)
 
 P3' de la cola, aprobado por el autor, que pidio **medir primero**. Medido hoy con el mismo

@@ -4,7 +4,7 @@ name: Supply Chain
 # pipeline so a supply-chain failure produces an obvious red signal
 # without blocking the full feature-matrix run from completing.
 #
-# Three jobs run on every push/PR plus a weekly schedule:
+# Three jobs run on every push/PR plus a daily schedule:
 #   * cargo-deny — licenses + advisories + bans + sources.
 #   * cargo-audit — RustSec advisory database (kept in sync with
 #     deny.toml ignore list).
@@ -17,9 +17,15 @@ on:
   pull_request:
     branches: [main, master]
   schedule:
-    # Mondays 06:00 UTC — picks up advisory-db updates landed over
-    # the weekend without waiting for the next push.
-    - cron: '0 6 * * 1'
+    # Every day at 06:00 UTC (V512, 2026-12-08). It was Mondays only, so an
+    # advisory published on a Tuesday waited six days to be seen whenever
+    # nothing was pushed: the two serde_json ones (RUSTSEC-2026-0649/0650)
+    # were found by the Monday run and fixed by V508. Advisories land any day
+    # and the lock only changes on a push, so between pushes this schedule is
+    # the ONLY thing that notices one. A watcher outside GitHub reads this
+    # workflow's result and cannot see sooner than it runs. GitHub may start a
+    # scheduled run hours late (the 2026-12-07 one began at 18:02).
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
