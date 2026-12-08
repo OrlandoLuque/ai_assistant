@@ -4019,7 +4019,7 @@ mod action_is_the_decision_tests {
         let result = pipeline.check_output("The capital of France is Paris today");
         assert!(
             !result.passed,
-            "the guard abstained; the pipeline must honour that rather than              compare its score against a threshold meant for severity"
+            "the guard abstained; the pipeline must honour that rather than compare its score against a threshold meant for severity"
         );
         assert_eq!(result.blocked_by.as_deref(), Some("abstention"));
         assert!(

@@ -2361,7 +2361,7 @@ mod vector_db_retrieval_tests {
         );
         assert!(
             result.chunks.iter().any(|c| c.chunk_id == "z"),
-            "the Semantic tier must have reached the vector store, not only the              lexical delegate: {:?}",
+            "the Semantic tier must have reached the vector store, not only the lexical delegate: {:?}",
             result.chunks.iter().map(|c| &c.chunk_id).collect::<Vec<_>>()
         );
     }

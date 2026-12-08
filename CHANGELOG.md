@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v394 (2026-12-08) - V510: trece cadenas llevaban dentro la sangria de una linea que cargo fmt junto, y dos de ellas las lee quien usa la biblioteca (0.2.477)
+
+Una cadena continuada con `\` y despues juntada por `cargo fmt` conserva la sangria de la
+segunda linea DENTRO del literal. Compila, y todo test sobre el CONTENIDO pasa. Encontradas al
+arreglar lo mismo en el kit (N126), midiendo la biblioteca con la misma regla:
+
+| donde | quien lo lee |
+|---|---|
+| `tabular/mod.rs:425` | **quien usa la biblioteca**: «Rebuild with it enabled, (18 espacios) or convert the file first.» |
+| `bin/ai_local_infer_audit.rs:164` | **quien corre el binario**: una linea de su informe |
+| `curated_models.rs:285` | una nota del catalogo |
+| los otros diez | mensajes de test o del harness, que nadie lee hasta que fallan |
+
+Todas a un espacio.
+
+**La guarda**: `text_util::tests::no_string_in_the_source_swallowed_an_indentation` recorre
+`src/` y busca, dentro de cada literal, palabra + diez o mas espacios + palabra, no detras de un
+`\n`, con una FRASE delante. Las columnas alineadas de las ayudas tienen UNA palabra delante
+(`--json`, `Key:`) o acaban en un hueco (`{}`), y no coinciden. **Medido en las dos direcciones**:
+cero sobre el arbol arreglado, y sobre el arbol anterior exactamente estas trece.
+
+Dos versiones de la guarda fueron mal antes de esa, y las dos se vieron midiendo:
+
+- partia la linea por `"`, y las comillas escapadas de los fixtures de Python convertian codigo
+  en «texto» ---decenas de falsos positivos---. Ahora recorre la linea con escapes;
+- saltaba todo literal que empezara por espacios, y eso dejaba fuera la linea indentada de
+  `ai_local_infer_audit`: daba doce, no trece.
+
+**Cifras publicas**: los tests pasan de 9.239 a **9.243** bajo `FEATURES_STD`, de 7.435 a
+**7.439** con `full` y de 5.387 a **5.391** con el minimo de ocho ---+4 en los tres, porque las
+cuatro pruebas de V507, V509 y esta viven en modulos sin feature---. Actualizadas en el README
+(cinco sitios) y en la web en el mismo cambio. **No** actualizado: el parrafo de pruebas de
+`developer_guide.html`, que da tambien la cifra de `FEATURES_NETWORK` y el numero de atributos
+`#[test]`; tocarle uno de tres numeros lo dejaria falso con cara de medido, y `FEATURES_NETWORK`
+no se ha corrido.
+
+Verificacion: bateria completa de puertas.
+
 ## [Unreleased] - v393 (2026-12-08) - V509: el reintento decidia mirando solo el contexto externo del error, asi que los patrones Timeout y ConnectionRefused no podian coincidir nunca con un error de proveedor (0.2.476)
 
 Decidido por el autor el 2026-12-08, con el precio delante: «arreglar».

@@ -770,7 +770,7 @@ mod tests {
         assert!(stats.generated_tokens > 0);
         assert!(
             stats.generation_tokens_per_sec > 0.0,
-            "a backend that produced tokens must report a rate, or the legacy              discriminator turns fresh records into old ones: {stats:?}"
+            "a backend that produced tokens must report a rate, or the legacy discriminator turns fresh records into old ones: {stats:?}"
         );
         assert!(stats.prompt_tokens_per_sec > 0.0, "{stats:?}");
     }

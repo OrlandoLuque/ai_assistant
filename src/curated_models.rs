@@ -282,7 +282,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         id: "Ternary-Bonsai-2-27B-PTQ1_0.gguf",
         display_name: "PrismML Ternary Bonsai 2 27B",
         description:
-            "Qwen3.8-27B with ternary weights — reasoning, coding and vision in one file, which is              the argument against carrying a different model per task.",
+            "Qwen3.8-27B with ternary weights — reasoning, coding and vision in one file, which is the argument against carrying a different model per task.",
         parameters: "27B",
         approx_size: "5.95 GB",
         quantization: "PTQ1_0 (1.75 bpw ternary, group 128)",
@@ -686,7 +686,7 @@ mod tests {
             } else {
                 assert!(
                     !req.contains("prism"),
-                    "Q1_0 is upstream: sending the user after a fork keeps the model                      out of reach just as effectively as not shipping it: {}",
+                    "Q1_0 is upstream: sending the user after a fork keeps the model out of reach just as effectively as not shipping it: {}",
                     m.id
                 );
             }

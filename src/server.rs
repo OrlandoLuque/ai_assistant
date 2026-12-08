@@ -7703,11 +7703,11 @@ mod output_stream_guard_tests {
         let at = stopped_at.expect("a blocked pattern must stop the stream eventually");
         assert!(
             at >= 11,
-            "stopped at {at}, before the pattern was even streamed — the test              would be passing for the wrong reason"
+            "stopped at {at}, before the pattern was even streamed — the test would be passing for the wrong reason"
         );
         assert!(
             at <= 16,
-            "stopped at {at}: the pattern arrived at 11 and the evaluation              cadence is every 5 chunks, so anything later means it was missed"
+            "stopped at {at}: the pattern arrived at 11 and the evaluation cadence is every 5 chunks, so anything later means it was missed"
         );
     }
 

@@ -1066,7 +1066,7 @@ fn run_rust_task_once(cargo: &'static str, task: &RustTask) -> Result<(), String
     } else {
         Err(match unfinished {
             Some((marker, count)) => format!(
-                "artifact INCOMPLETE after {rounds} round(s), {iters} agent iteration(s) —                  {count} `{marker}` placeholder(s) left (these compile, so the agent saw a                  green build)"
+                "artifact INCOMPLETE after {rounds} round(s), {iters} agent iteration(s) —                  {count} `{marker}` placeholder(s) left (these compile, so the agent saw a green build)"
             ),
             None => format!(
                 "cargo test failed after {rounds} round(s), {iters} agent iteration(s) —                  code did not compile or assertions failed"

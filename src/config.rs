@@ -872,7 +872,7 @@ mod tests {
         // repositorio se midio en 166 s.
         assert!(
             t.stall() >= std::time::Duration::from_secs(166),
-            "con {:?} de atasco, una recarga de Ollama de 166 s se lee como              servidor muerto",
+            "con {:?} de atasco, una recarga de Ollama de 166 s se lee como servidor muerto",
             t.stall()
         );
     }

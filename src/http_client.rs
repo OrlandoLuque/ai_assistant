@@ -1934,7 +1934,7 @@ mod tests {
         assert_eq!(
             server.connection_count(),
             1,
-            "tres peticiones con pool son UNA conexion; {} significa que el              agente compartido no esta reutilizando",
+            "tres peticiones con pool son UNA conexion; {} significa que el agente compartido no esta reutilizando",
             server.connection_count()
         );
     }

@@ -102,6 +102,142 @@ pub fn rfind_ci(haystack: &str, needle: &str) -> Option<usize> {
 mod tests {
     use super::*;
 
+    /// The insides of the ordinary string literals that open and close on one
+    /// line, honouring `\"` and `\\`. A plain split on `"` misreads every
+    /// line holding an escaped quote --- the Python fixtures of the harness
+    /// have many --- and turns code between literals into "text".
+    fn string_insides(line: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = line.chars().peekable();
+        let mut current: Option<String> = None;
+        while let Some(c) = chars.next() {
+            match current.as_mut() {
+                None => {
+                    if c == '/' && chars.peek() == Some(&'/') {
+                        break;
+                    }
+                    if c == '\'' {
+                        // `'"'` and `'\"'` must not open a string.
+                        let rest: Vec<char> = chars.clone().take(3).collect();
+                        if rest.first() == Some(&'\\') && rest.get(2) == Some(&'\'') {
+                            chars.nth(2);
+                        } else if rest.get(1) == Some(&'\'') {
+                            chars.nth(1);
+                        }
+                    } else if c == '"' {
+                        current = Some(String::new());
+                    }
+                }
+                Some(text) => match c {
+                    '\\' => {
+                        text.push(c);
+                        if let Some(next) = chars.next() {
+                            text.push(next);
+                        }
+                    }
+                    '"' => {
+                        if let Some(done) = current.take() {
+                            out.push(done);
+                        }
+                    }
+                    _ => text.push(c),
+                },
+            }
+        }
+        out
+    }
+
+    /// No string literal in `src/` swallowed the indentation of a line.
+    ///
+    /// A literal continued with `\` and then joined by `cargo fmt` keeps the
+    /// second line's indentation inside the string: «Rebuild with it enabled,
+    /// (eighteen spaces) or convert the file first.» reached users of the
+    /// tabular module that way, and twelve more were found the same night
+    /// (V510, 2026-12-08), most of them test messages that nobody reads until
+    /// the test fails. It compiles, and every test on the CONTENT passes.
+    ///
+    /// The shape: a lowercase word or punctuation, ten or more spaces, a
+    /// lowercase word, not after a `\n`, with a SENTENCE before it. Aligned
+    /// columns --- `  --json        machine-readable`, `Key:      {}` --- have a
+    /// single word before their padding or end it at a placeholder, so they
+    /// do not match. The first version skipped every literal that starts with
+    /// spaces instead, and that missed one of the thirteen: an indented line of
+    /// `ai_local_infer_audit`'s output. Measured rather than assumed: with
+    /// this rule, the tree as it was before V510 gives exactly the thirteen.
+    #[test]
+    fn no_string_in_the_source_swallowed_an_indentation() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        assert!(
+            files.len() > 500,
+            "only {} source files were read",
+            files.len()
+        );
+
+        let mut found = Vec::new();
+        for file in &files {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for inside in string_insides(line) {
+                    let b = inside.as_bytes();
+                    let mut i = 0;
+                    while i < b.len() {
+                        if b[i] != b' ' {
+                            i += 1;
+                            continue;
+                        }
+                        let start = i;
+                        while i < b.len() && b[i] == b' ' {
+                            i += 1;
+                        }
+                        let run = i - start;
+                        let before = if start > 0 { b[start - 1] } else { b' ' };
+                        let after = if i < b.len() { b[i] } else { b' ' };
+                        // The two characters `\` and `n` as written in the
+                        // source, not a newline byte: this reads source text.
+                        let after_newline = start >= 2 && &b[start - 2..start] == b"\\n";
+                        // A column has ONE word before its padding (`--json`,
+                        // `Key:`); a swallowed indentation has a sentence.
+                        let is_column = !inside[..start].trim().contains(' ');
+                        if run >= 10
+                            && !after_newline
+                            && !is_column
+                            && (before.is_ascii_lowercase() || b",;:)".contains(&before))
+                            && after.is_ascii_lowercase()
+                        {
+                            found.push(format!("{}:{}", file.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "indentation inside a string literal: {found:#?}"
+        );
+    }
+
     #[test]
     fn find_ci_handles_multibyte_prefix() {
         // 'ẞ' (3 bytes) lowercases to 'ß' (2 bytes): offsets diverge.

@@ -161,7 +161,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     );
     if breaches.legacy > 0 {
         println!(
-            "  ({} registro(s) anteriores a V334 sin velocidad de generacion:              no evaluados, no incumplidos)",
+            "  ({} registro(s) anteriores a V334 sin velocidad de generacion: no evaluados, no incumplidos)",
             breaches.legacy
         );
     }

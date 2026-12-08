@@ -775,7 +775,7 @@ serde = \"1\"
         let in_full: BTreeSet<String> = full_members(&manifest).into_iter().collect();
         assert!(
             in_full.len() > 10,
-            "only {} members parsed out of `full` — the manifest layout changed and this              test would report covered features as orphans",
+            "only {} members parsed out of `full` — the manifest layout changed and this test would report covered features as orphans",
             in_full.len()
         );
 

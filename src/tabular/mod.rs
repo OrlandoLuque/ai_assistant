@@ -422,7 +422,7 @@ impl std::fmt::Display for TableError {
                 because,
             } => write!(
                 f,
-                "{} needs the `{feature}` feature: {because}. Rebuild with it enabled,                  or convert the file first.",
+                "{} needs the `{feature}` feature: {because}. Rebuild with it enabled, or convert the file first.",
                 path.display()
             ),
             Self::Io(e) => write!(f, "cannot read the file: {e}"),
