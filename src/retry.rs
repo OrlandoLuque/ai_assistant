@@ -391,21 +391,20 @@ impl RetryExecutor {
                     };
                 }
                 Err(e) => {
-                    // Two texts, on purpose (V507). What is STORED --- and so what
-                    // the caller finally reads --- is the whole chain, `{e:#}`:
-                    // `e.to_string()` is only the outermost context, which for a
-                    // provider is the request line, and a client timeout and a
-                    // dead backend read identically under it.
+                    // The WHOLE chain, `{e:#}`, both to store and to decide (V507 stored it,
+                    // V509 decides on it, by the author's decision of 2026-12-08).
                     //
-                    // What DECIDES whether to retry is still the outermost context,
-                    // exactly as before. So the `Timeout` and `ConnectionRefused`
-                    // patterns cannot match a provider error: the words they look
-                    // for are in the cause. Matching on the chain would make them
-                    // work --- and would also retry a generation that timed out
-                    // after 120 s three more times. Which one is wanted is a
-                    // decision, written down in V507 and left for the author.
-                    let matched_on = e.to_string();
+                    // `e.to_string()` is only the outermost context, which for a provider is
+                    // the request line. Deciding on it meant the `Timeout` and
+                    // `ConnectionRefused` patterns could never match a provider error --- the
+                    // words they look for are in the cause --- so an Ollama that was not
+                    // started yet was never retried although the configuration said it would
+                    // be. The tests passed because they built bare errors with no context.
+                    //
+                    // The price, accepted knowingly: a request that hits its time limit is now
+                    // retried too, as `RetryableError::Timeout` always claimed it would be.
                     let error_str = format!("{e:#}");
+                    let matched_on = error_str.clone();
                     let attempt_duration = attempt_start.elapsed();
 
                     // Check if this is a rate limit error
@@ -1047,6 +1046,34 @@ mod tests {
         assert!(!result.success);
         assert_eq!(result.value, None);
         assert_eq!(result.attempts, 3); // Initial + 2 retries
+    }
+
+    /// The shape every provider error really has: a context on top, the cause
+    /// underneath. The tests above build bare errors, which is why they passed
+    /// while a real «connection refused» was never retried (V509).
+    #[test]
+    fn a_retryable_cause_under_a_context_is_retried() {
+        let executor = RetryExecutor::new(RetryConfig {
+            max_retries: 2,
+            initial_delay: Duration::from_millis(1),
+            ..RetryConfig::default()
+        });
+        let result: RetryResult<i32> = executor.execute(|| {
+            Err(anyhow!("io: Connection refused")
+                .context("POST http://127.0.0.1:11434/api/chat (streaming)"))
+        });
+        assert_eq!(
+            result.attempts, 3,
+            "the cause under the context was not seen"
+        );
+        let stored = result.error_history[0].error.clone().unwrap_or_default();
+        assert!(stored.contains("Connection refused"), "{stored}");
+
+        // And a cause that is NOT retryable stays unretried under a context.
+        let result: RetryResult<i32> = executor.execute(|| {
+            Err(anyhow!("Invalid API key").context("POST http://example.invalid/v1/chat"))
+        });
+        assert_eq!(result.attempts, 1);
     }
 
     #[test]

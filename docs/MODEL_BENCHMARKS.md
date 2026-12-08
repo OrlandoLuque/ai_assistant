@@ -96,6 +96,13 @@ más externo, `Failed to send request to Ollama`—; medido contra un backend fa
 y no contesta (sale `timeout: global` a los 3,0 s con el techo a 3) y otro que corta
 (`io: Peer disconnected`).
 
+**Y desde V509 un *timeout* se reintenta**, como `RetryableError::Timeout` siempre dijo que haría:
+antes no podía coincidir, porque la palabra estaba en la causa y el reintento solo miraba el
+contexto externo. Medido con el mismo backend falso y el techo a 3 s: **3,9 s → 14,7 s** por
+ejecución perdida (cuatro intentos). Con el techo por defecto, una ejecución que se pierde por
+tiempo cuesta del orden de **8 minutos** de pared, y un barrido con un agente que entra en bucle
+tarda mucho más que antes aunque su tasa no cambie.
+
 
 ## How to read / caveats
 

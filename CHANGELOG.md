@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v393 (2026-12-08) - V509: el reintento decidia mirando solo el contexto externo del error, asi que los patrones Timeout y ConnectionRefused no podian coincidir nunca con un error de proveedor (0.2.476)
+
+Decidido por el autor el 2026-12-08, con el precio delante: «arreglar».
+
+V507 hizo que `RetryExecutor` GUARDARA la cadena entera del error y dejo a proposito que
+siguiera DECIDIENDO sobre `e.to_string()`, que en `anyhow` es solo el contexto mas externo ---para
+un proveedor, la linea de la peticion---. Consecuencia, leida en el codigo: los patrones
+`Timeout` y `ConnectionRefused` de `RetryConfig::default()` no podian coincidir con un error de
+proveedor, porque las palabras que buscan estan en la causa. Un Ollama sin arrancar no se
+reintentaba aunque la configuracion dijera que si.
+
+**Por que los tests no lo veian**: construyen errores desnudos, `anyhow!("Connection refused")`,
+sin contexto encima. Un error real de proveedor siempre lo lleva. El test nuevo tiene la forma
+real ---la causa bajo `POST <url> (streaming)`--- y, mutado de vuelta a `e.to_string()`, falla.
+
+**El precio, medido y aceptado**: una peticion que agota su tiempo ahora se reintenta, como
+`RetryableError::Timeout` siempre dijo que haria. Con el harness contra un backend que acepta y no
+contesta y el techo a 3 s, una ejecucion perdida pasa de **3,9 s a 14,7 s** (cuatro intentos). Con
+el techo por defecto de 120 s son del orden de **8 minutos** antes de fallar. Una conexion cortada
+no cambia (0,1 s): `ConnectionReset` no esta en los reintentables por defecto.
+
+Lo que esto NO es: no cambia `RetryConfig::default()` ni que se considera reintentable; cambia
+que texto se mira para decidirlo. Documentado en `docs/MODEL_BENCHMARKS.md`, porque alarga los
+barridos con agentes que entran en bucle.
+
+Verificacion: bateria completa de puertas; `retry::tests::a_retryable_cause_under_a_context_is_retried`.
+
 ## [Unreleased] - v392 (2026-12-08) - V508: dos advisories nuevas de serde_json pusieron rojo el Supply Chain programado, y la de desbordar la pila parseando entrada no fiable nos toca (0.2.475)
 
 El *Supply Chain* programado del 2026-12-07 (18:02) fallo sobre V506: `cargo-audit` y `cargo-deny`
