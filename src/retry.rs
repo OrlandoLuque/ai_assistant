@@ -391,22 +391,36 @@ impl RetryExecutor {
                     };
                 }
                 Err(e) => {
-                    let error_str = e.to_string();
+                    // Two texts, on purpose (V507). What is STORED --- and so what
+                    // the caller finally reads --- is the whole chain, `{e:#}`:
+                    // `e.to_string()` is only the outermost context, which for a
+                    // provider is the request line, and a client timeout and a
+                    // dead backend read identically under it.
+                    //
+                    // What DECIDES whether to retry is still the outermost context,
+                    // exactly as before. So the `Timeout` and `ConnectionRefused`
+                    // patterns cannot match a provider error: the words they look
+                    // for are in the cause. Matching on the chain would make them
+                    // work --- and would also retry a generation that timed out
+                    // after 120 s three more times. Which one is wanted is a
+                    // decision, written down in V507 and left for the author.
+                    let matched_on = e.to_string();
+                    let error_str = format!("{e:#}");
                     let attempt_duration = attempt_start.elapsed();
 
                     // Check if this is a rate limit error
-                    let is_rate_limited = RetryableError::RateLimited.matches(&error_str);
+                    let is_rate_limited = RetryableError::RateLimited.matches(&matched_on);
 
                     // Check if this error is retryable at all
                     let is_retryable = self
                         .config
                         .retryable_errors
                         .iter()
-                        .any(|re| re.matches(&error_str));
+                        .any(|re| re.matches(&matched_on));
 
                     // Handle rate limit with special strategy
                     if is_rate_limited {
-                        let retry_after = parse_retry_after(&error_str);
+                        let retry_after = parse_retry_after(&matched_on);
 
                         match self.config.rate_limit_strategy {
                             RateLimitStrategy::ImmediateFallback => {
@@ -452,7 +466,7 @@ impl RetryExecutor {
                             }
                             RateLimitStrategy::AskUser => {
                                 let info = RateLimitInfo {
-                                    provider: extract_provider(&error_str),
+                                    provider: extract_provider(&matched_on),
                                     retry_after_secs: retry_after,
                                     attempts_so_far: attempt + 1,
                                     elapsed: start_time.elapsed(),

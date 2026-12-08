@@ -312,12 +312,22 @@ fn verify_file(py: &str, target: &Path, checker: &str) -> bool {
 /// failure would be a lie — categories surface it as an infrastructure error instead.
 pub(crate) const BACKEND_FAILURE_MARKER: &str = "[BACKEND-FAILURE] ";
 
-/// Did this agent run die because the backend fell over?
-pub(crate) fn hit_backend_failure(agent: &AutonomousAgent) -> bool {
+/// Did this agent run die because the backend fell over, and with what error?
+///
+/// It was `hit_backend_failure`, a `bool`. Every caller then wrote the same
+/// «check the backend log» sentence, because a bool cannot say why.
+///
+/// The error text of the generation that never returned, if one did not.
+///
+/// The text and not just the fact, because since V507 it says WHY --- the
+/// library stopped dropping the cause under `Failed to send request to ...` ---
+/// and `bench_stats::lost_run` reads it to tell a timeout from a crash.
+pub(crate) fn backend_failure(agent: &AutonomousAgent) -> Option<String> {
     agent
         .conversation()
         .iter()
-        .any(|m| m.content.starts_with(BACKEND_FAILURE_MARKER))
+        .find_map(|m| m.content.strip_prefix(BACKEND_FAILURE_MARKER))
+        .map(str::to_string)
 }
 
 /// Extract the balanced `[..]` substring starting at byte offset `start`,
@@ -665,13 +675,9 @@ fn run_one_task(py: &'static str, task: &AgenticTask) -> Result<(), String> {
 
     // The backend falling over is not evidence about the model: `agent.run`'s error is
     // swallowed into the iteration count above, so the conversation is where it survives.
-    if hit_backend_failure(&agent) {
+    if let Some(detail) = backend_failure(&agent) {
         let _ = std::fs::remove_dir_all(&workspace);
-        return Err(format!(
-            "{}, not a model failure (this run leaves the denominator) — the generation \
-             never returned; check the backend log.",
-            crate::bench_stats::BACKEND_CRASH_PREFIX
-        ));
+        return Err(crate::bench_stats::lost_run("the generation", &detail));
     }
 
     let target = safe_join(&workspace, task.target)?;
@@ -1080,15 +1086,11 @@ fn run_multi_task(py: &'static str, task: &MultiStepTask) -> Result<(), String> 
 
     // As in the single-step runner: a step whose generation never returned says nothing
     // about the model, and must not be recorded as it losing state.
-    if hit_backend_failure(&agent) {
+    if let Some(detail) = backend_failure(&agent) {
         if !debug {
             let _ = std::fs::remove_dir_all(&workspace);
         }
-        return Err(format!(
-            "{}, not a model failure (this run leaves the denominator) — a step's \
-             generation never returned; check the backend log.",
-            crate::bench_stats::BACKEND_CRASH_PREFIX
-        ));
+        return Err(crate::bench_stats::lost_run("a step's generation", &detail));
     }
 
     let target = safe_join(&workspace, task.target)?;

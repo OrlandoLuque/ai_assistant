@@ -87,6 +87,15 @@ ejecuciones sin que la tasa de acierto lo diga — y el error que imprime es el 
 pasada, y conviene decirlo en la cabecera de la entrada cuando se use, porque cambia qué
 ejecuciones cuentan.
 
+**Desde V507 (2026-12-08) las dos causas salen separadas**: `BACKEND TIMEOUT` cuando el
+cliente agotó su techo y `BACKEND CRASH` cuando el backend cortó, y la línea `LOST` dice
+cuántas de cada una. Las dos siguen saliendo del denominador. No se podía antes porque la
+biblioteca perdía la causa en tres capas camino del que llama —la conversión a `AiError`, el
+error de la cadena de proveedores y el historial de reintentos guardaban solo el contexto
+más externo, `Failed to send request to Ollama`—; medido contra un backend falso que acepta
+y no contesta (sale `timeout: global` a los 3,0 s con el techo a 3) y otro que corta
+(`io: Peer disconnected`).
+
 
 ## How to read / caveats
 

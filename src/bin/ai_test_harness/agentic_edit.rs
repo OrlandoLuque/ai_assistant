@@ -6,7 +6,6 @@ use ai_assistant::unified_tools::ToolRegistry;
 use ai_assistant::{AgentPolicyBuilder, AutonomousAgent, AutonomyLevel, OperationMode};
 
 use crate::agentic_code::{make_generator, MAX_ITERS};
-use crate::bench_stats::BACKEND_CRASH_PREFIX;
 
 // ─── Can the model EDIT code, rather than write it? ───────────────────────────
 //
@@ -551,12 +550,9 @@ fn run_one_edit(cargo: &'static str, task: &EditTask) -> Result<(), String> {
 
     let _ = agent.run(task.prompt);
 
-    if crate::agentic_code::hit_backend_failure(&agent) {
+    if let Some(detail) = crate::agentic_code::backend_failure(&agent) {
         let _ = std::fs::remove_dir_all(&ws);
-        return Err(format!(
-            "{BACKEND_CRASH_PREFIX}, not a model failure (this run leaves the denominator) \
-             — the generation never returned; check the backend log."
-        ));
+        return Err(crate::bench_stats::lost_run("the generation", &detail));
     }
 
     let outcome = judge(cargo, &ws, task);

@@ -22,6 +22,51 @@ use super::*;
 /// whichever model happened to be loaded.
 pub(crate) const BACKEND_CRASH_PREFIX: &str = "BACKEND CRASH";
 
+/// Marks a run whose generation hit the CLIENT's time limit. Lost for the same
+/// reason as a crash and treated the same way --- it leaves the denominator ---
+/// but it is not the same finding: a crash is the runner falling over, a
+/// timeout is usually the agent looping until the ceiling. One label for both
+/// meant a category whose agent loops lost runs without the figure saying so
+/// (V485), and the report could only tell the reader to go and read the server
+/// log (V489). Split in V507, once the cause stopped being dropped on its way
+/// out of the library.
+pub(crate) const BACKEND_TIMEOUT_PREFIX: &str = "BACKEND TIMEOUT";
+
+/// Whether a failure is a run the backend never completed, for either reason.
+pub(crate) fn is_lost_run(msg: &str) -> bool {
+    msg.starts_with(BACKEND_CRASH_PREFIX) || msg.starts_with(BACKEND_TIMEOUT_PREFIX)
+}
+
+/// Whether the error text of a generation that never returned is the client's
+/// own time limit. ureq says `timeout: ...`; anything else that names a timeout
+/// counts too, because the alternative --- calling it a crash --- is the
+/// confusion this exists to end.
+fn timed_out(detail: &str) -> bool {
+    let d = detail.to_lowercase();
+    d.contains("timeout") || d.contains("timed out")
+}
+
+/// The message for a run lost to the backend, labelled by WHICH way it was lost.
+///
+/// `what` names the generation in the caller's words («the generation», «a
+/// step's generation»); `detail` is the error text, which since V507 carries
+/// the whole chain and not only its outermost context.
+pub(crate) fn lost_run(what: &str, detail: &str) -> String {
+    if timed_out(detail) {
+        format!(
+            "{BACKEND_TIMEOUT_PREFIX}, not a model failure (this run leaves the denominator) \
+             — {what} did not finish within the client's time limit, which \
+             AI_GENERATE_TIMEOUT_SECS raises; an agent that loops reaches it: {detail}"
+        )
+    } else {
+        format!(
+            "{BACKEND_CRASH_PREFIX}, not a model failure (this run leaves the denominator) \
+             — {what} never returned; the server log says why (`Assertion failed ... \
+             llama-sampling.cpp` is the runner aborting): {detail}"
+        )
+    }
+}
+
 /// What repeating one task produced.
 pub(crate) struct RepeatedOutcome {
     pub(crate) name: String,
@@ -29,6 +74,8 @@ pub(crate) struct RepeatedOutcome {
     /// Runs that actually produced evidence — excludes backend crashes.
     pub(crate) attempts: usize,
     pub(crate) crashes: usize,
+    /// Runs that hit the client's time limit. Also out of the denominator.
+    pub(crate) timeouts: usize,
     pub(crate) elapsed_ms: f64,
     /// The last failure seen, for reporting WHY when the task never passed.
     pub(crate) last_failure: Option<String>,
@@ -79,6 +126,7 @@ pub(crate) fn run_interleaved<T>(
             passes: 0,
             attempts: 0,
             crashes: 0,
+            timeouts: 0,
             elapsed_ms: 0.0,
             last_failure: None,
         })
@@ -120,6 +168,10 @@ pub(crate) fn run_interleaved<T>(
                     out[i].crashes += 1;
                     out[i].last_failure = Some(e);
                 }
+                Err(e) if e.starts_with(BACKEND_TIMEOUT_PREFIX) => {
+                    out[i].timeouts += 1;
+                    out[i].last_failure = Some(e);
+                }
                 Err(e) => {
                     out[i].attempts += 1;
                     out[i].last_failure = Some(e);
@@ -154,10 +206,11 @@ pub(crate) fn to_results(outcomes: &[RepeatedOutcome], repeats: usize) -> Vec<Te
                 red("FAIL")
             };
             let slow_tag = if slow { yellow(" SLOW") } else { String::new() };
-            let lost = if o.crashes > 0 {
-                format!(" [{} run(s) lost to backend crashes]", o.crashes)
-            } else {
-                String::new()
+            let lost = match (o.crashes, o.timeouts) {
+                (0, 0) => String::new(),
+                (c, 0) => format!(" [{c} run(s) lost to backend crashes]"),
+                (0, t) => format!(" [{t} run(s) lost to the time limit]"),
+                (c, t) => format!(" [{} run(s) lost: {c} crashed, {t} timed out]", c + t),
             };
             match &message {
                 Some(m) => println!(
@@ -229,22 +282,40 @@ pub(crate) fn print_summary(
     // the header reads "pass rate over 3 runs each" while some tasks were scored on
     // one — a 30B measured at 33 % CPU offload lost 4 of 18 runs to runner aborts,
     // and the only trace was a tag at the end of three per-task lines.
-    let lost: usize = outcomes.iter().map(|o| o.crashes).sum();
-    if lost > 0 {
-        let affected = outcomes.iter().filter(|o| o.crashes > 0).count();
-        println!(
-            "  {} {} of {} runs never completed and left the denominator, across {} of {} {unit}",
-            yellow("LOST"),
-            lost,
-            outcomes.len() * repeats,
-            affected,
-            outcomes.len()
-        );
+    let crashed: usize = outcomes.iter().map(|o| o.crashes).sum();
+    let timed: usize = outcomes.iter().map(|o| o.timeouts).sum();
+    if let Some(line) = lost_line(crashed, timed, outcomes, repeats, unit) {
+        println!("  {} {line}", yellow("LOST"));
     }
 
     print_distribution(&rates);
     print_blind_retry_projection(&rates);
     print_failure_modes(modes, outcomes);
+}
+
+/// The LOST line, split by cause. Its own function so the split is tested
+/// rather than read off a terminal.
+fn lost_line(
+    crashed: usize,
+    timed: usize,
+    outcomes: &[RepeatedOutcome],
+    repeats: usize,
+    unit: &str,
+) -> Option<String> {
+    let lost = crashed + timed;
+    if lost == 0 {
+        return None;
+    }
+    let affected = outcomes
+        .iter()
+        .filter(|o| o.crashes + o.timeouts > 0)
+        .count();
+    Some(format!(
+        "{lost} of {} runs never completed and left the denominator ({crashed} crashed, \
+         {timed} hit the time limit), across {affected} of {} {unit}",
+        outcomes.len() * repeats,
+        outcomes.len()
+    ))
 }
 
 /// Where the model sits, not just what it totalled.
@@ -306,17 +377,19 @@ fn print_blind_retry_projection(rates: &[f64]) {
 /// gone stale).
 fn print_failure_modes(modes: &[(&str, &str)], outcomes: &[RepeatedOutcome]) {
     let mut counts = vec![0usize; modes.len()];
-    let (mut crashed, mut other) = (0usize, 0usize);
+    let (mut crashed, mut timed, mut other) = (0usize, 0usize, 0usize);
     for msg in outcomes.iter().filter_map(|o| o.last_failure.as_deref()) {
         if msg.starts_with(BACKEND_CRASH_PREFIX) {
             crashed += 1;
+        } else if msg.starts_with(BACKEND_TIMEOUT_PREFIX) {
+            timed += 1;
         } else if let Some(i) = modes.iter().position(|(needle, _)| msg.contains(needle)) {
             counts[i] += 1;
         } else {
             other += 1;
         }
     }
-    if counts.iter().sum::<usize>() + crashed + other == 0 {
+    if counts.iter().sum::<usize>() + crashed + timed + other == 0 {
         return;
     }
     let mut parts: Vec<String> = modes
@@ -325,6 +398,7 @@ fn print_failure_modes(modes: &[(&str, &str)], outcomes: &[RepeatedOutcome]) {
         .map(|((_, label), n)| format!("{n} {label}"))
         .collect();
     parts.push(format!("{crashed} backend crash"));
+    parts.push(format!("{timed} time limit"));
     parts.push(format!("{other} other"));
     // "tasks", said out loud: these count tasks by their LAST failure, so a task that
     // failed three different ways appears once. The run-level count is the LOST line.
@@ -345,9 +419,57 @@ mod tests {
             passes,
             attempts,
             crashes,
+            timeouts: 0,
             elapsed_ms: 1.0,
             last_failure: None,
         }
+    }
+
+    #[test]
+    fn a_timeout_and_a_crash_are_lost_the_same_way_and_reported_apart() {
+        let items = vec![0usize];
+        let mut n = 0;
+        let out = run_interleaved(
+            &items,
+            |_| "t".into(),
+            4,
+            |_| {
+                n += 1;
+                match n {
+                    1 => Ok(()),
+                    // The two texts the library actually produces since V507:
+                    // the context, then the transport's own words.
+                    2 => Err(lost_run(
+                        "the generation",
+                        "Failed to send request to Ollama: timeout: global",
+                    )),
+                    3 => Err(lost_run(
+                        "the generation",
+                        "Failed to send request to Ollama: connection reset",
+                    )),
+                    _ => Err("wrong answer".to_string()),
+                }
+            },
+        );
+        assert_eq!(out[0].timeouts, 1);
+        assert_eq!(out[0].crashes, 1);
+        assert_eq!(out[0].attempts, 2, "neither lost run is an attempt");
+        assert_eq!(out[0].rate(), 0.5);
+        let line = lost_line(1, 1, &out, 4, "tasks").expect("a line");
+        assert!(line.contains("1 crashed, 1 hit the time limit"), "{line}");
+        assert!(line.starts_with("2 of 4 runs"), "{line}");
+        assert!(lost_line(0, 0, &out, 4, "tasks").is_none());
+    }
+
+    #[test]
+    fn only_a_message_that_names_a_timeout_is_called_one() {
+        assert!(lost_run("x", "timeout: global").starts_with(BACKEND_TIMEOUT_PREFIX));
+        assert!(lost_run("x", "operation timed out").starts_with(BACKEND_TIMEOUT_PREFIX));
+        // What the library said before V507, for every cause: no way to tell.
+        assert!(lost_run("x", "Failed to send request to Ollama").starts_with(BACKEND_CRASH_PREFIX));
+        assert!(is_lost_run(&lost_run("x", "timeout")));
+        assert!(is_lost_run(&lost_run("x", "reset")));
+        assert!(!is_lost_run("wrong answer"));
     }
 
     #[test]

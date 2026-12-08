@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v391 (2026-12-08) - V507: la causa de un error de proveedor se perdia en tres capas camino del que llama, asi que el harness no podia distinguir un timeout de una caida (0.2.474)
+
+La otra mitad de V485 que V489 dejo abierta ---que el harness informe de *timeout* y de
+*caida* por separado--- y que la cola del 21 de noviembre tenia como P4'. Al ir a hacerla
+resulto que el harness no tenia con que: el texto que le llegaba era el mismo para las dos.
+
+**Lo que estaba mal, medido.** `anyhow` imprime con `{}` el contexto mas externo y nada mas;
+con `{:#}` la cadena entera. Tres sitios de la biblioteca usaban el primero sobre un error de
+proveedor, y cada uno tapaba lo que el anterior habria dejado pasar:
+
+| capa | que hacia | que llegaba al que llama |
+|---|---|---|
+| `impl From<anyhow::Error> for AiError` | `e.to_string()` | «Failed to send request to Ollama» |
+| `FallbackLlmProvider::all_failed` | `"... Primary error: {e}"` | lo mismo, envuelto |
+| `RetryExecutor::execute` | guardaba `e.to_string()` en el historial | «POST <url> (streaming)» |
+
+No se encontraron leyendo: se encontraron **corriendo el harness contra un backend falso** que
+acepta la peticion y no contesta nunca, con `AI_GENERATE_TIMEOUT_SECS=3`. Tras arreglar la
+primera capa, la ejecucion seguia saliendo «BACKEND CRASH» a los 3002 ms; tras la segunda,
+la cadena llegaba hasta «POST http://.../api/chat» y se cortaba otra vez. Con las tres:
+
+| backend falso | etiqueta | causa que llega |
+|---|---|---|
+| acepta y no contesta | `BACKEND TIMEOUT` a los 3010 ms | `timeout: global` |
+| acepta y corta | `BACKEND CRASH` a los 2 ms | `io: Peer disconnected` |
+
+Y lo mismo en `agentic_code`, que pasa por la marca de la conversacion y no por el error
+directo: 3008 ms y TIMEOUT, 2,9 ms y CRASH.
+
+**El harness**: `bench_stats::lost_run` etiqueta por la causa, `BACKEND_TIMEOUT_PREFIX` se
+suma a `BACKEND_CRASH_PREFIX`, `RepeatedOutcome` cuenta `timeouts` aparte, y la linea
+`LOST` y la de modos de fallo dicen cuantas de cada. Las dos siguen saliendo del
+denominador, que es lo correcto para ambas. `hit_backend_failure` (un `bool`) pasa a ser
+`backend_failure` (el texto), porque un bool no puede decir por que; los seis productores de
+la etiqueta llaman a la misma funcion en vez de escribir cada uno su frase.
+
+**Lo que esto NO es, y es tuyo decidirlo.** `RetryExecutor` decide si reintenta mirando el
+mismo texto que guardaba ---el contexto externo---, y **eso no se ha tocado**: ahora guarda la
+cadena entera pero sigue decidiendo sobre `e.to_string()`. La consecuencia, que es un hallazgo
+y no un arreglo: los patrones `Timeout` y `ConnectionRefused` de la configuracion por defecto
+**no pueden coincidir nunca** con un error de proveedor, porque las palabras que buscan estan
+en la causa. Decidir sobre la cadena los haria funcionar ---y tambien reintentaria tres veces
+mas una generacion que agoto sus 120 s---. Medido que el comportamiento no cambio: la
+ejecucion colgada tarda lo mismo antes y despues (3,9 s de pared con el techo a 3).
+
+Tampoco cambia ninguna cifra historica: las ejecuciones perdidas ya salian del denominador.
+Lo que cambia es que la salida dice cuales fueron por tiempo.
+
+Verificacion: bateria completa de puertas; tests nuevos en `error.rs` (contra un timeout de
+transporte REAL, un listener que acepta y no contesta), `llm_provider.rs` y `bench_stats.rs`.
+
 ## [Unreleased] - v390 (2026-12-05) - V506: catorce advisories nuevas de wasmtime en una noche, y la rama que arrastrabamos no esta entre las que upstream parchea (0.2.473)
 
 ### El hallazgo

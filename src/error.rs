@@ -2463,8 +2463,19 @@ impl From<AdvancedRoutingError> for AiError {
 // === Conversions from anyhow ===
 
 impl From<anyhow::Error> for AiError {
+    /// Keeps the WHOLE chain, `outer: inner: cause`.
+    ///
+    /// It used `e.to_string()`, which for `anyhow` is the outermost context
+    /// and nothing else. Every provider call wraps its transport error in a
+    /// context like `Failed to send request to Ollama`, so a caller of
+    /// `generate_sync` received that sentence and never the cause under it ---
+    /// a client timeout and a backend that died read identically. The
+    /// benchmark harness labelled both «backend crash» for that reason, and
+    /// its own report had to tell the reader to go and read the server log to
+    /// find out which (V485, V489; fixed in V507). `{:#}` is anyhow's
+    /// alternate form: the same contexts, joined with `: `.
     fn from(e: anyhow::Error) -> Self {
-        AiError::Other(e.to_string())
+        AiError::Other(format!("{e:#}"))
     }
 }
 
@@ -3594,6 +3605,43 @@ impl ErrorCode for AdvancedRoutingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cause under a context survives the conversion. Built from a REAL
+    /// transport timeout --- a listener that accepts and never answers --- and
+    /// not from a string that merely says «timeout», so the test is about what
+    /// the HTTP client actually reports.
+    #[test]
+    fn a_provider_errors_cause_survives_the_conversion() {
+        use anyhow::Context;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hold = std::thread::spawn(move || {
+            let accepted = listener.accept();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            drop(accepted);
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_millis(200)))
+            .build()
+            .into();
+        let failed = agent
+            .get(&format!("http://{addr}/api/chat"))
+            .call()
+            .context("Failed to send request to Ollama")
+            .expect_err("a listener that never answers answered");
+        // What anyhow's plain Display gives: the context and nothing else.
+        assert_eq!(failed.to_string(), "Failed to send request to Ollama");
+        let converted = AiError::from(failed).to_string();
+        assert!(
+            converted.contains("Failed to send request to Ollama"),
+            "{converted}"
+        );
+        assert!(
+            converted.to_lowercase().contains("timeout"),
+            "the cause was dropped again: {converted}"
+        );
+        let _ = hold.join();
+    }
 
     #[test]
     fn test_error_display() {

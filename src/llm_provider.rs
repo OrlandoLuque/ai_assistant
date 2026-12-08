@@ -489,9 +489,18 @@ impl FallbackLlmProvider {
 
     /// Error for a chain where every provider failed — carries the primary
     /// error, matching the legacy `try_generate_with_fallback` message.
+    ///
+    /// The primary error with its WHOLE chain (`{e:#}`), not its outermost
+    /// context (`{e}`). Every provider wraps its transport error in a context
+    /// such as `Failed to send request to Ollama`, and `{e}` kept that sentence
+    /// and dropped the cause under it: a client timeout and a backend that
+    /// died read identically to every caller. Found in V507 by running the
+    /// benchmark harness against a backend that never answers --- after the
+    /// same fix had already been made one layer down, in `AiError`'s
+    /// conversion, and the label still said «crash».
     fn all_failed(first_err: Option<anyhow::Error>) -> anyhow::Error {
         match first_err {
-            Some(e) => anyhow::anyhow!("All providers failed. Primary error: {e}"),
+            Some(e) => anyhow::anyhow!("All providers failed. Primary error: {e:#}"),
             None => anyhow::anyhow!("FallbackLlmProvider: no providers configured"),
         }
     }
@@ -734,6 +743,52 @@ mod tests {
         ]);
         assert_eq!(chain.generate(&[], "sys").unwrap(), "primary");
         assert_eq!(chain.last_provider().as_deref(), Some("Primary"));
+    }
+
+    /// A provider whose error has a cause under its context, which is the
+    /// shape every real provider produces.
+    struct FailingWithCause;
+    impl LlmProvider for FailingWithCause {
+        fn generate(&self, _c: &[ChatMessage], _s: &str) -> Result<String> {
+            Err(anyhow::anyhow!("timeout: global").context("Failed to send request to Ollama"))
+        }
+        fn generate_streaming(
+            &self,
+            _c: &[ChatMessage],
+            _s: &str,
+            _tx: &Sender<AiResponse>,
+        ) -> Result<()> {
+            Err(anyhow::anyhow!("timeout: global").context("Failed to send request to Ollama"))
+        }
+        fn generate_streaming_cancellable(
+            &self,
+            _c: &[ChatMessage],
+            _s: &str,
+            _tx: &Sender<AiResponse>,
+            _t: &CancellationToken,
+        ) -> Result<()> {
+            Err(anyhow::anyhow!("timeout: global").context("Failed to send request to Ollama"))
+        }
+        fn backend_name(&self) -> &'static str {
+            "failing"
+        }
+    }
+
+    #[test]
+    fn fallback_all_fail_keeps_the_cause_under_the_primary_errors_context() {
+        let chain = FallbackLlmProvider::new(vec![(
+            "Primary".to_string(),
+            Arc::new(FailingWithCause) as Arc<dyn LlmProvider>,
+        )]);
+        let err = chain.generate(&[], "sys").unwrap_err().to_string();
+        assert!(
+            err.contains("Failed to send request to Ollama"),
+            "got: {err}"
+        );
+        assert!(
+            err.contains("timeout: global"),
+            "the cause was dropped: {err}"
+        );
     }
 
     #[test]

@@ -904,7 +904,7 @@ fn run_rust_task(cargo: &'static str, task: &RustTask) -> Result<(), String> {
     }
     // The crash label is detected by PREFIX, so wrapping it in "all N samples failed"
     // would hide it and the lost run would be scored as the model being wrong.
-    if samples > 1 && !last_err.starts_with(crate::bench_stats::BACKEND_CRASH_PREFIX) {
+    if samples > 1 && !crate::bench_stats::is_lost_run(&last_err) {
         Err(format!(
             "all {samples} independent samples failed; last: {last_err}"
         ))
@@ -1049,17 +1049,13 @@ fn run_rust_task_once(cargo: &'static str, task: &RustTask) -> Result<(), String
             last_out.chars().take(1400).collect::<String>()
         );
     }
-    let backend_died = crate::agentic_code::hit_backend_failure(&agent);
+    let backend_died = crate::agentic_code::backend_failure(&agent);
     let _ = std::fs::remove_dir_all(&ws);
 
     // Checked only when the task did NOT pass: a run that produced working code despite
     // a failed round is real evidence, and discarding it would throw away a success.
-    if !passed && backend_died {
-        return Err(format!(
-            "{}, not a model failure (this run leaves the denominator) — a generation \
-             never returned; check the backend log.",
-            crate::bench_stats::BACKEND_CRASH_PREFIX
-        ));
+    if let (false, Some(detail)) = (passed, backend_died) {
+        return Err(crate::bench_stats::lost_run("a generation", &detail));
     }
 
     if passed {
@@ -1371,13 +1367,9 @@ fn run_rust_multi_task(cargo: &'static str, task: &RustMultiTask) -> Result<(), 
     // (the llama.cpp sampler abort — see `agentic_test_gen`). The loop above
     // swallows `agent.run` errors into the iteration count, so the conversation is
     // the only place that evidence survives.
-    if crate::agentic_code::hit_backend_failure(&agent) {
+    if let Some(detail) = crate::agentic_code::backend_failure(&agent) {
         let _ = std::fs::remove_dir_all(&ws);
-        return Err(format!(
-            "{}, not a model failure (this run leaves the denominator) — a step's \
-             generation never returned; check the backend log.",
-            crate::bench_stats::BACKEND_CRASH_PREFIX
-        ));
+        return Err(crate::bench_stats::lost_run("a step's generation", &detail));
     }
 
     // `_verbose` rather than `verify_crate`, because a multi-step failure is the one

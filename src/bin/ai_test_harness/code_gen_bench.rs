@@ -286,13 +286,9 @@ pub(crate) fn tests_code_gen_bench() -> CategoryResult {
             );
             // A generation that never came back is the backend failing, not the model
             // being wrong, so it leaves the denominator instead of scoring a zero.
-            let resp = a.generate_sync(prompt, "").map_err(|e| {
-                format!(
-                    "{}, not a model failure (this run leaves the denominator) — the \
-                     generation never returned: {e}",
-                    crate::bench_stats::BACKEND_CRASH_PREFIX
-                )
-            })?;
+            let resp = a
+                .generate_sync(prompt, "")
+                .map_err(|e| crate::bench_stats::lost_run("the generation", &e.to_string()))?;
             let code = extract_code(&resp);
             let program = format!(
                 "{code}\n\n# --- checker ---\n{}\nprint('OK')\n",

@@ -27,7 +27,6 @@ use crate::checker_adequacy::ADEQUACY;
 
 // Repeats, rate scoring and the reporting block live in `bench_stats`, shared with
 // the other live-model categories so they cannot drift apart in what "flaky" means.
-use crate::bench_stats::BACKEND_CRASH_PREFIX;
 
 const TEST_GEN_SYSTEM_PROMPT: &str = r#"You are an autonomous Rust engineer writing a TEST SUITE. You act only by calling tools.
 
@@ -256,16 +255,13 @@ fn run_one_test_gen(
     // line of the server log separates them. That is why the message below names both
     // instead of asserting the abort: a report that names one cause as THE cause sends
     // the next reader looking for an assert that was never there.
-    if crate::agentic_code::hit_backend_failure(&agent) {
+    //
+    // Since V507 the label says which: the library stopped dropping the cause, so
+    // the client's timeout reaches here as `timeout: ...` and `lost_run` reports it
+    // as BACKEND TIMEOUT. The server log is still where an abort is confirmed.
+    if let Some(detail) = crate::agentic_code::backend_failure(&agent) {
         let _ = std::fs::remove_dir_all(&ws);
-        return Err(format!(
-            "{BACKEND_CRASH_PREFIX}, not a model failure (this run leaves the denominator) \
-             — the generation never returned. TWO causes print this same text, and one \
-             line of the server log tells them apart: `Assertion failed: found ... \
-             llama-sampling.cpp` means the llama.cpp runner aborted, while a CLEAN log \
-             with a `500` at exactly `2m0s` means the client's own timeout fired on a \
-             slow generation. Check which before blaming either."
-        ));
+        return Err(crate::bench_stats::lost_run("the generation", &detail));
     }
 
     let verdict = judge_model_suite(cargo, &ws, entry);
