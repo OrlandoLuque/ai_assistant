@@ -5,6 +5,57 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v400 (2026-12-09) - V516: las dos entradas de vision del catalogo apuntaban a ficheros que no existen, y ninguna decia que proyector necesita (0.2.483)
+
+El autor decidio el 2026-12-09 que el kit soporte los modelos de vision. Antes de escribir una linea
+en el kit, leer los dos repositorios de Hugging Face que nombra el catalogo dio esto (API del Hub,
+2026-12-09):
+
+| entrada | lo que decia | lo que hay |
+|---|---|---|
+| Qwen2.5-VL 7B, repositorio | `bartowski/Qwen2.5-VL-7B-Instruct-GGUF` | no existe (401, que es como el Hub contesta a un repositorio que no hay); es `bartowski/Qwen_Qwen2.5-VL-7B-Instruct-GGUF` |
+| Qwen2.5-VL 7B, fichero | `Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf` | `Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf` (4,68 GB) |
+| Gemma 3 4B, fichero | `gemma-3-4b-it-Q4_K_M.gguf` | 404; es `google_gemma-3-4b-it-Q4_K_M.gguf` (2,49 GB) |
+| Gemma 3 4B, tamanio | `~2.6 GB + ~0.8 GB mmproj` | 2,49 + 0,85: `~2.5 GB + ~0.9 GB mmproj` |
+| proyector, las dos | «from the same repo», sin nombre | `mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf` (1,35 GB), `mmproj-google_gemma-3-4b-it-f16.gguf` (0,85 GB) |
+
+O sea: ninguna de las dos se podia descargar con lo que decia el catalogo, y el proyector, sin el
+que un modelo de vision no ve, solo estaba nombrado en prosa. Nada lo notaba porque nada en la
+biblioteca descarga desde esta lista; el kit, que si lo hace (restaurar originales, N125), las
+tenia fuera desde N130.
+
+**El campo**: `CuratedModel::projector: Option<&'static str>`, el NOMBRE del fichero en el mismo
+repositorio que el modelo, asi que su direccion es `<source_url>/resolve/main/<projector>`. `None`
+en las otras 27 entradas, tambien en las etiquetas de vision de Ollama, que llevan el proyector
+dentro. De las tres precisiones que publica bartowski (`f16`, `bf16`, `f32`), `f16`: mide lo mismo
+que `bf16` y la leen todos los backends de llama.cpp.
+
+**Es un cambio de API publica**: `CuratedModel` no es `#[non_exhaustive]`, asi que un campo nuevo
+rompe a quien construya uno con una expresion de struct desde fuera. Medido: nadie lo hace, ni en
+este repositorio ni en el kit, que es el unico consumidor externo conocido; los dos solo leen la
+lista.
+
+**Pruebas**: +2. `a_projector_is_named_exactly_where_the_size_counts_one` --- un tamanio que suma
+un `mmproj` sin proyector nombrado es exactamente la forma que tenian las dos entradas, y falla
+contra ellas --- y `a_projector_lives_in_a_repository_of_files`. Ninguna prueba toca la red: que los
+nombres existen lo dice la lectura del Hub de arriba, con fecha, no una prueba.
+
+**Lo que no es**: no descarga nada ni hace que la biblioteca pueda arrancar un proyector; eso es
+del kit (N131). Y la nota de licencia de Gemma sigue diciendo que la descarga pide aceptar los
+terminos, que es cierto en el repositorio de Google y no en esta copia de bartowski; los terminos
+obligan igual, y no se toca aqui.
+
+**Cifras**: +2 en los cuatro conjuntos, porque `curated_models` no esta detras de ninguna feature:
+`FEATURES_STD` 9.250 -> **9.252**, `--features full` 7.446 -> **7.448**, minimo de ocho
+5.391 -> **5.393**, `FEATURES_NETWORK` 7.900 -> **7.902** (medidos el 2026-12-09 en 0.2.483, los
+tres primeros con `--lib -- --list` y el de STD tambien con la bateria). README, las cinco paginas
+de la web y la frase con fecha de `developer_guide` (10.347 atributos `#[test]`, a lo sumo 1.095
+detras de features) al dia. En la web, el ejemplo de `runtimes_install.html` usaba los dos nombres
+viejos; ahora usa los reales.
+
+**Verificacion**: bateria de puertas ALL 35 GREEN sobre un `target` vacio (ver la entrada de V517),
+mas `check_documented_cli.py`, `check_readme_numbers.py` y las dos puertas de la web a mano.
+
 ## [Unreleased] - v399 (2026-12-09) - V515: `autonomous_loop` SI esta en `full`, porque `full` trae `butler` y `butler` trae `autonomous`, asi que la cifra de `full` llevaba seis pruebas de menos desde V511 (0.2.482)
 
 V511 y V514 escribieron lo mismo: que las pruebas de `autonomous_loop` estan detras de

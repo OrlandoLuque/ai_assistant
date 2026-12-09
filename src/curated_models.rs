@@ -93,6 +93,19 @@ pub struct CuratedModel {
     pub source_url: Option<&'static str>,
     /// Special requirements (e.g. "requires PrismML fork of llama.cpp").
     pub requirements: Option<&'static str>,
+    /// The projector a vision model needs to see images (llama.cpp's
+    /// `--mmproj`): a file NAME in the same repository as the model, so its
+    /// address is `<source_url>/resolve/main/<projector>`. `None` for a model
+    /// that needs none --- which is every model but the vision ones, and the
+    /// Ollama vision tags too, because Ollama carries the projector inside
+    /// the tag.
+    ///
+    /// V516. Before it, the projector was named only in `requirements` as
+    /// «from the same repo», so nothing could fetch, carry or start it, and
+    /// a consumer that wanted to had to guess the name. Of the three
+    /// precisions bartowski publishes (`f16`, `bf16`, `f32`), `f16`: the
+    /// same size as `bf16`, and read by every llama.cpp backend.
+    pub projector: Option<&'static str>,
     /// The licence the weights are published under, as written on the model
     /// card. The string is the identifier, not a summary.
     pub license: &'static str,
@@ -167,6 +180,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -186,6 +200,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -202,6 +217,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q1_0 (1.125 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Bonsai-4B-gguf"),
         requirements: Some("Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these."),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Read 2026-09-16 on the model card. Derived from Qwen3, itself Apache-2.0, so the chain is clean."),
@@ -216,6 +232,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q1_0 (1.125 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Bonsai-1.7B-gguf"),
         requirements: Some("Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these."),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Read 2026-09-16 on the model card. Derived from Qwen3, itself Apache-2.0, so the chain is clean."),
@@ -235,6 +252,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -253,6 +271,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -271,6 +290,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -290,6 +310,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Needs the CURRENT PrismML fork: its type is GGML_TYPE_PTQ1_0 = 143, marked Prism-private, so it will never arrive upstream. SPEED IS A STATEMENT ABOUT KERNEL MATURITY, NOT ABOUT THE FORMAT. Measured 2026-09-20 against Bonsai-27B `Q1_0` -- same 26.90 B parameters, same engine, same machine (Intel Iris Xe laptop, fork at PR #198): Vulkan 3.88 pp / 0.23 tg against 5.97 / 1.94; CPU-only 2.43 / 0.05 against 3.70 / 0.81. But the fork has NO x86 SIMD kernel for this type -- the AVX2/AVX-VNNI pull requests (#181, #206) are open, not merged -- which is why the gap widens to 16x on CPU. Third parties report ~96.7 tok/s on an RTX 4090 and ~142 on a 5090, both Ada-or-newer, so on a discrete card the picture is reportedly the opposite. What IS intrinsic: this file is 57% larger than the `Q1_0` of the same model. On an integrated-GPU or CPU-only box, prefer Bonsai-27B-Q1_0 today.",
         ),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
@@ -309,6 +330,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF"),
         requirements: None,
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
@@ -323,6 +345,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"),
         requirements: None,
+        projector: None,
         license: "llama3.1",
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Llama 3.1 Community License, read 2026-09-16: ship a copy of the agreement (1.b.i), display \"Built with Llama\" prominently (1.b.i), include the notice \"Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.\" (1.b.iii), pass on the Acceptable Use Policy (1.b.iv). Over 700M MAU needs a separate licence from Meta (2)."),
@@ -336,34 +359,44 @@ const CURATED_MODELS: &[CuratedModel] = &[
     // ------------------------------------------------------------------
     CuratedModel {
         provider: AiProvider::LlamaCpp,
-        id: "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        id: "Qwen_Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
         display_name: "Qwen2.5-VL 7B Instruct (Q4_K_M)",
         description:
             "SOTA open-weight vision-language model. Strong OCR, document, chart, and visual grounding. Apache-2.0. Pair with the matching mmproj.",
         parameters: "7B",
         approx_size: "~4.7 GB + ~1.4 GB mmproj",
         quantization: "Q4_K_M",
-        source_url: Some("https://huggingface.co/bartowski/Qwen2.5-VL-7B-Instruct-GGUF"),
+        // V516: the repository was `bartowski/Qwen2.5-VL-7B-Instruct-GGUF`,
+        // which does not exist (the Hub answers 401 for a missing repo), and
+        // the file was named without the `Qwen_` prefix bartowski uses.
+        // Read from the Hub API on 2026-12-09: 4.68 GB and 1.35 GB.
+        source_url: Some("https://huggingface.co/bartowski/Qwen_Qwen2.5-VL-7B-Instruct-GGUF"),
         requirements: Some(
-            "Launch with --mmproj <projector.gguf> from the same repo; pass images as base64.",
+            "Launch with --mmproj <projector> (see `projector`); pass images as base64.",
         ),
+        projector: Some("mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf"),
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
     CuratedModel {
         provider: AiProvider::LlamaCpp,
-        id: "gemma-3-4b-it-Q4_K_M.gguf",
+        id: "google_gemma-3-4b-it-Q4_K_M.gguf",
         display_name: "Gemma 3 4B Instruct (Q4_K_M, vision)",
         description:
             "Edge-tier multimodal — runs on iGPU / CPU-only laptops where Qwen2.5-VL is too heavy. Lower OCR/doc accuracy than Qwen.",
         parameters: "4B",
-        approx_size: "~2.6 GB + ~0.8 GB mmproj",
+        // V516: the id was `gemma-3-4b-it-Q4_K_M.gguf`, a name that repository
+        // does not have (404): bartowski prefixes it with `google_`. Sizes read
+        // from the Hub API on 2026-12-09: 2.49 GB and 0.85 GB (they said 2.6
+        // and 0.8).
+        approx_size: "~2.5 GB + ~0.9 GB mmproj",
         quantization: "Q4_K_M",
         source_url: Some("https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF"),
         requirements: Some(
-            "Launch with --mmproj <projector.gguf>. Use only when 7B+ models do not fit; otherwise prefer Qwen2.5-VL.",
+            "Launch with --mmproj <projector> (see `projector`). Use only when 7B+ models do not fit; otherwise prefer Qwen2.5-VL.",
         ),
+        projector: Some("mmproj-google_gemma-3-4b-it-f16.gguf"),
         license: "gemma",
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Gemma Terms of Use section 3.1, read 2026-09-16: forward the section-3.2 use restrictions as an ENFORCEABLE provision, give every recipient a copy of the agreement, and ship a NOTICE text file saying Gemma is subject to the Terms. Commercial distribution is allowed. Download is gated on accepting."),
@@ -381,6 +414,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://ollama.com/library/qwen2.5"),
         requirements: None,
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
@@ -395,6 +429,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://ollama.com/library/llama3.1"),
         requirements: None,
+        projector: None,
         license: "llama3.1",
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Llama 3.1 Community License, read 2026-09-16: ship a copy of the agreement (1.b.i), display \"Built with Llama\" prominently (1.b.i), include the notice \"Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.\" (1.b.iii), pass on the Acceptable Use Policy (1.b.iv). Over 700M MAU needs a separate licence from Meta (2)."),
@@ -409,6 +444,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_0",
         source_url: Some("https://ollama.com/library/mistral"),
         requirements: None,
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
@@ -423,6 +459,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_0",
         source_url: Some("https://ollama.com/library/deepseek-coder"),
         requirements: None,
+        projector: None,
         license: "deepseek-model",
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("DeepSeek Model License, read 2026-09-16: the paragraph-5 use restrictions MUST be included as an enforceable provision in any agreement (4.a), give recipients a copy of the licence (4.b), retain all notices (4.d). Attachment A forbids military use, harm to minors, discrimination and fully-automated decisions on legal rights, among others."),
@@ -444,6 +481,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://ollama.com/library/qwen2.5vl"),
         requirements: Some("Pull with `ollama pull qwen2.5vl:7b`. Pass images via the multimodal API."),
+        projector: None,
         license: "apache-2.0",
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
@@ -459,6 +497,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "Q4_K_M",
         source_url: Some("https://ollama.com/library/gemma3"),
         requirements: Some("Pull with `ollama pull gemma3:4b`. Lower OCR accuracy than qwen2.5vl."),
+        projector: None,
         license: "gemma",
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Gemma Terms of Use section 3.1, read 2026-09-16: forward the section-3.2 use restrictions as an ENFORCEABLE provision, give every recipient a copy of the agreement, and ship a NOTICE text file saying Gemma is subject to the Terms. Commercial distribution is allowed. Download is gated on accepting."),
@@ -477,6 +516,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "fp16 / bf16",
         source_url: Some("https://huggingface.co/Qwen/Qwen2.5-7B-Instruct"),
         requirements: Some("Needs ≥12 GB VRAM at fp16. Use AWQ quantization for ≥8 GB cards."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -491,6 +531,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "fp16",
         source_url: Some("https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct"),
         requirements: Some("Gated HF repo — accept license at huggingface.co then export HF_TOKEN."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -505,6 +546,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "AWQ 4-bit",
         source_url: Some("https://huggingface.co/Qwen/Qwen2.5-32B-Instruct-AWQ"),
         requirements: Some("Launch with --quantization awq. Needs ≥24 GB VRAM for KV cache headroom."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -522,6 +564,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Multi-GPU only. Launch with --tensor-parallel-size=N where N divides attention heads (64). Gated — needs HF_TOKEN.",
         ),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -538,6 +581,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
             "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
         ),
         requirements: Some("Needs ≥12 GB VRAM at fp16. Ideal for multi-agent reasoning workflows."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -552,6 +596,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "fp16",
         source_url: Some("https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct"),
         requirements: Some("Needs ≥12 GB VRAM at fp16. Best choice for agentic coding workflows."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -568,6 +613,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Launch with --quantization fp8. Best on H100/L40S/RTX 4090; falls back on older GPUs.",
         ),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -585,6 +631,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some(
             "Launch with `vllm serve BAAI/bge-m3 --task embed`. Outputs 1024-dim dense vectors by default.",
         ),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -602,6 +649,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "n/a",
         source_url: Some("https://docs.anthropic.com/en/docs/about-claude/models"),
         requirements: Some("Cloud — requires ANTHROPIC_API_KEY."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -616,6 +664,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "n/a",
         source_url: Some("https://platform.openai.com/docs/models"),
         requirements: Some("Cloud — requires OPENAI_API_KEY."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -630,6 +679,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         quantization: "n/a",
         source_url: Some("https://ai.google.dev/gemini-api/docs/models/gemini"),
         requirements: Some("Cloud — requires GOOGLE_API_KEY."),
+        projector: None,
         license: "proprietary (API only)",
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
@@ -798,6 +848,48 @@ mod tests {
                     m.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_projector_is_named_exactly_where_the_size_counts_one() {
+        // V516. The size string and the field must agree: a model whose
+        // size counts an mmproj but which names no projector is the shape
+        // both vision entries had before, when nothing could fetch it.
+        for m in CURATED_MODELS {
+            assert_eq!(
+                m.projector.is_some(),
+                m.approx_size.contains("mmproj"),
+                "{}: projector {:?} vs size {:?}",
+                m.id,
+                m.projector,
+                m.approx_size
+            );
+        }
+    }
+
+    #[test]
+    fn a_projector_lives_in_a_repository_of_files() {
+        // `<source_url>/resolve/main/<projector>` is how a consumer finds it,
+        // so the entry needs a Hugging Face repository and a GGUF file name,
+        // not a path. Checked here because nothing in the crate fetches it.
+        let with: Vec<_> = CURATED_MODELS
+            .iter()
+            .filter(|m| m.projector.is_some())
+            .collect();
+        assert_eq!(with.len(), 2, "the two llama.cpp vision entries");
+        for m in with {
+            let p = m.projector.unwrap_or_default();
+            assert!(matches!(m.provider, AiProvider::LlamaCpp), "{}", m.id);
+            assert!(
+                m.source_url
+                    .is_some_and(|u| u.starts_with("https://huggingface.co/")),
+                "{}",
+                m.id
+            );
+            assert!(p.starts_with("mmproj-") && p.ends_with(".gguf"), "{p}");
+            assert!(!p.contains('/'), "a name, not a path: {p}");
+            assert_ne!(p, m.id, "the projector is not the model");
         }
     }
 
