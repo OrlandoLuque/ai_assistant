@@ -239,7 +239,7 @@ The table below is a selection, not the inventory.
 
 ### Code Quality
 - **Zero `.unwrap()` in production**: Proper error handling across all files
-- **9,250 tests** under the feature set CI runs. `--features full` on its own builds 7439 of
+- **9,250 tests** under the feature set CI runs. `--features full` on its own builds 7446 of
   them and the eight-feature minimum 5,391, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
 - **580 source files**, 568K lines. This line used to claim the whole tree was complete, with
@@ -275,7 +275,7 @@ cargo build --features "full,autonomous,scheduler,butler,browser,distributed-age
 
 # Run tests -- this is the set CI runs (FEATURES_STD in .github/workflows/ci.yml).
 # A narrower set compiles fewer tests, so it reports a different number: `--features
-# full` alone builds 7,439 of the 9,250, and the eight-feature minimum 5,391.
+# full` alone builds 7,446 of the 9,250, and the eight-feature minimum 5,391.
 cargo test --features "full,autonomous,scheduler,butler,browser,distributed-agents,containers,audio,workflows,prompt-signatures,a2a,voice-agent,media-generation,distillation,constrained-decoding,hitl,webrtc,devtools,eval-suite,chaos-testing,local-inference,ffi,tabular,test-utils" --lib
 ```
 

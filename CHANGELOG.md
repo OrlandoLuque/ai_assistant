@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v399 (2026-12-09) - V515: `autonomous_loop` SI esta en `full`, porque `full` trae `butler` y `butler` trae `autonomous`, asi que la cifra de `full` llevaba seis pruebas de menos desde V511 (0.2.482)
+
+V511 y V514 escribieron lo mismo: que las pruebas de `autonomous_loop` estan detras de
+`autonomous`, que esta en `FEATURES_STD` y «no en `full`», y que por eso la cifra de `full` (7.439)
+no se movia. Lo primero es verdad y lo segundo no: `full` incluye `butler`, y
+`butler = ["autonomous"]`. Las seis de V511 y la de V514 compilan tambien con `full` a solas.
+
+**Como se encontro**: midiendo la frase con fecha de `developer_guide.html`, que obliga a volver a
+medir sus cuatro cifras juntas. `FEATURES_NETWORK` dio 7.900 y no 7.899, y la unica prueba nueva
+desde la medicion anterior era la de V514, en `autonomous_loop`; si compilaba ahi, habia que
+comprobar si compilaba tambien en `full`. Lo hace.
+
+| conjunto (`--lib`) | publicado | medido hoy (0.2.481) |
+|---|---|---|
+| `FEATURES_STD` | 9.250 | 9.250 |
+| `--features full` | 7.439 | **7.446** |
+| minimo de ocho | 5.391 | 5.391 |
+| `FEATURES_NETWORK` (web) | 7.899 | **7.900** |
+
+`full` llevaba 7 de menos: las 6 de V511 y la 1 de V514. El minimo si estaba bien, porque no trae
+`butler`. Ninguna puerta compara la cifra de `full` con la suite --- solo cada copia con su
+hermana ---, y por eso el error, que era infravalorar, paso dos commits sin que nada lo viera.
+
+**Lo que no es**: no cambia codigo ni pruebas. Corrige el README (las dos copias de la cifra de
+`full`) y deja dicho aqui que la frase de las entradas v395 (V511) y v398 (V514) sobre `full`
+es falsa; no se reescriben, porque el CHANGELOG es historia.
+
+**De paso, y NO arreglado**: midiendo `FEATURES_NETWORK` fallo una vez
+`cluster::health::tests::test_health_manager_set_ready`, que no se toco. Lee la CPU real de la
+maquina, y su ayudante pone el umbral en «100 %, no salta» cuando la comparacion es `>=`: con miles
+de pruebas en paralelo la CPU llega al 100 % y el nodo se declara sobrecargado. Solo, pasa. Queda
+apuntado para el autor.
+
 ## [Unreleased] - v398 (2026-12-09) - V514: reparar la llamada que el modelo dejo sin cerrar pasa a ser el defecto, porque preguntarle rescataba una ejecucion de cuatro (0.2.481)
 
 Decision del autor el 2026-12-09, tomada con las cifras de V513 delante. Hasta aqui, cuando el modelo
