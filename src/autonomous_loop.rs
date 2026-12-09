@@ -200,11 +200,19 @@ pub struct AutonomousAgentConfig {
     /// open before its final `]` --- see [`diagnose_unclosed_tool_call`] ---
     /// and run it, instead of asking the model to send it again.
     ///
-    /// **Off by default, by the author's decision (2026-12-08).** Supplying the
-    /// missing `}` or `"` ourselves hides the slip from the model and from
-    /// whoever reads the score; asking costs one iteration and keeps both
-    /// honest. Measured on qwen2.5-coder:14b, all four lost runs of the
-    /// benchmark tasks that V492 measured had exactly this shape.
+    /// **On by default since V514, by the author's decision (2026-12-09).** It
+    /// was off (V511), because supplying the missing `}` or `"` ourselves hides
+    /// the slip from the model; asking looked like the honest choice. Measured
+    /// clean (V513, qwen2.5-coder:14b), asking rescued ONE lost run of four: the
+    /// model repeats the same missing closer after being told which one it is,
+    /// two to five times. Repairing left no run lost to delivery in two passes.
+    ///
+    /// The repair never guesses: it fires only when the final `]` is there
+    /// (a truncated reply is never «completed») and the closer has exactly one
+    /// place to go; otherwise the model is asked, as with the option off. Each
+    /// repair is counted in [`AutonomousAgent::repaired_tool_calls`], so the
+    /// slip stays visible to whoever reads the run. Turn it off to measure a
+    /// model's own reliability.
     pub repair_unclosed_tool_calls: bool,
 }
 
@@ -216,7 +224,7 @@ impl Default for AutonomousAgentConfig {
             system_prompt: String::new(),
             cost_config: CostConfig::default(),
             parallel_read_only_tools: false,
-            repair_unclosed_tool_calls: false,
+            repair_unclosed_tool_calls: true,
         }
     }
 }
@@ -1771,7 +1779,7 @@ impl AutonomousAgentBuilder {
             system_prompt: String::new(),
             cost_config: CostConfig::default(),
             parallel_read_only_tools: false,
-            repair_unclosed_tool_calls: false,
+            repair_unclosed_tool_calls: true,
             policy: AgentPolicy::default(),
             sandbox: None,
             tool_registry: ToolRegistry::new(),
@@ -1864,8 +1872,9 @@ impl AutonomousAgentBuilder {
     }
 
     /// V511: close a tool call that left one closer open before its final `]`
-    /// and run it, instead of asking the model again. Off by default --- see
-    /// [`AutonomousAgentConfig::repair_unclosed_tool_calls`] for why.
+    /// and run it, instead of asking the model again. On by default since V514
+    /// --- see [`AutonomousAgentConfig::repair_unclosed_tool_calls`] for the
+    /// measurement behind it; pass `false` to ask the model instead.
     pub fn repair_unclosed_tool_calls(mut self, on: bool) -> Self {
         self.repair_unclosed_tool_calls = on;
         self
@@ -2235,9 +2244,9 @@ mod tests {
             .unwrap_or(false)
     }
 
-    /// The agent the two loop tests share: a `calculate` tool and a generator
-    /// that says `replies` in order.
-    fn agent_saying(replies: Vec<&'static str>, repair: bool) -> AutonomousAgent {
+    /// The agent the loop tests share: a `calculate` tool and a generator that
+    /// says `replies` in order. `repair: None` leaves the builder's default.
+    fn agent_saying(replies: Vec<&'static str>, repair: Option<bool>) -> AutonomousAgent {
         let n = Arc::new(AtomicUsize::new(0));
         let gen: Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> = Arc::new(move |_| {
             let i = n.fetch_add(1, Ordering::SeqCst);
@@ -2261,22 +2270,25 @@ mod tests {
             policy.clone(),
             Arc::new(AutoApproveAll),
         )));
-        AutonomousAgent::builder("v511", gen)
+        let builder = AutonomousAgent::builder("v511", gen)
             .max_iterations(10)
             .policy(policy)
             .sandbox(sandbox)
-            .tool_registry(registry)
-            .repair_unclosed_tool_calls(repair)
-            .build()
+            .tool_registry(registry);
+        match repair {
+            Some(on) => builder.repair_unclosed_tool_calls(on),
+            None => builder,
+        }
+        .build()
     }
 
-    /// By default the model is told the real defect and sends the call again.
-    /// Before V511 the first reply was taken as the FINAL ANSWER and the run
-    /// ended there, with the work done and nothing run.
+    /// With the repair off, the model is told the real defect and sends the
+    /// call again. Before V511 the first reply was taken as the FINAL ANSWER and
+    /// the run ended there, with the work done and nothing run.
     #[test]
-    fn by_default_the_model_is_asked_again_with_the_real_defect() {
+    fn with_the_repair_off_the_model_is_asked_again_with_the_real_defect() {
         let good = r#"[{"name": "calculate", "arguments": {"expression": "2+2"}}]"#;
-        let mut agent = agent_saying(vec![MISSING_BRACE, good, "The result is 4."], false);
+        let mut agent = agent_saying(vec![MISSING_BRACE, good, "The result is 4."], Some(false));
         let result = agent.run("What is 2+2?").expect("run");
         assert_eq!(result.output, "The result is 4.");
         assert_eq!(result.tools_called, vec!["calculate".to_string()]);
@@ -2294,12 +2306,26 @@ mod tests {
     /// With the option on, the call is closed and run without asking.
     #[test]
     fn with_the_option_on_the_call_is_closed_and_run() {
-        let mut agent = agent_saying(vec![MISSING_BRACE, "The result is 4."], true);
+        let mut agent = agent_saying(vec![MISSING_BRACE, "The result is 4."], Some(true));
         let result = agent.run("What is 2+2?").expect("run");
         assert_eq!(result.tools_called, vec!["calculate".to_string()]);
         assert_eq!(agent.repaired_tool_calls(), 1);
         assert_eq!(agent.reasked_tool_calls(), 0);
         assert_eq!(result.iterations, 2);
+    }
+
+    /// V514: the repair is the default, in the builder AND in the config's
+    /// `Default` --- two places that set it, so both are checked. A builder
+    /// that kept `false` would pass every other test here, which set it
+    /// explicitly.
+    #[test]
+    fn the_repair_is_on_by_default() {
+        assert!(AutonomousAgentConfig::default().repair_unclosed_tool_calls);
+        let mut agent = agent_saying(vec![MISSING_BRACE, "The result is 4."], None);
+        let result = agent.run("What is 2+2?").expect("run");
+        assert_eq!(result.tools_called, vec!["calculate".to_string()]);
+        assert_eq!(agent.repaired_tool_calls(), 1);
+        assert_eq!(agent.reasked_tool_calls(), 0);
     }
 
     // -----------------------------------------------------------------------

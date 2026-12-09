@@ -79,6 +79,10 @@ scored as a pass rate — the categories that use it are noted in the table abov
 `AI_BENCH_NUM_CTX=n` (context window; shrinking it is what decides whether a big model
 fits entirely in VRAM — see [LOCAL_MODELS.md](LOCAL_MODELS.md)). Both appear in the
 `backend=` label the harness prints, so they end up in the log automatically.
+A third one since V514: `AI_BENCH_REPAIR_UNCLOSED=0` stops the agent from closing a tool call
+the model left one `}` or `"` short (on by default, like the library); the label says
+`repair_unclosed=on` or `off`, and a `REPAIRED` line counts the calls it closed. Turn it off to
+measure the model's own reliability; entries before 2026-12-09 were all measured with it off.
 Y **un techo que no es un knob**, porque hasta V488 no se podía tocar: la biblioteca corta una
 petición de generación no-*streaming* a los **120 s** (180 s si lleva imágenes). Una ejecución
 cortada ahí **sale del denominador**, así que una categoría cuyo agente entra en bucle pierde
@@ -187,7 +191,11 @@ Lo que dice, y lo que no:
   todo, difieren en una ejecución (2,67 y 2,33): llama.cpp no es determinista ni con seed fija. Y
   el barrido de abajo mide ±1 de 3 por tarea solo por cambiar de seed. «Reparar recupera más» está
   apoyado por el tipo de fallo; «recupera 1,0 sobre 4» no lo está.
-- La decisión sigue siendo del autor: por defecto se pregunta; reparar es opcional.
+- La decisión era del autor, y la tomó con estas cifras el mismo día: **desde V514 (0.2.481)
+  reparar es el comportamiento por defecto**, en la biblioteca y en el harness. Para medir la
+  fiabilidad del modelo a solas, `AI_BENCH_REPAIR_UNCLOSED=0`. La etiqueta `backend=` lo dice
+  siempre (`repair_unclosed=on` u `off`); una etiqueta **sin** ese sufijo es anterior a V514 y
+  significa «apagado».
 
 **El barrido de seeds que V492 dejó pendiente.** Diez seeds base (1, 7, 42, 99, 314, 777, 1234,
 2025, 4242, 9001), 3 repeticiones cada una, harness de V511:

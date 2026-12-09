@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v398 (2026-12-09) - V514: reparar la llamada que el modelo dejo sin cerrar pasa a ser el defecto, porque preguntarle rescataba una ejecucion de cuatro (0.2.481)
+
+Decision del autor el 2026-12-09, tomada con las cifras de V513 delante. Hasta aqui, cuando el modelo
+escribia una llamada a herramienta entera y dejaba un `}` o un `"` sin cerrar antes del `]` final, el
+agente se lo decia y esperaba que la enviase otra vez (V511). Medido limpio con
+`qwen2.5-coder:14b`, eso rescato **una** ejecucion de cuatro: el modelo repite el mismo cierre
+olvidado despues de que se le diga cual es, de dos a cinco veces. Reparando, ninguna ejecucion se
+perdio por la entrega en dos pasadas.
+
+| | antes (V511) | ahora (V514) |
+|---|---|---|
+| `AutonomousAgentConfig::default()` | pregunta | repara |
+| `AutonomousAgent::builder(..)` | pregunta | repara |
+| harness, sin variable | pregunta | repara |
+| harness, para medir al modelo solo | `AI_BENCH_REPAIR_UNCLOSED=1` encendia | `AI_BENCH_REPAIR_UNCLOSED=0` apaga |
+| etiqueta `backend=` | `repair_unclosed=on` o nada | `repair_unclosed=on` u `off`, siempre |
+
+**Lo que no cambia**: la reparacion sigue sin adivinar. Solo actua si el `]` final esta (una
+respuesta truncada nunca se «completa») y el cierre tiene un unico sitio; si no, se pregunta al
+modelo como antes. Cada reparacion se cuenta en `repaired_tool_calls()` y el harness la imprime en
+la linea `REPAIRED`, asi que el desliz no desaparece de la vista de quien lee la ejecucion.
+
+**Por que la etiqueta dice ahora los dos estados**: antes, una etiqueta sin sufijo significaba
+«apagado», y el defecto acaba de cambiar. Sin el `off` explicito, una cifra medida a partir de hoy
+con la reparacion apagada se leeria igual que todas las del log anteriores al 2026-12-09, que
+estaban apagadas por la razon contraria. Una etiqueta sin el sufijo es, desde ahora, anterior a V514.
+
+**Lo que no es**: no cambia ninguna cifra ya publicada en `docs/MODEL_BENCHMARKS.md`; todas se
+midieron con la reparacion apagada y asi lo dice ahora la seccion de como medir.
+
+**Pruebas**: +1, `the_repair_is_on_by_default`, que comprueba los DOS sitios que fijan el defecto
+--- el `Default` de la configuracion y el constructor ---, porque un constructor que se quedase en
+`false` pasaria todas las demas pruebas del modulo, que fijan la opcion a mano. La prueba que antes
+se llamaba `by_default_the_model_is_asked_again...` describe ahora la opcion apagada.
+
+**Cifras**: `FEATURES_STD` pasa de 9.249 a **9.250** (medido: la bateria de puertas, ALL 35 GREEN,
+mas `check_documented_cli.py` a mano). `--features full` y el minimo de ocho no se mueven: la prueba
+vive en `autonomous_loop`, detras de `autonomous`, que no esta en ninguno de los dos. Actualizados
+el README y las cinco paginas de la web que lo dicen.
+
 ## [Unreleased] - v397 (2026-12-09) - V513: medido limpio, preguntar al modelo rescata una ejecucion de cuatro porque repite el mismo cierre olvidado, y el seed 1234 no discriminaba nada (0.2.480)
 
 Los dos puntos de la cola que necesitaban la GPU libre, hechos en el plan nocturno del 8 al 9 con

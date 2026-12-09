@@ -206,11 +206,13 @@ pub(crate) fn bench_label() -> String {
     };
     // In the label, like every other knob that changes which runs count: a
     // figure measured with the agent closing calls itself must never be read
-    // as one measured without.
+    // as one measured without. Written out in BOTH states since V514: before
+    // it, a label with nothing meant «off», and the default flipped --- so an
+    // absent suffix now only means «measured before V514».
     let repair = if repair_unclosed_enabled() {
         " repair_unclosed=on"
     } else {
-        ""
+        " repair_unclosed=off"
     };
     format!(
         "{}/{} temp={} seed={}{}{}",
@@ -223,18 +225,18 @@ pub(crate) fn bench_label() -> String {
     )
 }
 
-/// `AI_BENCH_REPAIR_UNCLOSED=1`: build the agents with
-/// `repair_unclosed_tool_calls(true)` (V513).
+/// Whether the harness's agents close a tool call left one closer short
+/// (`repair_unclosed_tool_calls`). Introduced by V513 to measure that choice.
 ///
-/// Off by default, like the option itself: V511's default is to ASK the model
-/// again. This exists to measure the other choice on the same tasks --- the
-/// clean measurement of 2026-12-09 showed the 14B repeating the same missing
-/// closer after being told, 2 to 5 times --- so the author can decide with
-/// numbers rather than with an argument.
+/// On by default since V514, like the option itself: the clean measurement of
+/// 2026-12-09 showed the 14B repeating the same missing closer after being
+/// told, 2 to 5 times, so asking rescued one lost run of four.
+/// `AI_BENCH_REPAIR_UNCLOSED=0` (or `false`) turns it off, to measure a model's
+/// own reliability --- which is what the V492 figures were.
 pub(crate) fn repair_unclosed_enabled() -> bool {
-    matches!(
+    !matches!(
         std::env::var("AI_BENCH_REPAIR_UNCLOSED").ok().as_deref(),
-        Some("1") | Some("true")
+        Some("0") | Some("false")
     )
 }
 
