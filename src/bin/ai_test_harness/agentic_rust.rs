@@ -950,6 +950,7 @@ fn run_rust_task_once(cargo: &'static str, task: &RustTask) -> Result<(), String
         .build();
     let registry = build_rust_tools(ws.clone(), cargo);
     let mut builder = AutonomousAgent::builder("rust-coder", generator)
+        .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
         .max_iterations(MAX_ITERS)
         .system_prompt(RUST_SYSTEM_PROMPT)
         .policy(policy)
@@ -1341,6 +1342,7 @@ fn run_rust_multi_task(cargo: &'static str, task: &RustMultiTask) -> Result<(), 
         .build();
     let registry = build_rust_tools(ws.clone(), cargo);
     let mut builder = AutonomousAgent::builder("rust-coder", generator)
+        .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
         .max_iterations(MAX_ITERS)
         .system_prompt(RUST_SYSTEM_PROMPT)
         .policy(policy)

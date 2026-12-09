@@ -37,17 +37,26 @@ pub(crate) const BACKEND_TIMEOUT_PREFIX: &str = "BACKEND TIMEOUT";
 /// a score reached by asking twice does not read like one reached first time.
 static REASKED_TOOL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Run an agent and count the calls it had to ask for again during THIS run.
-/// The difference and not the total: the multi-step categories run one agent
-/// several times, and its counter is cumulative.
+/// Tool calls the agent closed itself, with `AI_BENCH_REPAIR_UNCLOSED=1`
+/// (V513). Reported for the same reason the asked ones are: a run rescued by
+/// the agent supplying a `}` must not read like one the model got right.
+static REPAIRED_TOOL_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run an agent and count the calls it had to ask for again, or closed itself,
+/// during THIS run. The difference and not the total: the multi-step
+/// categories run one agent several times, and its counters are cumulative.
 pub(crate) fn run_agent(
     agent: &mut ai_assistant::autonomous_loop::AutonomousAgent,
     task: &str,
 ) -> Result<ai_assistant::autonomous_loop::AgentResult, String> {
-    let before = agent.reasked_tool_calls();
+    let (asked, repaired) = (agent.reasked_tool_calls(), agent.repaired_tool_calls());
     let outcome = agent.run(task);
     REASKED_TOOL_CALLS.fetch_add(
-        agent.reasked_tool_calls() - before,
+        agent.reasked_tool_calls() - asked,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    REPAIRED_TOOL_CALLS.fetch_add(
+        agent.repaired_tool_calls() - repaired,
         std::sync::atomic::Ordering::Relaxed,
     );
     outcome
@@ -56,6 +65,11 @@ pub(crate) fn run_agent(
 /// The calls asked for again since the last summary, which resets the count.
 fn take_reasked_tool_calls() -> usize {
     REASKED_TOOL_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The calls the agent closed itself since the last summary.
+fn take_repaired_tool_calls() -> usize {
+    REPAIRED_TOOL_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a failure is a run the backend never completed, for either reason.
@@ -319,6 +333,14 @@ pub(crate) fn print_summary(
             "  {} {reasked} tool call(s) were sent back to the model because a closer was \
              missing before the final `]`; each cost an iteration",
             yellow("ASKED")
+        );
+    }
+    let repaired = take_repaired_tool_calls();
+    if repaired > 0 {
+        println!(
+            "  {} {repaired} tool call(s) were closed by the agent itself before the final \
+             `]` (AI_BENCH_REPAIR_UNCLOSED=1); the model did not write them whole",
+            yellow("REPAIRED")
         );
     }
 

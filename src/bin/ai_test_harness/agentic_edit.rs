@@ -541,6 +541,7 @@ fn run_one_edit(cargo: &'static str, task: &EditTask) -> Result<(), String> {
         .build();
     let registry: ToolRegistry = crate::agentic_rust::build_rust_tools_pub(ws.clone(), cargo);
     let mut agent = AutonomousAgent::builder("rust-editor", generator)
+        .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
         .max_iterations(MAX_ITERS)
         .system_prompt(EDIT_SYSTEM_PROMPT)
         .policy(policy)

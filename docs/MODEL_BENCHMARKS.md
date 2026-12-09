@@ -157,6 +157,54 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-09 — P3′ medido limpio: preguntar rescata una ejecución, reparar tres; y el seed 1234 no tiene nada de especial
+
+Todo con `qwen2.5-coder:14b` **100 % en GPU** (`ollama ps`), temp=0.5, 3 repeticiones, las cuatro
+tareas de `agentic_test_gen` de la entrada del 2026-11-22 (2.º). La medición de la tarde anterior
+se tiró: el modelo estaba 36 % en CPU porque un juego ocupaba la GPU, y cada timeout reintentado
+costaba ~8 min.
+
+**Antes y después de V511**, seed 42. «Antes» es el harness de V510 compilado aparte en un
+worktree; «preguntar» es el comportamiento por defecto de V511; «reparar» es la opción apagada,
+encendida con `AI_BENCH_REPAIR_UNCLOSED=1` (V513), medida dos veces:
+
+| tarea | antes (V510) | preguntar | reparar, 1.ª | reparar, 2.ª |
+|---|---|---|---|---|
+| `divide returning Option` | 0,33 | 0,67 (1 re-pedida) | 0,67 | 0,67 (1 reparada) |
+| `explicit lifetimes` | 0,33 | 0,33 (2) | 0,67 | 0,33 (1) |
+| `enum + match evaluator` | 0,33 | 0,33 (2) | 0,67 | 0,67 (1) |
+| `implement the Iterator trait` | 0,67 | 0,67 (5) | 0,67 | 0,67 (1) |
+| **total** | **1,67** | **2,00** | **2,67** | **2,33** |
+
+Lo que dice, y lo que no:
+
+- **Preguntar rescata una ejecución de cuatro.** En las otras tres el 14B **repite el mismo cierre
+  olvidado después de que se le diga cuál es**: 2, 2 y 5 veces (en `Iterator`, hasta agotar las
+  iteraciones). Para este modelo, el aviso no basta.
+- **Reparar cambia el TIPO de fallo, en las dos pasadas**: ya no queda ningún «produced no tests»;
+  lo que falla es el modelo de verdad («rejected valid code», «too weak to catch the bug»).
+- **Las cifras de puntuación están dentro del ruido.** Las dos pasadas de «reparar», idénticas en
+  todo, difieren en una ejecución (2,67 y 2,33): llama.cpp no es determinista ni con seed fija. Y
+  el barrido de abajo mide ±1 de 3 por tarea solo por cambiar de seed. «Reparar recupera más» está
+  apoyado por el tipo de fallo; «recupera 1,0 sobre 4» no lo está.
+- La decisión sigue siendo del autor: por defecto se pregunta; reparar es opcional.
+
+**El barrido de seeds que V492 dejó pendiente.** Diez seeds base (1, 7, 42, 99, 314, 777, 1234,
+2025, 4242, 9001), 3 repeticiones cada una, harness de V511:
+
+| tarea | seeds con 0,67 | seeds con 0,33 | media |
+|---|---|---|---|
+| `enum + match evaluator` | 314, 777, **1234**, 2025, 4242 | 1, 7, **42**, 99, 9001 | 0,50 |
+| `ledger` (`agentic_rust_multi`) | 1, 7, 99, 314, **1234**, 9001 | **42**, 777, 2025, 4242 | 0,53 |
+
+- **1234 no discrimina nada**: en `enum` la mitad de las seeds se comportan como ella. Lo de
+  «1234 otra vez» eran dos puntos del mismo lado, como la propia entrada de V492 sospechaba.
+- **Reproduce V492**: 42 y 7 dan 0,33 en `enum`; 1234 da 0,67.
+- **Una seed fija vale ±1 de 3 por tarea.** Comparar dos versiones con una sola seed solo dice algo
+  por encima de ese margen.
+- En `enum`, las seeds donde hubo que re-pedir la llamada (1, 7, 42, 99) son exactamente cuatro de
+  las cinco que dan 0,33: el cierre olvidado aparece con unas seeds y no con otras.
+
 ### 2026-11-22 (2.º) — la proporción de las dos causas: la entrega malformada domina, con tres formas distintas, y el seed 1234 vuelve a ser el que discrimina
 
 V487 demostró que «produced no tests» esconde **dos** causas midiendo **una** tarea, donde salió

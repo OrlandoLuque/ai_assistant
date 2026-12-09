@@ -141,6 +141,7 @@ fn run_one_test_gen(
         .build();
     let registry: ToolRegistry = crate::agentic_rust::build_rust_tools_pub(ws.clone(), cargo);
     let mut agent = AutonomousAgent::builder("test-writer", generator)
+        .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
         .max_iterations(MAX_ITERS)
         .system_prompt(TEST_GEN_SYSTEM_PROMPT)
         .policy(policy)

@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v397 (2026-12-09) - V513: medido limpio, preguntar al modelo rescata una ejecucion de cuatro porque repite el mismo cierre olvidado, y el seed 1234 no discriminaba nada (0.2.480)
+
+Los dos puntos de la cola que necesitaban la GPU libre, hechos en el plan nocturno del 8 al 9 con
+`qwen2.5-coder:14b` **100 % en GPU**. Detalle y tablas en `docs/MODEL_BENCHMARKS.md`.
+
+**P3' antes y despues de V511** (seed 42, 3 repeticiones, las cuatro tareas de V492; «antes» es
+el harness de V510 compilado aparte):
+
+| | antes | preguntar (defecto) | reparar (opcional) |
+|---|---|---|---|
+| total sobre 4 | 1,67 | 2,00 | 2,67 y 2,33 (dos pasadas) |
+
+Preguntar rescata una ejecucion; en las otras tres el modelo **repite el mismo cierre olvidado
+despues de que se le diga cual es** (2, 2 y 5 veces). Reparar cambia el TIPO de fallo en las dos
+pasadas: ningun «produced no tests», solo fallos del modelo. Las puntuaciones estan dentro del
+ruido (las dos pasadas identicas difieren en una ejecucion); el tipo de fallo no.
+
+**El barrido de seeds** (10 seeds, 2 tareas, 3 repeticiones): en `enum` la mitad de las seeds dan
+0,67 como 1234 y la otra mitad 0,33 como 42 --- **1234 no tenia nada de especial**, eran dos puntos
+del mismo lado ---, y una seed fija vale +-1 de 3 por tarea.
+
+**El codigo**: `AI_BENCH_REPAIR_UNCLOSED=1` construye los agentes del harness con
+`repair_unclosed_tool_calls(true)`, sale en la etiqueta `backend=` (`repair_unclosed=on`) como
+todo lo que cambia que ejecuciones cuentan, y una linea `REPAIRED` dice cuantas llamadas cerro el
+agente: una ejecucion rescatada asi no debe leerse como una que el modelo hizo bien. Apagado por
+defecto, como la opcion misma.
+
+Lo que esto **no** decide: si reparar pasa a ser el defecto. Es del autor; ahora con numeros.
+
+Verificacion: bateria completa de puertas.
+
 ## [Unreleased] - v396 (2026-12-08) - V512: el Supply Chain programado solo corria los lunes, asi que una advisory publicada un martes esperaba seis dias a que alguien la viera (0.2.479)
 
 Decidido por el autor el 2026-12-08: `supply-chain.yml` pasa de `0 6 * * 1` a `0 6 * * *`.

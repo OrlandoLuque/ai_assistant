@@ -204,13 +204,37 @@ pub(crate) fn bench_label() -> String {
         Some(n) => format!(" num_ctx={n}"),
         None => String::new(),
     };
+    // In the label, like every other knob that changes which runs count: a
+    // figure measured with the agent closing calls itself must never be read
+    // as one measured without.
+    let repair = if repair_unclosed_enabled() {
+        " repair_unclosed=on"
+    } else {
+        ""
+    };
     format!(
-        "{}/{} temp={} seed={}{}",
+        "{}/{} temp={} seed={}{}{}",
         bench_provider().display_name(),
         bench_model(),
         bench_temperature(),
         seed,
-        ctx
+        ctx,
+        repair
+    )
+}
+
+/// `AI_BENCH_REPAIR_UNCLOSED=1`: build the agents with
+/// `repair_unclosed_tool_calls(true)` (V513).
+///
+/// Off by default, like the option itself: V511's default is to ASK the model
+/// again. This exists to measure the other choice on the same tasks --- the
+/// clean measurement of 2026-12-09 showed the 14B repeating the same missing
+/// closer after being told, 2 to 5 times --- so the author can decide with
+/// numbers rather than with an argument.
+pub(crate) fn repair_unclosed_enabled() -> bool {
+    matches!(
+        std::env::var("AI_BENCH_REPAIR_UNCLOSED").ok().as_deref(),
+        Some("1") | Some("true")
     )
 }
 
