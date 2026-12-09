@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v401 (2026-12-10) - V517: la feature `vision` no compilaba sin `documents`, porque lee los bytes magicos de una imagen a traves de un modulo que solo existe con `documents` (0.2.484)
+
+`vision::detect_image_media_type` reconoce el tipo de una imagen con
+`document_parsing::ImageExtractor::detect_format`, que es el unico sitio que conoce los bytes
+magicos --- y su propio comentario pide que nadie escriba otro. Pero `document_parsing` estaba
+detras de `#[cfg(feature = "documents")]`, y `vision = []` no trae `documents`. Asi que **cualquier
+conjunto de features con `vision` y sin `documents` no compilaba la biblioteca**:
+
+| conjunto (`--no-default-features`, `--lib`) | antes | ahora |
+|---|---|---|
+| `vision` | 2 errores (`E0432`) | `clippy -D warnings` limpio |
+| el del kit + `vision` | 2 errores | `clippy -D warnings` limpio |
+
+**Como se encontro**: el kit portatil pidio `vision` para mandar fotos en el chat (N133), y es el
+primer consumidor que lo pide sin `documents`. Ninguna puerta lo veia: el minimo de ocho features ya
+incluye `documents`, y todos los conjuntos de CI parten de `full` o del minimo.
+
+**El arreglo**: `document_parsing` compila tambien con `vision`. No arrastra nada: lo que necesita
+`zip` o `pdf-extract` ya esta detras de su propia feature dentro del modulo, que su documentacion
+ya decia que HTML y texto plano van «siempre». La unica funcion que quedaba muerta en ese conjunto,
+`extract_first_heading` (solo la usa el lector de EPUB), queda detras de `documents` o de `test`.
+
+**Lo que no es**: no cambia nada con `documents` puesto --- `FEATURES_STD`, `full` y el minimo ya
+lo traen ---, asi que ninguna cifra publica se mueve. Y no se descartaron las alternativas sin
+mirarlas: `vision = ["documents"]` habria metido `zip` y `pdf-extract` en el kit, que va en un
+pendrive; copiar la deteccion a `vision.rs` habria dado dos fuentes de verdad para lo mismo.
+
+**Lo que queda apuntado**: ninguna puerta compila una feature sin el minimo debajo. Un
+`cargo check --no-default-features --features vision --lib` en CI costaria segundos; es del autor
+decidir si se anade.
+
+**Verificacion**: bateria de puertas ALL 35 GREEN (FEATURES_STD sigue en 9.252), `check_documented_cli.py` a mano, y los dos `clippy` de la tabla, que con HEAD daban 2 errores.
+
 ## [Unreleased] - v400 (2026-12-09) - V516: las dos entradas de vision del catalogo apuntaban a ficheros que no existen, y ninguna decia que proyector necesita (0.2.483)
 
 El autor decidio el 2026-12-09 que el kit soporte los modelos de vision. Antes de escribir una linea
@@ -53,7 +86,7 @@ de la web y la frase con fecha de `developer_guide` (10.347 atributos `#[test]`,
 detras de features) al dia. En la web, el ejemplo de `runtimes_install.html` usaba los dos nombres
 viejos; ahora usa los reales.
 
-**Verificacion**: bateria de puertas ALL 35 GREEN sobre un `target` vacio (ver la entrada de V517),
+**Verificacion**: bateria de puertas ALL 35 GREEN sobre un `target` vacio (recien limpiado: tenia 687 GB),
 mas `check_documented_cli.py`, `check_readme_numbers.py` y las dos puertas de la web a mano.
 
 ## [Unreleased] - v399 (2026-12-09) - V515: `autonomous_loop` SI esta en `full`, porque `full` trae `butler` y `butler` trae `autonomous`, asi que la cifra de `full` llevaba seis pruebas de menos desde V511 (0.2.482)

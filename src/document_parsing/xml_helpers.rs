@@ -162,6 +162,10 @@ pub fn normalize_text(text: &str) -> String {
 }
 
 /// Extract the first heading (h1-h6) text from an HTML/XHTML document.
+///
+/// Only the EPUB reader calls it, and that reader is behind `documents`; since
+/// V517 this module also compiles under `vision` alone, where it would be dead.
+#[cfg(any(feature = "documents", test))]
 pub(crate) fn extract_first_heading(html: &str) -> Option<String> {
     let heading_re = Regex::new(r"(?is)<h[1-6][^>]*>(.*?)</h[1-6]>").expect("valid regex");
     if let Some(caps) = heading_re.captures(html) {

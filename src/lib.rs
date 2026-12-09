@@ -1678,7 +1678,13 @@ pub use prompt_chaining::{
 // DOCUMENTS FEATURE
 // =============================================================================
 
-#[cfg(feature = "documents")]
+// Also under `vision` (V517): `vision::detect_image_media_type` reads the
+// magic bytes through `document_parsing::ImageExtractor`, the single place
+// that knows them, so `vision` without `documents` did not compile at all ---
+// found by the portable kit, the first consumer to ask for one without the
+// other. The module needs no dependency of its own: what `zip` and
+// `pdf-extract` add is gated inside it.
+#[cfg(any(feature = "documents", feature = "vision"))]
 pub mod document_parsing;
 #[cfg(feature = "documents")]
 pub mod feed_monitor;
