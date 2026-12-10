@@ -68,6 +68,16 @@ jobs:
         # compile. Checking each half of a partition proves nothing about the
         # whole; this step is the one that would have caught it.
         run: cargo check --features "$FEATURES_STD,$FEATURES_NETWORK"
+      - name: Check (vision alone, and the portable kit's set)
+        # V519. Every set above starts from `full` or from the minimum, and
+        # both bring `documents`. `vision` reads image magic bytes through a
+        # module that only existed with `documents`, so `vision` without it
+        # did not compile at all (fixed in V517) --- found by the portable
+        # kit, the one consumer outside this repository, which is the second
+        # line here, exactly as its Cargo.toml asks. Seconds each.
+        run: |
+          cargo check --no-default-features --features vision --lib
+          cargo check --no-default-features --features "model-recommender,hardware-detection,hardware-nvml,vision" --lib
 
   test:
     name: Tests

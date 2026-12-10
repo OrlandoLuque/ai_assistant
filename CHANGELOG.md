@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v403 (2026-12-10) - V519: ninguna puerta compilaba `vision` sin `documents`, que es como se rompio sin que nadie lo viera hasta V517 (0.2.486)
+
+Decision del autor el 2026-12-10. Todos los conjuntos de CI parten de `full` o del minimo de ocho,
+y los dos traen `documents`; por eso `vision` sin `documents` no compilaba y nada lo decia hasta que
+el kit portatil la pidio (V517).
+
+El trabajo `check` compila ahora dos conjuntos mas, con `--lib`: `vision` sola, y exactamente el del
+kit (`model-recommender,hardware-detection,hardware-nvml,vision`), que es el unico consumidor de la
+biblioteca fuera de este repositorio. Segundos cada uno: `vision` sola, 14 s en local en frio.
+
+**Lo que no es**: no compila cada feature a solas; eso serian 98 trabajos. Es la feature que ya
+fallo y el conjunto de quien la usa.
+
+**Verificacion**: los dos `cargo check` en local; bateria ALL 35 GREEN.
+
 ## [Unreleased] - v402 (2026-12-10) - V518: tres pruebas de `cluster::health` ponian el umbral de carga en «100 %, no salta», y salta: a exactamente el 100 % la comparacion es `>=` (0.2.485)
 
 `test_health_manager_set_ready` fallo una vez el 2026-12-09 midiendo `FEATURES_NETWORK` y paso sola.
