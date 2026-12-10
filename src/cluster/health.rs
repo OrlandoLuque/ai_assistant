@@ -806,6 +806,17 @@ mod tests {
         t.record(Duration::from_millis(5)); // must not panic
     }
 
+    /// A load threshold no machine can reach: CPU and memory are percentages
+    /// of 0 to 100, and a threshold is compared with `>=`.
+    ///
+    /// V518. These tests used `1.0` with the comment «100% (won't trigger)».
+    /// It does trigger: at exactly 100 % --- a CPU saturated by the thousands
+    /// of tests running beside these --- `100.0 >= 1.0 * 100.0` is true and the
+    /// node reports itself overloaded. `test_health_manager_set_ready` failed
+    /// that way once in a `FEATURES_NETWORK` run on 2026-12-09 and passed
+    /// alone. `>=` is right for a real threshold; the premise was wrong.
+    const UNREACHABLE_LOAD: f64 = 2.0;
+
     fn make_health_manager() -> ClusterHealthManager {
         let hb = HeartbeatManager::new(HeartbeatConfig {
             interval: Duration::from_secs(1),
@@ -813,14 +824,15 @@ mod tests {
             max_samples: 100,
             suspicious_threshold: 6.0,
         });
-        // Use permissive thresholds (100%) so system load doesn't interfere with tests.
+        // Thresholds the machine cannot reach, so its real load never decides
+        // a test. See `UNREACHABLE_LOAD`.
         ClusterHealthManager::with_thresholds(
             "test-node".to_string(),
             Arc::new(RwLock::new(hb)),
             Duration::from_secs(60),  // P95 threshold: 60s (won't trigger)
             Duration::from_secs(120), // P99 threshold: 120s (won't trigger)
-            1.0,                      // CPU: 100% (won't trigger)
-            1.0,                      // Memory: 100% (won't trigger)
+            UNREACHABLE_LOAD,
+            UNREACHABLE_LOAD,
         )
     }
 
@@ -1094,9 +1106,10 @@ mod tests {
     }
 
     #[test]
-    fn test_system_load_not_overloaded_with_high_threshold() {
-        // With 100% thresholds, should never be overloaded
-        let monitor = SystemLoadMonitor::new(1.0, 1.0);
+    fn test_system_load_not_overloaded_with_an_unreachable_threshold() {
+        // It said «with 100% thresholds, should never be overloaded», which is
+        // false at exactly 100 % (V518).
+        let monitor = SystemLoadMonitor::new(UNREACHABLE_LOAD, UNREACHABLE_LOAD);
         assert!(!monitor.is_overloaded());
     }
 
@@ -1125,8 +1138,8 @@ mod tests {
             Arc::new(RwLock::new(hb)),
             Duration::from_millis(50),  // very low P95 threshold
             Duration::from_millis(100), // very low P99 threshold
-            1.0,                        // CPU threshold 100% (won't trigger)
-            1.0,                        // Mem threshold 100% (won't trigger)
+            UNREACHABLE_LOAD,
+            UNREACHABLE_LOAD,
         );
         // Fast requests → not degraded
         for _ in 0..100 {

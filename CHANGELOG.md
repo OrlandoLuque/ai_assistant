@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v402 (2026-12-10) - V518: tres pruebas de `cluster::health` ponian el umbral de carga en «100 %, no salta», y salta: a exactamente el 100 % la comparacion es `>=` (0.2.485)
+
+`test_health_manager_set_ready` fallo una vez el 2026-12-09 midiendo `FEATURES_NETWORK` y paso sola.
+Lee la CPU real de la maquina, y su ayudante construia el gestor con umbrales `1.0` comentados
+«CPU: 100% (won't trigger)». `SystemLoadMonitor::is_overloaded` compara `cpu_percent >= umbral *
+100`, y con miles de pruebas en paralelo la CPU llega a exactamente 100,0: el nodo se declaraba
+sobrecargado y `is_ready()` daba `false`.
+
+**El defecto es la premisa de la prueba, no el codigo**: que un umbral se alcance en la igualdad es
+lo correcto para un umbral de verdad. Los tres sitios que repetian la premisa ---el ayudante, la
+prueba de degradacion por latencia y `test_system_load_not_overloaded_with_high_threshold`---
+usan ahora `UNREACHABLE_LOAD = 2.0` (200 %: CPU y memoria son porcentajes de 0 a 100).
+
+**Lo que no es**: no cambia `is_overloaded` ni ningun umbral de produccion. Y no hay prueba nueva:
+`is_overloaded` lee la carga real y no se le puede inyectar, asi que una prueba de la igualdad
+solo compararia dos numeros escritos a mano (se escribio una y se quito por eso). La prueba
+renombrada dice ahora lo que comprueba.
+
+**Verificacion**: bateria ALL 35 GREEN; las 27 de `cluster::health` con `FEATURES_NETWORK`.
+Ninguna cifra se mueve.
+
 ## [Unreleased] - v401 (2026-12-10) - V517: la feature `vision` no compilaba sin `documents`, porque lee los bytes magicos de una imagen a traves de un modulo que solo existe con `documents` (0.2.484)
 
 `vision::detect_image_media_type` reconoce el tipo de una imagen con
