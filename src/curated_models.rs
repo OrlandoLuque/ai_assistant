@@ -115,6 +115,18 @@ pub struct CuratedModel {
     /// was read and when. `None` for permissive licences, where retaining the
     /// notices is the whole of it.
     pub redistribution_note: Option<&'static str>,
+    /// A NOTICE file the source repository publishes beside the weights, by
+    /// its name there (`<source_url>/resolve/main/<upstream_notice>`), or
+    /// `None` when the repository has none.
+    ///
+    /// Apache-2.0 section 4(d): when the work includes a NOTICE text file, a
+    /// redistribution carries a readable copy of the attribution notices in
+    /// it. So a drive that ships the model owes this file as well as the
+    /// licence. V520, read 2026-12-10 via the Hugging Face API (the
+    /// `siblings` of each repository): the eight `prism-ml` repositories
+    /// publish `NOTICE.txt`, and none of the others in this catalogue
+    /// publishes one.
+    pub upstream_notice: Option<&'static str>,
 }
 
 /// Return the curated model list for a given provider.
@@ -182,6 +194,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Tag read 2026-09-20 on prism-ml/Bonsai-27B-gguf itself, not inherited from the sibling entries -- licences are per repository, and the Qwen family is not uniform: Qwen3.8-Flash-Next ships under qwen-community-1.0, which is NOT Apache and carries a separate-licence clause for AI-assistant businesses. Here the chain is clean: Qwen3 is Apache-2.0.",
@@ -202,6 +215,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Read 2026-09-16 on the model card. Derived from Qwen3, itself Apache-2.0, so the chain is clean.",
@@ -219,6 +233,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these."),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Read 2026-09-16 on the model card. Derived from Qwen3, itself Apache-2.0, so the chain is clean."),
     },
@@ -234,6 +249,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these."),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Read 2026-09-16 on the model card. Derived from Qwen3, itself Apache-2.0, so the chain is clean."),
     },
@@ -254,6 +270,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
@@ -273,6 +290,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
@@ -292,6 +310,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
@@ -312,6 +331,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
             "Licence tag read 2026-09-18 on the model card, the day after release.",
@@ -332,6 +352,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "apache-2.0",
+        upstream_notice: None,
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
@@ -347,6 +368,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "llama3.1",
+        upstream_notice: None,
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Llama 3.1 Community License, read 2026-09-16: ship a copy of the agreement (1.b.i), display \"Built with Llama\" prominently (1.b.i), include the notice \"Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.\" (1.b.iii), pass on the Acceptable Use Policy (1.b.iv). Over 700M MAU needs a separate licence from Meta (2)."),
     },
@@ -376,6 +398,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: Some("mmproj-Qwen_Qwen2.5-VL-7B-Instruct-f16.gguf"),
         license: "apache-2.0",
+        upstream_notice: None,
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
@@ -398,6 +421,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: Some("mmproj-google_gemma-3-4b-it-f16.gguf"),
         license: "gemma",
+        upstream_notice: None,
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Gemma Terms of Use section 3.1, read 2026-09-16: forward the section-3.2 use restrictions as an ENFORCEABLE provision, give every recipient a copy of the agreement, and ship a NOTICE text file saying Gemma is subject to the Terms. Commercial distribution is allowed. Download is gated on accepting."),
     },
@@ -416,6 +440,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "apache-2.0",
+        upstream_notice: None,
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
@@ -431,6 +456,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "llama3.1",
+        upstream_notice: None,
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Llama 3.1 Community License, read 2026-09-16: ship a copy of the agreement (1.b.i), display \"Built with Llama\" prominently (1.b.i), include the notice \"Llama 3.1 is licensed under the Llama 3.1 Community License, Copyright (c) Meta Platforms, Inc. All Rights Reserved.\" (1.b.iii), pass on the Acceptable Use Policy (1.b.iv). Over 700M MAU needs a separate licence from Meta (2)."),
     },
@@ -446,6 +472,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "apache-2.0",
+        upstream_notice: None,
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
@@ -461,6 +488,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: None,
         projector: None,
         license: "deepseek-model",
+        upstream_notice: None,
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("DeepSeek Model License, read 2026-09-16: the paragraph-5 use restrictions MUST be included as an enforceable provision in any agreement (4.a), give recipients a copy of the licence (4.b), retain all notices (4.d). Attachment A forbids military use, harm to minors, discrimination and fully-automated decisions on legal rights, among others."),
     },
@@ -483,6 +511,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Pull with `ollama pull qwen2.5vl:7b`. Pass images via the multimodal API."),
         projector: None,
         license: "apache-2.0",
+        upstream_notice: None,
         redistribution: Redistribution::Permissive,
         redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
     },
@@ -499,6 +528,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Pull with `ollama pull gemma3:4b`. Lower OCR accuracy than qwen2.5vl."),
         projector: None,
         license: "gemma",
+        upstream_notice: None,
         redistribution: Redistribution::WithConditions,
         redistribution_note: Some("Gemma Terms of Use section 3.1, read 2026-09-16: forward the section-3.2 use restrictions as an ENFORCEABLE provision, give every recipient a copy of the agreement, and ship a NOTICE text file saying Gemma is subject to the Terms. Commercial distribution is allowed. Download is gated on accepting."),
     },
@@ -518,6 +548,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Needs ≥12 GB VRAM at fp16. Use AWQ quantization for ≥8 GB cards."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -533,6 +564,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Gated HF repo — accept license at huggingface.co then export HF_TOKEN."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -548,6 +580,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Launch with --quantization awq. Needs ≥24 GB VRAM for KV cache headroom."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -566,6 +599,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -583,6 +617,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Needs ≥12 GB VRAM at fp16. Ideal for multi-agent reasoning workflows."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -598,6 +633,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Needs ≥12 GB VRAM at fp16. Best choice for agentic coding workflows."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -615,6 +651,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -633,6 +670,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         ),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -651,6 +689,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Cloud — requires ANTHROPIC_API_KEY."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -666,6 +705,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Cloud — requires OPENAI_API_KEY."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -681,6 +721,7 @@ const CURATED_MODELS: &[CuratedModel] = &[
         requirements: Some("Cloud — requires GOOGLE_API_KEY."),
         projector: None,
         license: "proprietary (API only)",
+        upstream_notice: None,
         redistribution: Redistribution::NotDistributed,
         redistribution_note: Some("An API model: there are no weights to put on a drive."),
     },
@@ -799,6 +840,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// V520: the eight PrismML repositories publish a `NOTICE.txt`, which
+    /// Apache-2.0 4(d) asks a redistribution to carry; read on 2026-12-10.
+    /// A new `prism-ml` entry without it would ship a drive short of a file
+    /// the licence asks for, and an API model has no repository to publish
+    /// one from.
+    #[test]
+    fn a_repository_that_publishes_a_notice_says_so() {
+        let mut with_notice = 0;
+        for m in all_curated_models() {
+            let prism = m
+                .source_url
+                .is_some_and(|u| u.starts_with("https://huggingface.co/prism-ml/"));
+            if prism {
+                assert_eq!(m.upstream_notice, Some("NOTICE.txt"), "{}", m.id);
+                with_notice += 1;
+            }
+            if matches!(m.redistribution, Redistribution::NotDistributed) {
+                assert_eq!(m.upstream_notice, None, "{} has no weights", m.id);
+            }
+        }
+        assert_eq!(with_notice, 8);
     }
 
     #[test]

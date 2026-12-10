@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v404 (2026-12-10) - V520: los ocho repositorios de PrismML publican un `NOTICE.txt`, que Apache-2.0 4(d) pide llevar al redistribuir, y el catalogo no lo sabia (0.2.487)
+
+Decision del autor el 2026-12-10: el pendrive que se entregue tiene que llevar todo lo que cada
+licencia pide, no solo lo de las licencias «con condiciones». Apache-2.0 pide dos cosas al
+redistribuir: una copia de la licencia (4(a)) y, si la obra incluye un fichero `NOTICE`, una copia
+legible de sus avisos de atribucion (4(d)).
+
+Leido el 2026-12-10 con la API de Hugging Face (los `siblings` de cada repositorio): los ocho
+repositorios `prism-ml` del catalogo publican `NOTICE.txt` junto a los pesos; ninguno de los demas
+publica uno (los de Qwen traen `LICENSE` y nada mas; los de bartowski, ni eso).
+
+`CuratedModel` tiene un campo nuevo, `upstream_notice: Option<&'static str>`: el nombre del fichero
+en el repositorio, de modo que su direccion es `<source_url>/resolve/main/<upstream_notice>`. El kit
+portatil lo lee para exigir ese fichero al montar un pendrive.
+
+**Lo que no es**: no cambia `redistribution` de nadie --- Bonsai sigue siendo `Permissive`, que es
+lo que es --- ni dice nada nuevo sobre que exige cada licencia mas alla de ese fichero. Y es un
+campo publico nuevo en una estructura sin `#[non_exhaustive]`: quien construya `CuratedModel` con
+un literal fuera del crate tiene que anadirlo, igual que con `projector` en V516.
+
+**Verificacion**: una prueba nueva (`a_repository_that_publishes_a_notice_says_so`: los ocho de
+`prism-ml` lo declaran y ningun modelo de API lo tiene); bateria ALL 35 GREEN. Cifras: `FEATURES_STD` 9.253, `full` 7.449, minimo 5.394, `FEATURES_NETWORK` 7.903 (las cuatro +1: `curated_models` no tiene puerta de features).
+
 ## [Unreleased] - v403 (2026-12-10) - V519: ninguna puerta compilaba `vision` sin `documents`, que es como se rompio sin que nadie lo viera hasta V517 (0.2.486)
 
 Decision del autor el 2026-12-10. Todos los conjuntos de CI parten de `full` o del minimo de ocho,
