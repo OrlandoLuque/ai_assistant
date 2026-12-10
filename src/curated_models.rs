@@ -186,13 +186,13 @@ const CURATED_MODELS: &[CuratedModel] = &[
         description:
             "Qwen3-27B at 1 bit/weight. 26.9 B parameters in 3.53 GiB -- the size/capability trade this whole family exists for.",
         parameters: "27B",
-        approx_size: "3.80 GB",
+        approx_size: "3.80 GB + ~0.63 GB mmproj",
         quantization: "Q1_0 (1.125 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Bonsai-27B-gguf"),
         requirements: Some(
             "Needs a recent llama.cpp: `Q1_0` is in upstream now, but a build from before it landed cannot load these.",
         ),
-        projector: None,
+        projector: Some("Bonsai-27B-mmproj-Q8_0.gguf"),
         license: "apache-2.0",
         upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
@@ -323,13 +323,13 @@ const CURATED_MODELS: &[CuratedModel] = &[
         description:
             "Qwen3.8-27B with ternary weights — reasoning, coding and vision in one file, which is the argument against carrying a different model per task.",
         parameters: "27B",
-        approx_size: "5.95 GB",
+        approx_size: "5.95 GB + ~0.63 GB mmproj",
         quantization: "PTQ1_0 (1.75 bpw ternary, group 128)",
         source_url: Some("https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf"),
         requirements: Some(
             "Needs the CURRENT PrismML fork: its type is GGML_TYPE_PTQ1_0 = 143, marked Prism-private, so it will never arrive upstream. SPEED IS A STATEMENT ABOUT KERNEL MATURITY, NOT ABOUT THE FORMAT. Measured 2026-09-20 against Bonsai-27B `Q1_0` -- same 26.90 B parameters, same engine, same machine (Intel Iris Xe laptop, fork at PR #198): Vulkan 3.88 pp / 0.23 tg against 5.97 / 1.94; CPU-only 2.43 / 0.05 against 3.70 / 0.81. But the fork has NO x86 SIMD kernel for this type -- the AVX2/AVX-VNNI pull requests (#181, #206) are open, not merged -- which is why the gap widens to 16x on CPU. Third parties report ~96.7 tok/s on an RTX 4090 and ~142 on a 5090, both Ada-or-newer, so on a discrete card the picture is reportedly the opposite. What IS intrinsic: this file is 57% larger than the `Q1_0` of the same model. On an integrated-GPU or CPU-only box, prefer Bonsai-27B-Q1_0 today.",
         ),
-        projector: None,
+        projector: Some("Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf"),
         license: "apache-2.0",
         upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
@@ -941,7 +941,8 @@ mod tests {
             .iter()
             .filter(|m| m.projector.is_some())
             .collect();
-        assert_eq!(with.len(), 2, "the two llama.cpp vision entries");
+        // Four since V522: the two 27B Bonsai publish a projector too.
+        assert_eq!(with.len(), 4, "the four llama.cpp vision entries");
         for m in with {
             let p = m.projector.unwrap_or_default();
             assert!(matches!(m.provider, AiProvider::LlamaCpp), "{}", m.id);
@@ -951,7 +952,10 @@ mod tests {
                 "{}",
                 m.id
             );
-            assert!(p.starts_with("mmproj-") && p.ends_with(".gguf"), "{p}");
+            // bartowski names it `mmproj-<model>`, PrismML `<model>-mmproj-<quant>`
+            // (V522); either way the word is in the name, which is what the
+            // portable kit looks for.
+            assert!(p.contains("mmproj") && p.ends_with(".gguf"), "{p}");
             assert!(!p.contains('/'), "a name, not a path: {p}");
             assert_ne!(p, m.id, "the projector is not the model");
         }

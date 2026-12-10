@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v406 (2026-12-10) - V522: los dos Bonsai de 27B publican proyector, y el catalogo decia que no veian (0.2.489)
+
+Leido el 2026-12-10 con la API de Hugging Face: `prism-ml/Bonsai-27B-gguf` publica
+`Bonsai-27B-mmproj-Q8_0.gguf` y `prism-ml/Ternary-Bonsai-2-27B-gguf` publica
+`Ternary-Bonsai-2-27B-mmproj-Q8_0.gguf` (los dos, 629 MB; y una version BF16 de 931 MB). El
+catalogo los tenia con `projector: None`, asi que nada podia traerlos, llevarlos ni arrancar el
+motor con ellos. De las dos precisiones, Q8_0: un tercio menos, y BF16 no la leen todos los motores
+(el mismo criterio que V516 con f16 frente a bf16).
+
+`approx_size` cuenta el proyector, como en V516. La prueba que fijaba «dos entradas de vision» dice
+cuatro, y la que exigia que el nombre EMPIECE por `mmproj-` exige que lo CONTENGA: bartowski lo
+nombra `mmproj-<modelo>` y PrismML `<modelo>-mmproj-<cuant>`, que es lo que el kit ya buscaba desde
+su N142.
+
+**Probado**: el Ternary 27B con su proyector, en el motor Vulkan de PrismML que el kit lleva desde su
+N157 (RTX 4080 SUPER), contesto «It is a pure red.» a un cuadrado rojo de 64x64. **Y despacio**: 1,6
+tok/s generando y 7,8 tok/s leyendo el texto, que es lo que la nota de `requirements` ya avisa (la
+madurez de los nucleos de `PTQ1_0`, no la tarjeta). El proyector del Bonsai 27B de 1 bit no esta en
+este equipo y no se probo.
+
+**Lo que no es**: no cambia la nota de velocidad ni el orden en que se recomiendan.
+
+**Verificacion**: bateria ALL 35 GREEN; cifras sin cambio por esta entrada (cambia dos pruebas
+existentes, no anade).
+
 ## [Unreleased] - v405 (2026-12-10) - V521: las peticiones que transmiten tiraban las imagenes del mensaje, asi que una foto solo podia ir por la via de vision, que no transmite ni se para (0.2.488)
 
 `providers::build_messages_array` construia cada mensaje con `role` y `content` y nada mas: un
