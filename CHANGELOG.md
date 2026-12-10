@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v405 (2026-12-10) - V521: las peticiones que transmiten tiraban las imagenes del mensaje, asi que una foto solo podia ir por la via de vision, que no transmite ni se para (0.2.488)
+
+`providers::build_messages_array` construia cada mensaje con `role` y `content` y nada mas: un
+`ChatMessage` con imagenes perdia las imagenes en silencio. Por eso la unica forma de mandar una foto
+era `send_message_with_images`, que espera la respuesta entera y no se puede parar; y por eso, tras
+una pregunta con foto, la siguiente pregunta de texto mandaba el historial SIN la foto de la que se
+hablaba. Encontrado en el kit portatil: con foto, minutos de «Thinking...» y el boton Stop sin nada
+que parar.
+
+- Las imagenes viajan con su mensaje, en la forma de cada protocolo (`WireFormat`): partes de
+  `content` para la familia compatible con OpenAI, lista `images` en base64 para `/api/chat` de
+  Ollama. Las seis llamadas a `build_messages_array` dicen cual usan.
+- `send_message_with_images_cancellable(...) -> Option<CancellationToken>`: transmite y se puede
+  parar. `None` cuando toma la via de vision sin transmision, porque quien podria contestar no
+  construye su peticion ahi: un proveedor fuera del conjunto (Ollama, llama.cpp, LM Studio, LocalAI,
+  vLLM, text-generation-webui, OpenAI y `OpenAICompatible`), un proveedor inyectado, o un respaldo
+  fuera del conjunto, que perderia la foto en silencio si contestara el.
+- `send_message_cancellable` y la nueva comparten `start_cancellable`.
+
+**Lo que no es**: Anthropic, Gemini y los demas siguen por la via sin transmision; no se tocan sus
+peticiones.
+
+**Verificacion**: siete pruebas nuevas --- la forma OpenAI y la de Ollama con foto, la de sin foto sin
+cambios, una respuesta transmitida sobre una foto que llega en dos trozos y cuyo cuerpo lleva la foto
+(con un cliente HTTP falso), y la regla de cuando se transmite (tres) ---; bateria ALL 35 GREEN.
+Cifras: `FEATURES_STD` 9.260, `full` 7.456, `FEATURES_NETWORK` 7.910 (+7 cada una); el minimo de ocho, 5.394, no cambia porque no trae `vision`.
+
 ## [Unreleased] - v404 (2026-12-10) - V520: los ocho repositorios de PrismML publican un `NOTICE.txt`, que Apache-2.0 4(d) pide llevar al redistribuir, y el catalogo no lo sabia (0.2.487)
 
 Decision del autor el 2026-12-10: el pendrive que se entregue tiene que llevar todo lo que cada

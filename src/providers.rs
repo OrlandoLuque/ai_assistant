@@ -258,11 +258,26 @@ pub fn build_system_prompt_with_notes(
     prompt
 }
 
+/// The two shapes a chat message takes on the wire (V521). They differ only
+/// for a message that carries images: the OpenAI-compatible family puts them
+/// in a `content` array of parts, Ollama's `/api/chat` in an `images` list of
+/// base64 strings beside a plain `content`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    OpenAi,
+    Ollama,
+}
+
 /// Build messages array for API request
+///
+/// A message's images go with it (V521). Until then they were dropped here
+/// in silence, so only the non-streaming vision path could send a picture,
+/// and a later text turn sent the history WITHOUT the picture it was about.
 fn build_messages_array(
     system_prompt: &str,
     conversation: &[ChatMessage],
     max_history: usize,
+    format: WireFormat,
 ) -> Vec<serde_json::Value> {
     let mut messages: Vec<serde_json::Value> = Vec::new();
 
@@ -275,13 +290,34 @@ fn build_messages_array(
     // Add conversation history (limited)
     let history_start = conversation.len().saturating_sub(max_history);
     for msg in &conversation[history_start..] {
-        messages.push(serde_json::json!({
-            "role": msg.role,
-            "content": msg.content
-        }));
+        messages.push(message_json(msg, format));
     }
 
     messages
+}
+
+/// One message in `format`, with its images when it has any (V521).
+fn message_json(msg: &ChatMessage, format: WireFormat) -> serde_json::Value {
+    #[cfg(feature = "vision")]
+    if !msg.images.is_empty() {
+        return match format {
+            WireFormat::OpenAi => {
+                let mut content = vec![serde_json::json!({ "type": "text", "text": msg.content })];
+                content.extend(msg.images.iter().map(|i| i.to_openai_format()));
+                serde_json::json!({ "role": msg.role, "content": content })
+            }
+            WireFormat::Ollama => {
+                let images: Vec<serde_json::Value> =
+                    msg.images.iter().map(|i| i.to_ollama_format()).collect();
+                serde_json::json!({ "role": msg.role, "content": msg.content, "images": images })
+            }
+        };
+    }
+    let _ = format;
+    serde_json::json!({
+        "role": msg.role,
+        "content": msg.content
+    })
 }
 
 /// Smallest context window we ever request from Ollama. Comfortable for
@@ -418,7 +454,12 @@ pub fn generate_ollama_streaming_with(
         url
     );
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::Ollama,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -526,7 +567,12 @@ pub fn generate_openai_streaming_with(
 
     let url = format!("{}/v1/chat/completions", base_url);
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::OpenAi,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -615,7 +661,12 @@ pub fn generate_ollama_response_with(
         config.temperature
     );
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::Ollama,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -697,7 +748,12 @@ pub fn generate_openai_response_with(
         config.temperature
     );
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::OpenAi,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -1299,7 +1355,12 @@ pub fn generate_ollama_streaming_cancellable_with(
 ) -> Result<()> {
     let url = format!("{}/api/chat", config.ollama_url);
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::Ollama,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -1416,7 +1477,12 @@ pub fn generate_openai_streaming_cancellable_with(
 
     let url = format!("{}/v1/chat/completions", base_url);
 
-    let messages = build_messages_array(system_prompt, conversation, config.max_history_messages);
+    let messages = build_messages_array(
+        system_prompt,
+        conversation,
+        config.max_history_messages,
+        WireFormat::OpenAi,
+    );
 
     let request_body = serde_json::json!({
         "model": config.selected_model,
@@ -4378,6 +4444,110 @@ mod health_rule_tests {
             counting.0.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "el cliente inyectado tiene que llegar a la rama de Ollama"
+        );
+    }
+}
+
+// ===========================================================================
+// V521: los mensajes con imagenes llevan sus imagenes por las vias que
+// transmiten. Antes `build_messages_array` las tiraba en silencio y una foto
+// solo podia ir por la via de vision, que no transmite ni se para.
+// ===========================================================================
+#[cfg(all(test, feature = "vision"))]
+mod images_on_the_wire_tests {
+    use super::*;
+    use crate::http_client::{HttpResponse, HttpStream};
+    use crate::vision::ImageInput;
+
+    fn with_picture() -> ChatMessage {
+        ChatMessage::user("What is this?")
+            .with_images(vec![ImageInput::from_base64("AAAA", "image/png")])
+    }
+
+    #[test]
+    fn the_openai_shape_carries_the_picture_as_a_content_part() {
+        let msgs = build_messages_array("sys", &[with_picture()], 10, WireFormat::OpenAi);
+        let content = &msgs[1]["content"];
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "What is this?");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+    }
+
+    #[test]
+    fn the_ollama_shape_carries_the_picture_beside_the_text() {
+        let msgs = build_messages_array("sys", &[with_picture()], 10, WireFormat::Ollama);
+        assert_eq!(msgs[1]["content"], "What is this?");
+        assert_eq!(msgs[1]["images"][0], "AAAA");
+    }
+
+    #[test]
+    fn a_message_without_pictures_is_unchanged_in_both_shapes() {
+        for format in [WireFormat::OpenAi, WireFormat::Ollama] {
+            let msgs = build_messages_array("sys", &[ChatMessage::user("hi")], 10, format);
+            assert_eq!(
+                msgs[1],
+                serde_json::json!({ "role": "user", "content": "hi" })
+            );
+        }
+    }
+
+    /// Serves one SSE answer in two pieces and keeps the body it was sent.
+    struct Sse {
+        seen: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    impl HttpClient for Sse {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse> {
+            anyhow::bail!("only streaming here")
+        }
+        fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
+            *self.seen.lock().expect("lock") = request.body.clone();
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"a red \"}}]}\n\n\
+                       data: {\"choices\":[{\"delta\":{\"content\":\"square\"}}]}\n\n\
+                       data: [DONE]\n\n";
+            Ok(HttpStream {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
+            })
+        }
+    }
+
+    #[test]
+    fn a_streamed_answer_about_a_picture_sends_it_and_arrives_in_pieces() {
+        let client = Sse {
+            seen: std::sync::Mutex::new(None),
+        };
+        let mut config = AiConfig::default();
+        config.provider = AiProvider::LlamaCpp;
+        let (tx, rx) = std::sync::mpsc::channel();
+        generate_openai_streaming_cancellable_with(
+            &client,
+            &config,
+            &[with_picture()],
+            "sys",
+            &tx,
+            &CancellationToken::new(),
+        )
+        .expect("streamed");
+        drop(tx);
+        let body = client.seen.lock().expect("lock").clone().expect("a body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["stream"], true);
+        assert_eq!(
+            body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        let got: Vec<AiResponse> = rx.iter().collect();
+        let pieces = got
+            .iter()
+            .filter(|r| matches!(r, AiResponse::Chunk(_)))
+            .count();
+        assert_eq!(pieces, 2, "{got:?}");
+        assert!(
+            matches!(got.last(), Some(AiResponse::Complete(t)) if t == "a red square"),
+            "{got:?}"
         );
     }
 }

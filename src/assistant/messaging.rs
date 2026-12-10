@@ -610,11 +610,79 @@ impl AiAssistant {
         user_message: String,
         knowledge_context: &str,
     ) -> CancellationToken {
+        let message = ChatMessage::user(&user_message);
+        self.start_cancellable(message, &user_message, knowledge_context)
+    }
+
+    /// Send a message with images, streamed and cancellable (V521).
+    ///
+    /// Until V521 a picture could only take [`send_message_with_images`],
+    /// which waits for the whole answer and cannot be stopped: the request
+    /// builder of the streaming paths dropped the images. They carry them
+    /// now, for the providers whose streaming request is built here: Ollama
+    /// and the OpenAI-compatible family that runs locally or is OpenAI
+    /// itself.
+    ///
+    /// `None` means it took the non-streaming vision path instead, and there
+    /// is nothing to cancel: a provider outside that set, an injected
+    /// provider (which may not read images), or a fallback outside the set
+    /// (which would lose the picture in silence if it answered).
+    ///
+    /// [`send_message_with_images`]: Self::send_message_with_images
+    #[cfg(feature = "vision")]
+    pub fn send_message_with_images_cancellable(
+        &mut self,
+        user_message: String,
+        images: Vec<crate::vision::ImageInput>,
+        knowledge_context: &str,
+    ) -> Option<CancellationToken> {
+        if !self.images_stream_here() {
+            self.send_message_with_images(user_message, images, knowledge_context);
+            return None;
+        }
+        self.turn_counter += 1;
+        let message = ChatMessage::user(&user_message).with_images(images);
+        Some(self.start_cancellable(message, &user_message, knowledge_context))
+    }
+
+    /// Whether every provider that could answer builds its streaming request
+    /// in `providers::build_messages_array`, which carries images (V521).
+    #[cfg(feature = "vision")]
+    fn images_stream_here(&self) -> bool {
+        use crate::config::AiProvider;
+        fn streams_images(p: &AiProvider) -> bool {
+            matches!(
+                p,
+                AiProvider::Ollama
+                    | AiProvider::LlamaCpp
+                    | AiProvider::LMStudio
+                    | AiProvider::LocalAI
+                    | AiProvider::VLLM
+                    | AiProvider::TextGenWebUI
+                    | AiProvider::OpenAICompatible { .. }
+                    | AiProvider::OpenAI
+            )
+        }
+        self.llm_provider.is_none()
+            && streams_images(&self.config.provider)
+            && self
+                .fallback
+                .active_providers()
+                .iter()
+                .all(|(p, _)| streams_images(p))
+    }
+
+    fn start_cancellable(
+        &mut self,
+        message: ChatMessage,
+        user_message: &str,
+        knowledge_context: &str,
+    ) -> CancellationToken {
         crate::diag_debug!(
             "[assistant] send_message_cancellable: mode={:?}, conversation_len={}, knowledge={} chars",
             self.context_mode, self.conversation.len(), knowledge_context.len()
         );
-        self.conversation.push(ChatMessage::user(&user_message));
+        self.conversation.push(message);
         let conversation = match self.context_mode {
             ContextMode::Conversation => {
                 self.maybe_compact_conversation();
@@ -638,9 +706,9 @@ impl AiAssistant {
         self.cancel_token = Some(cancel_token.clone());
 
         // Build context using the adaptive budget allocator
-        let intent = self.classify_intent_for_budget(&user_message);
+        let intent = self.classify_intent_for_budget(user_message);
         let allocated_context =
-            self.build_allocated_context(&user_message, knowledge_context, intent.as_ref());
+            self.build_allocated_context(user_message, knowledge_context, intent.as_ref());
         let effective_knowledge: String;
         let knowledge_ref = if allocated_context.is_empty() {
             knowledge_context
@@ -1037,5 +1105,65 @@ impl AiAssistant {
         F: FnOnce(&[ChatMessage], &mut UserPreferences),
     {
         extractor(&self.conversation, &mut self.preferences);
+    }
+}
+
+// V521: cuando una foto puede ir por la via que transmite y se para, y
+// cuando no. Se prueba la regla, sin mandar nada: la via sin transmision a
+// un proveedor de nube saldria a la red.
+#[cfg(all(test, feature = "vision"))]
+mod images_stream_tests {
+    use crate::config::AiProvider;
+    use crate::AiAssistant;
+
+    fn on(provider: AiProvider) -> AiAssistant {
+        let mut a = AiAssistant::new();
+        a.config.provider = provider;
+        a
+    }
+
+    #[test]
+    fn local_servers_and_openai_stream_pictures() {
+        for p in [
+            AiProvider::LlamaCpp,
+            AiProvider::Ollama,
+            AiProvider::LMStudio,
+            AiProvider::OpenAI,
+            AiProvider::OpenAICompatible {
+                base_url: "http://127.0.0.1:9".to_string(),
+            },
+        ] {
+            assert!(on(p.clone()).images_stream_here(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn a_provider_whose_request_is_built_elsewhere_does_not() {
+        for p in [AiProvider::Anthropic, AiProvider::Gemini] {
+            assert!(!on(p.clone()).images_stream_here(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn an_injected_provider_or_a_fallback_that_would_drop_the_picture_does_not() {
+        let mut injected = on(AiProvider::LlamaCpp);
+        injected.set_llm_provider(std::sync::Arc::new(
+            crate::llm_provider::MockLlmProvider::new("x"),
+        ));
+        assert!(!injected.images_stream_here());
+
+        let mut with_fallback = on(AiProvider::LlamaCpp);
+        with_fallback
+            .fallback
+            .configure(vec![(AiProvider::Anthropic, "claude".to_string())]);
+        with_fallback.fallback.enable();
+        assert!(!with_fallback.images_stream_here());
+
+        let mut local_fallback = on(AiProvider::LlamaCpp);
+        local_fallback
+            .fallback
+            .configure(vec![(AiProvider::Ollama, "llava".to_string())]);
+        local_fallback.fallback.enable();
+        assert!(local_fallback.images_stream_here());
     }
 }
