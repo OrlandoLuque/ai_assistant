@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v409 (2026-12-11) - V525: el autor de `owned_ttf_parser` retiro hoy la 0.25.1 que llevaba el lock, y la auditoria de CI trata una version retirada como fallo (0.2.492)
+
+Rojo en `Security Audit` (CI) y en `cargo-audit` (Supply Chain) desde V524, que solo cambiaba
+datos del catalogo: V523 paso a las 00:27 con el mismo lock, y la retirada es de las 10:43 UTC.
+**No es una RUSTSEC**: `cargo audit` lo da como `Warning: yanked`, y `--deny warnings` lo
+convierte en fallo.
+
+El motivo, en el CHANGELOG de `owned_ttf_parser`: un fallo de solidez. `PreParsedSubtables`
+exponia en publico su campo `face`, y moverlo para luego usar las subtablas es inseguro. La
+0.25.2 cerro el campo (lo marca **Breaking** en una version de parche) y la 0.25.3 anade un
+metodo `face()`. Se retiraron la 0.25.0 y la 0.25.1.
+
+| | antes | ahora |
+|---|---|---|
+| `owned_ttf_parser` | 0.25.1 (retirada) | 0.25.3 |
+| `ab_glyph` | 0.2.32 | 0.2.33 |
+
+Por que tambien `ab_glyph`: con solo la primera, la bateria local dio rojo en un clippy
+(`error[E0616]: field face of struct PreParsedSubtables is private`), porque `ab_glyph` 0.2.32
+accede al campo. La 0.2.33, del mismo autor y del mismo dia, pide `owned_ttf_parser ^0.25.3`.
+Las arrastra la pila de egui; no hay codigo nuestro que las nombre.
+
+Lo que NO es: no cambia una linea de codigo ni el numero de pruebas; solo el lock. Y queda la
+misma version retirada en el lock de `ai_portable_kit`, que no tiene CI que lo diga.
+
+Puertas locales: ALL 35 GREEN (la primera pasada, con solo `owned_ttf_parser`, dio el rojo de
+arriba). `cargo audit` local no se pudo correr: su base de avisos no tiene remoto `origin`.
+
 ## [Unreleased] - v408 (2026-12-11) - V524: el catalogo no tenia ningun modelo de 4 bits por debajo de 2,5 GB, y en un procesador sin AVX2 los de 1 bit son los mas lentos por byte (0.2.491)
 
 Pedido y confirmado por el autor el 2026-12-11, porque la entrada afirma una licencia.
