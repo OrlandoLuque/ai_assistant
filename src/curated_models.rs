@@ -364,6 +364,35 @@ const CURATED_MODELS: &[CuratedModel] = &[
             "Licence tag read 2026-09-16 via the Hugging Face API on Qwen/Qwen2.5-7B-Instruct-GGUF, and again 2026-12-11 on bartowski/Qwen2.5-7B-Instruct-GGUF, the repository that publishes this file: apache-2.0 on both.",
         ),
     },
+    // The small 4-bit model (V524). Until it, nothing under 2.5 GB in this
+    // catalogue was packed at more than 1.6 bits, and 1-bit weights are the
+    // ones a processor without AVX2 runs worst: on the llama.cpp build for
+    // any processor, Bonsai 1.7B Q1_0 wrote 2.05 tok/s and this model 7.6
+    // (2026-12-11, same machine; with AVX2 they were 101 and 50). Measured
+    // on Ollama's blob of it, 986,048,512 bytes: 256 bytes from this file,
+    // which is bartowski's for the same reason as the 7B above.
+    CuratedModel {
+        provider: AiProvider::LlamaCpp,
+        id: "Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        display_name: "Qwen2.5 1.5B Instruct (Q4_K_M)",
+        description: "Small instruct model, 4-bit quantized. The quick one on a processor without AVX2.",
+        parameters: "1.5B",
+        approx_size: "~986 MB",
+        quantization: "Q4_K_M",
+        // Qwen's own repository has it too, but lower-cased and 13 % bigger
+        // (`qwen2.5-1.5b-instruct-q4_k_m.gguf`, 1,117,320,736 bytes), and that
+        // is not the file that was measured. bartowski serves this exact name,
+        // 986,048,768 bytes, read with the listing API on 2026-12-11.
+        source_url: Some("https://huggingface.co/bartowski/Qwen2.5-1.5B-Instruct-GGUF"),
+        requirements: None,
+        projector: None,
+        license: "apache-2.0",
+        upstream_notice: None,
+        redistribution: Redistribution::Permissive,
+        redistribution_note: Some(
+            "Licence tag read 2026-12-11 via the Hugging Face API on bartowski/Qwen2.5-1.5B-Instruct-GGUF and on its base, Qwen/Qwen2.5-1.5B-Instruct: apache-2.0 on both. Not true of the whole family: Qwen2.5 3B is under Qwen's own licence.",
+        ),
+    },
     CuratedModel {
         provider: AiProvider::LlamaCpp,
         id: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",

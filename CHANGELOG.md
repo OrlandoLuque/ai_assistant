@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v408 (2026-12-11) - V524: el catalogo no tenia ningun modelo de 4 bits por debajo de 2,5 GB, y en un procesador sin AVX2 los de 1 bit son los mas lentos por byte (0.2.491)
+
+Pedido y confirmado por el autor el 2026-12-11, porque la entrada afirma una licencia.
+
+Lo midio el kit (`ai_portable_kit`, N167 a N172), que lleva un llama.cpp compilado para
+cualquier procesador ademas del de AVX2. En la misma maquina, alternando las dos compilaciones:
+
+| modelo | con AVX2 | sin AVX2 | cuantas veces mas lento |
+|---|---|---|---|
+| Bonsai 1.7B Q1_0 | 101 tok/s | 2,05 tok/s | 50 |
+| Qwen2.5 1.5B Q4_K_M | 50 tok/s | 7,6 tok/s | 6,6 |
+
+Asi que en ese motor el modelo pequenio de 1 bit escribe casi cuatro veces mas despacio que uno
+de 4 bits con cuatro veces su fichero, y el catalogo no ofrecia ninguno: por debajo de 2,5 GB
+todo iba a 1,6 bits o menos.
+
+La entrada nueva, `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf`:
+
+| | |
+|---|---|
+| fuente | `bartowski/Qwen2.5-1.5B-Instruct-GGUF`, 986.048.768 bytes, con su SHA-256 en `lfs.oid` |
+| licencia | `apache-2.0`, leida el 2026-12-11 en ese repositorio y en su base, `Qwen/Qwen2.5-1.5B-Instruct` |
+| NOTICE | ninguno de los dos publica uno |
+| lugar en la lista | justo despues del Qwen2.5 7B, porque el kit agrupa las tallas de un linaje y exige que vayan seguidas |
+
+Por que el de bartowski y no el de Qwen: el repositorio de Qwen lo publica en minusculas y un
+13 % mas grande (`qwen2.5-1.5b-instruct-q4_k_m.gguf`, 1.117.320.736 bytes), y ese no es el que se
+midio. Lo medido fue el blob de Ollama, 986.048.512 bytes: 256 menos que el de bartowski. Es el
+mismo publicador que ya usan el 7B (desde V523) y Llama 3.1.
+
+Lo que NO es:
+
+- **No es toda la familia**: Qwen2.5 3B no es apache-2.0 sino licencia propia de Qwen. La nota
+  de redistribucion de la entrada lo dice, para que nadie extienda esta a la talla de al lado.
+- **No esta medido con este fichero exacto**, sino con uno que difiere en 256 bytes. Se dice
+  asi en el comentario de la entrada.
+- **No cambia la eleccion de nivel del kit por si sola** en un ordenador con AVX2: alli los
+  candidatos de «Fast» empatan y gana el orden del catalogo, donde las Bonsai van antes. Que el
+  kit lo prefiera en el motor lento es su N198, aparte.
+
+Solo anade un dato al catalogo: el numero de pruebas no se mueve (las 19 de `curated_models`
+siguen pasando, incluidas la de la fecha de lectura y la del NOTICE).
+
 ## [Unreleased] - v407 (2026-12-11) - V523: el catalogo situaba Qwen2.5 7B Q4_K_M en un repositorio que no publica ningun fichero con ese nombre, asi que el kit no podia bajarlo (0.2.490)
 
 Encontrado desde el kit (`ai_portable_kit`, que baja modelos del catalogo desde su N93):
