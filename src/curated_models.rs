@@ -348,13 +348,21 @@ const CURATED_MODELS: &[CuratedModel] = &[
         parameters: "7B",
         approx_size: "~4.7 GB",
         quantization: "Q4_K_M",
-        source_url: Some("https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF"),
+        // bartowski's, not Qwen's own (V523): `Qwen/Qwen2.5-7B-Instruct-GGUF`
+        // publishes Q4_K_M split in two and in lower case
+        // (`qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf`), so no file by
+        // this id exists there. A kit asked to fetch it was told the
+        // repository «no longer publishes» it. Read with the listing API on
+        // 2026-12-11: bartowski serves exactly this file, 4,683,074,240 bytes.
+        source_url: Some("https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF"),
         requirements: None,
         projector: None,
         license: "apache-2.0",
         upstream_notice: None,
         redistribution: Redistribution::Permissive,
-        redistribution_note: Some("Licence tag read 2026-09-16 via the Hugging Face API."),
+        redistribution_note: Some(
+            "Licence tag read 2026-09-16 via the Hugging Face API on Qwen/Qwen2.5-7B-Instruct-GGUF, and again 2026-12-11 on bartowski/Qwen2.5-7B-Instruct-GGUF, the repository that publishes this file: apache-2.0 on both.",
+        ),
     },
     CuratedModel {
         provider: AiProvider::LlamaCpp,

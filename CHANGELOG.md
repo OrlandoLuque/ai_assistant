@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v407 (2026-12-11) - V523: el catalogo situaba Qwen2.5 7B Q4_K_M en un repositorio que no publica ningun fichero con ese nombre, asi que el kit no podia bajarlo (0.2.490)
+
+Encontrado desde el kit (`ai_portable_kit`, que baja modelos del catalogo desde su N93):
+se pidio a la API de Hugging Face la lista de ficheros de **cada** entrada `.gguf` del
+catalogo y se comparo con su `id`. `Qwen/Qwen2.5-7B-Instruct-GGUF` publica Q4_K_M **partido
+en dos y en minusculas** (`qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf` y `-00002-`), y
+ningun fichero llamado `Qwen2.5-7B-Instruct-Q4_K_M.gguf`. Ese nombre es el de
+`bartowski/Qwen2.5-7B-Instruct-GGUF`, que lo sirve entero: 4.683.074.240 bytes, etiqueta
+`license:apache-2.0`, base `Qwen/Qwen2.5-7B-Instruct`. Es el mismo publicador que ya usa la
+entrada de Llama 3.1.
+
+| | antes | ahora |
+|---|---|---|
+| `source_url` | `Qwen/Qwen2.5-7B-Instruct-GGUF` | `bartowski/Qwen2.5-7B-Instruct-GGUF` |
+| el fichero `id` en esa lista | no esta | esta, con su SHA-256 en `lfs.oid` |
+| `license` | `apache-2.0` | `apache-2.0` (leido en los dos repositorios) |
+
+Lo que se veia: el nivel «Best quality» del kit, en un ordenador sin tarjeta, ofrece bajar
+este modelo, y al pulsar la descarga contestaba «no longer publishes», porque la lista no lo
+trae.
+
+Lo que NO es:
+
+- **No cambia la licencia** ni la clase de redistribucion: `apache-2.0` en el repositorio de
+  Qwen y en el de bartowski. La nota de redistribucion dice ahora que se leyo en los dos.
+- **No afecta a un pendrive que ya lleve el fichero**: el modelo es el mismo y se arranca igual;
+  solo cambia de donde se baja y a que pagina apunta «de donde sacar la copia de la licencia».
+- **No arregla las tres entradas Ternary Bonsai** (`TernaryBonsai-8B.gguf`, `-4B`, `-1.7B`), que
+  tampoco existen ya con ese nombre: PrismML las publica ahora como `Ternary-Bonsai-8B-Q2_0.gguf`,
+  `-PQ2_0.gguf` y `-Q2_0_g64.gguf`, y la propia nota de requisitos dice que rompieron la
+  compatibilidad de su formato ternario. Elegir cual y comprobar que el fork lo carga es una
+  medicion aparte; queda apuntado.
+
+El resto de entradas `.gguf` con fuente en Hugging Face (las cuatro Bonsai de 1 bit, la
+Ternary 2 27B con su proyector, Llama 3.1 8B, Qwen2.5-VL 7B y Gemma 3 4B con sus proyectores)
+estan en su lista con el nombre exacto, comprobado el mismo dia.
+
+Solo cambia un dato del catalogo: el numero de pruebas no se mueve.
+
 ## [Unreleased] - v406 (2026-12-10) - V522: los dos Bonsai de 27B publican proyector, y el catalogo decia que no veian (0.2.489)
 
 Leido el 2026-12-10 con la API de Hugging Face: `prism-ml/Bonsai-27B-gguf` publica
