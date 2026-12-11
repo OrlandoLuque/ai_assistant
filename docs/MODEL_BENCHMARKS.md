@@ -161,6 +161,52 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-12 — las ternarias pequeñas: en un procesador sin AVX2 son las más rápidas del catálogo, y en uno con AVX2 las más lentas
+
+Pedido por el autor al decidir qué hacer con las tres entradas `TernaryBonsai-*.gguf` del
+catálogo, cuyos nombres nunca existieron en Hugging Face (V526). Misma máquina, el motor que
+lleva el kit (fork de PrismML en `5d80cff0b`) en sus tres compilaciones, alternadas, dos rondas,
+`n_predict` 64, temperatura 0. Script en el scratchpad de la sesión, no en el repositorio.
+
+**Qué carga.** El repositorio de cada tamaño publica tres empaquetados de los mismos pesos:
+
+| fichero | tipo | ¿carga? |
+|---|---|---|
+| `-Q2_0.gguf` | el de abril: grupo 128 con el id de tipo 42 | **no, en ninguna compilación**: el 42 es hoy el `Q2_0` de grupo 64 de upstream, y el propio motor lo dice al negarse |
+| `-PQ2_0.gguf` | privado de Prism (id 142), grupo 128 | sí, pero **no tiene núcleo Vulkan** (0 referencias en `ggml-vulkan.cpp`): 2,6 tok/s en tarjeta, y su texto difiere del de CPU |
+| `-Q2_0_g64.gguf` | `GGML_TYPE_Q2_0 = 42`, definido en `ggml-org/llama.cpp` | sí, en las tres |
+
+**Velocidad al escribir** (tok/s, la tanda en que la máquina iba a su velocidad normal; en otra
+tanda, más lenta en todo, las proporciones fueron las mismas):
+
+| | `cpu` (sin AVX2) | `cpu-avx2` | `vulkan` |
+|---|---|---|---|
+| Ternary 1.7B g64 | **7,5** | 8,4 | 473 |
+| Ternary 4B g64 | 3,3 | 3,6 | 302 |
+| Bonsai 1.7B `Q1_0` | 2,0 | **95** | 479 |
+| Qwen2.5 1.5B `Q4_K_M`, medido el 2026-12-11 en el mismo estado | 7,6 | 50 | --- |
+
+La ternaria va igual en `cpu` que en `cpu-avx2`: no tiene núcleo SIMD para x86, así que su
+código genérico ni gana con AVX2 ni pierde sin él. La de 1 bit sí lo tiene, y por eso se hunde en
+el motor de suelo. Al leer la pregunta la ternaria va a 7 tok/s también con AVX2, frente a 115 de
+la Bonsai: una conversación de 500 tokens tarda más de un minuto en empezar.
+
+**Calidad**, en la tarjeta (el motor no cambia la respuesta salvo con `PQ2_0`):
+
+| | Ternary 1.7B g64 | Bonsai 1.7B `Q1_0` | Qwen2.5 1.5B `Q4_K_M` |
+|---|---|---|---|
+| `code_gen_bench` pass@1 (11 tareas × 3) | 9,00 | 8,00 | **10,33** |
+| `ai_cli qa --lexical`, temperatura 0,7, dos tandas | **12/12** | 11/12 | 11/12 |
+| `ai_cli qa --lexical`, temperatura 0 | 3/6 | 4/6 | **6/6** |
+
+A temperatura 0 las dos de la familia Qwen3 entran en bucles de repetición en conversaciones
+largas: con 8K de contexto lo desbordan y con 32K agotan los 120 s por turno. Con una pregunta
+corta contestan y paran (sin «pensar»), y a 0,7 no pasó. El kit conversa a 0,7, pero **ni la
+librería ni el kit ponen tope a lo que genera una respuesta**: queda apuntado.
+
+**Lo que decidió el autor con esto:** g64 para las tres, y en el motor lento «Fast» toma la
+ternaria 1.7B en vez del Qwen (misma velocidad, la mitad de memoria).
+
 ### 2026-12-09 — P3′ medido limpio: preguntar rescata una ejecución, reparar tres; y el seed 1234 no tiene nada de especial
 
 Todo con `qwen2.5-coder:14b` **100 % en GPU** (`ollama ps`), temp=0.5, 3 repeticiones, las cuatro

@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v410 (2026-12-12) - V526: las tres Ternary Bonsai pequenias pedian un fichero que nunca existio, y de los tres que si existen solo uno carga en todos los motores (0.2.493)
+
+Decidido por el autor el 2026-12-12, con las medidas delante.
+
+**Que paso.** V101 (2026-04-24) escribio a mano `TernaryBonsai-8B.gguf`, `-4B` y `-1.7B`,
+apuntando a la coleccion de PrismML. En septiembre se corrigio el repositorio pero no el nombre:
+ninguno de los tres repositorios ha publicado nunca un fichero asi (su historia empieza en un
+squash del 2026-04-20, ya con `Ternary-Bonsai-1.7B-Q2_0.gguf`). El kit, al pedirlo, contestaba
+«no longer publishes».
+
+**Que se publica hoy**, en cada uno de los tres repositorios, y que hace con ello el motor del
+kit (fork de PrismML en `5d80cff0b`):
+
+| fichero | tipo | ¿carga? |
+|---|---|---|
+| `-Q2_0.gguf` | el de abril, grupo 128 con el id 42 | **no, en ninguna compilacion**: el 42 es hoy el `Q2_0` de grupo 64 de upstream |
+| `-PQ2_0.gguf` | privado de Prism (id 142), grupo 128 | si, pero sin nucleo Vulkan: 2,6 tok/s en tarjeta contra 161 |
+| `-Q2_0_g64.gguf` | `GGML_TYPE_Q2_0 = 42`, definido en `ggml-org/llama.cpp` (comprobado en su `ggml.h`) | **si, en las tres** |
+
+Asi que los tres `id` pasan a `Ternary-Bonsai-<talla>-Q2_0_g64.gguf`, con su tamanio real (2,31 GB,
+1,14 GB, 490 MB). La cuantizacion decia «~1,6 bpw», que es log2(3) y no lo que ocupa el fichero:
+2,25 bits por peso a grupo 64. Licencia releida en la API para los tres: apache-2.0, sin verja,
+con `NOTICE.txt`.
+
+**Medidas** (el 2026-12-12, una maquina, alternando, escribiendo; el detalle y la calidad en
+`docs/MODEL_BENCHMARKS.md`, entrada de ese dia): la 1.7B escribe 7,5 tok/s sin AVX2 frente a 2,0
+de Bonsai 1.7B `Q1_0`, 8,4 con AVX2 frente a 95, y 473 frente a 479 en tarjeta. En calidad,
+`code_gen_bench` 9,00/11 frente a 8,00, y `ai_cli qa` a temperatura 0,7 12/12 frente a 11/12.
+
+**La prueba de requisitos cambia de criterio, a donde debio estar siempre.** Exigia que toda
+entrada con «Ternary» en el id nombrase el fork de PrismML; con g64 eso dejaria de ser cierto
+para tres ficheros que carga cualquier llama.cpp actual. Ahora decide el **tipo**: los privados de
+Prism (`PTQ1_0`, `PQ2_0`) tienen que nombrar su fork, y los de upstream (`Q1_0`, `Q2_0`) tienen que
+decir que son de upstream y no mandar a nadie a por un fork. La frase de requisitos de las
+ternarias es una sola y llana, porque el kit la ensenia antes de una descarga; las cifras van en
+un comentario.
+
+Lo que NO es:
+
+- **No toca la Ternary Bonsai 2 27B** (`PTQ1_0`), que sigue siendo privada de Prism y lo dice.
+- **No es una recomendacion general**: con AVX2 la ternaria escribe una decima parte que la de 1
+  bit y lee la pregunta a 7 tok/s; solo gana sin AVX2. Lo dice la frase que ve el usuario.
+- **Encontrado de paso y no tocado:** ni la libreria ni el kit ponen tope a lo que genera una
+  respuesta (`max_tokens`), y a temperatura 0 las dos de la familia Qwen3 entran en bucles en
+  conversaciones largas.
+
+Pruebas: las 19 de `curated_models` pasan; el numero no se mueve (cambia el criterio de una).
+
 ## [Unreleased] - v409 (2026-12-11) - V525: el autor de `owned_ttf_parser` retiro hoy la 0.25.1 que llevaba el lock, y la auditoria de CI trata una version retirada como fallo (0.2.492)
 
 Rojo en `Security Audit` (CI) y en `cargo-audit` (Supply Chain) desde V524, que solo cambiaba

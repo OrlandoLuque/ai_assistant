@@ -141,6 +141,20 @@ pub fn suggested_models_for(provider: &AiProvider) -> Vec<CuratedModel> {
         .collect()
 }
 
+/// What runs the three Ternary Bonsai entries (V526). Said to the person
+/// before a download, so it stays one plain sentence; the evidence is here.
+///
+/// `Q2_0` at group 64 is the type upstream defines (`GGML_TYPE_Q2_0 = 42`).
+/// Not the two other files each repository publishes: `-Q2_0.gguf` is
+/// PrismML's earlier group-128 layout under that same type id, which current
+/// builds refuse outright, and `-PQ2_0.gguf` is Prism-private and has no
+/// Vulkan kernel (2.6 tok/s on a card against 161 for this one). Measured
+/// 2026-12-12 on one machine, alternated, writing: the 1.7B does 7.5 tok/s
+/// without AVX2 against 2.0 for Bonsai 1.7B `Q1_0`, 8.4 with AVX2 against 95,
+/// and 473 against 479 on a card (Vulkan); the 4B 3.3, 3.6 and 302. Quality
+/// in `docs/MODEL_BENCHMARKS.md`, entry of that day.
+const TERNARY_G64_REQUIREMENTS: &str = "Needs a recent llama.cpp: `Q2_0` is in upstream now, but a build from before it landed cannot load these. On a processor with AVX2 it writes about a tenth as fast as the 1-bit Bonsai, having no kernel for it; on one without AVX2 it is the quicker of the two.";
+
 /// Return every curated entry.
 pub fn all_curated_models() -> &'static [CuratedModel] {
     CURATED_MODELS
@@ -256,64 +270,71 @@ const CURATED_MODELS: &[CuratedModel] = &[
     // ------------------------------------------------------------------
     // PrismML Ternary Bonsai — {-1, 0, 1} weights
     // ------------------------------------------------------------------
+    //
+    // V526: the ids were `TernaryBonsai-8B.gguf` and its sizes, a name written
+    // by hand in V101 that never existed in any of the three repositories, so
+    // a kit asked to fetch one was told it «no longer publishes» it. Each
+    // repository publishes three packings of the same weights; this is the
+    // group-64 one, the type upstream defines. Why not the other two is in
+    // `TERNARY_G64_REQUIREMENTS`.
     CuratedModel {
         provider: AiProvider::LlamaCpp,
-        id: "TernaryBonsai-8B.gguf",
+        id: "Ternary-Bonsai-8B-Q2_0_g64.gguf",
         display_name: "PrismML Ternary Bonsai 8B",
         description: "Qwen3-8B with ternary weights — roughly 5x faster than fp16.",
         parameters: "8B",
-        approx_size: "2.18 GB",
-        quantization: "Ternary (~1.6 bpw)",
+        approx_size: "2.31 GB",
+        quantization: "Q2_0 g64 (ternary, 2.25 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Ternary-Bonsai-8B-gguf"),
         requirements: Some(
-            "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
+            TERNARY_G64_REQUIREMENTS,
         ),
         projector: None,
         license: "apache-2.0",
         upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
-            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
+            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship. Read again 2026-12-12 via the API for the three sizes: apache-2.0, not gated, NOTICE.txt published.",
         ),
     },
     CuratedModel {
         provider: AiProvider::LlamaCpp,
-        id: "TernaryBonsai-4B.gguf",
+        id: "Ternary-Bonsai-4B-Q2_0_g64.gguf",
         display_name: "PrismML Ternary Bonsai 4B",
         description: "Ternary Qwen3-4B — mid-size compression/quality trade-off.",
         parameters: "4B",
-        approx_size: "1.07 GB",
-        quantization: "Ternary (~1.6 bpw)",
+        approx_size: "1.14 GB",
+        quantization: "Q2_0 g64 (ternary, 2.25 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Ternary-Bonsai-4B-gguf"),
         requirements: Some(
-            "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
+            TERNARY_G64_REQUIREMENTS,
         ),
         projector: None,
         license: "apache-2.0",
         upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
-            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
+            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship. Read again 2026-12-12 via the API for the three sizes: apache-2.0, not gated, NOTICE.txt published.",
         ),
     },
     CuratedModel {
         provider: AiProvider::LlamaCpp,
-        id: "TernaryBonsai-1.7B.gguf",
+        id: "Ternary-Bonsai-1.7B-Q2_0_g64.gguf",
         display_name: "PrismML Ternary Bonsai 1.7B",
-        description: "Smallest ternary variant — edge / robotics workloads.",
+        description: "Smallest ternary variant — the quick one on a processor without AVX2.",
         parameters: "1.7B",
-        approx_size: "0.46 GB",
-        quantization: "Ternary (~1.6 bpw)",
+        approx_size: "490 MB",
+        quantization: "Q2_0 g64 (ternary, 2.25 bpw)",
         source_url: Some("https://huggingface.co/prism-ml/Ternary-Bonsai-1.7B-gguf"),
         requirements: Some(
-            "Needs the PrismML fork as it stood around mid-2026. Measured 2026-09-18: these load on a July checkout and NOT on the current one, because PrismML broke compatibility with their own earlier ternary format. Also slower than the 1-bit models despite being smaller: 1.56 tokens/second for the 1.7B against 5.13 for the 4B at Q1_0.",
+            TERNARY_G64_REQUIREMENTS,
         ),
         projector: None,
         license: "apache-2.0",
         upstream_notice: Some("NOTICE.txt"),
         redistribution: Redistribution::Permissive,
         redistribution_note: Some(
-            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship.",
+            "Licence tag read 2026-09-18 on the model card. A previous reading said \"not established, the API answers 401\" -- that was wrong, and wrong in the expensive direction: the repository name had been taken from this catalogue's own id field (TernaryBonsai-8B) rather than from Hugging Face (Ternary-Bonsai-8B-gguf). Asking the wrong address and reporting the answer as a property of the thing is how a shippable model gets marked do-not-ship. Read again 2026-12-12 via the API for the three sizes: apache-2.0, not gated, NOTICE.txt published.",
         ),
     },
     CuratedModel {
@@ -793,28 +814,36 @@ mod tests {
         // So the rule under test is the real one, and it separates the two
         // cases. A test that cannot tell them apart cannot catch this drifting
         // again in either direction.
+        //
+        // V526 moved the line again, and to where it belongs: not «ternary or
+        // not» but which TYPE the file is. The three small ternaries are now
+        // `Q2_0` at group 64, which upstream defines, while the 27B's
+        // `PTQ1_0` is Prism-private. Keyed on the id, this test would have
+        // gone on demanding the fork for three files any llama.cpp loads.
         for m in all_curated_models() {
-            let is_ternary = m.id.contains("Ternary");
-            let is_bonsai = m.id.contains("Bonsai");
-            if !is_bonsai && !is_ternary {
+            if !m.id.contains("Bonsai") {
                 continue;
             }
-
             let req = m
                 .requirements
                 .expect("every Bonsai entry says something about what runs it")
                 .to_lowercase();
-
-            if is_ternary {
+            let private = m.quantization.starts_with("PTQ") || m.quantization.starts_with("PQ");
+            if private {
                 assert!(
                     req.contains("prism"),
-                    "ternary weights need PrismML's fork; stock builds cannot load them: {}",
+                    "a Prism-private type needs PrismML's fork; stock builds cannot load it: {}",
                     m.id
                 );
             } else {
                 assert!(
-                    !req.contains("prism"),
-                    "Q1_0 is upstream: sending the user after a fork keeps the model out of reach just as effectively as not shipping it: {}",
+                    req.contains("upstream"),
+                    "an upstream type should say so: {}",
+                    m.id
+                );
+                assert!(
+                    !req.contains("needs the prism") && !req.contains("needs the current prism"),
+                    "upstream types load on stock llama.cpp: sending the user after a fork keeps the model out of reach just as effectively as not shipping it: {}",
                     m.id
                 );
             }
