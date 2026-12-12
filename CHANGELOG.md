@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v411 (2026-12-12) - V527: una respuesta transmitida que el motor cortaba en su tope de tokens llegaba como una respuesta entera, y medio parrafo se leia como el todo (0.2.494)
+
+Pedido por el autor el 2026-12-12 junto con el tope del kit (`ai_portable_kit` N201).
+
+Las cuatro rutas que transmiten ---Ollama y compatible con OpenAI, cada una normal y
+cancelable--- terminaban igual se acabase la respuesta por si sola o porque el motor llego a su
+limite: un `AiResponse::Complete` con el texto. Los servidores lo dicen en el ultimo trozo y
+nadie lo leia:
+
+| servidor | campo | valor |
+|---|---|---|
+| compatibles con OpenAI (llama-server, vLLM, OpenAI) | `choices[0].finish_reason` | `"length"` |
+| Ollama | `done_reason` | `"length"` |
+
+Ahora, cuando llega ese valor, sale **`AiResponse::CutAtLimit`** justo ANTES del `Complete` de
+siempre, que sigue llevando el texto. Una senial aniadida y no una variante que lo sustituya:
+`AiResponse` es `#[non_exhaustive]`, asi que quien no la conozca la ignora en su brazo comodin y
+recibe su `Complete` como antes; con una variante sustituta, ese mismo brazo se habria tragado el
+final de la respuesta y la interfaz se habria quedado esperando.
+
+Como se encontro: midiendo la calidad de las ternarias (V526), `ai_cli qa` a temperatura 0 dejaba
+a dos modelos repitiendose hasta llenar el contexto, y ni la libreria ni el kit ponen tope a lo
+que genera una respuesta. El tope lo pone el kit (N201); esto es lo que le deja decir que corto.
+
+Pruebas: dos nuevas, que pasan las CUATRO rutas por un servidor de mentira (`length` da
+`CutAtLimit` y despues `Complete` con el texto entero; `stop` no da `CutAtLimit`). Mutaciones,
+restaurando desde copia: si la deteccion nunca corta falla la primera; si siempre corta, la
+segunda.
+
+Lo que NO es:
+
+- **No pone ningun tope**: la libreria sigue sin mandar `max_tokens`; eso es del que llama.
+- **No cubre las rutas que no transmiten** (`generate_response` y compania), que devuelven un
+  `String` y no tienen por donde decirlo.
+
+Puertas locales: ALL 35 GREEN, con 9.262 pruebas en `FEATURES_STD` (+2). **La cifra publicada (9.260 en el
+README y en la web) va 2 por detras a proposito**: actualizarla pide medir los otros conjuntos y
+tocar la web, y queda apuntado para hacerlo de una vez.
+
 ## [Unreleased] - v410 (2026-12-12) - V526: las tres Ternary Bonsai pequenias pedian un fichero que nunca existio, y de los tres que si existen solo uno carga en todos los motores (0.2.493)
 
 Decidido por el autor el 2026-12-12, con las medidas delante.

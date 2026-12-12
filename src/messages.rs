@@ -102,6 +102,15 @@ pub enum AiResponse {
     Complete(String),
     /// Response was cancelled (contains partial response)
     Cancelled(String),
+    /// The engine stopped the reply at its token limit (V527).
+    ///
+    /// Sent once, just BEFORE the [`AiResponse::Complete`] that still carries
+    /// the text, and never instead of it: a consumer that does not know this
+    /// variant ignores it and gets its `Complete` as always, while one that
+    /// does can say the answer was cut. Comes from `finish_reason: "length"`
+    /// (OpenAI-compatible servers, llama.cpp included) or `done_reason:
+    /// "length"` (Ollama) on a streamed reply.
+    CutAtLimit,
     /// Error message
     Error(String),
     /// List of available models (from model discovery)

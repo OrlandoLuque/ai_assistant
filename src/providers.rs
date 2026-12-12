@@ -489,6 +489,8 @@ pub fn generate_ollama_streaming_with(
 
     let reader = std::io::BufReader::new(response.body);
     let mut full_response = String::new();
+    // Whether the engine stopped at its token limit (V527).
+    let mut cut = false;
 
     for line in reader.lines() {
         let line = line.context("Failed to read streaming line")?;
@@ -510,13 +512,38 @@ pub fn generate_ollama_streaming_with(
             }
 
             if chunk.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+                cut = ollama_cut_at_limit(&chunk);
                 break;
             }
         }
     }
 
+    if cut {
+        let _ = tx.send(AiResponse::CutAtLimit);
+    }
     let _ = tx.send(AiResponse::Complete(full_response));
     Ok(())
+}
+
+/// Did this OpenAI-style chunk end the reply at the token limit? (V527)
+///
+/// `finish_reason: "length"`, which llama-server, vLLM and OpenAI itself send
+/// when `max_tokens` or the server's own `--n-predict` cuts the reply. Read
+/// so a caller can say the answer was cut instead of showing half a sentence
+/// as if it were the whole thing.
+fn openai_cut_at_limit(chunk: &serde_json::Value) -> bool {
+    chunk
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|f| f.as_str())
+        == Some("length")
+}
+
+/// Ollama's version of [`openai_cut_at_limit`]: its last chunk carries
+/// `done_reason: "length"` when `num_predict` cut the reply. (V527)
+fn ollama_cut_at_limit(chunk: &serde_json::Value) -> bool {
+    chunk.get("done_reason").and_then(|d| d.as_str()) == Some("length")
 }
 
 /// Generate streaming response using OpenAI-compatible API
@@ -602,6 +629,8 @@ pub fn generate_openai_streaming_with(
 
     let reader = std::io::BufReader::new(response.body);
     let mut full_response = String::new();
+    // Whether the engine stopped at its token limit (V527).
+    let mut cut = false;
 
     for line in reader.lines() {
         let line = line.context("Failed to read streaming line")?;
@@ -631,9 +660,13 @@ pub fn generate_openai_streaming_with(
                     let _ = tx.send(AiResponse::Chunk(content.to_string()));
                 }
             }
+            cut |= openai_cut_at_limit(&chunk);
         }
     }
 
+    if cut {
+        let _ = tx.send(AiResponse::CutAtLimit);
+    }
     let _ = tx.send(AiResponse::Complete(full_response));
     Ok(())
 }
@@ -1390,6 +1423,8 @@ pub fn generate_ollama_streaming_cancellable_with(
 
     let reader = std::io::BufReader::new(response.body);
     let mut full_response = String::new();
+    // Whether the engine stopped at its token limit (V527).
+    let mut cut = false;
 
     for line in reader.lines() {
         // Check for cancellation before processing each chunk
@@ -1416,11 +1451,15 @@ pub fn generate_ollama_streaming_cancellable_with(
             }
 
             if chunk.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
+                cut = ollama_cut_at_limit(&chunk);
                 break;
             }
         }
     }
 
+    if cut {
+        let _ = tx.send(AiResponse::CutAtLimit);
+    }
     let _ = tx.send(AiResponse::Complete(full_response));
     Ok(())
 }
@@ -1512,6 +1551,8 @@ pub fn generate_openai_streaming_cancellable_with(
 
     let reader = std::io::BufReader::new(response.body);
     let mut full_response = String::new();
+    // Whether the engine stopped at its token limit (V527).
+    let mut cut = false;
 
     for line in reader.lines() {
         // Check for cancellation before processing each chunk
@@ -1554,12 +1595,16 @@ pub fn generate_openai_streaming_cancellable_with(
                 .and_then(|c| c.get("finish_reason"))
             {
                 if !finish.is_null() {
+                    cut = openai_cut_at_limit(&chunk);
                     break;
                 }
             }
         }
     }
 
+    if cut {
+        let _ = tx.send(AiResponse::CutAtLimit);
+    }
     let _ = tx.send(AiResponse::Complete(full_response));
     Ok(())
 }
@@ -4511,6 +4556,113 @@ mod images_on_the_wire_tests {
                 headers: Vec::new(),
                 body: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
             })
+        }
+    }
+
+    /// Serves one canned streamed body, whatever was asked.
+    struct Canned(&'static str);
+
+    impl HttpClient for Canned {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse> {
+            anyhow::bail!("only streaming here")
+        }
+        fn send_streaming(&self, _request: &HttpRequest) -> Result<HttpStream> {
+            Ok(HttpStream {
+                status: 200,
+                headers: Vec::new(),
+                body: Box::new(std::io::Cursor::new(self.0.as_bytes().to_vec())),
+            })
+        }
+    }
+
+    const OPENAI_CUT: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"one two\"},\"finish_reason\":null}]}\n\n\
+                              data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+                              data: [DONE]\n\n";
+    const OPENAI_WHOLE: &str =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"one two\"},\"finish_reason\":null}]}\n\n\
+                                data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+                                data: [DONE]\n\n";
+    const OLLAMA_CUT: &str = "{\"message\":{\"content\":\"one two\"},\"done\":false}\n\
+                              {\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"length\"}\n";
+    const OLLAMA_WHOLE: &str = "{\"message\":{\"content\":\"one two\"},\"done\":false}\n\
+                                {\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+
+    /// All four streamed paths, each fed `body`: what reached the channel.
+    fn streamed_through_every_path(
+        openai: &'static str,
+        ollama: &'static str,
+    ) -> Vec<Vec<AiResponse>> {
+        let mut config = AiConfig::default();
+        config.provider = AiProvider::LlamaCpp;
+        let token = CancellationToken::new();
+        let mut all = Vec::new();
+        for (path, body) in [(0, openai), (1, openai), (2, ollama), (3, ollama)] {
+            let client = Canned(body);
+            let (tx, rx) = std::sync::mpsc::channel();
+            match path {
+                0 => generate_openai_streaming_with(&client, &config, &[], "sys", &tx),
+                1 => generate_openai_streaming_cancellable_with(
+                    &client,
+                    &config,
+                    &[],
+                    "sys",
+                    &tx,
+                    &token,
+                ),
+                2 => generate_ollama_streaming_with(&client, &config, &[], "sys", &tx),
+                _ => generate_ollama_streaming_cancellable_with(
+                    &client,
+                    &config,
+                    &[],
+                    "sys",
+                    &tx,
+                    &token,
+                ),
+            }
+            .expect("streamed");
+            drop(tx);
+            all.push(rx.iter().collect());
+        }
+        all
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_token_limit_says_so_before_it_completes() {
+        // V527: `finish_reason: "length"` / `done_reason: "length"` were read
+        // as an ordinary end, so half a sentence arrived as a whole answer.
+        for (i, got) in streamed_through_every_path(OPENAI_CUT, OLLAMA_CUT)
+            .iter()
+            .enumerate()
+        {
+            let n = got.len();
+            assert!(n >= 2, "path {i}: {got:?}");
+            assert!(
+                matches!(got[n - 2], AiResponse::CutAtLimit),
+                "path {i}: {got:?}"
+            );
+            // And the text still arrives, in the Complete it always had.
+            assert!(
+                matches!(&got[n - 1], AiResponse::Complete(t) if t == "one two"),
+                "path {i}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_that_ends_on_its_own_is_not_called_cut() {
+        for (i, got) in streamed_through_every_path(OPENAI_WHOLE, OLLAMA_WHOLE)
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                !got.iter().any(|r| matches!(r, AiResponse::CutAtLimit)),
+                "path {i}: {got:?}"
+            );
+            assert!(
+                matches!(got.last(), Some(AiResponse::Complete(t)) if t == "one two"),
+                "path {i}: {got:?}"
+            );
         }
     }
 
