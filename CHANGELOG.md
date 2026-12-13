@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v415 (2026-12-13) - V531: las cifras publicas de pruebas iban siete por detras desde 0.2.488, y la frase con fecha de la guia restaba la cifra anterior (0.2.498)
+
+Re-medidas el 2026-12-13 en 0.2.497, las cuatro con su comando:
+
+| conjunto | antes (0.2.488) | ahora | de donde |
+|---|---|---|---|
+| `FEATURES_STD` (`--lib`) | 9.260 | **9.267** | +2 V527, +2 V528, +3 V529 |
+| `--features full` | 7.456 | 7.463 | +7 |
+| el minimo de ocho | 5.394 | 5.395 | +1 |
+| `FEATURES_NETWORK` | 7.910 | 7.917 | +7 |
+
+Actualizadas en los cinco sitios del README, en la web (repositorio aparte, 30 apariciones en
+cinco paginas) y en `CLAUDE.md`, que ninguna puerta lee.
+
+**La frase con fecha de `developer_guide.html` estaba mal antes de tocarla**: decia «como mucho
+1.095» pruebas detras de features que `FEATURES_STD` no compila, con 10.347 atributos `#[test]` y
+9.260 al lado. 10.347 - 9.260 = 1.087: el 1.095 salia de la cifra ANTERIOR, 9.252. Es el mismo
+fallo que la propia frase describe, por tercera vez. Re-medida entera: 10.362 atributos, y como
+mucho **1.091** (restando las 9.271 que compila, ignoradas incluidas).
+
+Puertas: `check_readme_numbers.py` (y su autoprueba de 29 casos), `check_website_numbers.py` (7) y
+`check_website_examples.py`, todas OK. Ninguna comprueba la cifra de pruebas, por diseno.
+
+Puertas locales: ALL 35 GREEN.
+
 ## [Unreleased] - v414 (2026-12-13) - V530: la frase de las ternarias les daba un nicho, «sin AVX2 es la mas rapida de las dos», que salia de un motor mal compilado (0.2.497)
 
 V526 escribio, para lo que el usuario lee antes de bajar una Ternary Bonsai: «on one without AVX2
