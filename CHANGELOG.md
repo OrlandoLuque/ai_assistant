@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v413 (2026-12-13) - V529: ninguna peticion llevaba tope de tokens, asi que lo que generaba una respuesta lo decidia el servidor, y en llama-server y Ollama su defecto es «sin limite» (0.2.496)
+
+Lo pidio el autor el 2026-12-12 junto con el tope del kit, y lo destapo la revision
+independiente de afirmaciones externas del 2026-12-13: el comentario del kit que decia que el
+`--n-predict` del servidor vale «pida lo que pida el cliente» era falso. En el propio codigo de
+llama-server, en el commit con el que se compila el motor del kit, «the per-request limit takes
+priority over the global one». Y un Ollama que el kit no arranca nunca ve esa opcion.
+
+**`AiConfig::max_reply_tokens: Option<u32>`**, por defecto `None`, y con su
+`with_max_reply_tokens`. Cuando se pone:
+
+| ruta | campo |
+|---|---|
+| las cuatro de `providers.rs` compatibles con OpenAI (normal y cancelable, transmitida o no, con imagenes) | `max_tokens` |
+| las de Ollama de `providers.rs` (todas pasan por `ollama_options_with_ctx`) y las tres del plugin de Ollama | `options.num_predict` |
+| los plugins de LM Studio, text-generation-webui y compatible con OpenAI (siete cuerpos) | `max_tokens` |
+
+`None` no manda nada, que es lo que hacian todas antes.
+
+**Y una promesa del fichero de configuracion que nadie cumplia**: `generation.max_tokens`
+(«Maximum tokens to generate») se leia del fichero y no llegaba a ningun sitio. Ahora es
+`max_reply_tokens` en las dos direcciones de `ConfigFile`.
+
+Tambien de la revision: `AiResponse::CutAtLimit` (V527) decia «su tope de tokens», y
+llama-server avisa igual cuando se le llena el contexto; la documentacion lo dice ahora. Y el
+recomendador «se queda con el primero y tres mas», que el kit usa, no lo comprobaba nadie:
+`keeps_the_best_and_at_most_three_more`.
+
+Pruebas: `a_reply_limit_reaches_every_streamed_request_and_only_when_set` (las cuatro rutas
+transmitidas, con y sin limite), `the_files_max_tokens_reaches_the_request_config_and_back` y la
+del recomendador. Mutaciones: los dos ayudantes callados y el fichero sin pasar el valor las
+detecta una prueba con nombre cada una.
+
+Lo que NO es:
+
+- **Los siete cuerpos de `provider_plugins.rs` no tienen prueba propia**: se cambiaron con el
+  mismo patron y compilan, pero una mutacion en uno de ellos sobreviviria.
+- **Kobold y Hugging Face Inference** usan otro formato y se quedan como estaban (el plugin de
+  Kobold ya manda un `max_length` fijo de 2048).
+- **No cambia nada a quien no lo pida**: `None` por defecto.
+
+Puertas locales: ALL 35 GREEN, 9.267 pruebas en `FEATURES_STD` (+3). La cifra publicada (9.260) se
+actualiza en el commit siguiente, de una vez.
+
 ## [Unreleased] - v412 (2026-12-13) - V528: el servicio de memoria con `persistence_path` guardaba solo los planes y no leia nada al arrancar, asi que cada reinicio empezaba vacio pareciendo persistente (0.2.495)
 
 Encontrado tirando del ultimo punto vivo de la cola PRIORITARIA (`2026-11-21_PRIORITARIAS.md`,

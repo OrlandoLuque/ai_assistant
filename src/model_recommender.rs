@@ -882,6 +882,14 @@ mod tests {
         }
     }
 
+    pub(super) fn make_registry_for_others() -> ModelRegistry {
+        make_registry()
+    }
+
+    pub(super) fn make_hw_for_others(vram_gb: u64) -> HardwareInfo {
+        make_hw(vram_gb)
+    }
+
     fn make_registry() -> ModelRegistry {
         let mut llama_70b = ModelFamily {
             id: "llama-3.1-70b".into(),
@@ -1228,5 +1236,25 @@ mod tests {
         let s = serde_json::to_string(&rec).unwrap();
         let back: Recommendation = serde_json::from_str(&s).unwrap();
         assert_eq!(rec.primary.variant_id, back.primary.variant_id);
+    }
+}
+
+#[cfg(test)]
+mod how_many_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_best_and_at_most_three_more() {
+        // The kit re-ranks this answer and found it only four long (its
+        // N198); the claim review found the number asserted nowhere.
+        let registry = tests::make_registry_for_others();
+        let hw = tests::make_hw_for_others(80);
+        let rec = recommend(&RecommendationRequest::default(), &registry, &hw, None)
+            .expect("a recommendation");
+        assert!(rec.fallbacks.len() <= 3, "{:?}", rec.fallbacks);
+        assert!(
+            !rec.fallbacks.is_empty(),
+            "the fixture has more than one model"
+        );
     }
 }

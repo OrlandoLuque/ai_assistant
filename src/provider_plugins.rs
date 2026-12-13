@@ -214,6 +214,7 @@ impl ProviderPlugin for OllamaProvider {
             }
         });
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
+        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -249,6 +250,7 @@ impl ProviderPlugin for OllamaProvider {
             }
         });
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
+        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -317,6 +319,7 @@ impl ProviderPlugin for OllamaProvider {
         });
 
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
+        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
 
         if !tool_schemas.is_empty() {
             payload["tools"] = Value::Array(tool_schemas);
@@ -529,12 +532,13 @@ impl ProviderPlugin for LmStudioProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": false
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -564,12 +568,13 @@ impl ProviderPlugin for LmStudioProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": true
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -734,12 +739,13 @@ impl ProviderPlugin for TextGenWebUIProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": false
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -769,12 +775,13 @@ impl ProviderPlugin for TextGenWebUIProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": true
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -1286,12 +1293,13 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": false
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let mut req = HttpRequest::new(HttpMethod::Post, &url).timeout(self.timeout);
 
@@ -1324,12 +1332,13 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "temperature": config.temperature,
             "stream": true
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         let mut req = HttpRequest::new(HttpMethod::Post, &url).timeout(self.timeout);
 
@@ -1401,6 +1410,7 @@ impl ProviderPlugin for OpenAICompatibleProvider {
             "temperature": config.temperature,
             "stream": false
         });
+        crate::providers::apply_openai_reply_limit(&mut payload, config);
 
         if !tool_schemas.is_empty() {
             payload["tools"] = Value::Array(tool_schemas);

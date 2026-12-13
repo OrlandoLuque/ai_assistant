@@ -261,6 +261,23 @@ pub struct AiConfig {
     /// Currently sent to Ollama; providers that do not accept a seed ignore it.
     #[serde(default)]
     pub seed: Option<u64>,
+
+    /// The most one reply may write, in tokens, or `None` to leave it to the
+    /// server (V529).
+    ///
+    /// Sent as `max_tokens` to OpenAI-compatible servers (llama.cpp's
+    /// `llama-server`, vLLM, LM Studio, text-generation-webui) and as
+    /// `num_predict` to Ollama. `None` sends nothing, which is what every
+    /// request did before V529 --- and what the server then does is its own
+    /// default: `-1`, «no limit», on llama-server and Ollama. A model caught
+    /// repeating itself then writes until its context is full.
+    ///
+    /// On llama-server a value here takes priority over the server's own
+    /// `--n-predict` (its source: «the per-request limit takes priority over
+    /// the global one»), so a caller that also starts the server should pass
+    /// the same number in both places.
+    #[serde(default)]
+    pub max_reply_tokens: Option<u32>,
     /// Plazos de red de las llamadas en streaming.
     ///
     /// Ver [`StreamTimeouts`]. Hasta V440 `AiConfig` no tenia **ni un** campo
@@ -406,6 +423,7 @@ impl Default for AiConfig {
             ollama_num_ctx: None,
             embedding_model: None,
             seed: None,
+            max_reply_tokens: None,
             stream_timeouts: StreamTimeouts::default(),
         }
     }
@@ -554,6 +572,13 @@ impl AiConfig {
     /// see [`seed`](Self::seed) for why.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
+        self
+    }
+
+    /// Cap every reply at `tokens` (chainable). See
+    /// [`max_reply_tokens`](Self::max_reply_tokens).
+    pub fn with_max_reply_tokens(mut self, tokens: u32) -> Self {
+        self.max_reply_tokens = Some(tokens);
         self
     }
 

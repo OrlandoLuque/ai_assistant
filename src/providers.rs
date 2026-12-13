@@ -414,7 +414,26 @@ fn ollama_options_with_ctx(config: &AiConfig, num_ctx: usize) -> serde_json::Val
         "num_ctx": num_ctx,
     });
     apply_ollama_seed(&mut options, config);
+    apply_ollama_reply_limit(&mut options, config);
     options
+}
+
+/// Add `num_predict` to an Ollama `options` object when
+/// [`AiConfig::max_reply_tokens`] is set (V529). One rule for every Ollama
+/// path, for the same reason as [`apply_ollama_seed`].
+pub(crate) fn apply_ollama_reply_limit(options: &mut serde_json::Value, config: &AiConfig) {
+    if let (Some(limit), Some(map)) = (config.max_reply_tokens, options.as_object_mut()) {
+        map.insert("num_predict".to_string(), serde_json::json!(limit));
+    }
+}
+
+/// Add `max_tokens` to an OpenAI-compatible request body when
+/// [`AiConfig::max_reply_tokens`] is set (V529). Omitted when unset, so the
+/// server keeps its own default --- see that field for what that default is.
+pub(crate) fn apply_openai_reply_limit(body: &mut serde_json::Value, config: &AiConfig) {
+    if let (Some(limit), Some(map)) = (config.max_reply_tokens, body.as_object_mut()) {
+        map.insert("max_tokens".to_string(), serde_json::json!(limit));
+    }
 }
 
 /// Add `seed` to an Ollama `options` object when one is configured.
@@ -601,12 +620,13 @@ pub fn generate_openai_streaming_with(
         WireFormat::OpenAi,
     );
 
-    let request_body = serde_json::json!({
+    let mut request_body = serde_json::json!({
         "model": config.selected_model,
         "messages": messages,
         "stream": true,
         "temperature": config.temperature
     });
+    apply_openai_reply_limit(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
     let response = retry_with_config(config.retry_config.clone(), || {
@@ -788,12 +808,13 @@ pub fn generate_openai_response_with(
         WireFormat::OpenAi,
     );
 
-    let request_body = serde_json::json!({
+    let mut request_body = serde_json::json!({
         "model": config.selected_model,
         "messages": messages,
         "temperature": config.temperature,
         "stream": false
     });
+    apply_openai_reply_limit(&mut request_body, config);
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -959,12 +980,13 @@ pub fn generate_openai_compat_response_with_images_with(
         msg_array.push(m.to_openai_format());
     }
 
-    let request_body = serde_json::json!({
+    let mut request_body = serde_json::json!({
         "model": config.selected_model,
         "messages": msg_array,
         "temperature": config.temperature,
         "stream": false,
     });
+    apply_openai_reply_limit(&mut request_body, config);
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -1523,12 +1545,13 @@ pub fn generate_openai_streaming_cancellable_with(
         WireFormat::OpenAi,
     );
 
-    let request_body = serde_json::json!({
+    let mut request_body = serde_json::json!({
         "model": config.selected_model,
         "messages": messages,
         "stream": true,
         "temperature": config.temperature
     });
+    apply_openai_reply_limit(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
     let response = retry_with_config(config.retry_config.clone(), || {
@@ -4663,6 +4686,61 @@ mod images_on_the_wire_tests {
                 matches!(got.last(), Some(AiResponse::Complete(t)) if t == "one two"),
                 "path {i}: {got:?}"
             );
+        }
+    }
+
+    /// What each of the four streamed paths sent, with `limit` configured.
+    fn bodies_sent_with(limit: Option<u32>) -> Vec<serde_json::Value> {
+        let mut config = AiConfig::default();
+        config.provider = AiProvider::LlamaCpp;
+        config.max_reply_tokens = limit;
+        let token = CancellationToken::new();
+        (0..4)
+            .map(|path| {
+                let client = Sse {
+                    seen: std::sync::Mutex::new(None),
+                };
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let _ = match path {
+                    0 => generate_openai_streaming_with(&client, &config, &[], "sys", &tx),
+                    1 => generate_openai_streaming_cancellable_with(
+                        &client,
+                        &config,
+                        &[],
+                        "sys",
+                        &tx,
+                        &token,
+                    ),
+                    2 => generate_ollama_streaming_with(&client, &config, &[], "sys", &tx),
+                    _ => generate_ollama_streaming_cancellable_with(
+                        &client,
+                        &config,
+                        &[],
+                        "sys",
+                        &tx,
+                        &token,
+                    ),
+                };
+                let body = client.seen.lock().expect("lock").clone().expect("a body");
+                serde_json::from_slice(&body).expect("json")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_limit_reaches_every_streamed_request_and_only_when_set() {
+        // V529: nothing sent a limit, and llama-server's and Ollama's own
+        // default is «none». OpenAI-style bodies carry `max_tokens`; Ollama's
+        // carry `options.num_predict`.
+        let set = bodies_sent_with(Some(321));
+        assert_eq!(set[0]["max_tokens"], 321, "{}", set[0]);
+        assert_eq!(set[1]["max_tokens"], 321, "{}", set[1]);
+        assert_eq!(set[2]["options"]["num_predict"], 321, "{}", set[2]);
+        assert_eq!(set[3]["options"]["num_predict"], 321, "{}", set[3]);
+        // Unset sends nothing, which is what every request did before.
+        for body in bodies_sent_with(None) {
+            assert!(body.get("max_tokens").is_none(), "{body}");
+            assert!(body["options"].get("num_predict").is_none(), "{body}");
         }
     }
 

@@ -225,7 +225,9 @@ pub struct GenerationConfig {
     #[serde(default)]
     pub repeat_penalty: Option<f32>,
 
-    /// Maximum tokens to generate
+    /// Maximum tokens one reply may generate. Becomes
+    /// [`crate::config::AiConfig::max_reply_tokens`] (V529); until then this
+    /// was read from the file and sent nowhere.
     #[serde(default)]
     pub max_tokens: Option<usize>,
 
@@ -850,6 +852,12 @@ impl ConfigFile {
             ollama_num_ctx: None,
             embedding_model: None,
             seed: self.generation.seed,
+            // Read from the file since its first version and sent nowhere
+            // until V529.
+            max_reply_tokens: self
+                .generation
+                .max_tokens
+                .map(|t| u32::try_from(t).unwrap_or(u32::MAX)),
             stream_timeouts: {
                 let mut t = crate::config::StreamTimeouts::default();
                 if let Some(secs) = self.generation.stream_timeout_secs {
@@ -913,6 +921,7 @@ impl ConfigFile {
                 temperature: config.temperature,
                 max_history: config.max_history_messages,
                 seed: config.seed,
+                max_tokens: config.max_reply_tokens.map(|t| t as usize),
                 ..Default::default()
             },
             ..Default::default()
@@ -2820,5 +2829,26 @@ knowledge_enabled = true
             config.stream_timeouts,
             crate::config::StreamTimeouts::default()
         );
+    }
+}
+
+#[cfg(test)]
+mod reply_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_files_max_tokens_reaches_the_request_config_and_back() {
+        // V529: `generation.max_tokens` was read from the file and sent
+        // nowhere.
+        let mut file = ConfigFile::default();
+        file.generation.max_tokens = Some(2048);
+        let config = file.to_ai_config();
+        assert_eq!(config.max_reply_tokens, Some(2048));
+        assert_eq!(
+            ConfigFile::from_ai_config(&config).generation.max_tokens,
+            Some(2048)
+        );
+        // Unset stays unset.
+        assert_eq!(ConfigFile::default().to_ai_config().max_reply_tokens, None);
     }
 }

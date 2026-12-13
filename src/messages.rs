@@ -102,7 +102,10 @@ pub enum AiResponse {
     Complete(String),
     /// Response was cancelled (contains partial response)
     Cancelled(String),
-    /// The engine stopped the reply at its token limit (V527).
+    /// The engine stopped the reply at a limit, not because the reply was
+    /// over (V527): its token limit, or --- on llama-server, read in its
+    /// source by a review on 2026-12-13 --- its context filling up, which it
+    /// reports the same way.
     ///
     /// Sent once, just BEFORE the [`AiResponse::Complete`] that still carries
     /// the text, and never instead of it: a consumer that does not know this
