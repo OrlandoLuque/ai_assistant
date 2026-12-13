@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v414 (2026-12-13) - V530: la frase de las ternarias les daba un nicho, «sin AVX2 es la mas rapida de las dos», que salia de un motor mal compilado (0.2.497)
+
+V526 escribio, para lo que el usuario lee antes de bajar una Ternary Bonsai: «on one without AVX2
+it is the quicker of the two». Venia de medir la Bonsai 1.7B de 1 bit a 2,0 tok/s en el motor de
+suelo del kit. Ese motor se compilaba **sin ninguno de sus nucleos SSSE3**: MSVC no define
+`__SSSE3__` y ggml solo lo define con AVX (lo encontro la revision de afirmaciones externas del
+2026-12-13, leyendo el codigo del fork). Compilado con ellos (N207 del kit), la misma Bonsai
+escribe **34,8 tok/s** ahi, y la ternaria sigue en 7,8.
+
+| | motor de suelo antes | motor de suelo arreglado |
+|---|---|---|
+| Bonsai 1.7B `Q1_0` | 2,07 | 34,8 |
+| Ternary 1.7B `Q2_0_g64` | 7,84 | 7,84 |
+| Qwen2.5 1.5B `Q4_K_M` | 7,78 | 7,76 |
+
+La frase dice ahora que en un procesador escribe varias veces mas despacio que la Bonsai de 1 bit
+(no tiene nucleo x86) y que en tarjeta van parejas. La prueba de requisitos sigue pasando: es de
+upstream y no manda a nadie a por un fork.
+
+`docs/MODEL_BENCHMARKS.md` lleva la entrada del 2026-12-13 con la medida y lo que deshace: la
+conclusion de que los modelos de 1 bit se hunden sin AVX2, y la premisa de la eleccion del autor
+de ayer en el kit («ternaria en maquinas viejas»), que el kit revierte en su N208 avisandole.
+
+Lo que NO es: no cambia ningun id ni tamanio, y no se ha medido la Bonsai 4B ni la 8B con el motor
+arreglado, ni un procesador que de verdad no tenga AVX2.
+
+Solo cambia un texto y la documentacion: el numero de pruebas no se mueve.
+
+Puertas locales: ALL 35 GREEN.
+
 ## [Unreleased] - v413 (2026-12-13) - V529: ninguna peticion llevaba tope de tokens, asi que lo que generaba una respuesta lo decidia el servidor, y en llama-server y Ollama su defecto es «sin limite» (0.2.496)
 
 Lo pidio el autor el 2026-12-12 junto con el tope del kit, y lo destapo la revision

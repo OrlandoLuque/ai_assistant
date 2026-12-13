@@ -153,7 +153,16 @@ pub fn suggested_models_for(provider: &AiProvider) -> Vec<CuratedModel> {
 /// without AVX2 against 2.0 for Bonsai 1.7B `Q1_0`, 8.4 with AVX2 against 95,
 /// and 473 against 479 on a card (Vulkan); the 4B 3.3, 3.6 and 302. Quality
 /// in `docs/MODEL_BENCHMARKS.md`, entry of that day.
-const TERNARY_G64_REQUIREMENTS: &str = "Needs a recent llama.cpp: `Q2_0` is in upstream now, but a build from before it landed cannot load these. On a processor with AVX2 it writes about a tenth as fast as the 1-bit Bonsai, having no kernel for it; on one without AVX2 it is the quicker of the two.";
+///
+/// # «Without AVX2 it is the quicker of the two» was a build artefact (V530)
+///
+/// The 2.0 for Bonsai without AVX2 came from a floor engine compiled without
+/// its SSSE3 kernels (MSVC never defines `__SSSE3__` without AVX; fixed in
+/// the kit's N207). With them, the same Bonsai writes 34.8 tok/s there and
+/// the ternary still 7.8: it is the slower of the two on every x86
+/// processor measured, so the sentence no longer offers a niche it does not
+/// have.
+const TERNARY_G64_REQUIREMENTS: &str = "Needs a recent llama.cpp: `Q2_0` is in upstream now, but a build from before it landed cannot load these. On a processor it writes several times slower than the 1-bit Bonsai, having no x86 kernel for it; on a graphics card the two are about as fast.";
 
 /// Return every curated entry.
 pub fn all_curated_models() -> &'static [CuratedModel] {

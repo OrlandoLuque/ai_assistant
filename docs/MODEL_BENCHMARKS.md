@@ -161,6 +161,40 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-13 — el motor «para cualquier procesador» se compilaba sin sus núcleos SSSE3, y eso era todo lo que hundía a los modelos de 1 bit
+
+Lo vio la revisión de afirmaciones externas del día, leyendo el código del fork en el commit del
+motor del kit (`5d80cff0b`): `ggml-cpu-impl.h` define `__SSE3__`/`__SSSE3__` en MSVC **solo si hay
+AVX**, y la compilación de suelo del kit es `/arch:SSE4.2` sin AVX. Así que **ningún núcleo SSSE3**
+de ggml entraba en ella: el de `Q1_0` (`arch/x86/quants.c:733`) y al menos otros dos. Todo
+procesador con SSE4.2 tiene SSSE3.
+
+Medido el mismo día, mismo código fuente, las dos compilaciones alternadas, tres rondas, en la
+máquina de siempre y con una copia de seguridad de disco corriendo de fondo (por eso solo cuentan
+las proporciones dentro de la tanda):
+
+| modelo | `cpu` (escribir / leer) | `cpu` con SSSE3 | |
+|---|---|---|---|
+| Bonsai 1.7B `Q1_0` | 2,07 / 4,1 | **34,8 / 63** | 17 veces |
+| Ternary 1.7B `Q2_0_g64` | 7,84 / 11,0 | 7,84 / 11,2 | igual |
+| Qwen2.5 1.5B `Q4_K_M` | 7,78 / 11,7 | 7,76 / 11,8 | igual |
+
+El texto generado es el mismo en las dos. Y el motor reconstruido con el script ya arreglado dio
+lo mismo (2,07 → 35,1).
+
+**Lo que esto deshace:**
+
+- La conclusión de N167–N172 en el kit y de la entrada de ayer: «los modelos de 1 bit se hunden
+  sin AVX2». Era la compilación, no el procesador ni el formato.
+- La premisa de «ternaria en máquinas viejas» (decisión del autor del 2026-12-12): con el motor
+  arreglado, la Bonsai 1.7B escribe cuatro veces y media más que la ternaria y ocupa la mitad. El
+  kit vuelve a elegir la Bonsai ahí (su N208), avisando al autor.
+- La frase de requisitos de las ternarias en el catálogo, que les daba ese nicho (V530).
+
+**Lo que no se ha medido:** la Bonsai 4B y 8B con el motor arreglado (la constante del kit asume
+que escalan con el tamaño, como las ternarias), y la mejora en procesadores reales sin AVX2: aquí se
+ejecutó la compilación de suelo en una máquina que sí tiene AVX2.
+
 ### 2026-12-12 — las ternarias pequeñas: en un procesador sin AVX2 son las más rápidas del catálogo, y en uno con AVX2 las más lentas
 
 Pedido por el autor al decidir qué hacer con las tres entradas `TernaryBonsai-*.gguf` del
