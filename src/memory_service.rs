@@ -127,7 +127,10 @@ pub struct MemoryServiceConfig {
     pub decay_factor: f64,
     /// Auto-flush interval (0 = disabled).
     pub flush_interval: Duration,
-    /// Path for persistence (empty = no persistence).
+    /// Path for persistence (empty = no persistence). The whole state ---
+    /// plans, episodes, procedures, entities --- is written there every
+    /// `flush_interval` and on shutdown, and read back when the service
+    /// starts (since V528; before, only plans were written and nothing read).
     pub persistence_path: String,
 }
 
@@ -217,6 +220,11 @@ fn run_memory_service_loop(rx: mpsc::Receiver<MemoryCommand>, config: MemoryServ
     // Plan store: simple in-memory map of plan_id -> JSON string
     let mut plan_store: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+
+    // What an earlier run wrote, before the first command (V528).
+    if !config.persistence_path.is_empty() {
+        load_from_disk(&mut manager, &mut plan_store, &config.persistence_path);
+    }
 
     let flush_interval = if config.flush_interval.is_zero() {
         Duration::from_secs(3600) // effectively disabled
@@ -400,19 +408,97 @@ fn recall_by_tags(store: &EpisodicStore, tags: &[String], top_k: usize) -> Vec<E
         .collect()
 }
 
-/// Flush memory state to disk.
+/// Write the whole memory state to `path`: plans, episodes, procedures and
+/// entities (V528).
+///
+/// Until V528 this wrote **the plans and nothing else**, under a comment that
+/// promised «the episodic and entity data», and nothing ever read the file
+/// back. A service configured with `persistence_path` lost every episode,
+/// procedure and entity at each restart while looking persistent.
+///
+/// Written to `<path>.writing` and renamed over `path`, so a process killed
+/// mid-write leaves the previous file and not half of a new one. A store that
+/// cannot serialise is left out of the file and said on stderr, rather than
+/// failing the whole flush: what can be kept is kept.
 fn flush_to_disk(
-    _manager: &AdvancedMemoryManager,
-    _plan_store: &std::collections::HashMap<String, String>,
+    manager: &AdvancedMemoryManager,
+    plan_store: &std::collections::HashMap<String, String>,
     path: &str,
 ) {
-    // Serialize manager state and plan store to the given path
-    // For now, use JSON serialization of the episodic and entity data
-    let data = serde_json::json!({
-        "plans": _plan_store,
+    let mut data = serde_json::json!({
+        "version": PERSISTENCE_VERSION,
+        "plans": plan_store,
     });
-    if let Ok(json) = serde_json::to_string_pretty(&data) {
-        let _ = std::fs::write(path, json);
+    let stores: [(&str, Result<String, crate::error::AiError>); 3] = [
+        ("episodes", manager.episodic.to_json()),
+        ("procedures", manager.procedural.to_json()),
+        ("entities", manager.entities.to_json()),
+    ];
+    for (key, json) in stores {
+        match json.map(|j| serde_json::from_str::<serde_json::Value>(&j)) {
+            Ok(Ok(value)) => data[key] = value,
+            Ok(Err(e)) => eprintln!("[memory_service] {key} not saved: {e}"),
+            Err(e) => eprintln!("[memory_service] {key} not saved: {e}"),
+        }
+    }
+    let Ok(json) = serde_json::to_string_pretty(&data) else {
+        return;
+    };
+    let writing = format!("{path}.writing");
+    if std::fs::write(&writing, json).is_ok() && std::fs::rename(&writing, path).is_err() {
+        let _ = std::fs::remove_file(&writing);
+    }
+}
+
+/// The shape [`flush_to_disk`] writes. A file without it is from before V528
+/// and holds only `plans`, which still loads.
+const PERSISTENCE_VERSION: u32 = 1;
+
+/// Read back what [`flush_to_disk`] wrote, so `persistence_path` means what
+/// it says (V528). Nothing did before: a restarted service began empty.
+///
+/// A file that is there but cannot be read is moved to `<path>.unreadable`
+/// first and the service starts empty, because otherwise the next flush would
+/// write over it and lose all of it --- the kit's `preferences.json` did
+/// exactly that until its N186. A missing file is a first start, not an error.
+fn load_from_disk(
+    manager: &mut AdvancedMemoryManager,
+    plan_store: &mut std::collections::HashMap<String, String>,
+    path: &str,
+) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let data = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(data) if data.is_object() => data,
+        _ => {
+            let aside = format!("{path}.unreadable");
+            let _ = std::fs::rename(path, &aside);
+            eprintln!("[memory_service] {path} could not be read; kept as {aside}");
+            return;
+        }
+    };
+    if let Some(plans) = data.get("plans").and_then(|p| p.as_object()) {
+        for (id, plan) in plans {
+            if let Some(plan) = plan.as_str() {
+                plan_store.insert(id.clone(), plan.to_string());
+            }
+        }
+    }
+    if let Some(v) = data.get("episodes") {
+        if let Err(e) = manager.episodic.from_json(&v.to_string()) {
+            eprintln!("[memory_service] episodes not loaded: {e}");
+        }
+    }
+    if let Some(v) = data.get("procedures") {
+        if let Err(e) = manager.procedural.from_json(&v.to_string()) {
+            eprintln!("[memory_service] procedures not loaded: {e}");
+        }
+    }
+    if let Some(v) = data.get("entities") {
+        if let Err(e) = manager.entities.from_json(&v.to_string()) {
+            eprintln!("[memory_service] entities not loaded: {e}");
+        }
     }
 }
 
@@ -818,10 +904,13 @@ mod tests {
 
     #[test]
     fn test_consolidation_runs() {
+        // It asserted nothing until V528 --- its own comment said «just verify
+        // no panic» --- because nothing the service exposes shows a
+        // procedure. The flush does, since V528 writes them too.
+        let dir = tempfile::tempdir().expect("dir");
         let svc = start_memory_service(MemoryServiceConfig::default());
         let handle = svc.handle();
 
-        // Add some episodes
         for i in 0..5 {
             handle.add_episode(make_episode(
                 &format!("ep{}", i),
@@ -829,19 +918,82 @@ mod tests {
                 &["search"],
             ));
         }
-
         settle(
             || handle.recall_by_tags(vec!["search".to_string()], 10),
             |r| r.len() == 5,
         );
         handle.consolidate();
-        // Se queda a proposito: este test no comprueba nada ---lo dice su propio comentario---,
-        // asi que no hay nada que esperar. Un test que no afirma nada es cosa aparte.
-        std::thread::sleep(Duration::from_millis(50));
 
-        // Just verify no panic — consolidation may or may not produce procedures
-        // depending on the consolidator's logic
+        let path = dir.path().join("state.json");
+        let path_str = path.to_string_lossy().into_owned();
+        let procedures = settle(
+            || {
+                handle.flush(&path_str);
+                // A rendezvous query after the flush: commands run in order,
+                // so once it answers the file has been written.
+                let _ = handle.list_plans();
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v["procedures"].as_array().map(|a| a.len()))
+                    .unwrap_or(0)
+            },
+            |n| *n > 0,
+        );
+        assert!(procedures > 0, "five identical episodes made no procedure");
         svc.shutdown();
+    }
+
+    #[test]
+    fn what_a_service_kept_is_there_after_a_restart() {
+        // V528: `persistence_path` wrote the plans only, and nothing read the
+        // file back, so a restarted service began empty.
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir
+            .path()
+            .join("memory.json")
+            .to_string_lossy()
+            .into_owned();
+        let config = MemoryServiceConfig::default().with_persistence_path(path.clone());
+
+        let first = start_memory_service(config.clone());
+        let handle = first.handle();
+        handle.add_episode(make_episode("ep1", "the user likes tea", &["taste"]));
+        handle.add_entity(make_entity("e1", "Rust Language", "programming_language"));
+        handle.save_plan("p1", "{\"steps\":[]}");
+        settle(|| handle.list_plans(), |p| p.len() == 1);
+        first.shutdown();
+
+        let second = start_memory_service(config);
+        let handle = second.handle();
+        let episodes = settle(
+            || handle.recall_by_tags(vec!["taste".to_string()], 5),
+            |r| !r.is_empty(),
+        );
+        assert_eq!(episodes.len(), 1, "the episode came back");
+        assert!(
+            handle.query_entity("Rust Language").is_some(),
+            "and the entity"
+        );
+        assert_eq!(handle.load_plan("p1").as_deref(), Some("{\"steps\":[]}"));
+        second.shutdown();
+    }
+
+    #[test]
+    fn an_unreadable_memory_file_is_kept_aside_not_written_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("memory.json");
+        std::fs::write(&path, "not json at all").expect("write");
+        let config = MemoryServiceConfig::default()
+            .with_persistence_path(path.to_string_lossy().into_owned());
+        let svc = start_memory_service(config);
+        let _ = svc.handle().list_plans();
+        svc.shutdown();
+        let aside = dir.path().join("memory.json.unreadable");
+        assert_eq!(
+            std::fs::read_to_string(aside).expect("kept aside"),
+            "not json at all"
+        );
     }
 
     // ---- G1: Entity operations via MemoryHandle ----

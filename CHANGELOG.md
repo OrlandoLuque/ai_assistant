@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v412 (2026-12-13) - V528: el servicio de memoria con `persistence_path` guardaba solo los planes y no leia nada al arrancar, asi que cada reinicio empezaba vacio pareciendo persistente (0.2.495)
+
+Encontrado tirando del ultimo punto vivo de la cola PRIORITARIA (`2026-11-21_PRIORITARIAS.md`,
+P5'): «`test_consolidation_runs` no comprueba nada». No comprobaba nada porque **no habia nada
+que mirar**: el servicio no expone los procedimientos que crea la consolidacion. Y al buscar
+donde se verian, aparecio el defecto de verdad.
+
+| | antes | ahora |
+|---|---|---|
+| `flush_to_disk` (cada `flush_interval` y al cerrar) | escribia `plans` y nada mas, bajo un comentario que prometia «the episodic and entity data» | `plans`, `episodes`, `procedures` y `entities`, con `version: 1` |
+| al arrancar con `persistence_path` | nada lo leia | `load_from_disk` lo carga antes del primer comando |
+| fichero que existe y no se puede leer | --- | se aparta a `<ruta>.unreadable` antes de seguir, porque si no el volcado de cierre lo pisaria (lo que le paso al `preferences.json` del kit hasta su N186) |
+| escritura | `std::fs::write` directo | `<ruta>.writing` y renombrado: un proceso matado a mitad deja el fichero anterior |
+
+Un fichero de antes, que solo trae `plans`, sigue cargando: las claves que faltan se ignoran.
+
+Pruebas: `test_consolidation_runs` afirma ahora que cinco episodios iguales crean al menos un
+procedimiento, leido del volcado; `what_a_service_kept_is_there_after_a_restart` (episodio,
+entidad y plan sobreviven a parar y arrancar otro servicio con la misma ruta);
+`an_unreadable_memory_file_is_kept_aside_not_written_over`. Mutaciones, restaurando desde copia:
+volcar solo los planes, no cargar al arrancar y no apartar el fichero ilegible las detecta una
+prueba con nombre cada una.
+
+Lo que NO es:
+
+- **No anade API**: los procedimientos siguen sin poder pedirse a traves de `MemoryHandle`; la
+  prueba los lee del volcado. Si hace falta pedirlos, es otro cambio.
+- **No cambia que se guarde**: sin `persistence_path` no se escribe ni se lee nada, como antes.
+
+Buscado el mismo defecto en el resto del crate (comentarios «For now» junto a codigo que
+guarda): no aparece otro.
+
+Puertas locales: ALL 35 GREEN, 9.264 pruebas en `FEATURES_STD` (+2; la tercera prueba ya
+existia). La cifra publicada (9.260) sigue por detras a proposito, ahora por 4.
+
 ## [Unreleased] - v411 (2026-12-12) - V527: una respuesta transmitida que el motor cortaba en su tope de tokens llegaba como una respuesta entera, y medio parrafo se leia como el todo (0.2.494)
 
 Pedido por el autor el 2026-12-12 junto con el tope del kit (`ai_portable_kit` N201).
