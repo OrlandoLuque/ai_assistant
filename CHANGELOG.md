@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v417 (2026-12-15) - V533: la consolidacion del servicio de memoria creaba procedimientos que ninguna llamada de `MemoryHandle` devolvia (0.2.500)
+
+Apuntado en V528: desde entonces los procedimientos se guardan y se cargan con el resto de la
+memoria, pero un `MemoryHandle` solo podia pedir episodios, entidades y planes. Lo que
+`consolidate()` aprendia se escribia a disco y nadie podia preguntarlo.
+
+- `MemoryHandle::find_procedures(context)`: los procedimientos cuya condicion comparte una
+  palabra con el contexto, el mas fiable primero (`ProceduralMemory::find_by_condition`, que ya
+  existia). Bloquea con el mismo tope de 100 ms que las otras consultas.
+- `MemoryHandle::record_procedure_outcome(id, success)`: lo que mueve la confianza de un
+  procedimiento, que pasa a ser su tasa de acierto. Un id desconocido no hace nada, como
+  `update_entity` con un nombre que nadie tiene.
+- Dos variantes nuevas en `EpisodicCmd`, que es `#[non_exhaustive]`: no rompe a nadie.
+
+Prueba nueva, `a_learnt_procedure_can_be_asked_for_and_told_how_it_went`. Cuatro mutaciones, las
+cuatro detectadas: la consulta devuelve vacio, el resultado se ignora, el resultado se invierte, y
+la consulta ignora el contexto.
+
+Lo que NO es: el agente no consulta los procedimientos por su cuenta. Que el `AiAssistant` o el
+agente autonomo los usen al planificar es otra cosa, y no esta hecha.
+
+Cifras publicas, re-medidas juntas el 2026-12-15 con este cambio:
+
+| | antes | ahora |
+|---|---|---|
+| `FEATURES_STD` | 9.267 | 9.268 |
+| `--features full` | 7.463 | 7.464 |
+| minimo de ocho | 5.395 | 5.395 (no trae `memory_service`) |
+| `FEATURES_NETWORK` | 7.917 | 7.918 |
+| `#[test]` en `src/` | 10.362 | 10.363 |
+| LOC (definicion de la puerta) | 572.511 | 573.739 |
+
+Las pruebas no las habria movido por una: lo que obligo fue la LOC. Con las lineas de este
+cambio «568K» quedo a un 1,0 % de lo medido y `check_readme_numbers.py` salio en rojo en la
+bateria local; pasa a 574K en el README y la web. Y al cambiar las cifras, el sello de pruebas del
+README (`tests-9267`, sin separador) se me escapo a la busqueda de «9,267»: lo cazo la misma
+puerta («the README states more than one test count»). Apuntado en el procedimiento.
+
 ## [Unreleased] - v416 (2026-12-15) - V532: con el motor de suelo arreglado la Bonsai de 1 bit gana en procesador de 1.7B a 8B, y la ternaria 4B no gana en tarjeta a la Bonsai 8B del mismo peso (0.2.499)
 
 Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`, pedida por el autor

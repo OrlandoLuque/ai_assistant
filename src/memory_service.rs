@@ -10,7 +10,9 @@
 //! - `MemoryHandle`: ergonomic wrapper over `mpsc::Sender<MemoryCommand>` with
 //!   request-response via `sync_channel(0)` rendezvous
 
-use crate::advanced_memory::{AdvancedMemoryManager, EntityRecord, Episode, EpisodicStore};
+use crate::advanced_memory::{
+    AdvancedMemoryManager, EntityRecord, Episode, EpisodicStore, Procedure,
+};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -50,6 +52,15 @@ pub enum EpisodicCmd {
     },
     /// Run consolidation.
     Consolidate,
+    /// The procedures whose condition shares a word with `context`, most
+    /// confident first (V533). Response via rendezvous channel.
+    FindProcedures {
+        context: String,
+        reply: mpsc::SyncSender<Vec<Procedure>>,
+    },
+    /// Record whether following a procedure worked, which is what moves its
+    /// confidence (V533).
+    ProcedureOutcome { id: String, success: bool },
 }
 
 /// Commands for the entity store.
@@ -305,6 +316,19 @@ fn process_episodic(cmd: EpisodicCmd, manager: &mut AdvancedMemoryManager) {
         }
         EpisodicCmd::Consolidate => {
             manager.consolidate();
+        }
+        EpisodicCmd::FindProcedures { context, reply } => {
+            let found = manager
+                .find_procedures(&context)
+                .into_iter()
+                .cloned()
+                .collect();
+            let _ = reply.send(found);
+        }
+        EpisodicCmd::ProcedureOutcome { id, success } => {
+            // An id nobody has is a no-op, the same as `update_entity` on a
+            // name nobody has: a fire-and-forget command has nobody to tell.
+            let _ = manager.procedural.update_outcome(&id, success);
         }
     }
 }
@@ -570,6 +594,38 @@ impl MemoryHandle {
         let _ = self
             .sender
             .send(MemoryCommand::Episodic(EpisodicCmd::Consolidate));
+    }
+
+    /// The procedures consolidation learnt whose condition shares a word with
+    /// `context`, most confident first.
+    ///
+    /// Until V533 nothing a handle offered returned a procedure, so what
+    /// [`consolidate`](Self::consolidate) produced could be written to disk
+    /// and never asked for. Blocks with 100ms timeout, like the other queries.
+    pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(0);
+        let cmd = MemoryCommand::Episodic(EpisodicCmd::FindProcedures {
+            context: context.to_string(),
+            reply: reply_tx,
+        });
+        if self.sender.send(cmd).is_err() {
+            return Vec::new();
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap_or_default()
+    }
+
+    /// Say whether following procedure `id` worked. Its confidence becomes
+    /// its success rate, which is the order [`find_procedures`](Self::find_procedures)
+    /// answers in. An unknown id changes nothing.
+    pub fn record_procedure_outcome(&self, id: &str, success: bool) {
+        let _ = self
+            .sender
+            .send(MemoryCommand::Episodic(EpisodicCmd::ProcedureOutcome {
+                id: id.to_string(),
+                success,
+            }));
     }
 
     /// Add an entity record.
@@ -941,6 +997,54 @@ mod tests {
             |n| *n > 0,
         );
         assert!(procedures > 0, "five identical episodes made no procedure");
+        svc.shutdown();
+    }
+
+    #[test]
+    fn a_learnt_procedure_can_be_asked_for_and_told_how_it_went() {
+        // V533: consolidation made procedures that no handle call returned.
+        let svc = start_memory_service(MemoryServiceConfig::default());
+        let handle = svc.handle();
+        for i in 0..5 {
+            handle.add_episode(make_episode(
+                &format!("ep{}", i),
+                "repeated search task",
+                &["search"],
+            ));
+        }
+        settle(
+            || handle.recall_by_tags(vec!["search".to_string()], 10),
+            |r| r.len() == 5,
+        );
+        handle.consolidate();
+
+        let found = settle(
+            || handle.find_procedures("a search for flights"),
+            |p| !p.is_empty(),
+        );
+        assert!(!found.is_empty(), "the procedure from five episodes");
+        let id = found[0].id.clone();
+        assert_eq!(found[0].condition, "search");
+        assert!(
+            handle.find_procedures("bake bread").is_empty(),
+            "a context sharing no word with the condition"
+        );
+
+        // A failure makes its confidence the success rate: 0 of 1.
+        handle.record_procedure_outcome(&id, false);
+        let after = settle(
+            || handle.find_procedures("search"),
+            |p| p.iter().any(|p| p.id == id && p.failure_count == 1),
+        );
+        let it = after.iter().find(|p| p.id == id).expect("still there");
+        assert_eq!((it.success_count, it.failure_count), (0, 1));
+        assert_eq!(it.confidence, 0.0);
+
+        // An id nobody has changes nothing, and the service keeps answering.
+        handle.record_procedure_outcome("no-such-procedure", true);
+        let again = handle.find_procedures("search");
+        let it = again.iter().find(|p| p.id == id).expect("still there");
+        assert_eq!((it.success_count, it.failure_count), (0, 1));
         svc.shutdown();
     }
 
