@@ -161,6 +161,47 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-15 — con el motor de suelo arreglado, la Bonsai de 1 bit gana en procesador a todos los tamaños, y la ternaria 4B no tiene nicho en tarjeta
+
+Pedido por el autor («¿esos bonsais entonces no nos valen en ningún caso?»), sobre las ternarias.
+Misma máquina, el motor del kit reconstruido en N207, sin descargar nada: la Bonsai 4B y 8B ya
+estaban en disco desde julio.
+
+**Velocidad en procesador** (`n_predict` 64, temperatura 0, las dos compilaciones alternadas, dos
+rondas que dieron lo mismo; escribir / leer, tok/s):
+
+| modelo | tamaño | `cpu` (suelo) | `cpu-avx2` |
+|---|---|---|---|
+| Bonsai 1.7B `Q1_0` | 248 MB | 33,0 / 59 | 95 / 163 |
+| Bonsai 4B `Q1_0` | 572 MB | 15,3 / 24 | 44 / 63 |
+| Bonsai 8B `Q1_0` | 1,16 GB | **9,2** / 12,7 | 27,5 / 35 |
+| Ternary 4B `Q2_0_g64` | 1,14 GB | 3,3 / 4,2 | 3,7 / 4,5 |
+
+En el motor de suelo hasta la Bonsai 8B escribe más rápido que el Qwen2.5 1.5B `Q4_K_M` y la
+ternaria 1.7B (7,8 los dos, entrada del 13). La constante del kit para `Q1_0` (8,6 GB·tok/s)
+acierta en la 1.7B y la 4B (8,2 y 8,8) y se queda corta en la 8B (10,6): la subestima, que es el
+lado seguro.
+
+**Calidad en la tarjeta, a igual memoria** (`ai_cli qa --lexical` a temperatura 0,7, tres tandas;
+`code_gen_bench` 11 tareas × 3; escribir, medido en los registros del servidor durante esas
+mismas pruebas):
+
+| | Ternary 4B g64 (1,14 GB) | Bonsai 8B (1,16 GB) | Bonsai 4B (0,57 GB) |
+|---|---|---|---|
+| `ai_cli qa`, tres tandas | 16/18 | **18/18** | 15/18 |
+| `code_gen_bench` pass@1 | 11,00 | 11,00 | 10,67 |
+| escribir en `vulkan`, tok/s | 303 | 255 | 350 |
+
+Todos los fallos son el mismo escenario, `multi_fact_hard`. La ternaria 4B es un 19 % más rápida
+en tarjeta que la Bonsai 8B del mismo tamaño y no contesta mejor; en procesador va tres veces más
+lenta que ella.
+
+**Lo que esto dice de las ternarias:** ningún escenario medido en el que ganen. En procesador
+pierden siempre (no tienen núcleo x86); en tarjeta empatan o ganan algo de velocidad a costa de
+calidad, y a esas velocidades (250-300 tok/s) la diferencia no se nota al leer. Lo que **no** se ha
+medido: la ternaria 8B, ni con preguntas más difíciles que estas seis, que con todos los modelos de
+1 GB acertando casi todo apenas separan.
+
 ### 2026-12-13 — el motor «para cualquier procesador» se compilaba sin sus núcleos SSSE3, y eso era todo lo que hundía a los modelos de 1 bit
 
 Lo vio la revisión de afirmaciones externas del día, leyendo el código del fork en el commit del

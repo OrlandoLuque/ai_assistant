@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v416 (2026-12-15) - V532: con el motor de suelo arreglado la Bonsai de 1 bit gana en procesador de 1.7B a 8B, y la ternaria 4B no gana en tarjeta a la Bonsai 8B del mismo peso (0.2.499)
+
+Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`, pedida por el autor
+(«esos bonsais entonces no nos valen en ningun caso?», sobre las ternarias).
+
+Medido sin descargar nada, con el motor del kit reconstruido en su N207:
+
+| | suelo (escribir, tok/s) | `cpu-avx2` | tarjeta | `ai_cli qa` x3 | `code_gen_bench` |
+|---|---|---|---|---|---|
+| Bonsai 8B `Q1_0` (1,16 GB) | 9,2 | 27,5 | 255 | 18/18 | 11,00 |
+| Ternary 4B `Q2_0_g64` (1,14 GB) | 3,3 | 3,7 | 303 | 16/18 | 11,00 |
+| Bonsai 4B `Q1_0` (0,57 GB) | 15,3 | 44 | 350 | 15/18 | 10,67 |
+
+- En el motor de suelo hasta la Bonsai 8B escribe mas que el Qwen2.5 1.5B y la ternaria 1.7B
+  (7,8 los dos).
+- A igual memoria, la ternaria 4B es un 19 % mas rapida en tarjeta y no contesta mejor.
+
+Lo que NO es: una medida en un procesador viejo de verdad (la compilacion de suelo corrio en una
+maquina con AVX2), ni de la ternaria 8B, ni con preguntas que separen bien modelos de 1 GB: las
+seis de `ai_cli qa` las aciertan casi todas.
+
+No cambia codigo ni cifras publicas: sin pruebas nuevas.
+
 ## [Unreleased] - v415 (2026-12-13) - V531: las cifras publicas de pruebas iban siete por detras desde 0.2.488, y la frase con fecha de la guia restaba la cifra anterior (0.2.498)
 
 Re-medidas el 2026-12-13 en 0.2.497, las cuatro con su comando:
