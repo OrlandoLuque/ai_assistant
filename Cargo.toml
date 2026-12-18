@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.500"
+version = "0.2.501"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -805,8 +805,13 @@ bytes = { version = "1", optional = true }
 # esta entre ellas** --- o sea que 49.x es una rama sin mantener y no hay
 # ninguna 49 a la que subir. De las dos vivas se elige la mas nueva: 50.0.4
 # tambien valdria hoy, pero es la que recibira el siguiente lote.
-wasmtime = { version = "51.0.1", optional = true, default-features = false, features = ["cranelift", "runtime"] }
-wasmtime-wasi = { version = "51.0.1", optional = true }
+# 51.0.2: RUSTSEC-2026-0691/0692/0693 aparecieron el 2026-12-17 contra 51.0.1
+# (entrada anidada en una fibra async con limite de pila nuevo, Winch
+# desincronizando el puntero de pila en table.copy/fill/init, y el GC de otro
+# hilo sin ver las raices de la pila Wasm). Suelo subido para que no se pueda
+# volver a resolver la vulnerable (V534).
+wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["cranelift", "runtime"] }
+wasmtime-wasi = { version = "51.0.2", optional = true }
 # Ed25519 signatures for skill integrity and ledger event attestation
 # 3.0.0 and not 2.x on purpose: RUSTSEC-2026-0620 (AVX-512 scalar
 # multiplication) lists `>= 5.1.0` of `curve25519-dalek` as its ONLY patched

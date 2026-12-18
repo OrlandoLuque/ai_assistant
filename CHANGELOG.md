@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v418 (2026-12-18) - V534: tres advisories nuevas de wasmtime contra 51.0.1, la version que V506 eligio, parcheadas en 51.0.2 de la misma rama (0.2.501)
+
+### El hallazgo
+
+`Supply Chain` se puso rojo el 2026-12-18 en su ejecucion programada, sobre `29e1e88` (V533),
+sin que cambiara una linea: `cargo-audit` y `cargo-deny` vieron tres advisories publicadas el
+dia anterior contra `wasmtime 51.0.1`.
+
+| advisory | que permite |
+|---|---|
+| RUSTSEC-2026-0691 | una entrada Wasm anidada en una fibra async recibe un limite de pila nuevo: el invitado puede abortar al anfitrion |
+| RUSTSEC-2026-0692 | en Winch, `table.copy`, `table.fill` y `table.init` desincronizan el puntero de pila nativo: el invitado puede corromper memoria del anfitrion |
+| RUSTSEC-2026-0693 | el GC lanzado desde otro hilo no ve las raices de la pila Wasm y corrompe el monton: panico del anfitrion |
+
+Las tres declaran parcheada la rama 51 desde `51.0.2`, asi que esta vez no hay que cambiar de
+rama como en V506: es una subida de parche.
+
+### Lo que se hizo
+
+`wasmtime` y `wasmtime-wasi` pasan a pedir **`51.0.2`** en `Cargo.toml`, para que la vulnerable
+no se pueda volver a resolver, y el lock mueve la familia entera a la vez: `wasmtime-wasi` clava
+`wiggle` con `=` y `wiggle` clava `wasmtime-environ`, asi que `cargo update -p wasmtime` solo
+**falla**, igual que en V474. Son **32 paquetes** del lock: 19 de wasmtime/wiggle/pulley a
+`51.0.2` y 13 de cranelift de `0.138.1` a `0.138.2`, y nada mas. No hay ninguna caja compartida
+con el resto del grafo (en V506 era `libc`).
+
+No se suprime nada: la lista de ignorados no cambia.
+
+### Lo que NO es
+
+No toca la exposicion de `skill-forge`, que sigue siendo la unica feature que mete wasmtime y
+sigue fuera de `full`. Cero lineas de `src/`, cero tests nuevos: ninguna cifra publica se mueve.
+
+### Verificacion
+
+- Contra la base de advisories **de hoy**, con `cargo audit -f` sobre cada lock: el de V533 da
+  las tres; el nuevo, ninguna, y lo que queda esta todo en `deny.toml`, comparado uno a uno.
+- **La primera comprobacion local mintio dos veces.** La base local era del 2026-12-07 y
+  `cargo deny fetch` no la actualizaba ni decia nada: git rechaza ese clon por ser de otro
+  propietario. Se actualizo con `git -c safe.directory`. Y despues, para comprobar la
+  polaridad, `cargo deny` sobre el lock viejo dio verde porque re-resuelve con el
+  `Cargo.toml` nuevo, que ya exige `51.0.2`: estaba auditando el lock arreglado. `cargo audit
+  -f` lee el fichero tal cual, y con el si sale la polaridad correcta.
+- `cargo check --features skill-forge --lib`, el comando del trabajo de CI: verde. `cargo test
+  --features skill-forge --lib skill_forge`: **60** verdes.
+- Puertas locales: **ALL 33 GREEN** (fmt, las siete de clippy derivadas de `ci.yml`, tres de tests y las de python), con `SKIP_DOC_LINKS=1` porque un cambio de lock no mueve un
+  enlace de rustdoc.
+
+---
+
 ## [Unreleased] - v417 (2026-12-15) - V533: la consolidacion del servicio de memoria creaba procedimientos que ninguna llamada de `MemoryHandle` devolvia (0.2.500)
 
 Apuntado en V528: desde entonces los procedimientos se guardan y se cargan con el resto de la
