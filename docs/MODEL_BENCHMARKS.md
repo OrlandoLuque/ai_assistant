@@ -161,6 +161,62 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-19 — con el fork de PrismML de diciembre, `PQ2_0` deja de ser el formato lento y gana en el procesador de suelo
+
+Pedido por el autor al decidir si avisar al fork de que `PQ2_0` daba en Vulkan un texto distinto
+que en CPU (entrada del 12). Antes de contestar se miró si la condición seguía: el fork
+(`origin/prism`, `751851bfd`, 2026-12-14) **ya tiene núcleos Vulkan para `PQ2_0`** (y una variante
+`PQ2_0M`); el del kit (`5d80cff0b`, septiembre) no los tenía.
+
+Compilado aparte (otra copia de trabajo, sin tocar el motor del kit), con las opciones de
+`scripts/build-engine.ps1` del kit para `cpu` y `cpu-avx2`, y una compilación Vulkan.
+`llama-bench`, `pp512` / `tg64`, tres repeticiones, dos rondas que dieron lo mismo, 8 hilos (lo que
+elige `llama-bench`). **Otro instrumento que las entradas anteriores** (que medían a través del
+servidor), así que las cifras de esas entradas no se comparan una a una con estas.
+
+**¿Hay un fallo que avisar? No.** Perplejidad sobre texto propio del proyecto (README del kit y
+dos documentos de `docs/`, 30 trozos de 512):
+
+| | CPU | Vulkan | diferencia |
+|---|---|---|---|
+| Ternary 1.7B `PQ2_0` | 31,267 | 31,301 | 0,034 |
+| Ternary 1.7B `Q2_0_g64` | 31,283 | 31,315 | 0,033 |
+
+La diferencia entre CPU y tarjeta es la misma en los dos formatos: redondeo, no un fallo. Lo que
+el 12 se vio en el motor viejo no se puede juzgar ya (allí `PQ2_0` en tarjeta volvía a la CPU para
+las multiplicaciones), y en el nuevo no pasa.
+
+**Velocidad al escribir / al leer** (tok/s):
+
+| | `cpu` (suelo) | `cpu-avx2` | `vulkan` |
+|---|---|---|---|
+| Ternary 1.7B `PQ2_0` (436 MiB) | **50,0** / 76 | 89,5 / 184 | **498** / 18.100 |
+| Ternary 1.7B `Q2_0_g64` (462 MiB) | 7,9 / 10,9 | 85 / 131 | 409 ± 67 / 18.900 |
+| Bonsai 1.7B `Q1_0` (248 MB) | 41,0 / 60 | **114** / 257 | --- |
+
+- En el **procesador de suelo**, `PQ2_0` escribe 6 veces más rápido que g64 y algo más que la
+  Bonsai 1.7B, con la misma calidad que g64 (mismos pesos, perplejidad igual).
+- Con **AVX2**, g64 ya no es lento en este fork (85 frente a 8,4 en el del kit): los dos formatos
+  ternarios empatan y la Bonsai sigue siendo la más rápida.
+- En **tarjeta** `PQ2_0` es algo más rápida que g64; las dos sobran para leer.
+
+**Error mío por el camino:** la primera cifra de CPU con AVX2 (`PQ2_0` 80 contra g64 17) salió de
+la compilación Vulkan, que no lleva FMA/F16C/BMI2 como la del kit. Con las opciones del kit
+empatan. Una compilación con otras opciones contesta a otra pregunta.
+
+**Lo que esto cambia:** la conclusión del 15 («las ternarias no ganan en ningún escenario medido»)
+vale para el motor que lleva el kit, **no para el fork de diciembre**: con él, la ternaria 1.7B en
+`PQ2_0` sería la más rápida en el procesador de suelo. Usarla obliga a cambiar el motor del kit
+(tres meses de cambios del fork), y eso es una decisión aparte. Sin medir: la 4B y la 8B en
+`PQ2_0`, y la calidad en `ai_cli qa` (no debería cambiar: son los mismos pesos).
+
+**Y un hallazgo sobre el suelo, del que depende la prueba en el Q6600:** el motor `cpu` del kit
+compila ggml con `/arch:SSE4.2` (es lo que `GGML_SSE42=ON` hace con MSVC, comprobado en
+`ggml-cpu.vcxproj`), y su binario contiene instrucciones SSE4.1/4.2 (`pmulld`, `pmovsx*`,
+`ptest`, `pcmpestri`). O sea que su suelo es **SSE4.2** (Intel 2008, AMD 2011), no «cualquier
+x86-64» como dicen el kit y su script. Un Core 2 como el Q6600 está por debajo. Windows 11 24H2
+ya exige SSE4.2, así que solo afecta a equipos con Windows 10.
+
 ### 2026-12-15 — con el motor de suelo arreglado, la Bonsai de 1 bit gana en procesador a todos los tamaños, y la ternaria 4B no tiene nicho en tarjeta
 
 Pedido por el autor («¿esos bonsais entonces no nos valen en ningún caso?»), sobre las ternarias.

@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v419 (2026-12-19) - V535: con el fork de PrismML de diciembre `PQ2_0` tiene nucleos Vulkan y x86, y en el procesador de suelo la ternaria 1.7B pasa de la mas lenta a la mas rapida (0.2.502)
+
+Solo documentacion: entrada del 2026-12-19 en `docs/MODEL_BENCHMARKS.md`. Pedido por el autor al
+decidir si avisar al fork de que `PQ2_0` daba en Vulkan otro texto que en CPU (entrada del 12).
+
+### Lo que se midio
+
+El fork (`origin/prism`, `751851bfd`, 2026-12-14) compilado aparte con las opciones del kit; el
+motor que lleva el kit no se toco. `llama-bench`, dos rondas.
+
+- **No hay fallo que avisar.** Perplejidad CPU contra Vulkan: 0,034 de diferencia con `PQ2_0` y
+  0,033 con `Q2_0_g64`. Es redondeo.
+- **Escribiendo en el procesador de suelo:** `PQ2_0` 50,0 tok/s, `Q2_0_g64` 7,9, Bonsai 1.7B
+  `Q1_0` 41,0. Con AVX2: 89,5 / 85 / 114. En tarjeta: 498 / 409.
+- La conclusion del 15 («las ternarias no ganan en ningun escenario medido») sigue valiendo para
+  el motor del kit, no para este fork. Cambiar el motor del kit lo decide el autor.
+
+### Y un hallazgo sobre el suelo
+
+El motor `cpu` del kit compila ggml con `/arch:SSE4.2` (lo que `GGML_SSE42=ON` hace con MSVC) y su
+binario lleva instrucciones SSE4.1/4.2: su suelo es SSE4.2, no «cualquier x86-64». Un Core 2 queda
+por debajo. Esta en la entrada; el arreglo es del kit y esta sin decidir.
+
+### Lo que NO es
+
+Puertas locales ALL 33 GREEN (`SKIP_DOC_LINKS=1`), y `check_documented_cli.py` a mano sobre
+`docs/*.md`, que la bateria no corre: OK.
+
+
+Cero lineas de `src/`, ninguna cifra publica se mueve. Un error mio, apuntado en la entrada: la
+primera cifra con AVX2 salio de una compilacion sin FMA/F16C/BMI2 y hacia parecer `Q2_0_g64` 4,6
+veces mas lenta; con las opciones del kit empatan.
+
+---
+
 ## [Unreleased] - v418 (2026-12-18) - V534: tres advisories nuevas de wasmtime contra 51.0.1, la version que V506 eligio, parcheadas en 51.0.2 de la misma rama (0.2.501)
 
 ### El hallazgo
