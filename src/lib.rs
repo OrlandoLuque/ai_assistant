@@ -2761,8 +2761,8 @@ pub use advanced_memory::{
     FactExtractor as MemoryFactExtractor, FactStore as MemoryFactStore, FeedbackOutcome,
     LlmFactExtractor, MemoryConsolidator, PatternFactExtractor, ProceduralStore, Procedure,
     ProcedureCategory, ProcedureEvolver, ProcedureExport, ProcedureFeedback,
-    ProcedureImportOptions, ProcedureImportResult, SemanticFact, TemporalEdge, TemporalEdgeType,
-    TemporalGraph, TemporalQuery, TemporalQueryType,
+    ProcedureImportOptions, ProcedureImportResult, SemanticFact, SharedProceduralStore,
+    TemporalEdge, TemporalEdgeType, TemporalGraph, TemporalQuery, TemporalQueryType,
 };
 
 #[cfg(feature = "advanced-memory")]

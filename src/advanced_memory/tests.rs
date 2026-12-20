@@ -811,7 +811,7 @@ fn test_consolidation_all_identical() {
 fn test_manager_new() {
     let mgr = AdvancedMemoryManager::new();
     assert_eq!(mgr.episodic.len(), 0);
-    assert_eq!(mgr.procedural.len(), 0);
+    assert_eq!(mgr.procedural.lock().len(), 0);
     assert_eq!(mgr.entities.len(), 0);
 }
 
@@ -819,7 +819,7 @@ fn test_manager_new() {
 fn test_manager_with_config() {
     let mgr = AdvancedMemoryManager::with_config(500, 200, 0.01);
     assert_eq!(mgr.episodic.len(), 0);
-    assert_eq!(mgr.procedural.len(), 0);
+    assert_eq!(mgr.procedural.lock().len(), 0);
 }
 
 #[test]
@@ -833,7 +833,7 @@ fn test_manager_add_episode() {
 fn test_manager_add_procedure() {
     let mut mgr = AdvancedMemoryManager::new();
     mgr.add_procedure(make_procedure("p1", "proc", "cond", 0.8));
-    assert_eq!(mgr.procedural.len(), 1);
+    assert_eq!(mgr.procedural.lock().len(), 1);
 }
 
 #[test]
@@ -916,7 +916,7 @@ fn test_manager_full_lifecycle() {
     assert!(result.clusters_found >= 1 || result.procedures_created.is_empty());
 
     // Verify procedures were added
-    let total_procs = mgr.procedural.len();
+    let total_procs = mgr.procedural.lock().len();
     assert!(total_procs >= result.procedures_created.len());
 }
 
@@ -934,7 +934,7 @@ fn test_manager_consolidate_adds_procedures() {
     let result = mgr.consolidate();
     assert!(!result.procedures_created.is_empty());
     assert!(
-        !mgr.procedural.is_empty(),
+        !mgr.procedural.lock().is_empty(),
         "Consolidation should add procedures to the store"
     );
 }

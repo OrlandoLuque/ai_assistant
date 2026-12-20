@@ -3,13 +3,17 @@
 use super::consolidation::{ConsolidationResult, MemoryConsolidator};
 use super::entity::{EntityRecord, EntityStore};
 use super::episodic::{Episode, EpisodicStore};
-use super::procedural::{ProceduralStore, Procedure};
+use super::procedural::{Procedure, SharedProceduralStore};
 use crate::error::AiError;
 
 /// Unified manager that owns all three memory stores plus the consolidator.
 pub struct AdvancedMemoryManager {
     pub episodic: EpisodicStore,
-    pub procedural: ProceduralStore,
+    /// Shared since V536 (it was a plain `ProceduralStore`), so that a
+    /// conversation can consult and teach the same store consolidation
+    /// writes to. Replacing it with another handle is how a manager is made
+    /// to use a store that already exists.
+    pub procedural: SharedProceduralStore,
     pub entities: EntityStore,
     pub consolidator: MemoryConsolidator,
 }
@@ -20,7 +24,7 @@ impl AdvancedMemoryManager {
     pub fn new() -> Self {
         Self {
             episodic: EpisodicStore::new(1000, 0.001),
-            procedural: ProceduralStore::new(500),
+            procedural: SharedProceduralStore::with_capacity(500),
             entities: EntityStore::new(),
             consolidator: MemoryConsolidator::new(),
         }
@@ -30,7 +34,7 @@ impl AdvancedMemoryManager {
     pub fn with_config(episodic_max: usize, procedural_max: usize, decay: f64) -> Self {
         Self {
             episodic: EpisodicStore::new(episodic_max, decay),
-            procedural: ProceduralStore::new(procedural_max),
+            procedural: SharedProceduralStore::with_capacity(procedural_max),
             entities: EntityStore::new(),
             consolidator: MemoryConsolidator::new(),
         }
@@ -49,7 +53,7 @@ impl AdvancedMemoryManager {
 
     /// Add a procedure to the procedural store.
     pub fn add_procedure(&mut self, procedure: Procedure) {
-        self.procedural.add(procedure);
+        self.procedural.lock().add(procedure);
     }
 
     /// Add an entity record.
@@ -70,8 +74,9 @@ impl AdvancedMemoryManager {
     pub fn consolidate(&mut self) -> ConsolidationResult {
         let episodes = self.episodic.all().to_vec();
         let result = self.consolidator.consolidate(&episodes);
+        let mut procedural = self.procedural.lock();
         for proc in &result.procedures_created {
-            self.procedural.add(proc.clone());
+            procedural.add(proc.clone());
         }
         result
     }
@@ -82,8 +87,16 @@ impl AdvancedMemoryManager {
     }
 
     /// Find procedures matching a context.
-    pub fn find_procedures(&self, context: &str) -> Vec<&Procedure> {
-        self.procedural.find_by_condition(context)
+    ///
+    /// Copies since V536: the store is shared behind a lock, and a reference
+    /// cannot outlive the lock.
+    pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
+        self.procedural
+            .lock()
+            .find_by_condition(context)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// Find an entity by name.

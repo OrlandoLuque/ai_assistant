@@ -14,8 +14,15 @@
 //! `ProcedureEvolver::new(EvolutionConfig::default())` — and one of them
 //! (`load_procedures`) had to remember to check whether the evolver already
 //! existed. Here it is one method, so there is one place that can be wrong.
+//!
+//! Since V536 the store is a [`SharedProceduralStore`], so it can be the very
+//! store a memory service consolidates into (see [`share`](ProceduralMemory::share)).
+//! The evolver stays here, per conversation: it is the history of what this
+//! conversation reported, not part of the store.
 
-use crate::advanced_memory::{EvolutionConfig, ProceduralStore, ProcedureEvolver};
+use crate::advanced_memory::{
+    EvolutionConfig, ProceduralStore, ProcedureEvolver, SharedProceduralStore,
+};
 
 /// Procedures the assistant injects into the system prompt, and their feedback.
 ///
@@ -26,8 +33,9 @@ use crate::advanced_memory::{EvolutionConfig, ProceduralStore, ProcedureEvolver}
 /// both leave the store and the evolver consistent.
 pub(crate) struct ProceduralMemory {
     /// Workflow procedures, checklists and methodologies. `Some` means
-    /// procedural memory is enabled.
-    pub(crate) store: Option<ProceduralStore>,
+    /// procedural memory is enabled. Possibly shared with a memory service or
+    /// another conversation (V536).
+    pub(crate) store: Option<SharedProceduralStore>,
     /// Confidence tracking for those procedures via outcome feedback. `Some`
     /// whenever `store` is `Some`.
     pub(crate) evolver: Option<ProcedureEvolver>,
@@ -52,9 +60,11 @@ impl ProceduralMemory {
         }
     }
 
-    /// Enable with a fresh, empty store of the given capacity.
+    /// Enable with a fresh, empty store of the given capacity, of this
+    /// conversation alone. A store it was sharing is let go, not emptied.
     pub(crate) fn enable(&mut self, max_procedures: usize) {
-        self.store = Some(ProceduralStore::new(max_procedures));
+        self.store = Some(SharedProceduralStore::with_capacity(max_procedures));
+        self.active_ids.clear();
         self.ensure_evolver();
     }
 
@@ -62,8 +72,28 @@ impl ProceduralMemory {
     ///
     /// Separate from [`enable`](Self::enable) because the caller already has
     /// the procedures and must not lose them to a fresh store.
+    ///
+    /// If a store is already in use, its **contents** are replaced and it stays
+    /// the same store (V536): a conversation sharing the memory service's store
+    /// that loads a file keeps sharing it, and the service sees the file's
+    /// procedures too. Swapping in a private store instead would cut the link
+    /// without a word, which is the defect sharing exists to remove.
     pub(crate) fn adopt(&mut self, store: ProceduralStore) {
+        match &self.store {
+            Some(shared) => *shared.lock() = store,
+            None => self.store = Some(SharedProceduralStore::new(store)),
+        }
+        self.ensure_evolver();
+    }
+
+    /// Use `store`, which someone else also uses: a memory service's
+    /// (`MemoryServiceHandle::procedural_store`) or another conversation's.
+    ///
+    /// The ids injected this turn belonged to the previous store, so they are
+    /// dropped rather than reported against this one.
+    pub(crate) fn share(&mut self, store: SharedProceduralStore) {
         self.store = Some(store);
+        self.active_ids.clear();
         self.ensure_evolver();
     }
 
@@ -72,6 +102,9 @@ impl ProceduralMemory {
     /// The `active_ids` clear is the part that is easy to forget: leaving them
     /// behind would let an outcome report arrive for a procedure that no longer
     /// exists.
+    ///
+    /// A shared store is let go, not emptied: whoever else holds it keeps its
+    /// procedures.
     pub(crate) fn disable(&mut self) {
         self.store = None;
         self.evolver = None;
@@ -131,10 +164,74 @@ mod tests {
         p.adopt(store);
         assert!(p.evolver.is_some());
         assert_eq!(
-            p.store.as_ref().map(|s| s.len()),
+            p.store.as_ref().map(|s| s.lock().len()),
             Some(1),
             "adopt must not replace the caller's procedures with an empty store"
         );
+    }
+
+    fn one_procedure(id: &str) -> crate::advanced_memory::Procedure {
+        crate::advanced_memory::Procedure {
+            id: id.to_string(),
+            name: "Deploy".to_string(),
+            condition: "deploy".to_string(),
+            steps: vec!["step one".to_string()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adopting_into_a_shared_store_fills_it_and_keeps_the_link() {
+        // V536: `load_procedures` on a conversation that shares the service's
+        // store must not swap in a private one --- the service would stop
+        // seeing what the conversation does, with nothing said.
+        let service_side = SharedProceduralStore::with_capacity(8);
+        let mut p = ProceduralMemory::new();
+        p.share(service_side.clone());
+
+        let mut from_file = ProceduralStore::new(8);
+        from_file.add(one_procedure("from-file"));
+        p.adopt(from_file);
+
+        let ours = p.store.as_ref().expect("still enabled");
+        assert!(ours.is_same_store(&service_side), "the link survived");
+        assert!(
+            service_side.lock().get("from-file").is_some(),
+            "the other holder sees what was loaded"
+        );
+    }
+
+    #[test]
+    fn letting_go_of_a_shared_store_leaves_it_full_for_the_others() {
+        let service_side = SharedProceduralStore::with_capacity(8);
+        service_side.lock().add(one_procedure("learnt"));
+
+        let mut p = ProceduralMemory::new();
+        p.share(service_side.clone());
+        p.active_ids = vec!["learnt".to_string()];
+        p.enable(8);
+        assert!(
+            !p.store
+                .as_ref()
+                .expect("enabled")
+                .is_same_store(&service_side),
+            "enable starts a store of this conversation's own"
+        );
+        assert!(p.active_ids.is_empty(), "ids of the old store were dropped");
+
+        p.share(service_side.clone());
+        p.disable();
+        assert_eq!(service_side.lock().len(), 1, "disable let go, not emptied");
+    }
+
+    #[test]
+    fn sharing_drops_the_ids_injected_from_the_previous_store() {
+        let mut p = ProceduralMemory::new();
+        p.enable(4);
+        p.active_ids = vec!["p1".to_string()];
+        p.share(SharedProceduralStore::with_capacity(4));
+        assert!(p.active_ids.is_empty());
+        assert!(p.evolver.is_some(), "sharing is enabling too");
     }
 
     #[test]

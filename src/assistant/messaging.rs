@@ -939,7 +939,8 @@ impl AiAssistant {
                             #[cfg(feature = "advanced-memory")]
                             if !self.procedural.active_ids.is_empty() {
                                 let success = self.current_response.len() > 20;
-                                if let Some(ref mut store) = self.procedural.store {
+                                if let Some(store) = &self.procedural.store {
+                                    let mut store = store.lock();
                                     for pid in &self.procedural.active_ids {
                                         let _ = store.update_outcome(pid, success);
                                     }

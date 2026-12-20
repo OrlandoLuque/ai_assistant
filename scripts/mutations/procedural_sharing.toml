@@ -1,0 +1,105 @@
+# Las mutaciones del almacen de procedimientos compartido (V536).
+#
+# Hasta V536 la conversacion y el servicio de memoria tenian cada uno su
+# `ProceduralStore`, y cada uno funcionaba perfectamente a solas: por eso nadie
+# lo vio. Cualquier forma de volver a tener dos almacenes --- una copia donde
+# deberia haber un asa, un hilo que no recibe el asa, una carga que sustituye
+# en vez de rellenar --- deja las dos mitades verdes y el enlace roto. Estas
+# mutaciones son exactamente esas formas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/procedural_sharing.toml
+
+features = "full"
+filter = "procedural"
+
+# ---------------------------------------------------------------------------
+# M1: compartir copia en vez de compartir
+# ---------------------------------------------------------------------------
+# La forma mas facil de equivocarse: una foto tiene los mismos procedimientos
+# el dia que se toma, y deja de tenerlos al dia siguiente.
+[[mutation]]
+id = "M1"
+file = "src/assistant/procedural_memory.rs"
+filter = "memory_service::tests::a_conversation_sharing_the_store_is_offered_what_consolidation_learnt"
+invariant = "compartir el almacen del servicio es usar ESE almacen, no una copia: lo que la conversacion apunta lo lee el servicio"
+before = """        self.store = Some(store);
+        self.active_ids.clear();"""
+after = """        self.store = Some(SharedProceduralStore::new(store.snapshot()));
+        self.active_ids.clear();"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M2: el hilo del servicio no recibe el asa
+# ---------------------------------------------------------------------------
+# El servicio lo crea fuera del hilo para poder darlo; si el hilo se queda con
+# el que trae `with_config`, consolida en un almacen que nadie mas tiene.
+[[mutation]]
+id = "M2"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_conversation_sharing_the_store_is_offered_what_consolidation_learnt"
+invariant = "el almacen que da `procedural_store()` es el mismo en el que el hilo del servicio consolida"
+before = """    manager.procedural = procedural;
+"""
+after = """    let _ = procedural;
+"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M3: cargar un fichero corta el enlace
+# ---------------------------------------------------------------------------
+# `load_procedures` sobre un almacen compartido: sustituirlo por uno privado
+# deja a la conversacion con el fichero y al servicio sin el, en silencio.
+[[mutation]]
+id = "M3"
+file = "src/assistant/procedural_memory.rs"
+filter = "assistant::procedural_memory::tests::adopting_into_a_shared_store_fills_it_and_keeps_the_link"
+invariant = "cargar sobre un almacen compartido rellena ese almacen y conserva el enlace"
+before = """            Some(shared) => *shared.lock() = store,"""
+after = """            Some(_) => self.store = Some(SharedProceduralStore::new(store)),"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M4: un clon del asa es otro almacen
+# ---------------------------------------------------------------------------
+# La primera version de esta mutacion comparaba `self.lock().len()` con
+# `other.lock().len()`: con dos asas del mismo almacen eso toma dos veces el
+# mismo `Mutex` y la prueba se cuelga para siempre, que el ejecutor no puede
+# distinguir de un superviviente. Una mutacion tiene que terminar.
+[[mutation]]
+id = "M4"
+file = "src/advanced_memory/procedural.rs"
+filter = "advanced_memory::procedural::tests::a_shared_store_is_one_store_and_a_snapshot_is_not"
+invariant = "`is_same_store` dice si dos asas son el mismo almacen, no si tienen lo mismo"
+before = """        std::sync::Arc::ptr_eq(&self.0, &other.0)"""
+after = """        let _ = other;
+        true"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M5: un candado envenenado se lleva los procedimientos
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M5"
+file = "src/advanced_memory/procedural.rs"
+filter = "advanced_memory::procedural::tests::a_panic_while_holding_the_lock_does_not_lose_the_procedures"
+invariant = "un hilo que muere con el candado no deja el almacen inservible para los demas"
+before = """            .unwrap_or_else(std::sync::PoisonError::into_inner)"""
+after = """            .unwrap_or_else(|_| panic!("poisoned"))"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M6: soltar el almacen compartido lo vacia
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M6"
+file = "src/assistant/procedural_memory.rs"
+filter = "assistant::procedural_memory::tests::letting_go_of_a_shared_store_leaves_it_full_for_the_others"
+invariant = "deshabilitar la memoria procedural en una conversacion no borra lo que el servicio aprendio"
+before = """    pub(crate) fn disable(&mut self) {
+        self.store = None;"""
+after = """    pub(crate) fn disable(&mut self) {
+        if let Some(s) = &self.store {
+            *s.lock() = ProceduralStore::new(0);
+        }
+        self.store = None;"""
+occurrences = 1

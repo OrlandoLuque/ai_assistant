@@ -11,7 +11,7 @@
 //!   request-response via `sync_channel(0)` rendezvous
 
 use crate::advanced_memory::{
-    AdvancedMemoryManager, EntityRecord, Episode, EpisodicStore, Procedure,
+    AdvancedMemoryManager, EntityRecord, Episode, EpisodicStore, Procedure, SharedProceduralStore,
 };
 use std::sync::mpsc;
 use std::time::Duration;
@@ -171,9 +171,25 @@ pub struct MemoryServiceHandle {
     handle: Option<std::thread::JoinHandle<()>>,
     /// Sender for sending commands (kept for shutdown).
     sender: mpsc::Sender<MemoryCommand>,
+    /// The service's procedural store, the same one its thread writes (V536).
+    procedural: SharedProceduralStore,
 }
 
 impl MemoryServiceHandle {
+    /// The store consolidation writes its procedures to --- not a copy.
+    ///
+    /// Give it to a conversation with
+    /// `AiAssistant::share_procedural_store` and the two use one store: what
+    /// consolidation learns is offered in that conversation's prompt, and how
+    /// each turn went moves the same confidence the service ranks by (V536).
+    /// Before, each had its own store and neither saw the other's.
+    ///
+    /// The store is shared through a lock, not through this service's channel,
+    /// so reading it does not wait behind the queue of commands.
+    pub fn procedural_store(&self) -> SharedProceduralStore {
+        self.procedural.clone()
+    }
+
     /// Create a new MemoryHandle for communicating with this service.
     pub fn handle(&self) -> MemoryHandle {
         MemoryHandle {
@@ -206,14 +222,18 @@ impl Drop for MemoryServiceHandle {
 /// for agent communication, and must be shut down when the pool is done.
 pub fn start_memory_service(config: MemoryServiceConfig) -> MemoryServiceHandle {
     let (tx, rx) = mpsc::channel::<MemoryCommand>();
+    // Made here and not in the thread, so the handle can give it out (V536).
+    let procedural = SharedProceduralStore::with_capacity(config.max_procedures);
+    let for_the_thread = procedural.clone();
 
     let handle = std::thread::spawn(move || {
-        run_memory_service_loop(rx, config);
+        run_memory_service_loop(rx, config, for_the_thread);
     });
 
     MemoryServiceHandle {
         handle: Some(handle),
         sender: tx,
+        procedural,
     }
 }
 
@@ -221,12 +241,17 @@ pub fn start_memory_service(config: MemoryServiceConfig) -> MemoryServiceHandle 
 ///
 /// Uses `recv_timeout` to combine command processing with periodic flush.
 /// Exits when it receives `SystemCmd::Shutdown` or when the channel is disconnected.
-fn run_memory_service_loop(rx: mpsc::Receiver<MemoryCommand>, config: MemoryServiceConfig) {
+fn run_memory_service_loop(
+    rx: mpsc::Receiver<MemoryCommand>,
+    config: MemoryServiceConfig,
+    procedural: SharedProceduralStore,
+) {
     let mut manager = AdvancedMemoryManager::with_config(
         config.max_episodes,
         config.max_procedures,
         config.decay_factor,
     );
+    manager.procedural = procedural;
 
     // Plan store: simple in-memory map of plan_id -> JSON string
     let mut plan_store: std::collections::HashMap<String, String> =
@@ -318,17 +343,12 @@ fn process_episodic(cmd: EpisodicCmd, manager: &mut AdvancedMemoryManager) {
             manager.consolidate();
         }
         EpisodicCmd::FindProcedures { context, reply } => {
-            let found = manager
-                .find_procedures(&context)
-                .into_iter()
-                .cloned()
-                .collect();
-            let _ = reply.send(found);
+            let _ = reply.send(manager.find_procedures(&context));
         }
         EpisodicCmd::ProcedureOutcome { id, success } => {
             // An id nobody has is a no-op, the same as `update_entity` on a
             // name nobody has: a fire-and-forget command has nobody to tell.
-            let _ = manager.procedural.update_outcome(&id, success);
+            let _ = manager.procedural.lock().update_outcome(&id, success);
         }
     }
 }
@@ -455,7 +475,7 @@ fn flush_to_disk(
     });
     let stores: [(&str, Result<String, crate::error::AiError>); 3] = [
         ("episodes", manager.episodic.to_json()),
-        ("procedures", manager.procedural.to_json()),
+        ("procedures", manager.procedural.lock().to_json()),
         ("entities", manager.entities.to_json()),
     ];
     for (key, json) in stores {
@@ -515,7 +535,7 @@ fn load_from_disk(
         }
     }
     if let Some(v) = data.get("procedures") {
-        if let Err(e) = manager.procedural.from_json(&v.to_string()) {
+        if let Err(e) = manager.procedural.lock().from_json(&v.to_string()) {
             eprintln!("[memory_service] procedures not loaded: {e}");
         }
     }
@@ -1383,5 +1403,96 @@ mod tests {
         fn assert_sync<T: Sync>() {}
         assert_send::<MemoryHandle>();
         assert_sync::<MemoryHandle>();
+    }
+
+    #[test]
+    fn a_conversation_sharing_the_store_is_offered_what_consolidation_learnt() {
+        // V536: the conversation and the service each had a store of their
+        // own. What consolidation learnt never reached a prompt, and how a
+        // turn went never reached the confidence the service ranks by.
+        let svc = start_memory_service(MemoryServiceConfig::default());
+        let handle = svc.handle();
+        for i in 0..5 {
+            handle.add_episode(make_episode(
+                &format!("ep{}", i),
+                "repeated search task",
+                &["search"],
+            ));
+        }
+        settle(
+            || handle.recall_by_tags(vec!["search".to_string()], 10),
+            |r| r.len() == 5,
+        );
+        handle.consolidate();
+        let learnt = settle(|| handle.find_procedures("search"), |p| !p.is_empty());
+        assert!(!learnt.is_empty(), "the procedure from five episodes");
+        let id = learnt[0].id.clone();
+
+        let mut ai = crate::AiAssistant::new();
+        ai.share_procedural_store(svc.procedural_store());
+
+        // Learnt by the service, offered in the conversation's prompt.
+        let section = ai.build_procedural_context("please search for flights", 3, 2_000);
+        assert!(
+            section.contains("WORKFLOW GUIDELINES"),
+            "nothing offered: {section:?}"
+        );
+        assert_eq!(ai.find_procedures("search").len(), 1);
+
+        // How it went, said by the conversation, read back by the service.
+        ai.record_procedure_outcome(&id, true)
+            .expect("the procedure is in the shared store");
+        let after = handle.find_procedures("search");
+        let it = after.iter().find(|p| p.id == id).expect("still there");
+        assert_eq!((it.success_count, it.failure_count), (1, 0));
+
+        // And what the conversation adds, the service answers for.
+        ai.add_procedure(Procedure {
+            id: "by-hand".to_string(),
+            name: "Bake".to_string(),
+            condition: "bake bread".to_string(),
+            steps: vec!["knead".to_string()],
+            ..Default::default()
+        });
+        assert!(
+            handle
+                .find_procedures("bake bread")
+                .iter()
+                .any(|p| p.id == "by-hand"),
+            "the service does not see what the conversation added"
+        );
+        svc.shutdown();
+    }
+
+    #[test]
+    fn the_shared_store_is_the_one_written_to_disk() {
+        // Sharing must not leave the service persisting a store nobody uses:
+        // a procedure added through the conversation is in the service's file.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("memory.json");
+        let path_str = path.to_string_lossy().to_string();
+        let svc = start_memory_service(
+            MemoryServiceConfig::default().with_persistence_path(path_str.clone()),
+        );
+        let mut ai = crate::AiAssistant::new();
+        ai.share_procedural_store(svc.procedural_store());
+        ai.add_procedure(Procedure {
+            id: "kept".to_string(),
+            name: "Keep".to_string(),
+            condition: "keep it".to_string(),
+            steps: vec!["write it down".to_string()],
+            ..Default::default()
+        });
+        svc.shutdown();
+
+        let text = std::fs::read_to_string(&path).expect("the service wrote its file");
+        let data: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let ids: Vec<&str> = data["procedures"]
+            .as_array()
+            .expect("procedures saved")
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["kept"]);
     }
 }

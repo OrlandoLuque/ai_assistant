@@ -348,38 +348,71 @@ impl AiAssistant {
         self.procedural.is_enabled()
     }
 
+    /// Use `store` for this conversation's procedures, sharing it with whoever
+    /// else holds it (V536).
+    ///
+    /// Pass `MemoryServiceHandle::procedural_store()` and the procedures the
+    /// service learns by consolidation are offered in this conversation's
+    /// prompt, while the outcome of each turn moves the confidence the service
+    /// ranks by --- one store, one confidence, instead of two stores of the
+    /// same type that never saw each other. Enables procedural memory if it was
+    /// off; a store this conversation had before is let go, not emptied.
+    #[cfg(feature = "advanced-memory")]
+    pub fn share_procedural_store(&mut self, store: crate::advanced_memory::SharedProceduralStore) {
+        self.procedural.share(store);
+    }
+
+    /// The store this conversation uses, to share it with another
+    /// conversation or keep a handle to it. `None` when procedural memory is
+    /// off. This is the store itself, not a copy: see
+    /// [`procedural_snapshot`](Self::procedural_snapshot) for that.
+    #[cfg(feature = "advanced-memory")]
+    pub fn shared_procedural_store(&self) -> Option<crate::advanced_memory::SharedProceduralStore> {
+        self.procedural.store.clone()
+    }
+
     /// Add a procedure to the procedural store.
     #[cfg(feature = "advanced-memory")]
     pub fn add_procedure(&mut self, procedure: crate::advanced_memory::Procedure) {
-        if let Some(ref mut store) = self.procedural.store {
-            store.add(procedure);
+        if let Some(store) = &self.procedural.store {
+            store.lock().add(procedure);
         }
     }
 
-    /// List all procedures (read-only slice).
+    /// All procedures, copied.
+    ///
+    /// Until V536 this lent a slice of the store. The store can now be shared
+    /// with a memory service's thread, behind a lock, and a borrow cannot
+    /// outlive the lock.
     #[cfg(feature = "advanced-memory")]
-    pub fn list_procedures(&self) -> &[crate::advanced_memory::Procedure] {
+    pub fn list_procedures(&self) -> Vec<crate::advanced_memory::Procedure> {
         match &self.procedural.store {
-            Some(store) => store.all(),
-            None => &[],
+            Some(store) => store.lock().all().to_vec(),
+            None => Vec::new(),
         }
     }
 
     /// Remove a procedure by ID. Returns the removed procedure if found.
     #[cfg(feature = "advanced-memory")]
     pub fn remove_procedure(&mut self, id: &str) -> Option<crate::advanced_memory::Procedure> {
-        if let Some(ref mut store) = self.procedural.store {
-            store.remove(id)
-        } else {
-            None
+        match &self.procedural.store {
+            Some(store) => store.lock().remove(id),
+            None => None,
         }
     }
 
-    /// Find procedures matching a query string.
+    /// Find procedures matching a query string, copied (V536; see
+    /// [`list_procedures`](Self::list_procedures) for why not borrowed). The
+    /// same rule the prompt uses to pick them.
     #[cfg(feature = "advanced-memory")]
-    pub fn find_procedures(&self, query: &str) -> Vec<&crate::advanced_memory::Procedure> {
+    pub fn find_procedures(&self, query: &str) -> Vec<crate::advanced_memory::Procedure> {
         match &self.procedural.store {
-            Some(store) => store.find_relevant(query, 0.3, 0.1, 5),
+            Some(store) => store
+                .lock()
+                .find_relevant(query, 0.3, 0.1, 5)
+                .into_iter()
+                .cloned()
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -391,10 +424,9 @@ impl AiAssistant {
         procedure_id: &str,
         success: bool,
     ) -> Result<(), crate::error::AiError> {
-        if let Some(ref mut store) = self.procedural.store {
-            store.update_outcome(procedure_id, success)
-        } else {
-            Ok(())
+        match &self.procedural.store {
+            Some(store) => store.lock().update_outcome(procedure_id, success),
+            None => Ok(()),
         }
     }
 
@@ -402,12 +434,16 @@ impl AiAssistant {
     #[cfg(feature = "advanced-memory")]
     pub fn save_procedures(&self, path: &std::path::Path) -> Result<(), String> {
         match &self.procedural.store {
-            Some(store) => store.save_to_file(path).map(|_| ()),
+            Some(store) => store.lock().save_to_file(path).map(|_| ()),
             None => Err("Procedural memory not enabled".to_string()),
         }
     }
 
     /// Load procedures from a file. Enables procedural memory if not already enabled.
+    ///
+    /// The file's procedures **replace** what the store held. If the store is
+    /// shared (see [`share_procedural_store`](Self::share_procedural_store)),
+    /// it stays shared and everyone holding it sees the file's procedures.
     #[cfg(feature = "advanced-memory")]
     pub fn load_procedures(
         &mut self,
@@ -419,10 +455,17 @@ impl AiAssistant {
         Ok(())
     }
 
-    /// Access the procedural store (read-only).
+    /// A copy of the procedural store as it is now; `None` when procedural
+    /// memory is off.
+    ///
+    /// Replaces `procedural_store()`, which lent the store itself (V536). The
+    /// store can now be shared with a memory service's thread behind a lock, so
+    /// a borrow could not outlive it --- and the name says what this is: a
+    /// photograph, which later changes do not reach. For the store itself, see
+    /// [`shared_procedural_store`](Self::shared_procedural_store).
     #[cfg(feature = "advanced-memory")]
-    pub fn procedural_store(&self) -> Option<&crate::advanced_memory::ProceduralStore> {
-        self.procedural.store.as_ref()
+    pub fn procedural_snapshot(&self) -> Option<crate::advanced_memory::ProceduralStore> {
+        self.procedural.store.as_ref().map(|s| s.snapshot())
     }
 
     /// Load default builtin procedures (skip any whose ID already exists).
@@ -431,8 +474,8 @@ impl AiAssistant {
         if self.procedural.store.is_none() {
             self.enable_procedural_memory(50);
         }
-        if let Some(ref mut store) = self.procedural.store {
-            store.load_defaults();
+        if let Some(store) = &self.procedural.store {
+            store.lock().load_defaults();
         }
     }
 
@@ -440,7 +483,7 @@ impl AiAssistant {
     #[cfg(feature = "advanced-memory")]
     pub fn export_procedures(&self) -> crate::advanced_memory::ProcedureExport {
         match &self.procedural.store {
-            Some(store) => store.export("user"),
+            Some(store) => store.lock().export("user"),
             None => crate::advanced_memory::ProcedureExport::default(),
         }
     }
@@ -449,7 +492,7 @@ impl AiAssistant {
     #[cfg(feature = "advanced-memory")]
     pub fn export_procedures_to_file(&self, path: &std::path::Path) -> Result<(), String> {
         match &self.procedural.store {
-            Some(store) => store.export_to_file(path, "user"),
+            Some(store) => store.lock().export_to_file(path, "user"),
             None => Err("Procedural memory not enabled".to_string()),
         }
     }
@@ -464,8 +507,8 @@ impl AiAssistant {
         if self.procedural.store.is_none() {
             self.enable_procedural_memory(50);
         }
-        match self.procedural.store.as_mut() {
-            Some(store) => store.import(export, options),
+        match &self.procedural.store {
+            Some(store) => store.lock().import(export, options),
             None => crate::advanced_memory::ProcedureImportResult::default(),
         }
     }
@@ -480,8 +523,8 @@ impl AiAssistant {
         if self.procedural.store.is_none() {
             self.enable_procedural_memory(50);
         }
-        match self.procedural.store.as_mut() {
-            Some(store) => store.import_from_file(path, options),
+        match &self.procedural.store {
+            Some(store) => store.lock().import_from_file(path, options),
             None => Err("Procedural memory not enabled".to_string()),
         }
     }
@@ -496,12 +539,17 @@ impl AiAssistant {
         max_procedures: usize,
         max_tokens: usize,
     ) -> String {
-        let store = match &self.procedural.store {
-            Some(s) => s,
+        // Copied out so the lock is released before formatting: a shared
+        // store's other holders wait on it (V536).
+        let matches: Vec<crate::advanced_memory::Procedure> = match &self.procedural.store {
+            Some(s) => s
+                .lock()
+                .find_relevant(user_message, 0.3, 0.1, max_procedures)
+                .into_iter()
+                .cloned()
+                .collect(),
             None => return String::new(),
         };
-
-        let matches = store.find_relevant(user_message, 0.3, 0.1, max_procedures);
         if matches.is_empty() {
             return String::new();
         }

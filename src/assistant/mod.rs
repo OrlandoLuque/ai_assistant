@@ -3293,9 +3293,8 @@ ws ::= " "*"#;
         assert!(removed.is_some());
         assert_eq!(ai.list_procedures().len(), 1);
 
-        // Store access
-        assert!(ai.procedural_store().is_some());
-        assert_eq!(ai.procedural_store().unwrap().len(), 1);
+        // A copy of the store (V536: `procedural_store()` lent the store itself)
+        assert_eq!(ai.procedural_snapshot().map(|s| s.len()), Some(1));
 
         // Disable
         ai.disable_procedural_memory();

@@ -5,6 +5,89 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v420 (2026-12-20) - V536: la conversacion y el servicio de memoria tenian cada uno su almacen de procedimientos y ninguno veia lo del otro; ahora comparten uno (0.2.503)
+
+Decidido por el autor el 2026-12-19 (la opcion 3 de `2026-12-18_procedimientos_dos_almacenes.md`,
+«un solo almacen, hecha correctamente», compartido y no por el canal) y confirmado el 2026-12-20,
+ya con el precio completo, con «hazlo, si solo nosotros consumimos ahora mismo la API».
+
+**Lo que habia.** Dos `ProceduralStore` para lo mismo. El de la conversacion (`AiAssistant`) se
+consultaba en cada mensaje para el bloque «WORKFLOW GUIDELINES» y nadie le ensenaba nada. El del
+servicio de memoria lo llenaba `consolidate()` a partir de los episodios y, desde V533, solo lo
+consultaba `MemoryHandle`, que ningun modulo del crate usa. Cada uno llevaba su propia confianza
+para el mismo procedimiento.
+
+**Lo que hay.** `SharedProceduralStore`, un `Arc<Mutex<ProceduralStore>>` con nombre propio:
+clonarlo es otro asa del **mismo** almacen, `snapshot()` es la copia, `is_same_store()` distingue
+las dos cosas, y un candado envenenado se recupera en vez de convertirse en un error que cada
+llamada tendria que tratar (las operaciones del almacen lo dejan consistente en cada paso). El
+servicio lo crea antes de arrancar su hilo y lo da con `MemoryServiceHandle::procedural_store()`;
+la conversacion lo toma con `AiAssistant::share_procedural_store()` y lo da con
+`shared_procedural_store()`. Lo aprendido por consolidacion se ofrece en el prompt, y el
+resultado de cada turno mueve la confianza por la que el servicio ordena. Leerlo no espera detras
+de la cola de comandos del servicio.
+
+**Rupturas de API declaradas: cinco, no las dos que puse en la nota.** Al escribirlo aparecieron
+tres mas, y las tres por la misma razon: **un prestamo no puede sobrevivir al candado**.
+
+| | antes | ahora |
+|---|---|---|
+| `AdvancedMemoryManager.procedural` (campo `pub`) | `ProceduralStore` | `SharedProceduralStore` |
+| `AdvancedMemoryManager::find_procedures` | `Vec<&Procedure>` | `Vec<Procedure>` |
+| `AiAssistant::procedural_store()` | `Option<&ProceduralStore>` | quitado: `procedural_snapshot() -> Option<ProceduralStore>` |
+| `AiAssistant::list_procedures()` | `&[Procedure]` | `Vec<Procedure>` |
+| `AiAssistant::find_procedures()` | `Vec<&Procedure>` | `Vec<Procedure>` |
+
+Consumidores medidos antes de romper nada: **ninguno fuera de la libreria** en todo `_dev` (el kit
+depende de ella pero no toca la memoria; la web solo nombra `ProceduralStore.find_relevant()`, que
+no cambia), y dentro, solo pruebas. `ProceduralStore` pasa a ser `Clone` para que haya copia.
+
+**Tres decisiones de semantica que tome yo**, dichas para que se puedan discutir:
+
+- `load_procedures` sobre un almacen compartido **reemplaza su contenido** y sigue compartido: el
+  servicio ve lo cargado. Meter un almacen privado en su lugar cortaria el enlace sin decir nada,
+  que es justo el defecto que esto quita.
+- `enable_procedural_memory` empieza un almacen propio; el compartido de antes **se suelta, no se
+  vacia**. `disable_procedural_memory` igual: el servicio conserva lo suyo.
+- Compartir o habilitar de nuevo descarta los ids inyectados en el turno, que eran del almacen
+  anterior.
+
+**Lo que NO es:**
+
+- **La regla de busqueda no esta unificada.** El servicio sigue respondiendo con
+  `find_by_condition` (una palabra en comun, sin suelo de confianza) y la conversacion con
+  `find_relevant` (30 % de las palabras, confianza 0,1). Un almacen, dos reglas. Cambiar la del
+  servicio cambia lo que V533 prometio: un procedimiento que fallo una vez (confianza 0) dejaria de
+  aparecer en las respuestas del `MemoryHandle`. Queda para el autor.
+- El `ProcedureEvolver` sigue en la conversacion, y `evolve()` no lo llama nadie fuera de las
+  pruebas: el historial que acumula no lo usa nada. Apuntado, no tocado.
+- El agente autonomo (`agent.rs`) sigue sin consultar ninguno de los dos.
+- Sin servicio, la conversacion se comporta como antes.
+
+**Un fallo mio que cazo una prueba nueva:** el `Debug` del almacen compartido usaba `try_lock` y
+escribia «<locked>» con el candado envenenado, que no esta tomado. La prueba del candado
+envenenado lo pidio; ahora lee el almacen como lo lee `lock()`.
+
+**Verificacion.** Siete pruebas nuevas: la que importa,
+`a_conversation_sharing_the_store_is_offered_what_consolidation_learnt` (cinco episodios,
+consolidacion, y el procedimiento aprendido llega al bloque del prompt de una conversacion que
+comparte el almacen; el resultado que ella apunta lo lee el `MemoryHandle`; lo que ella anade, el
+servicio lo devuelve), una de que el almacen compartido es el que el servicio escribe a disco, dos
+del tipo (un almacen y una foto; el candado envenenado) y tres del componente de la conversacion
+(cargar sobre uno compartido conserva el enlace; soltarlo no lo vacia; compartir descarta los ids).
+Seis mutaciones en `scripts/mutations/procedural_sharing.toml` (compartir copia en vez de
+compartir; el hilo del servicio sin el asa; cargar cortando el enlace; `is_same_store` que no
+distingue; el candado envenenado; soltar vaciando): **las seis detectadas**. La primera version de
+M4 tomaba dos veces el mismo `Mutex` y la prueba se colgo para siempre; el ejecutor lo leyo como
+superviviente al matarla. Cambiada por una que termina, y anotado en el propio fichero.
+
+Puertas locales: **ALL 35 GREEN** (sin `check_documented_cli.py`, que el script no ejecuta nunca).
+Pruebas: **9.275** con `FEATURES_STD` (eran 9.268: +7), **7.471** con `--features full` (+7),
+**7.925** con `FEATURES_NETWORK` (+7) y **5.395** con el minimo de ocho features, que no se mueve
+porque no trae `advanced-memory`. 10.370 atributos `#[test]`. Cifras publicas actualizadas en el
+README (cinco sitios y la insignia), la web (cinco paginas) y `CLAUDE.md`; las tres puertas de
+cifras en verde. La frase fechada de `developer_guide.html` se volvio a medir entera.
+
 ## [Unreleased] - v419 (2026-12-19) - V535: con el fork de PrismML de diciembre `PQ2_0` tiene nucleos Vulkan y x86, y en el procesador de suelo la ternaria 1.7B pasa de la mas lenta a la mas rapida (0.2.502)
 
 Solo documentacion: entrada del 2026-12-19 en `docs/MODEL_BENCHMARKS.md`. Pedido por el autor al

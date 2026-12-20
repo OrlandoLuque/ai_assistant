@@ -9555,6 +9555,21 @@ ai.save_procedures(Path::new("procedures.json")).unwrap();
 ai.load_procedures(Path::new("procedures.json"), 50).unwrap();
 ```
 
+### One store with the memory service (V536)
+The memory service learns procedures by consolidating episodes. Give its store
+to the conversation and the two use the same one: what consolidation learns is
+offered in the prompt, and the outcome of each turn moves the confidence the
+service ranks by.
+
+```rust
+let svc = start_memory_service(MemoryServiceConfig::default());
+ai.share_procedural_store(svc.procedural_store());
+```
+
+`list_procedures()` and `find_procedures()` return copies since V536, and
+`procedural_store()` became `procedural_snapshot()`: the store can be shared
+with the service's thread behind a lock, and a borrow cannot outlive the lock.
+
 ### Testing
 10 unit tests covering CRUD, persistence, context formatting, find_relevant filtering.
 

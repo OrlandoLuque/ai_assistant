@@ -227,8 +227,77 @@ pub fn default_procedures() -> Vec<Procedure> {
     ]
 }
 
+/// One [`ProceduralStore`] that several owners read and write (V536).
+///
+/// Until V536 there were two stores of the same type for the same purpose: the
+/// conversation's, which every message consulted and nothing taught, and the
+/// memory service's, which consolidation taught and nothing consulted. Each kept
+/// its own confidence for the same procedure. Sharing one store is how what the
+/// service learns reaches the prompt, and how the outcome of a turn reaches the
+/// service, without copying anything between the two.
+///
+/// Cloning this clones the **handle**, not the procedures: every clone is the
+/// same store. [`snapshot`](Self::snapshot) is the copy.
+///
+/// A panic while the lock was held does not take the procedures with it: the
+/// store's operations leave it consistent at every step, so a poisoned lock is
+/// recovered instead of becoming an error every later caller has to handle.
+#[derive(Clone)]
+pub struct SharedProceduralStore(std::sync::Arc<std::sync::Mutex<ProceduralStore>>);
+
+impl SharedProceduralStore {
+    /// Share `store`.
+    pub fn new(store: ProceduralStore) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(store)))
+    }
+
+    /// A new, empty shared store holding at most `max_procedures`.
+    pub fn with_capacity(max_procedures: usize) -> Self {
+        Self::new(ProceduralStore::new(max_procedures))
+    }
+
+    /// Exclusive access for as long as the guard lives. Keep it short: the
+    /// memory service's thread waits on the same lock.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, ProceduralStore> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A copy of the store as it is now. Later changes do not reach it, and
+    /// changing it does not reach the shared store.
+    pub fn snapshot(&self) -> ProceduralStore {
+        self.lock().clone()
+    }
+
+    /// Whether `self` and `other` are the same store, rather than two stores
+    /// that happen to hold the same procedures.
+    pub fn is_same_store(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for SharedProceduralStore {
+    /// Does not wait for the lock: formatting the store from the thread that
+    /// holds it would otherwise never return.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = f.debug_struct("SharedProceduralStore");
+        // A poisoned lock is not a held one: its store is read like
+        // [`lock`](SharedProceduralStore::lock) reads it.
+        match self.0.try_lock() {
+            Ok(store) => out.field("len", &store.len()),
+            Err(std::sync::TryLockError::Poisoned(p)) => out.field("len", &p.into_inner().len()),
+            Err(std::sync::TryLockError::WouldBlock) => out.field("len", &"<locked>"),
+        };
+        out.finish()
+    }
+}
+
 /// Store for procedural memories with capacity limits.
-#[derive(Debug)]
+///
+/// `Clone` since V536, so that [`SharedProceduralStore::snapshot`] can hand out
+/// a copy: a store behind a lock cannot lend references past the lock.
+#[derive(Debug, Clone)]
 pub struct ProceduralStore {
     pub(crate) procedures: Vec<Procedure>,
     max_procedures: usize,
@@ -857,5 +926,44 @@ mod tests {
             .expect("import");
         assert_eq!(result.imported, 1);
         assert_eq!(store2.get("p1").unwrap().name, "Deploy");
+    }
+
+    #[test]
+    fn a_shared_store_is_one_store_and_a_snapshot_is_not() {
+        // V536: every clone of the handle is the same store; a snapshot is a
+        // copy that neither sees nor makes later changes.
+        let shared = SharedProceduralStore::with_capacity(4);
+        let other_holder = shared.clone();
+        other_holder
+            .lock()
+            .add(make_procedure("p1", "Deploy", "deploy", vec!["go"], 0.5));
+        assert_eq!(shared.lock().len(), 1, "a clone is the same store");
+        assert!(shared.is_same_store(&other_holder));
+        assert!(!shared.is_same_store(&SharedProceduralStore::with_capacity(4)));
+
+        let mut photo = shared.snapshot();
+        photo.add(make_procedure("p2", "Review", "review", vec!["read"], 0.5));
+        shared
+            .lock()
+            .add(make_procedure("p3", "Test", "test", vec!["run"], 0.5));
+        assert_eq!(photo.len(), 2, "the snapshot did not get p3");
+        assert!(shared.lock().get("p2").is_none(), "nor gave p2 back");
+    }
+
+    #[test]
+    fn a_panic_while_holding_the_lock_does_not_lose_the_procedures() {
+        let shared = SharedProceduralStore::with_capacity(4);
+        shared
+            .lock()
+            .add(make_procedure("p1", "Deploy", "deploy", vec!["go"], 0.5));
+        let poisoner = shared.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = poisoner.lock();
+            panic!("a holder died with the lock");
+        })
+        .join();
+        assert!(joined.is_err(), "the thread did panic");
+        assert_eq!(shared.lock().len(), 1, "still readable, still there");
+        assert!(format!("{shared:?}").contains("len: 1"));
     }
 }
