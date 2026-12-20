@@ -103,3 +103,49 @@ after = """    pub(crate) fn disable(&mut self) {
         }
         self.store = None;"""
 occurrences = 1
+
+# ===========================================================================
+# V538: una sola regla de busqueda
+# ===========================================================================
+# Hasta V538 el mismo almacen contestaba la misma pregunta con dos reglas: el
+# servicio con `find_by_condition` (una palabra, sin suelo de confianza, sin
+# limite) y la conversacion con `find_relevant` a 0,3 / 0,1 / 5. Cada mutacion
+# devuelve al servicio una de las tres diferencias.
+
+# ---------------------------------------------------------------------------
+# M7: el servicio vuelve a su regla vieja entera
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M7"
+file = "src/advanced_memory/manager.rs"
+filter = "memory_service::tests::the_service_and_the_conversation_offer_the_same_procedures"
+invariant = "el servicio y la conversacion contestan con la misma regla sobre el mismo almacen"
+before = """            .find_applicable(context, ProceduralStore::FIND_LIMIT)"""
+after = """            .find_by_condition(context)"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M8: la regla pierde el suelo de confianza
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M8"
+file = "src/advanced_memory/procedural.rs"
+filter = "memory_service::tests::"
+invariant = "un procedimiento que solo ha fallado no se ofrece, ni en el servicio ni en la conversacion"
+before = """            Self::MIN_CONFIDENCE,
+            max_results,"""
+after = """            0.0,
+            max_results,"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M9: el servicio pierde el limite
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M9"
+file = "src/advanced_memory/manager.rs"
+filter = "memory_service::tests::the_service_and_the_conversation_offer_the_same_procedures"
+invariant = "el servicio devuelve como mucho los mismos cinco que la conversacion"
+before = """ProceduralStore::FIND_LIMIT)"""
+after = """usize::MAX)"""
+occurrences = 1

@@ -9570,6 +9570,16 @@ ai.share_procedural_store(svc.procedural_store());
 `procedural_store()` became `procedural_snapshot()`: the store can be shared
 with the service's thread behind a lock, and a borrow cannot outlive the lock.
 
+Since V538 both sides also answer by the same rule,
+`ProceduralStore::find_applicable`: at least 30 % of a procedure's condition
+words in the context (`MATCH_RATIO`), steps to follow, a confidence of at least
+0.1 (`MIN_CONFIDENCE`), most confident first and at most five (`FIND_LIMIT`).
+Before, `MemoryHandle::find_procedures` matched on one shared word with no
+confidence floor, so the service kept offering a procedure the conversation had
+stopped putting in its prompt. Confidence is the success rate once an outcome is
+recorded, so a procedure that has failed and never succeeded is no longer
+offered by either; it stays in the store.
+
 ### Testing
 10 unit tests covering CRUD, persistence, context formatting, find_relevant filtering.
 

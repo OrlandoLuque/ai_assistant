@@ -52,8 +52,8 @@ pub enum EpisodicCmd {
     },
     /// Run consolidation.
     Consolidate,
-    /// The procedures whose condition shares a word with `context`, most
-    /// confident first (V533). Response via rendezvous channel.
+    /// The procedures that apply to `context` (V533), by the store's one
+    /// rule since V538. Response via rendezvous channel.
     FindProcedures {
         context: String,
         reply: mpsc::SyncSender<Vec<Procedure>>,
@@ -616,9 +616,16 @@ impl MemoryHandle {
             .send(MemoryCommand::Episodic(EpisodicCmd::Consolidate));
     }
 
-    /// The procedures consolidation learnt whose condition shares a word with
-    /// `context`, most confident first.
+    /// The procedures that apply to `context`, most confident first: the
+    /// same answer the conversation gets from the same store, by
+    /// [`ProceduralStore::find_applicable`](crate::advanced_memory::ProceduralStore::find_applicable)
+    /// (V538). At least 30 % of a procedure's condition words must be in
+    /// `context`, it must have steps, and its confidence must be at least 0.1,
+    /// so a procedure that has failed and never succeeded is not offered. At
+    /// most five.
     ///
+    /// Until V538 this matched on one shared word with no confidence floor,
+    /// so the service kept offering what the conversation had dropped.
     /// Until V533 nothing a handle offered returned a procedure, so what
     /// [`consolidate`](Self::consolidate) produced could be written to disk
     /// and never asked for. Blocks with 100ms timeout, like the other queries.
@@ -638,7 +645,10 @@ impl MemoryHandle {
 
     /// Say whether following procedure `id` worked. Its confidence becomes
     /// its success rate, which is the order [`find_procedures`](Self::find_procedures)
-    /// answers in. An unknown id changes nothing.
+    /// answers in, and below 0.1 it is no longer offered at all (V538): one
+    /// failure with no success is enough. It stays in the store, readable
+    /// through [`MemoryServiceHandle::procedural_store`]. An unknown id changes
+    /// nothing.
     pub fn record_procedure_outcome(&self, id: &str, success: bool) {
         let _ = self
             .sender
@@ -1050,20 +1060,29 @@ mod tests {
             "a context sharing no word with the condition"
         );
 
-        // A failure makes its confidence the success rate: 0 of 1.
+        // A failure makes its confidence the success rate: 0 of 1. That is
+        // under the floor, so it is no longer offered (V538) --- and it is
+        // still kept, which the shared store shows.
         handle.record_procedure_outcome(&id, false);
-        let after = settle(
-            || handle.find_procedures("search"),
-            |p| p.iter().any(|p| p.id == id && p.failure_count == 1),
+        let store = svc.procedural_store();
+        let kept = settle(
+            || store.lock().get(&id).cloned(),
+            |p| p.as_ref().is_some_and(|p| p.failure_count == 1),
+        )
+        .expect("a procedure that failed is kept");
+        assert_eq!((kept.success_count, kept.failure_count), (0, 1));
+        assert_eq!(kept.confidence, 0.0);
+        assert!(
+            handle.find_procedures("search").iter().all(|p| p.id != id),
+            "a procedure that has only failed is still offered"
         );
-        let it = after.iter().find(|p| p.id == id).expect("still there");
-        assert_eq!((it.success_count, it.failure_count), (0, 1));
-        assert_eq!(it.confidence, 0.0);
 
         // An id nobody has changes nothing, and the service keeps answering.
         handle.record_procedure_outcome("no-such-procedure", true);
-        let again = handle.find_procedures("search");
-        let it = again.iter().find(|p| p.id == id).expect("still there");
+        // A rendezvous query: commands run in order, so the outcome above has
+        // been applied once this answers.
+        let _ = handle.find_procedures("search");
+        let it = store.lock().get(&id).cloned().expect("still there");
         assert_eq!((it.success_count, it.failure_count), (0, 1));
         svc.shutdown();
     }
@@ -1461,6 +1480,56 @@ mod tests {
                 .any(|p| p.id == "by-hand"),
             "the service does not see what the conversation added"
         );
+        svc.shutdown();
+    }
+
+    #[test]
+    fn the_service_and_the_conversation_offer_the_same_procedures() {
+        // V538: one store (V536) answered the same question by two rules. The
+        // service matched on one shared word with no confidence floor; the
+        // conversation wanted 30 % of the condition's words, steps, and a
+        // confidence of at least 0.1. Each procedure below is one the old
+        // service rule offered and the conversation did not.
+        let svc = start_memory_service(MemoryServiceConfig::default());
+        let handle = svc.handle();
+        let mut ai = crate::AiAssistant::new();
+        ai.share_procedural_store(svc.procedural_store());
+
+        let procedure = |id: &str, condition: &str, steps: &[&str]| Procedure {
+            id: id.to_string(),
+            name: id.to_string(),
+            condition: condition.to_string(),
+            steps: steps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        ai.add_procedure(procedure("applies", "deploy rust", &["build", "ship"]));
+        ai.add_procedure(procedure("failed", "deploy rust", &["guess"]));
+        ai.add_procedure(procedure(
+            "one-word-of-seven",
+            "deploy the old fortran mainframe batch job",
+            &["call someone"],
+        ));
+        ai.add_procedure(procedure("no-steps", "deploy rust", &[]));
+        ai.record_procedure_outcome("failed", false)
+            .expect("the procedure is in the shared store");
+
+        let ids =
+            |found: Vec<Procedure>| -> Vec<String> { found.into_iter().map(|p| p.id).collect() };
+        let service = ids(handle.find_procedures("deploy rust now"));
+        assert_eq!(service, vec!["applies".to_string()]);
+        assert_eq!(service, ids(ai.find_procedures("deploy rust now")));
+
+        // And the same limit: the conversation stopped at five, the service
+        // returned every match.
+        for i in 0..7 {
+            ai.add_procedure(procedure(&format!("more-{i}"), "deploy rust", &["step"]));
+        }
+        let service = ids(handle.find_procedures("deploy rust now"));
+        assert_eq!(
+            service.len(),
+            crate::advanced_memory::ProceduralStore::FIND_LIMIT
+        );
+        assert_eq!(service, ids(ai.find_procedures("deploy rust now")));
         svc.shutdown();
     }
 

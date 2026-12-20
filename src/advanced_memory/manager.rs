@@ -3,7 +3,7 @@
 use super::consolidation::{ConsolidationResult, MemoryConsolidator};
 use super::entity::{EntityRecord, EntityStore};
 use super::episodic::{Episode, EpisodicStore};
-use super::procedural::{Procedure, SharedProceduralStore};
+use super::procedural::{ProceduralStore, Procedure, SharedProceduralStore};
 use crate::error::AiError;
 
 /// Unified manager that owns all three memory stores plus the consolidator.
@@ -86,14 +86,16 @@ impl AdvancedMemoryManager {
         self.episodic.recall(query_embedding, top_k)
     }
 
-    /// Find procedures matching a context.
+    /// The procedures that apply to `context`, by
+    /// [`ProceduralStore::find_applicable`]: the same rule, and the same
+    /// limit, as the conversation's own lookup (V538).
     ///
     /// Copies since V536: the store is shared behind a lock, and a reference
     /// cannot outlive the lock.
     pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
         self.procedural
             .lock()
-            .find_by_condition(context)
+            .find_applicable(context, ProceduralStore::FIND_LIMIT)
             .into_iter()
             .cloned()
             .collect()

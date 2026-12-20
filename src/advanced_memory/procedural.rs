@@ -346,6 +346,10 @@ impl ProceduralStore {
 
     /// Find procedures whose condition keywords match the given context string.
     /// Returns matches sorted by confidence descending.
+    ///
+    /// One shared word is enough and there is no confidence floor, so this
+    /// also returns procedures that have failed. Not the rule the library
+    /// answers with since V538: that is [`find_applicable`](Self::find_applicable).
     pub fn find_by_condition(&self, context: &str) -> Vec<&Procedure> {
         let ctx_lower = context.to_lowercase();
         let ctx_words: std::collections::HashSet<&str> = ctx_lower.split_whitespace().collect();
@@ -464,7 +468,42 @@ impl ProceduralStore {
         }
     }
 
+    /// Share of a procedure's condition words a context must contain for the
+    /// procedure to apply (V538). See [`find_applicable`](Self::find_applicable).
+    pub const MATCH_RATIO: f64 = 0.3;
+
+    /// Confidence below which a procedure is no longer offered (V538). A
+    /// procedure's confidence is its success rate once an outcome is recorded
+    /// ([`update_outcome`](Self::update_outcome)), so one failure and no
+    /// success puts it at 0, under this floor.
+    pub const MIN_CONFIDENCE: f64 = 0.1;
+
+    /// How many procedures a lookup returns when the caller names no limit.
+    pub const FIND_LIMIT: usize = 5;
+
+    /// The procedures that apply to `context`: the ONE rule every lookup uses
+    /// (V538), most confident first and at most `max_results`.
+    ///
+    /// Until V538 the same store answered the same question two ways: the
+    /// memory service with [`find_by_condition`](Self::find_by_condition) (one
+    /// shared word, no confidence floor) and the conversation with
+    /// [`find_relevant`](Self::find_relevant) at [`MATCH_RATIO`](Self::MATCH_RATIO)
+    /// and [`MIN_CONFIDENCE`](Self::MIN_CONFIDENCE). Since V536 they share the
+    /// store, so the difference was visible: the service still offered a
+    /// procedure the conversation had stopped putting in its prompt.
+    pub fn find_applicable(&self, context: &str, max_results: usize) -> Vec<&Procedure> {
+        self.find_relevant(
+            context,
+            Self::MATCH_RATIO,
+            Self::MIN_CONFIDENCE,
+            max_results,
+        )
+    }
+
     /// Find procedures relevant to the given context with quality filtering.
+    ///
+    /// The thresholds are the caller's; [`find_applicable`](Self::find_applicable)
+    /// is the rule the library itself uses.
     ///
     /// Unlike `find_by_condition`, this method:
     /// - Requires at least `min_match_ratio` (0.0–1.0) of condition keywords to match

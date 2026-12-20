@@ -409,7 +409,7 @@ impl AiAssistant {
         match &self.procedural.store {
             Some(store) => store
                 .lock()
-                .find_relevant(query, 0.3, 0.1, 5)
+                .find_applicable(query, crate::advanced_memory::ProceduralStore::FIND_LIMIT)
                 .into_iter()
                 .cloned()
                 .collect(),
@@ -544,7 +544,7 @@ impl AiAssistant {
         let matches: Vec<crate::advanced_memory::Procedure> = match &self.procedural.store {
             Some(s) => s
                 .lock()
-                .find_relevant(user_message, 0.3, 0.1, max_procedures)
+                .find_applicable(user_message, max_procedures)
                 .into_iter()
                 .cloned()
                 .collect(),

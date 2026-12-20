@@ -5,6 +5,72 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v422 (2026-12-20) - V538: el servicio y la conversacion compartian almacen de procedimientos y contestaban la misma pregunta con dos reglas distintas; ahora es una (0.2.505)
+
+Decidido por el autor el 2026-12-20 («vale») sobre la pregunta que V536 dejo abierta, con el precio
+dicho: unificar hace que un procedimiento que fallo y nunca acerto deje de salir en las busquedas
+del servicio.
+
+**Lo que pasaba.** Desde V536 la conversacion y el servicio de memoria usan UN almacen, pero cada
+uno lo consultaba a su manera:
+
+| | servicio (`MemoryHandle::find_procedures`) | conversacion (prompt y `find_procedures`) |
+|---|---|---|
+| funcion | `find_by_condition` | `find_relevant(.., 0.3, 0.1, ..)` |
+| coincidencia | una palabra en comun | 30 % de las palabras de la condicion |
+| confianza minima | ninguna | 0,1 |
+| procedimiento sin pasos | lo devolvia | no |
+| limite | ninguno | 5 (o el que pida el prompt) |
+
+Con el almacen compartido la diferencia se veia: el servicio seguia ofreciendo un procedimiento
+que la conversacion ya habia dejado de poner en el prompt.
+
+**Ahora.** `ProceduralStore::find_applicable(context, max)` es la regla, con sus tres numeros con
+nombre (`MATCH_RATIO = 0.3`, `MIN_CONFIDENCE = 0.1`, `FIND_LIMIT = 5`), y la usan los tres sitios
+de la biblioteca que buscan: `AdvancedMemoryManager::find_procedures` (lo que contesta el
+servicio), `AiAssistant::find_procedures` y el bloque WORKFLOW GUIDELINES del prompt. Son los
+mismos valores que ya usaba la conversacion, asi que la conversacion no cambia en nada; cambia el
+servicio.
+
+Lo que pierde el servicio, dicho con ejemplos:
+
+- **Un procedimiento que fallo y nunca acerto** (confianza 0) ya no se ofrece. Sigue en el
+  almacen, con sus cuentas, y se lee con `MemoryServiceHandle::procedural_store()`. La prueba de
+  V533 que lo pedia despues de un fallo ahora comprueba las dos cosas: que no se ofrece y que se
+  conserva.
+- **Una condicion larga con una sola palabra en comun** deja de coincidir. Ejemplo real: el
+  procedimiento por defecto de despliegue tiene la condicion «deploy release production staging»,
+  asi que «deploy my app» (1 de 4, 25 %) ya no lo encuentra en el servicio --- igual que no lo
+  ponia la conversacion en el prompt.
+- **Mas de cinco resultados**: el servicio devuelve como mucho cinco, como la conversacion.
+
+**Cambio de comportamiento, no de API.** Las firmas no cambian; se anaden la funcion y las tres
+constantes. `find_by_condition` y `find_relevant` siguen publicas (las usa `eval_suite` y quien
+quiera sus propios umbrales), y su documentacion dice ahora que no son la regla de la biblioteca.
+
+**Lo que NO es:**
+
+- No arregla que **un solo fallo deje un procedimiento en 0 para siempre**. La confianza es la
+  tasa de aciertos, asi que 0 de 1 es 0; por debajo de 0,1 no se ofrece, y lo que no se ofrece no
+  recibe resultados nuevos, asi que no puede volver. Ya le pasaba a la conversacion; ahora le pasa
+  tambien al servicio. Arreglarlo es elegir otra regla de confianza, y eso va con la pregunta del
+  `ProcedureEvolver`, que lleva otra regla distinta. Queda para el autor.
+- Tampoco toca como se parte el texto en palabras: `split_whitespace`, asi que «search?» no es
+  «search». Mismo comportamiento que antes en los dos lados; apuntado.
+- El agente autonomo (`agent.rs`) sigue sin consultar procedimientos.
+
+**Verificacion:** una prueba nueva,
+`the_service_and_the_conversation_offer_the_same_procedures`, con un procedimiento de cada clase
+que la regla vieja del servicio ofrecia y la de la conversacion no (fallado, una palabra de siete,
+sin pasos) y con ocho que si aplican, para el limite de cinco; compara las dos respuestas id a id. Tres
+mutaciones nuevas en `scripts/mutations/procedural_sharing.toml` (M7 la regla vieja entera, M8 sin
+suelo de confianza, M9 sin limite): las tres mueren, y M8 la detectan las dos pruebas del servicio que tocan un procedimiento fallado. Puertas de CI en local: 34 en verde y `fmt`
+en rojo en la primera pasada (el orden de un `use` y dos saltos de linea; aplicado, `fmt --check`
+limpio). Cifras, +1 por la prueba nueva: **9.276** con `FEATURES_STD` (9.275), **7.472** con
+`--features full` (7.471) y **5.395** con el minimo de ocho, que no cambia porque no trae
+`memory_service`. Actualizadas en el README, cinco paginas de la web y `CLAUDE.md`; la frase fechada
+de `developer_guide.html` se re-mide entera.
+
 ## [Unreleased] - v421 (2026-12-20) - V537: polars sigue sin publicar la version que suelta object_store 0.13, asi que las dos supresiones de quick-xml se alargan cinco dias y no mas (0.2.504)
 
 Pedido por el autor el 2026-12-20: «revisa si ya han liberado la nueva version corregida. Si no,
