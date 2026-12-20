@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v421 (2026-12-20) - V537: polars sigue sin publicar la version que suelta object_store 0.13, asi que las dos supresiones de quick-xml se alargan cinco dias y no mas (0.2.504)
+
+Pedido por el autor el 2026-12-20: «revisa si ya han liberado la nueva version corregida. Si no,
+alarga el deny 5 dias mas». Las dos supresiones vencian el 2027-01-04.
+
+Re-chequeo hecho con la lista que la propia entrada de `deny.toml` deja escrita, en su orden:
+
+| que | medido hoy en crates.io |
+|---|---|
+| ultima `polars` publicada | 0.55.2, del 2026-08-06: la misma que en V504 |
+| ultima `polars-error` publicada | 0.55.2, del 2026-08-06 |
+| rama 0.39 de `quick-xml` | 0.39.4 sigue siendo la ultima; no hay 0.39.5 |
+| `patched` de RUSTSEC-2026-0194 y -0195 | `[">= 0.41.0"]` las dos, un solo rango |
+
+El paso 1 ya contesta, asi que los pasos 2 y 3 no hacen falta: sin release nueva de polars, el
+lock no puede mover la 0.39.4, que es la que dispara las dos advisories. Lo que si salio hoy es
+`quick-xml` 0.43.0, que no cambia nada, porque para un crate 0.x `^0.39` y `^0.43` son rangos
+disjuntos (medido en V486 con wayland-scanner: mover una raiz ANADE una segunda copia al lado de la
+vulnerable).
+
+**Que cambia:** las dos lineas `Re-check by:` pasan de 2027-01-04 a **2027-01-09**, con el
+re-chequeo escrito encima de cada una. El razonamiento, el alcance y la condicion de cierre no se
+tocan, porque la medida no contradice nada de lo escrito en V504.
+
+**Lo que NO es:** no es un aplazamiento indefinido. La fecha es de revision y corta a proposito,
+y son cinco dias porque es lo que el autor pidio. Tampoco se ha probado la rama `main` de polars
+ni ninguna fuente git: seguiria haciendo falta debilitar `unknown-git = "deny"`, que es la razon
+escrita en V504 para no hacerlo.
+
+**Verificacion:** `check_recheck_dates.py` en verde (18/18 en su autoprueba; avisa de que las dos
+vencen dentro de 20 dias, que es lo esperado), y `check_rustsec_ignores.py` sigue viendo las 11
+supresiones identicas en `deny.toml`, `ci.yml` y `supply-chain.yml`. Ningun fuente cambia, asi que
+las cifras de pruebas no se mueven.
+
 ## [Unreleased] - v420 (2026-12-20) - V536: la conversacion y el servicio de memoria tenian cada uno su almacen de procedimientos y ninguno veia lo del otro; ahora comparten uno (0.2.503)
 
 Decidido por el autor el 2026-12-19 (la opcion 3 de `2026-12-18_procedimientos_dos_almacenes.md`,

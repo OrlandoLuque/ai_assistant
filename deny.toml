@@ -409,7 +409,20 @@ ignore = [
     # Por eso la fecha es corta y de REVISION, no de aplazamiento: ya no se espera
     # a que alguien decida arreglarlo, se espera a que lo publiquen.
     #
-    # Re-check by: 2027-01-04 OR cuando polars publique una release cuyo
+    # V537 re-chequeo (2026-12-20, 15 dias antes de vencer): SIGUE SIENDO
+    # NECESARIA y nada de la medicion de arriba ha cambiado. Medido en crates.io:
+    #
+    #     polars        ultima publicada 0.55.2 (2026-08-06), la misma que en V504
+    #     polars-error  ultima publicada 0.55.2 (2026-08-06)
+    #     quick-xml     0.39.4 sigue siendo la ultima de la rama 0.39; las nuevas
+    #                   son 0.40.x a 0.43.0 (0.43.0 salio hoy), ninguna 0.39.5
+    #     advisory      patched = [">= 0.41.0"], un solo rango, sin backport
+    #
+    # O sea que el paso 1 de la lista de abajo ya contesta y los otros dos no
+    # hacen falta. El autor pidio alargar la fecha cinco dias y no mas: es una
+    # fecha de REVISION, se vuelve a mirar el 9 de enero.
+    #
+    # Re-check by: 2027-01-09 OR cuando polars publique una release cuyo
     # polars-error no declare object_store, o lo declare >= 0.14.
     # Comprobar en este orden:
     #   1. la ultima polars publicada  (crates.io/api/v1/crates/polars)
@@ -436,7 +449,11 @@ ignore = [
     # existe en la rama `main` de polars, sin publicar. Aqui no se duplica, pero
     # SI lleva su propia fecha, porque heredar una razon sin heredar un plazo es
     # exactamente como esta entrada sobrevivio a todas las revisiones.
-    # Re-check by: 2027-01-04 OR cuando polars publique una release cuyo
+    # V537 re-chequeo (2026-12-20): sigue siendo necesaria, misma medida que en
+    # la entrada de RUSTSEC-2026-0194 (polars sin release nueva desde 0.55.2, y
+    # el `patched` de esta advisory es tambien solo ">= 0.41.0"). Cinco dias mas,
+    # a peticion del autor.
+    # Re-check by: 2027-01-09 OR cuando polars publique una release cuyo
     # polars-error no declare object_store, o lo declare >= 0.14.
     "RUSTSEC-2026-0195",
     # ttf-parser 0.25.1 unmaintained. cargo-deny denies unmaintained where
