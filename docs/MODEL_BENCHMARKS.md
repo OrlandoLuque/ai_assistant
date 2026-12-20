@@ -161,6 +161,39 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-21 — los motores del kit, ya compilados del fork de diciembre: el viejo contra el nuevo, por el servidor
+
+Al mover el motor del kit al fork de PrismML de diciembre (`751851bfd`, kit N213; decidido por el
+autor el 2026-12-20). Cada motor con las opciones de `scripts/build-engine.ps1` del kit, el viejo
+de septiembre (`5d80cff0b`, el de N212) contra el nuevo, **alternando** en dos rondas. **Otro
+instrumento que la entrada del 19** (que usó `llama-bench`): aquí se arranca `llama-server` como lo
+arranca el kit, se pide una `/completion` de 64 tokens a temperatura 0,7 y se leen sus `timings`.
+Las cifras de la tabla son las de la segunda ronda (la primera dio lo mismo en procesador).
+
+**Escribiendo / leyendo** (tok/s), viejo → nuevo:
+
+| | `cpu-ssse3` | `cpu` (suelo) | `cpu-avx2` | `vulkan` |
+|---|---|---|---|---|
+| Ternary 1.7B `PQ2_0` | 7,8 → **41,5** / 11 → 80 | 7,8 → **41,3** / 11 → 79 | 8,7 → **89,5** / 12 → 195 | 6,0 → **503** / 12 → 3.386 |
+| Ternary 1.7B `Q2_0_g64` | 7,7 → 7,7 | 7,7 → 7,7 | 8,7 → **83,1** / 12 → 130 | 495 → 506 |
+| Bonsai 4B `Q1_0` | 15,9 → 16,2 | 16,2 → 16,0 | 49,6 → 53,6 / 68 → 103 | 354 → 363 |
+
+- **En el suelo** solo cambia `PQ2_0`: cinco veces más rápida, y por encima de lo que la Bonsai 4B
+  hace ahí. La g64 sigue sin núcleo para procesadores sin AVX2.
+- **Con AVX2 cambia también la g64, que es la que lleva hoy el catálogo**: de 8,7 a 83. Basta con
+  el motor nuevo; el fichero es el mismo.
+- **En tarjeta**, el motor viejo con `PQ2_0` no tiene núcleo Vulkan (6 tok/s, vuelve a la CPU). Un
+  pendrive con el motor viejo y un fichero `PQ2_0` sería el peor caso: por eso cambiar el catálogo a
+  `PQ2_0` necesita que el kit distinga la versión del motor, y es una decisión aparte.
+- **Una anomalía sin explicar, y no reproducida:** en la primera ronda, el motor Vulkan nuevo dio
+  188, 301 y 197 tok/s escribiendo (y 44-68 leyendo) en los tres modelos. Después, seis arranques más
+  —tres con un modelo que el motor nuevo no había corrido nunca (Bonsai 8B) y tres con una copia del ejecutable
+  en otra ruta, que el driver trata como programa nuevo— dieron todos lo normal (245-515). No era la
+  caché de shaders; fue algo pasajero de la máquina en ese momento.
+
+Sin medir: Bonsai 1.7B y Qwen2.5 1.5B, que ya no están en disco (no se descargaron para esto), y la
+4B y la 8B en `PQ2_0`.
+
 ### 2026-12-19 — con el fork de PrismML de diciembre, `PQ2_0` deja de ser el formato lento y gana en el procesador de suelo
 
 Pedido por el autor al decidir si avisar al fork de que `PQ2_0` daba en Vulkan un texto distinto

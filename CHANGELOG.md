@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v423 (2026-12-21) - V539: con el motor del kit compilado del fork de diciembre, la ternaria g64 que ya lleva el catalogo escribe diez veces mas rapido con AVX2, y `PQ2_0` cinco veces mas en el suelo (0.2.506)
+
+Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`, la medida que acompana al
+cambio de motor del kit (N213, decidido por el autor el 2026-12-20).
+
+Por el servidor, como lo arranca el kit, el motor de septiembre contra el de diciembre, alternando:
+
+| escribiendo, tok/s | suelo (`cpu`) | `cpu-avx2` | `vulkan` |
+|---|---|---|---|
+| Ternary 1.7B `PQ2_0` | 7,8 -> 41,3 | 8,7 -> 89,5 | 6,0 -> 503 |
+| Ternary 1.7B `Q2_0_g64` (la del catalogo) | 7,7 -> 7,7 | 8,7 -> **83,1** | 495 -> 506 |
+| Bonsai 4B `Q1_0` | 16,2 -> 16,0 | 49,6 -> 53,6 | 354 -> 363 |
+
+**Lo que NO es:** no cambia el catalogo. Las entradas ternarias siguen apuntando a la g64, y su
+requisito sigue diciendo que en un procesador escribe varias veces mas lento que la Bonsai de 1 bit.
+Con el motor nuevo y AVX2 eso ya no es asi (83 frente a 114 de la Bonsai 1.7B el 19), pero el
+catalogo describe la g64 para cualquier llama.cpp, no solo para el del kit, y no se ha medido en el
+llama.cpp oficial. Cambiar esa frase, o pasar a `PQ2_0`, queda para el autor junto con la otra
+decision (un pendrive con el motor viejo correria `PQ2_0` a 6 tok/s en tarjeta).
+
+Ninguna cifra publica se mueve.
+
 ## [Unreleased] - v422 (2026-12-20) - V538: el servicio y la conversacion compartian almacen de procedimientos y contestaban la misma pregunta con dos reglas distintas; ahora es una (0.2.505)
 
 Decidido por el autor el 2026-12-20 («vale») sobre la pregunta que V536 dejo abierta, con el precio
