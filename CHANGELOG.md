@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v424 (2026-12-22) - V540: con una bateria de 44 preguntas y diez rondas la ternaria 1.7B no contesta mejor que la Bonsai 1.7B, y el salto de calidad esta en la 4B (0.2.507)
+
+Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`. Pedida por el autor, que
+preguntaba si el «12/12 frente a 11/12» de la entrada del 12 era mas calidad. Una pregunta de
+diferencia en doce no lo puede decir.
+
+**El instrumento:**
+- 44 preguntas propias con comprobacion programatica: calculo, razonamiento, lectura, formato,
+  codigo ejecutado contra aserciones y conversacion de varios turnos.
+- Diez rondas por modelo, temperatura 0,7 y semilla distinta en cada ronda.
+- Intervalos de Wilson por modelo, y bootstrap pareado por pregunta para las diferencias.
+
+| | aciertos (IC 95 %) |
+|---|---|
+| Bonsai 1.7B `Q1_0` | 53,9 % (49,2-58,5) |
+| Ternary 1.7B `Q2_0_g64` | 56,8 % (52,2-61,4) |
+| Bonsai 4B `Q1_0` | 68,4 % (63,9-72,6) |
+| Ternary 4B `Q2_0_g64` | 74,3 % (70,0-78,2) |
+| Bonsai 8B `Q1_0` | 80,5 % (76,5-83,9) |
+
+- **Ternaria 1.7B menos Bonsai 1.7B:** +3,0 puntos (IC de -6,4 a +12,3). Empatan: la ternaria
+  sigue mejor el formato y la Bonsai escribe mucho mejor codigo.
+- **Bonsai 4B menos Bonsai 1.7B:** +14,5 (IC de +3,0 a +26,1). Esta diferencia si es real.
+- **Control:** los dos empaquetados de la ternaria 1.7B llevan los mismos pesos y quedan a -2,0
+  (IC de -4,5 a +0,2).
+
+**Un fallo del instrumento, cazado antes de publicar nada.** La primera tanda pedia terminar con
+una linea «de la forma 'Respuesta: ...'», y los modelos pequenos acertaban y luego copiaban
+`Respuesta: ...` tal cual: 71 de 270 en la ternaria 1.7B y 43 en la Bonsai 1.7B, justo los dos que
+se comparaban. Con la instruccion descrita en palabras hubo 0 copias en 2.640 intentos.
+
+**Lo que NO es:** no cambia el catalogo, no es una medida de capacidad general y la bateria no esta
+en el repositorio.
+
+Ninguna cifra publica se mueve.
+
 ## [Unreleased] - v423 (2026-12-21) - V539: con el motor del kit compilado del fork de diciembre, la ternaria g64 que ya lleva el catalogo escribe diez veces mas rapido con AVX2, y `PQ2_0` cinco veces mas en el suelo (0.2.506)
 
 Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`, la medida que acompana al

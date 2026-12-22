@@ -161,6 +161,82 @@ dependencies), so disk growth is not a concern in normal use.
 
 ## Log (newest first)
 
+### 2026-12-22 — una batería más difícil y con diez rondas: la ternaria 1.7B no contesta mejor que la Bonsai 1.7B, y el salto de calidad está en la 4B
+
+Pedido por el autor, que preguntaba si el «12/12 frente a 11/12» de la entrada del 12 (ternaria
+1.7B contra Bonsai 1.7B en `ai_cli qa --lexical`) era más calidad, y si había otra opción con esa
+calidad y una velocidad parecida. Una pregunta de diferencia en doce no lo puede decir, así que se
+midió con un instrumento más grande.
+
+**El instrumento:**
+- 44 preguntas propias, sin material de terceros, con comprobación programática de la respuesta:
+  - cálculo, 12;
+  - razonamiento, 7;
+  - lectura de un texto dado, 8, una de ellas para abstenerse;
+  - formato, 8;
+  - código Python que se ejecuta contra aserciones, 6;
+  - conversación de varios turnos con datos que cambian, 3.
+- **Diez rondas por modelo**: 440 intentos, temperatura 0,7 y semilla distinta en cada ronda.
+- Sin «pensar» (`enable_thinking=false`).
+- `llama-server` del motor Vulkan del kit (fork de diciembre), `-c 8192`.
+- Intervalos de Wilson por modelo, y bootstrap **pareado por pregunta** para las diferencias.
+- La batería no está en el repositorio.
+
+**Antes, un fallo del instrumento.** La primera tanda pedía terminar «con una línea de la forma
+'Respuesta: ...'».
+- **Qué pasó:** los modelos pequeños acertaban y luego copiaban `Respuesta: ...` **tal cual**. Se
+  contaron como fallos 71 de 270 respuestas en la ternaria 1.7B, 43 en la Bonsai 1.7B y 32 en la
+  8B; ninguna en las 4B.
+- **Por qué importa:** medía obediencia a la plantilla, no conocimiento, y caía justo sobre los dos
+  modelos que se comparaban.
+- **Arreglo:** con la instrucción descrita en palabras, 0 copias en 2.640 intentos.
+- **Antes de fiarse del resultado:** se revisaron a mano las preguntas que separan mucho a los
+  modelos. Por ejemplo, los 0/10 de las 4B en tres de formato son fallos reales: «fuego» cuando se
+  piden tres palabras, o «hola» en cuatro líneas cuando se piden separadas por espacios.
+
+**Resultado** (aciertos sobre 440, en tarjeta):
+
+| | total (IC 95 %) | cálculo | código | conversación | formato | lectura | razonamiento | tok/s |
+|---|---|---|---|---|---|---|---|---|
+| Bonsai 1.7B `Q1_0` | 53,9 % (49,2-58,5) | 34/120 | **31/60** | 27/30 | 51/80 | 65/80 | 29/70 | 521 |
+| Ternary 1.7B `PQ2_0` | 54,8 % (50,1-59,4) | 40/120 | 17/60 | 24/30 | **64/80** | 69/80 | 27/70 | 488 |
+| Ternary 1.7B `Q2_0_g64` | 56,8 % (52,2-61,4) | 45/120 | 19/60 | 27/30 | 62/80 | 70/80 | 27/70 | 488 |
+| Bonsai 4B `Q1_0` | 68,4 % (63,9-72,6) | 94/120 | 38/60 | 29/30 | 31/80 | 78/80 | 31/70 | 348 |
+| Ternary 4B `Q2_0_g64` | 74,3 % (70,0-78,2) | 97/120 | 50/60 | 28/30 | 41/80 | 80/80 | 31/70 | 304 |
+| Bonsai 8B `Q1_0` | **80,5 %** (76,5-83,9) | 102/120 | 55/60 | 29/30 | 58/80 | 78/80 | 32/70 | 251 |
+
+**Diferencias**, en puntos, con su IC del 95 % pareado por pregunta:
+
+| | diferencia | IC 95 % |
+|---|---|---|
+| Ternary 1.7B g64 − Bonsai 1.7B | +3,0 | −6,4 .. +12,3 |
+| Ternary 1.7B `PQ2_0` − Bonsai 1.7B | +0,9 | −8,6 .. +10,7 |
+| `PQ2_0` − g64 (**control**: mismos pesos) | −2,0 | −4,5 .. +0,2 |
+| Bonsai 4B − Bonsai 1.7B | **+14,5** | **+3,0 .. +26,1** |
+| Ternary 4B − Bonsai 4B | +5,9 | −1,8 .. +13,4 |
+| Bonsai 8B − Ternary 4B | +6,1 | −3,2 .. +16,1 |
+
+**Qué dice:**
+- **El 12/12 frente a 11/12 era ruido.** La ternaria 1.7B y la Bonsai 1.7B empatan. Lo que cambia
+  es el perfil:
+  - la ternaria sigue mejor el formato;
+  - la Bonsai escribe mucho mejor código.
+- **El control se comporta como debe.** Los dos empaquetados de la ternaria tienen los mismos
+  pesos y quedan a 2 puntos, con un intervalo que llega al cero. Así que la batería separa lo que
+  es distinto y junta lo que no.
+- **El salto de calidad real es pasar a 4B:** +14,5 puntos sobre la Bonsai 1.7B, y no es ruido.
+  En el procesador de suelo la Bonsai 4B escribe a 16 tok/s (entrada del 21), frente a ~35 la
+  Bonsai 1.7B (entrada del 13) y 41 la ternaria `PQ2_0` (entrada del 21).
+- **Ternary 4B frente a sus vecinas no se decide con esto.** Ni contra la Bonsai 4B, que ocupa la
+  mitad, ni contra la Bonsai 8B, que ocupa lo mismo.
+
+**Lo que NO es:**
+- No es una medida de capacidad general: son 44 preguntas en español escritas para separar modelos
+  pequeños.
+- No cambia el catálogo.
+- No vuelve a medir velocidades: las de la tabla son las de la tarjeta en esta misma tanda, con
+  respuestas de longitud distinta.
+
 ### 2026-12-21 — los motores del kit, ya compilados del fork de diciembre: el viejo contra el nuevo, por el servidor
 
 Al mover el motor del kit al fork de PrismML de diciembre (`751851bfd`, kit N213; decidido por el
