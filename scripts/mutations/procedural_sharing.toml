@@ -54,7 +54,11 @@ id = "M3"
 file = "src/assistant/procedural_memory.rs"
 filter = "assistant::procedural_memory::tests::adopting_into_a_shared_store_fills_it_and_keeps_the_link"
 invariant = "cargar sobre un almacen compartido rellena ese almacen y conserva el enlace"
-before = """            Some(shared) => *shared.lock() = store,"""
+before = """            Some(shared) => {
+                let mut current = shared.lock();
+                store.set_frozen(current.is_frozen());
+                *current = store;
+            }"""
 after = """            Some(_) => self.store = Some(SharedProceduralStore::new(store)),"""
 occurrences = 1
 
@@ -120,22 +124,23 @@ id = "M7"
 file = "src/advanced_memory/manager.rs"
 filter = "memory_service::tests::the_service_and_the_conversation_offer_the_same_procedures"
 invariant = "el servicio y la conversacion contestan con la misma regla sobre el mismo almacen"
-before = """            .find_applicable(context, ProceduralStore::FIND_LIMIT)"""
+before = """            .find_applicable(context, None, ProceduralStore::FIND_LIMIT)"""
 after = """            .find_by_condition(context)"""
 occurrences = 1
 
 # ---------------------------------------------------------------------------
-# M8: la regla pierde el suelo de confianza
+# M8: la regla pierde la duda
 # ---------------------------------------------------------------------------
+# Hasta V541 era el suelo de confianza 0,1 sobre la tasa de aciertos; desde
+# V541 es la regla de la duda (`is_offered_for`). La mutacion es la misma
+# idea: que deje de filtrar.
 [[mutation]]
 id = "M8"
 file = "src/advanced_memory/procedural.rs"
 filter = "memory_service::tests::"
-invariant = "un procedimiento que solo ha fallado no se ofrece, ni en el servicio ni en la conversacion"
-before = """            Self::MIN_CONFIDENCE,
-            max_results,"""
-after = """            0.0,
-            max_results,"""
+invariant = "un procedimiento que ha fallado sin dejar duda no se ofrece, ni en el servicio ni en la conversacion"
+before = """            .filter(|p| p.is_offered_for(model))"""
+after = """            .filter(|_| true)"""
 occurrences = 1
 
 # ---------------------------------------------------------------------------

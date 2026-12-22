@@ -29,11 +29,8 @@ fn make_procedure(id: &str, name: &str, condition: &str, confidence: f64) -> Pro
         name: name.to_string(),
         condition: condition.to_string(),
         steps: vec!["step1".to_string(), "step2".to_string()],
-        success_count: 0,
-        failure_count: 0,
         confidence,
-        created_from: Vec::new(),
-        tags: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -413,7 +410,8 @@ fn test_procedural_update_outcome() {
     let p = store.get("p1").expect("should exist");
     assert_eq!(p.success_count, 1);
     assert_eq!(p.failure_count, 0);
-    assert!((p.confidence - 1.0).abs() < 1e-6);
+    // V541: the initial 0.5 counts as two uses, so (1 + 1) / 3, not 1/1.
+    assert!((p.confidence - 2.0 / 3.0).abs() < 1e-6);
 
     store.update_outcome("p1", false).expect("should succeed");
     let p = store.get("p1").expect("should exist");
@@ -1878,44 +1876,35 @@ fn test_temporal_graph_query_what_co_occurred() {
 }
 
 // ==========================================================
-// 9.3 — ProcedureEvolver tests
+// 9.3 — What used to be the ProcedureEvolver's, now the store's (V541)
 // ==========================================================
+// The evolver received every outcome and was never run. Its tests are kept,
+// each asking its question of the one rule that replaced it.
+
+fn feedback(id: &str, outcome: FeedbackOutcome, context: &str) -> ProcedureFeedback {
+    ProcedureFeedback::new(id, outcome).with_context(context.to_string())
+}
 
 #[test]
 fn test_procedure_evolver_record_feedback() {
-    let mut evolver = ProcedureEvolver::new(EvolutionConfig::default());
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "test context".to_string(),
-        timestamp: now,
-    });
-    assert_eq!(evolver.get_feedback_for("p1").len(), 1);
-    assert!(evolver.get_feedback_for("p2").is_empty());
+    let mut store = ProceduralStore::new(100);
+    store.add(make_procedure("p1", "proc1", "cond", 0.5));
+    store.add(make_procedure("p2", "proc2", "cond", 0.5));
+    store
+        .record(feedback("p1", FeedbackOutcome::Success, "test context"))
+        .expect("recorded");
+    assert_eq!(store.history("p1").len(), 1);
+    assert!(store.history("p2").is_empty());
 }
 
 #[test]
 fn test_procedure_evolver_evolve_success() {
-    let config = EvolutionConfig {
-        success_boost: 0.1,
-        ..EvolutionConfig::default()
-    };
-    let mut evolver = ProcedureEvolver::new(config);
     let mut store = ProceduralStore::new(100);
     store.add(make_procedure("p1", "proc1", "cond", 0.5));
-
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "worked".to_string(),
-        timestamp: now,
-    });
-
-    let report = evolver.evolve(&mut store);
-    assert_eq!(report.procedures_updated, 1);
-    assert_eq!(report.feedback_processed, 1);
+    let effect = store
+        .record(feedback("p1", FeedbackOutcome::Success, "worked"))
+        .expect("recorded");
+    assert_eq!(effect, RecordEffect::Applied);
 
     let proc = store.get("p1").expect("should exist");
     assert!(
@@ -1923,29 +1912,16 @@ fn test_procedure_evolver_evolve_success() {
         "Confidence should increase after success: got {}",
         proc.confidence
     );
-    assert!((proc.confidence - 0.6).abs() < 1e-6, "0.5 + 0.1 = 0.6");
+    assert!((proc.confidence - 2.0 / 3.0).abs() < 1e-6, "(1 + 1) / 3");
 }
 
 #[test]
 fn test_procedure_evolver_evolve_failure() {
-    let config = EvolutionConfig {
-        failure_penalty: 0.15,
-        ..EvolutionConfig::default()
-    };
-    let mut evolver = ProcedureEvolver::new(config);
     let mut store = ProceduralStore::new(100);
     store.add(make_procedure("p1", "proc1", "cond", 0.5));
-
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Failure,
-        context: "failed".to_string(),
-        timestamp: now,
-    });
-
-    let report = evolver.evolve(&mut store);
-    assert_eq!(report.procedures_updated, 1);
+    store
+        .record(feedback("p1", FeedbackOutcome::Failure, "failed"))
+        .expect("recorded");
 
     let proc = store.get("p1").expect("should exist");
     assert!(
@@ -1954,125 +1930,100 @@ fn test_procedure_evolver_evolve_failure() {
         proc.confidence
     );
     assert!(
-        (proc.confidence - 0.35).abs() < 1e-6,
-        "0.5 - 0.15 = 0.35, got {}",
+        (proc.confidence - 1.0 / 3.0).abs() < 1e-6,
+        "1 / (2 + 1), got {}",
         proc.confidence
     );
 }
 
 #[test]
 fn test_procedure_evolver_retire_low_confidence() {
-    let config = EvolutionConfig {
-        failure_penalty: 0.4,
-        min_confidence_to_keep: 0.2,
-        ..EvolutionConfig::default()
-    };
-    let mut evolver = ProcedureEvolver::new(config);
+    // The evolver deleted a procedure under 0.2. The store archives it for
+    // the model that failed, keeps it, and only when there is no doubt left.
     let mut store = ProceduralStore::new(100);
     store.add(make_procedure("p1", "proc1", "cond", 0.3));
-
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Failure,
-        context: "bad".to_string(),
-        timestamp: now,
-    });
-
-    let report = evolver.evolve(&mut store);
-    // 0.3 - 0.4 = clamp(0.0) < 0.2 threshold -> retired
-    assert_eq!(report.procedures_retired, 1);
-    assert!(store.get("p1").is_none(), "Procedure should be retired");
+    let mut effects = Vec::new();
+    for _ in 0..6 {
+        effects.push(
+            store
+                .record(feedback("p1", FeedbackOutcome::Failure, "bad"))
+                .expect("recorded"),
+        );
+    }
+    assert_eq!(
+        effects[0],
+        RecordEffect::Applied,
+        "one failure is not enough"
+    );
+    assert!(effects.contains(&RecordEffect::Archived));
+    let p = store.get("p1").expect("archived, not deleted");
+    assert!(p.is_archived_for(Some(UNKNOWN_MODEL)));
+    assert_eq!(store.statistics().archived_pairs, 1);
 }
 
 #[test]
 fn test_procedure_evolver_get_statistics() {
-    let mut evolver = ProcedureEvolver::new(EvolutionConfig::default());
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "ok".to_string(),
-        timestamp: now,
-    });
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Failure,
-        context: "bad".to_string(),
-        timestamp: now,
-    });
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p2".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "ok".to_string(),
-        timestamp: now,
-    });
+    let mut store = ProceduralStore::new(100);
+    store.add(make_procedure("p1", "proc1", "cond", 0.5));
+    store.add(make_procedure("p2", "proc2", "cond", 0.5));
+    for (id, outcome) in [
+        ("p1", FeedbackOutcome::Success),
+        ("p1", FeedbackOutcome::Failure),
+        ("p2", FeedbackOutcome::Success),
+    ] {
+        store.record(feedback(id, outcome, "ok")).expect("recorded");
+    }
 
-    let stats = evolver.get_statistics();
-    assert_eq!(stats.total_feedback, 3);
-    assert!((stats.success_rate - 2.0 / 3.0).abs() < 1e-6);
-    assert_eq!(stats.procedures_tracked, 2);
+    let stats = store.statistics();
+    assert_eq!(stats.outcomes_applied, 3);
+    assert!((stats.mean_score - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(stats.procedures_with_outcomes, 2);
+    // The evolver could not say this: confidence lived in the store.
+    assert!(stats.avg_confidence > 0.0);
 }
 
 #[test]
 fn test_procedure_evolver_get_feedback_for() {
-    let mut evolver = ProcedureEvolver::new(EvolutionConfig::default());
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "a".to_string(),
-        timestamp: now,
-    });
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p2".to_string(),
-        outcome: FeedbackOutcome::Failure,
-        context: "b".to_string(),
-        timestamp: now,
-    });
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Partial { score: 0.5 },
-        context: "c".to_string(),
-        timestamp: now,
-    });
+    let mut store = ProceduralStore::new(100);
+    store.add(make_procedure("p1", "proc1", "cond", 0.5));
+    store.add(make_procedure("p2", "proc2", "cond", 0.5));
+    store
+        .record(feedback("p1", FeedbackOutcome::Success, "a"))
+        .expect("recorded");
+    store
+        .record(feedback("p2", FeedbackOutcome::Failure, "b"))
+        .expect("recorded");
+    store
+        .record(feedback("p1", FeedbackOutcome::Partial { score: 0.5 }, "c"))
+        .expect("recorded");
 
-    let p1_fb = evolver.get_feedback_for("p1");
-    assert_eq!(p1_fb.len(), 2);
-    let p2_fb = evolver.get_feedback_for("p2");
-    assert_eq!(p2_fb.len(), 1);
+    assert_eq!(store.history("p1").len(), 2);
+    assert_eq!(store.history("p2").len(), 1);
 }
 
 #[test]
 fn test_procedure_evolver_evolution_report() {
-    let config = EvolutionConfig::default();
-    let mut evolver = ProcedureEvolver::new(config);
     let mut store = ProceduralStore::new(100);
     store.add(make_procedure("p1", "proc1", "cond", 0.8));
-
-    let now = chrono::Utc::now();
-    evolver.record_feedback(ProcedureFeedback {
-        procedure_id: "p1".to_string(),
-        outcome: FeedbackOutcome::Success,
-        context: "good".to_string(),
-        timestamp: now,
-    });
-
-    let report = evolver.evolve(&mut store);
-    assert_eq!(report.procedures_updated, 1);
-    assert_eq!(report.procedures_created, 0);
-    assert_eq!(report.procedures_retired, 0);
-    assert_eq!(report.feedback_processed, 1);
+    let effect = store
+        .record(feedback("p1", FeedbackOutcome::Success, "good"))
+        .expect("recorded");
+    assert_eq!(effect, RecordEffect::Applied);
+    let stats = store.statistics();
+    assert_eq!(stats.outcomes_applied, 1);
+    assert_eq!(stats.outcomes_ignored, 0);
+    assert_eq!(stats.archived_pairs, 0);
 }
 
 #[test]
 fn test_evolution_config_defaults() {
-    let config = EvolutionConfig::default();
-    assert!((config.success_boost - 0.1).abs() < 1e-6);
-    assert!((config.failure_penalty - 0.15).abs() < 1e-6);
-    assert!((config.min_confidence_to_keep - 0.2).abs() < 1e-6);
-    assert_eq!(config.auto_create_threshold, 3);
-    assert_eq!(config.max_procedures, 500);
+    // What replaced the evolver's knobs: the rule's constants, chosen so a
+    // built-in procedure (0.8) survives nine failures in a row and not ten.
+    assert_eq!(PRIOR_WEIGHT, 2.0);
+    assert_eq!(POOL_WEIGHT, 3.0);
+    assert_eq!(OFFER_FLOOR, 0.3);
+    assert_eq!(DOUBT_Z, 1.645);
+    assert_eq!(HISTORY_PER_PROCEDURE, 50);
 }
 
 // ==========================================================

@@ -99,6 +99,7 @@ fn main() {
         confidence: 0.92,
         created_from: vec!["ep-001".to_string(), "ep-015".to_string()],
         tags: vec!["deployment".to_string(), "rust".to_string()],
+        ..Default::default()
     });
 
     procedural.add(Procedure {
@@ -116,6 +117,7 @@ fn main() {
         confidence: 0.71,
         created_from: vec!["ep-003".to_string()],
         tags: vec!["debugging".to_string(), "performance".to_string()],
+        ..Default::default()
     });
 
     procedural.add(Procedure {
@@ -132,6 +134,7 @@ fn main() {
         confidence: 1.0,
         created_from: vec![],
         tags: vec!["python".to_string(), "setup".to_string()],
+        ..Default::default()
     });
 
     println!("Stored {} procedures", procedural.len());

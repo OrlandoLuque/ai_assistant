@@ -5,6 +5,72 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v425 (2026-12-22) - V541: un procedimiento que fallaba una vez no volvia a ofrecerse nunca, y el `ProcedureEvolver` que debia corregirlo no se ejecutaba; ahora aprenden con una sola regla, por modelo y con duda (0.2.508)
+
+Commit 1 de 3 del diseno `ai_assistant_plans/2026-12-22_procedimientos_una_regla.md`, aprobado
+por el autor el 22/12.
+
+**Lo que fallaba, medido el 21/12:**
+- **La cuenta.** La confianza era aciertos/usos. Un fallo sin aciertos la dejaba en 0; por debajo
+  de 0,1 no se ofrecia, y lo que no se ofrece no recibe resultados: **no volvia nunca**. La
+  confianza inicial (0,8 en los de serie) se tiraba al primer resultado.
+- **Dos reglas.** El `ProcedureEvolver` (+0,1 / -0,15, borraba bajo 0,2) recibia cada resultado y
+  **nunca se ejecutaba**; su historial crecia sin tope en memoria.
+- **La senal.** «Salio bien» era `respuesta.len() > 20`: casi cualquier respuesta.
+- **`freeze_procedures`** no lo consultaba nadie.
+- **La guia** decia que el evolver «muta» procedimientos, con un ejemplo de campos inexistentes.
+
+**La regla nueva, una, en `ProceduralStore`** (modulo `advanced_memory/procedure_learning.rs`):
+- una cuenta por (procedimiento, modelo `proveedor/modelo`); un modelo sin resultados parte de los
+  demas pesados como 3 observaciones como mucho;
+- la cuenta es una distribucion Beta que parte de la confianza inicial como 2 usos;
+- se ofrece mientras media + 1,645 desviaciones llegue a 0,3; si no, se **archiva para ese
+  modelo**, con motivo y fecha, sin borrar nada, y `restore` lo devuelve. Un procedimiento de serie
+  se archiva al decimo fallo seguido, uno nuevo al septimo; uno de cada tres aciertos lo mantiene;
+- resultados parciales y con peso (`FeedbackOutcome::Partial`, `ProcedureFeedback::with_weight`);
+- historial: los ultimos 50 por procedimiento en memoria y todos en un fichero de solo anadir
+  (`<almacen>.history.jsonl`), tambien los resultados ignorados por estar congelado;
+- `set_frozen` / `set_procedure_learning_frozen`: congelado, un resultado se apunta como ignorado
+  y no cambia nada. Cargar un fichero sobre un almacen congelado no lo descongela;
+- estadisticas y analisis de fallos con un modelo (`analyze_failures`), heredados del evolver.
+
+**Lo que se quita:** `ProcedureEvolver`, `EvolutionConfig`, `EvolutionReport` y la senal de la
+longitud. Sus pruebas se adaptan a la regla nueva, no se borran. La conversacion ya no apunta
+nada sola: `last_procedures_used()` dice que procedimientos se usaron y
+`record_procedure_outcome` los puntua con el modelo de la conversacion.
+
+**Cambios de API** (el autor dijo que le da igual por ahora):
+- `ProceduralStore::find_applicable` pide el modelo (`None` lee todos juntos, que es lo que hace el
+  servicio de memoria, que no sabe cual contestara);
+- `ProceduralStore::MIN_CONFIDENCE` desaparece;
+- `Procedure` tiene tres campos publicos nuevos, asi que un literal que nombre todos los campos
+  deja de compilar: se arregla con `..Default::default()`. Paso en `eval_suite` y en
+  `examples/advanced_memory_demo.rs`, y lo cazo la bateria, no mi compilacion con `full`;
+- `ProcedureFeedback` es `#[non_exhaustive]`, con `new` y un setter por campo;
+- `FailureAnalysis` pierde `confidence_adjustment`, que nada podia usar.
+
+**Ficheros guardados antes de V541:** se leen con sus contadores como la cuenta del modelo
+`unknown`. La confianza inicial de uno de serie recupera su valor de serie; la de los demas, 0,5.
+Uno silenciado por un solo fallo vuelve a ofrecerse.
+
+**Verificacion:**
+- 8 mutaciones nuevas (`scripts/mutations/procedure_learning.toml`) y 3 actualizadas de
+  `procedural_sharing.toml`: las 17 mueren en la prueba que dicen.
+- Pruebas: 9.293 con `FEATURES_STD` (+17: 20 nuevas, 3 de `evolution.rs` que pasan a
+  `procedure_learning.rs`), 7.489 con `full` (+17), 7.943 con `FEATURES_NETWORK` (+17) y 5.395 con
+  el minimo, que no trae `advanced-memory`. 10.388 atributos `#[test]` (+17).
+- Bateria local: fmt, los 8 clippy, los tres conjuntos de pruebas y las puertas de Python. La
+  primera tanda dio rojo en dos sitios mios (un enlace de documentacion a un `pub(crate)` y tres
+  setters que faltaban en `ProcedureFeedback`); arreglados y repasadas esas puertas y clippy.
+
+Cifras publicas: 9.293 / 7.489 / 7.943 en el README, la web y `CLAUDE.md`.
+
+**Lo que NO es:** no hay senal automatica todavia. Sin que alguien puntue, un procedimiento se
+queda con su confianza inicial, que es lo honrado: desconocido no es «bien». Las fuentes
+(puntuacion de la persona, siguiente mensaje, juez) son el commit 2. Medido esta noche, el
+`SentimentAnalyzer` de la libreria detecta 3 de 30 correcciones (1 de 25 en espanol), asi que el
+siguiente mensaje no se puede leer con el.
+
 ## [Unreleased] - v424 (2026-12-22) - V540: con una bateria de 44 preguntas y diez rondas la ternaria 1.7B no contesta mejor que la Bonsai 1.7B, y el salto de calidad esta en la 4B (0.2.507)
 
 Solo documentacion: una entrada nueva en `docs/MODEL_BENCHMARKS.md`. Pedida por el autor, que

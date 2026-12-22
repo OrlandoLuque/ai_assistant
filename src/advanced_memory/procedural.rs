@@ -21,6 +21,19 @@ pub struct Procedure {
     pub created_from: Vec<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The confidence it started with, which the rule keeps as if it were
+    /// [`PRIOR_WEIGHT`](super::PRIOR_WEIGHT) uses (V541). `None` until the
+    /// store first sees it, which sets it from `confidence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_confidence: Option<f64>,
+    /// Outcomes per model, as `provider/model` (V541). `success_count` and
+    /// `failure_count` stay as the totals over all models.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub outcomes_by_model: std::collections::BTreeMap<String, super::ModelTally>,
+    /// Models this procedure is no longer offered to, with why and when
+    /// (V541). Archiving is logical: the procedure stays.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub archived_for: std::collections::BTreeMap<String, super::ArchiveNote>,
 }
 
 fn default_confidence() -> f64 {
@@ -39,6 +52,9 @@ impl Default for Procedure {
             confidence: 0.5,
             created_from: Vec::new(),
             tags: Vec::new(),
+            initial_confidence: None,
+            outcomes_by_model: std::collections::BTreeMap::new(),
+            archived_for: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -301,6 +317,8 @@ impl std::fmt::Debug for SharedProceduralStore {
 pub struct ProceduralStore {
     pub(crate) procedures: Vec<Procedure>,
     max_procedures: usize,
+    /// How outcomes are learnt from: the switch, the history, the file (V541).
+    pub(crate) learning: super::procedure_learning::Learning,
 }
 
 impl ProceduralStore {
@@ -309,6 +327,7 @@ impl ProceduralStore {
         Self {
             procedures: Vec::new(),
             max_procedures,
+            learning: Default::default(),
         }
     }
 
@@ -324,7 +343,11 @@ impl ProceduralStore {
 
     /// Add a procedure. If capacity is reached the least-confident procedure is
     /// evicted first.
-    pub fn add(&mut self, procedure: Procedure) {
+    ///
+    /// Its `confidence` becomes its initial confidence if it has none, and a
+    /// procedure saved before V541 is brought to the new shape (V541).
+    pub fn add(&mut self, mut procedure: Procedure) {
+        procedure.normalize();
         if self.procedures.len() >= self.max_procedures {
             // Evict least confident
             if let Some(idx) = self
@@ -373,26 +396,15 @@ impl ProceduralStore {
         matches.into_iter().map(|(_, p)| p).collect()
     }
 
-    /// Record an outcome (success or failure) for a procedure and update its
-    /// confidence.
+    /// Record a plain success or failure for a procedure, from a model nobody
+    /// named: [`record`](Self::record) with
+    /// [`UNKNOWN_MODEL`](super::UNKNOWN_MODEL).
+    ///
+    /// Until V541 this set the confidence to the success rate, so one failure
+    /// with no success silenced a procedure for good.
     pub fn update_outcome(&mut self, id: &str, success: bool) -> Result<(), AiError> {
-        let proc = self
-            .procedures
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or_else(|| {
-                AiError::AdvancedMemory(AdvancedMemoryError::EntityNotFound {
-                    name: id.to_string(),
-                })
-            })?;
-        if success {
-            proc.success_count += 1;
-        } else {
-            proc.failure_count += 1;
-        }
-        let total = proc.success_count + proc.failure_count;
-        proc.confidence = proc.success_count as f64 / total as f64;
-        Ok(())
+        self.record(super::ProcedureFeedback::new(id, success.into()))
+            .map(|_| ())
     }
 
     /// Return the top-n most confident procedures.
@@ -430,6 +442,7 @@ impl ProceduralStore {
             })
         })?;
         self.procedures = procs;
+        self.procedures.iter_mut().for_each(Procedure::normalize);
         Ok(())
     }
 
@@ -448,15 +461,20 @@ impl ProceduralStore {
         Ok(json)
     }
 
-    /// Load a procedural store from a JSON file.
+    /// Load a procedural store from a JSON file. Its history goes to the file
+    /// beside it, [`history_path_for`](Self::history_path_for) (V541).
     pub fn load_from_file(path: &std::path::Path, max_procedures: usize) -> Result<Self, String> {
         let data = std::fs::read_to_string(path).map_err(|e| format!("Read error: {}", e))?;
-        let procedures: Vec<Procedure> =
+        let mut procedures: Vec<Procedure> =
             serde_json::from_str(&data).map_err(|e| format!("Deserialize error: {}", e))?;
-        Ok(Self {
+        procedures.iter_mut().for_each(Procedure::normalize);
+        let mut store = Self {
             procedures,
             max_procedures,
-        })
+            learning: Default::default(),
+        };
+        store.set_history_file(Self::history_path_for(path));
+        Ok(store)
     }
 
     /// Remove a procedure by ID. Returns the removed procedure if found.
@@ -472,32 +490,49 @@ impl ProceduralStore {
     /// procedure to apply (V538). See [`find_applicable`](Self::find_applicable).
     pub const MATCH_RATIO: f64 = 0.3;
 
-    /// Confidence below which a procedure is no longer offered (V538). A
-    /// procedure's confidence is its success rate once an outcome is recorded
-    /// ([`update_outcome`](Self::update_outcome)), so one failure and no
-    /// success puts it at 0, under this floor.
-    pub const MIN_CONFIDENCE: f64 = 0.1;
-
     /// How many procedures a lookup returns when the caller names no limit.
     pub const FIND_LIMIT: usize = 5;
 
-    /// The procedures that apply to `context`: the ONE rule every lookup uses
-    /// (V538), most confident first and at most `max_results`.
+    /// The procedures that apply to `context` for `model`: the ONE rule every
+    /// lookup uses (V538), best first and at most `max_results`.
+    ///
+    /// A procedure applies when at least [`MATCH_RATIO`](Self::MATCH_RATIO) of
+    /// its condition's words are in `context`, it has steps, and the rule of
+    /// doubt offers it to `model` ([`Procedure::is_offered_for`], V541). They
+    /// are ordered by their expected success rate for that model; ties keep
+    /// the store's order, so the same state gives the same prompt.
+    ///
+    /// `model` is `provider/model`. `None` reads all models' outcomes together
+    /// and ignores archives, which are per model: the memory service does not
+    /// know which model will answer.
     ///
     /// Until V538 the same store answered the same question two ways: the
     /// memory service with [`find_by_condition`](Self::find_by_condition) (one
     /// shared word, no confidence floor) and the conversation with
-    /// [`find_relevant`](Self::find_relevant) at [`MATCH_RATIO`](Self::MATCH_RATIO)
-    /// and [`MIN_CONFIDENCE`](Self::MIN_CONFIDENCE). Since V536 they share the
-    /// store, so the difference was visible: the service still offered a
-    /// procedure the conversation had stopped putting in its prompt.
-    pub fn find_applicable(&self, context: &str, max_results: usize) -> Vec<&Procedure> {
-        self.find_relevant(
-            context,
-            Self::MATCH_RATIO,
-            Self::MIN_CONFIDENCE,
-            max_results,
-        )
+    /// [`find_relevant`](Self::find_relevant). Since V536 they share the
+    /// store, so the difference was visible.
+    pub fn find_applicable(
+        &self,
+        context: &str,
+        model: Option<&str>,
+        max_results: usize,
+    ) -> Vec<&Procedure> {
+        let ctx_lower = context.to_lowercase();
+        let ctx_words: std::collections::HashSet<&str> = ctx_lower.split_whitespace().collect();
+        let mut matches: Vec<(f64, &Procedure)> = self
+            .procedures
+            .iter()
+            .filter(|p| !p.condition.trim().is_empty() && !p.steps.is_empty())
+            .filter(|p| match_ratio(&p.condition, &ctx_words) >= Self::MATCH_RATIO)
+            .filter(|p| p.is_offered_for(model))
+            .map(|p| (p.standing(model).mean, p))
+            .collect();
+        matches.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        matches
+            .into_iter()
+            .take(max_results)
+            .map(|(_, p)| p)
+            .collect()
     }
 
     /// Find procedures relevant to the given context with quality filtering.
@@ -531,13 +566,7 @@ impl ProceduralStore {
                     && p.confidence >= min_confidence
             })
             .filter_map(|p| {
-                let cond_lower = p.condition.to_lowercase();
-                let cond_words: Vec<&str> = cond_lower.split_whitespace().collect();
-                if cond_words.is_empty() {
-                    return None;
-                }
-                let matching = cond_words.iter().filter(|w| ctx_words.contains(*w)).count();
-                let ratio = matching as f64 / cond_words.len() as f64;
+                let ratio = match_ratio(&p.condition, &ctx_words);
                 if ratio >= min_match_ratio {
                     Some((p.confidence, p))
                 } else {
@@ -596,6 +625,9 @@ impl ProceduralStore {
                 proc.confidence = 0.5;
                 proc.success_count = 0;
                 proc.failure_count = 0;
+                proc.initial_confidence = None;
+                proc.outcomes_by_model.clear();
+                proc.archived_for.clear();
             }
 
             if options.merge {
@@ -606,6 +638,7 @@ impl ProceduralStore {
                 } else if exists {
                     // Replace existing
                     if let Some(idx) = self.procedures.iter().position(|p| p.id == proc.id) {
+                        proc.normalize();
                         self.procedures[idx] = proc;
                         result.replaced += 1;
                         continue;
@@ -644,6 +677,18 @@ impl ProceduralStore {
     }
 }
 
+/// Share of `condition`'s words that are in `ctx_words`; 0.0 for an empty
+/// condition.
+fn match_ratio(condition: &str, ctx_words: &std::collections::HashSet<&str>) -> f64 {
+    let cond_lower = condition.to_lowercase();
+    let cond_words: Vec<&str> = cond_lower.split_whitespace().collect();
+    if cond_words.is_empty() {
+        return 0.0;
+    }
+    let matching = cond_words.iter().filter(|w| ctx_words.contains(*w)).count();
+    matching as f64 / cond_words.len() as f64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,11 +705,8 @@ mod tests {
             name: name.to_string(),
             condition: condition.to_string(),
             steps: steps.into_iter().map(|s| s.to_string()).collect(),
-            success_count: (confidence * 10.0) as usize,
-            failure_count: ((1.0 - confidence) * 10.0) as usize,
             confidence,
-            created_from: Vec::new(),
-            tags: Vec::new(),
+            ..Default::default()
         }
     }
 

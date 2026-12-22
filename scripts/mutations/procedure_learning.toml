@@ -1,0 +1,116 @@
+# Las mutaciones de la regla con la que aprenden los procedimientos (V541).
+#
+# Hasta V541 la confianza era la tasa de aciertos: un fallo sin aciertos la
+# dejaba en 0, por debajo del suelo no se ofrecia, y lo que no se ofrece no
+# recibe resultados, asi que no volvia nunca. Cada mutacion de abajo devuelve
+# una forma de esa trampa, o rompe una de las piezas que la sustituyen: la
+# confianza inicial que no se tira, la duda, la cuenta por modelo, el tope de
+# lo que aportan los otros modelos, la congelacion, la lectura de ficheros
+# viejos y el historial con tope.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/procedure_learning.toml
+
+features = "full"
+filter = "procedur"
+
+# ---------------------------------------------------------------------------
+# M1: la confianza inicial se tira
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M1"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::the_initial_confidence_is_not_thrown_away_by_the_first_outcome"
+invariant = "la confianza con la que empieza un procedimiento cuenta como dos usos, no desaparece al primer resultado"
+before = """    let alpha = prior * PRIOR_WEIGHT + own.successes + pooled.successes;"""
+after = """    let alpha = 0.5 * PRIOR_WEIGHT + own.successes + pooled.successes;"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M2: se archiva por la media, no por la duda
+# ---------------------------------------------------------------------------
+# La forma sutil de volver a la trampa: con la media, dos fallos de un
+# procedimiento nuevo ya lo archivan.
+[[mutation]]
+id = "M2"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::a_new_procedure_is_archived_on_its_seventh_failure_in_a_row"
+invariant = "se archiva cuando ya no queda duda de que falla, no cuando la media baja"
+before = """        let archive = !p.archived_for.contains_key(&model) && now_standing.upper < OFFER_FLOOR;"""
+after = """        let archive = !p.archived_for.contains_key(&model) && now_standing.mean < OFFER_FLOOR;"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M3: archivar para un modelo archiva para todos
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M3"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::what_fails_with_one_model_is_still_offered_to_another"
+invariant = "lo que falla con un modelo se sigue ofreciendo a otro"
+before = """        model.is_some_and(|m| self.archived_for.contains_key(m))"""
+after = """        !self.archived_for.is_empty()"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M4: los otros modelos mandan en vez de informar
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M4"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::the_other_models_inform_a_new_one_but_weigh_at_most_three_observations"
+invariant = "lo que aprendieron los otros modelos pesa como mucho tres observaciones para uno nuevo"
+before = """                standing(prior, own, others.capped(POOL_WEIGHT))"""
+after = """                standing(prior, own, others)"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M5: congelar no congela
+# ---------------------------------------------------------------------------
+# Era exactamente el estado de antes de V541: `freeze_procedures` existia y
+# nadie lo leia.
+[[mutation]]
+id = "M5"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::frozen_learning_writes_the_outcome_down_and_changes_nothing"
+invariant = "con el aprendizaje congelado un resultado se apunta como ignorado y no cambia nada"
+before = """        if self.learning.frozen {"""
+after = """        if false && self.learning.frozen {"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M6: cargar un fichero descongela
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M6"
+file = "src/assistant/procedural_memory.rs"
+filter = "assistant::procedural_memory::tests::loading_a_file_into_a_frozen_store_does_not_thaw_it"
+invariant = "cargar procedimientos sobre un almacen congelado lo deja congelado"
+before = """                store.set_frozen(current.is_frozen());"""
+after = """                store.set_frozen(false);"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M7: los ficheros de antes de V541 pierden lo que aprendieron
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M7"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::a_store_saved_before_v541_is_read_with_its_counts_as_the_unknown_model"
+invariant = "un almacen guardado antes de V541 se lee con sus contadores como la cuenta del modelo desconocido"
+before = """            if counted > 0 && self.outcomes_by_model.is_empty() {"""
+after = """            if false {"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M8: el historial en memoria crece sin tope
+# ---------------------------------------------------------------------------
+# El defecto del `feedback_log` del evolver, que crecia durante toda la
+# conversacion.
+[[mutation]]
+id = "M8"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::the_history_in_memory_keeps_the_last_fifty_and_the_file_keeps_all"
+invariant = "en memoria se guardan los ultimos cincuenta resultados por procedimiento, no todos"
+before = """        if ring.len() == HISTORY_PER_PROCEDURE {"""
+after = """        if false {"""
+occurrences = 1

@@ -2,19 +2,20 @@
 //!
 //! This module provides a multi-tier memory architecture for AI assistants,
 //! including episodic memory, procedural memory, entity tracking,
-//! memory consolidation, temporal graphs, and self-evolving procedures.
+//! memory consolidation, temporal graphs, and procedures that learn from
+//! their outcomes, per model.
 //!
 //! Feature-gated behind the `advanced-memory` feature flag.
 
 mod consolidation;
 mod entity;
 mod episodic;
-mod evolution;
 mod extraction;
 mod helpers;
 mod manager;
 mod persistence;
 mod procedural;
+mod procedure_learning;
 mod scheduler;
 mod search;
 mod sharing;
@@ -28,12 +29,12 @@ mod tests;
 pub use consolidation::*;
 pub use entity::*;
 pub use episodic::*;
-pub use evolution::*;
 pub use extraction::*;
 pub use helpers::*;
 pub use manager::*;
 pub use persistence::*;
 pub use procedural::*;
+pub use procedure_learning::*;
 pub use scheduler::*;
 pub use search::*;
 pub use sharing::*;

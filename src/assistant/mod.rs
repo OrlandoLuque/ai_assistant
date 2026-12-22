@@ -3245,11 +3245,8 @@ ws ::= " "*"#;
             name: name.to_string(),
             condition: condition.to_string(),
             steps: steps.into_iter().map(|s| s.to_string()).collect(),
-            success_count: (confidence * 10.0) as usize,
-            failure_count: ((1.0 - confidence) * 10.0) as usize,
             confidence,
-            created_from: Vec::new(),
-            tags: Vec::new(),
+            ..Default::default()
         }
     }
 

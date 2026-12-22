@@ -132,6 +132,7 @@ impl MemoryConsolidator {
                 confidence: 0.5, // neutral starting confidence
                 created_from,
                 tags: shared_tags,
+                ..Default::default()
             });
         }
 

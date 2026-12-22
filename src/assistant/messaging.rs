@@ -935,41 +935,13 @@ impl AiAssistant {
                                 mm.process_message(&msg);
                             }
 
-                            // Track outcomes for active procedures
-                            #[cfg(feature = "advanced-memory")]
-                            if !self.procedural.active_ids.is_empty() {
-                                let success = self.current_response.len() > 20;
-                                if let Some(store) = &self.procedural.store {
-                                    let mut store = store.lock();
-                                    for pid in &self.procedural.active_ids {
-                                        let _ = store.update_outcome(pid, success);
-                                    }
-                                }
-                                if let Some(ref mut evolver) = self.procedural.evolver {
-                                    for pid in &self.procedural.active_ids {
-                                        let ctx = self
-                                            .conversation
-                                            .last()
-                                            .map(|m| {
-                                                m.content.chars().take(200).collect::<String>()
-                                            })
-                                            .unwrap_or_default();
-                                        evolver.record_feedback(
-                                            crate::advanced_memory::ProcedureFeedback {
-                                                procedure_id: pid.clone(),
-                                                outcome: if success {
-                                                    crate::advanced_memory::FeedbackOutcome::Success
-                                                } else {
-                                                    crate::advanced_memory::FeedbackOutcome::Failure
-                                                },
-                                                context: ctx,
-                                                timestamp: chrono::Utc::now(),
-                                            },
-                                        );
-                                    }
-                                }
-                                self.procedural.active_ids.clear();
-                            }
+                            // No outcome is recorded for the procedures in the
+                            // prompt here (V541). Until V541 this called an answer
+                            // longer than 20 characters a success, which is almost
+                            // every answer, and wrote it to the store and to an
+                            // evolver nobody read. Not knowing is not "it went
+                            // well": the ids stay in `procedural.active_ids` for
+                            // whoever does know to say so.
 
                             // Auto-track lists in LLM response for reference resolution
                             let topic = self

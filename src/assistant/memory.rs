@@ -353,9 +353,9 @@ impl AiAssistant {
     ///
     /// Pass `MemoryServiceHandle::procedural_store()` and the procedures the
     /// service learns by consolidation are offered in this conversation's
-    /// prompt, while the outcome of each turn moves the confidence the service
-    /// ranks by --- one store, one confidence, instead of two stores of the
-    /// same type that never saw each other. Enables procedural memory if it was
+    /// prompt, while the outcomes this conversation records move the counts
+    /// the service ranks by --- one store, one confidence, instead of two
+    /// stores of the same type that never saw each other. Enables procedural memory if it was
     /// off; a store this conversation had before is let go, not emptied.
     #[cfg(feature = "advanced-memory")]
     pub fn share_procedural_store(&mut self, store: crate::advanced_memory::SharedProceduralStore) {
@@ -403,13 +403,18 @@ impl AiAssistant {
 
     /// Find procedures matching a query string, copied (V536; see
     /// [`list_procedures`](Self::list_procedures) for why not borrowed). The
-    /// same rule the prompt uses to pick them.
+    /// same rule the prompt uses to pick them, for this conversation's model.
     #[cfg(feature = "advanced-memory")]
     pub fn find_procedures(&self, query: &str) -> Vec<crate::advanced_memory::Procedure> {
+        let model = self.procedure_model();
         match &self.procedural.store {
             Some(store) => store
                 .lock()
-                .find_applicable(query, crate::advanced_memory::ProceduralStore::FIND_LIMIT)
+                .find_applicable(
+                    query,
+                    Some(&model),
+                    crate::advanced_memory::ProceduralStore::FIND_LIMIT,
+                )
                 .into_iter()
                 .cloned()
                 .collect(),
@@ -417,24 +422,147 @@ impl AiAssistant {
         }
     }
 
-    /// Record explicit outcome feedback for a procedure.
+    /// The model procedures learn against: `provider/model` from this
+    /// conversation's configuration (V541). What fails with one model may
+    /// work with another, so each keeps its own count.
+    #[cfg(feature = "advanced-memory")]
+    pub fn procedure_model(&self) -> String {
+        format!(
+            "{}/{}",
+            self.config.provider.display_name(),
+            self.config.selected_model
+        )
+    }
+
+    /// Say whether following procedure `procedure_id` worked, for this
+    /// conversation's model. See
+    /// [`record_procedure_feedback`](Self::record_procedure_feedback) for a
+    /// partial outcome, a weight or a context. Nothing happens with
+    /// procedural memory off.
     #[cfg(feature = "advanced-memory")]
     pub fn record_procedure_outcome(
         &mut self,
         procedure_id: &str,
         success: bool,
     ) -> Result<(), crate::error::AiError> {
+        if self.procedural.store.is_none() {
+            return Ok(());
+        }
+        self.record_procedure_feedback(crate::advanced_memory::ProcedureFeedback::new(
+            procedure_id,
+            success.into(),
+        ))
+        .map(|_| ())
+    }
+
+    /// Record how following a procedure went (V541). A report that names no
+    /// model ([`UNKNOWN_MODEL`](crate::advanced_memory::UNKNOWN_MODEL)) is
+    /// taken as this conversation's model. Errors when procedural memory is
+    /// off, for an id the store does not have, and for a score or weight out
+    /// of range.
+    #[cfg(feature = "advanced-memory")]
+    pub fn record_procedure_feedback(
+        &mut self,
+        mut feedback: crate::advanced_memory::ProcedureFeedback,
+    ) -> Result<crate::advanced_memory::RecordEffect, crate::error::AiError> {
+        if feedback.model == crate::advanced_memory::UNKNOWN_MODEL {
+            feedback.model = self.procedure_model();
+        }
         match &self.procedural.store {
-            Some(store) => store.lock().update_outcome(procedure_id, success),
-            None => Ok(()),
+            Some(store) => store.lock().record(feedback),
+            None => Err(crate::error::AiError::AdvancedMemory(
+                crate::error::AdvancedMemoryError::StoreFailed {
+                    memory_type: "procedural".to_string(),
+                    reason: "procedural memory is not enabled".to_string(),
+                },
+            )),
+        }
+    }
+
+    /// The procedures put in the prompt for the last answer, so whoever
+    /// knows how it went can say so with
+    /// [`record_procedure_outcome`](Self::record_procedure_outcome). Nothing
+    /// records it by itself (V541): an answer that merely arrived is not one
+    /// that worked.
+    #[cfg(feature = "advanced-memory")]
+    pub fn last_procedures_used(&self) -> Vec<String> {
+        self.procedural.active_ids.clone()
+    }
+
+    /// Freeze or unfreeze what procedures learn: the runtime switch of
+    /// `LearningFreezeConfig::freeze_procedures` (V541). Frozen, outcomes are
+    /// written to the history as ignored and change nothing. A shared store is
+    /// frozen for everyone holding it. Nothing happens with procedural memory
+    /// off.
+    #[cfg(feature = "advanced-memory")]
+    pub fn set_procedure_learning_frozen(&mut self, frozen: bool) {
+        if let Some(store) = &self.procedural.store {
+            store.lock().set_frozen(frozen);
+        }
+    }
+
+    /// Whether what procedures learn is frozen. `false` with procedural
+    /// memory off.
+    #[cfg(feature = "advanced-memory")]
+    pub fn is_procedure_learning_frozen(&self) -> bool {
+        self.procedural
+            .store
+            .as_ref()
+            .is_some_and(|s| s.lock().is_frozen())
+    }
+
+    /// The recent history of procedure `id`: outcomes, ignored outcomes,
+    /// archives and restores, oldest first (V541).
+    #[cfg(feature = "advanced-memory")]
+    pub fn procedure_history(&self, id: &str) -> Vec<crate::advanced_memory::HistoryEntry> {
+        match &self.procedural.store {
+            Some(store) => store.lock().history(id),
+            None => Vec::new(),
+        }
+    }
+
+    /// How learning has gone in the procedural store (V541). `None` with
+    /// procedural memory off.
+    #[cfg(feature = "advanced-memory")]
+    pub fn procedure_statistics(&self) -> Option<crate::advanced_memory::ProcedureStatistics> {
+        self.procedural
+            .store
+            .as_ref()
+            .map(|s| s.lock().statistics())
+    }
+
+    /// Offer procedure `id` to this conversation's model again after it was
+    /// archived for it. `Ok(false)` when it was not archived (V541).
+    #[cfg(feature = "advanced-memory")]
+    pub fn restore_procedure(
+        &mut self,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool, crate::error::AiError> {
+        let model = self.procedure_model();
+        match &self.procedural.store {
+            Some(store) => store.lock().restore(id, &model, reason),
+            None => Ok(false),
         }
     }
 
     /// Save the procedural store to a file. Returns error if not enabled.
+    ///
+    /// From then on the store's history is appended beside it, at
+    /// [`ProceduralStore::history_path_for`](crate::advanced_memory::ProceduralStore::history_path_for),
+    /// unless it already had a history file (V541).
     #[cfg(feature = "advanced-memory")]
     pub fn save_procedures(&self, path: &std::path::Path) -> Result<(), String> {
         match &self.procedural.store {
-            Some(store) => store.lock().save_to_file(path).map(|_| ()),
+            Some(store) => {
+                let mut store = store.lock();
+                if store.history_file().is_none() {
+                    store.set_history_file(
+                        crate::advanced_memory::ProceduralStore::history_path_for(path),
+                    );
+                }
+                store.save_to_file(path).map(|_| ())
+            }
             None => Err("Procedural memory not enabled".to_string()),
         }
     }
@@ -539,12 +667,16 @@ impl AiAssistant {
         max_procedures: usize,
         max_tokens: usize,
     ) -> String {
+        // A turn that injects nothing used nothing: what the last answer used
+        // must not be carried into this one.
+        self.procedural.active_ids.clear();
+        let model = self.procedure_model();
         // Copied out so the lock is released before formatting: a shared
         // store's other holders wait on it (V536).
         let matches: Vec<crate::advanced_memory::Procedure> = match &self.procedural.store {
             Some(s) => s
                 .lock()
-                .find_applicable(user_message, max_procedures)
+                .find_applicable(user_message, Some(&model), max_procedures)
                 .into_iter()
                 .cloned()
                 .collect(),
@@ -564,10 +696,12 @@ impl AiAssistant {
 
         for proc in &matches {
             // Format this procedure
+            // The confidence for the model that will read it, not the
+            // average over every model (V541).
             let mut section = format!(
                 "\n## {} (confidence: {:.0}%)\n",
                 proc.name,
-                proc.confidence * 100.0
+                proc.standing(Some(&model)).mean * 100.0
             );
             for (i, step) in proc.steps.iter().enumerate() {
                 section.push_str(&format!("{}. {}\n", i + 1, step));

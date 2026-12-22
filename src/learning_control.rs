@@ -20,7 +20,12 @@ pub struct LearningFreezeConfig {
     pub freeze_all: bool,
     /// StrategyBandit — don't update arm rewards.
     pub freeze_bandit: bool,
-    /// ProcedureEvolver — don't modify confidence.
+    /// Procedures — outcomes are written to the history as ignored and
+    /// change no count, confidence or archive. The switch that honours it is
+    /// `ProceduralStore::set_frozen` (or `AiAssistant::set_procedure_learning_frozen`),
+    /// which whoever owns the store sets from this flag --- the same
+    /// arrangement as `freeze_skill_forge` and `SkillRegistry::set_frozen`
+    /// (V541). Until V541 no switch existed and nothing could honour it.
     pub freeze_procedures: bool,
     /// Entity FactStore — don't reinforce or evict.
     pub freeze_entity_facts: bool,

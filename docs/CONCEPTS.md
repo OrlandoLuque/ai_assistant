@@ -2846,9 +2846,9 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 ## 93. Self-Evolving Procedures (MemRL)
 
-**The fundamental idea**: Memory Reinforcement Learning (MemRL) creates procedures — reusable action sequences — that improve based on execution feedback. When an agent executes a procedure and the outcome is successful, the procedure's confidence score increases; when the outcome is a failure, the confidence decreases and the procedure may be revised. If a procedure's confidence drops below a configurable retirement threshold, it is marked as deprecated and no longer suggested. If it rises above a promotion threshold, it is prioritized in future similar situations. This creates a self-improving repertoire of behaviors without explicit retraining — the agent's procedural memory evolves through experience.
+**The fundamental idea**: Memory Reinforcement Learning (MemRL) creates procedures — reusable action sequences — that improve based on execution feedback. In `ai_assistant` each outcome (success, failure or a partial score) moves a count kept per procedure and per model, starting from the procedure's initial confidence as if it had been used twice. The count is a distribution, not a number: a procedure keeps being suggested while there is still doubt that it works, so one failure does not silence it, and once the evidence leaves no doubt it is archived for that model — kept, with its reason, and restorable. Ranking follows the expected success rate. What fails with a small model may still be offered to a larger one. Procedures are not rewritten on their own: the library can ask a model why one fails (`ProceduralStore::analyze_failures`), and the change is a person's to make.
 
-**Feature flag**: `multi-agent`
+**Feature flag**: `advanced-memory`
 
 ---
 
@@ -4050,11 +4050,11 @@ Procedural memory is the AI equivalent of "muscle memory" — learned routines t
 **How it works:**
 
 1. The user (or the system via consolidation) registers a `Procedure` with a name, trigger condition (keywords), and ordered steps.
-2. When a message arrives, `find_relevant()` checks the message against all procedure conditions, using a minimum keyword match ratio (30%) and confidence threshold to avoid false positives.
+2. When a message arrives, `find_applicable()` checks the message against all procedure conditions, using a minimum keyword match ratio (30%), and keeps those still in doubt of working for the model that will answer.
 3. Matching procedures are formatted as `--- WORKFLOW GUIDELINES ---` and injected into the system prompt, so the LLM follows them naturally.
-4. After the response, outcome tracking automatically updates each procedure's confidence score — procedures that consistently lead to good results gain confidence, while those that don't are gradually retired via `ProcedureEvolver`.
+4. Whoever knows how the answer went records it (`record_procedure_outcome`), for the model that answered. Procedures that keep working rise; one that keeps failing is archived for that model, never deleted. Nothing is recorded by itself: an answer that merely arrived is not one that worked.
 
-**Why this matters:** Instead of repeating instructions every time ("always run tests before committing", "use the review checklist"), the user teaches the assistant once. The assistant internalizes the workflow and applies it whenever relevant context appears. Over time, confidence-based evolution prunes procedures that don't work and reinforces those that do — a self-improving behavioral loop.
+**Why this matters:** Instead of repeating instructions every time ("always run tests before committing", "use the review checklist"), the user teaches the assistant once. The assistant internalizes the workflow and applies it whenever relevant context appears. Over time, the outcomes archive procedures that don't work for a model and reinforce those that do — a self-improving behavioral loop that keeps its evidence.
 
 ## 189. Unified SQLite Persistence: One Database, Versioned Schema
 

@@ -1,0 +1,1068 @@
+//! How a procedure learns from what happens when it is followed (V541).
+//!
+//! Until V541 two rules answered this, and neither well:
+//!
+//! - [`ProceduralStore::update_outcome`] set the confidence to the success
+//!   rate. One failure with no success left it at 0; under the floor it was no
+//!   longer offered, and what is not offered gets no outcomes, so it **never
+//!   came back**. The confidence a procedure started with (0.8 for the
+//!   built-in ones) was thrown away at the first outcome.
+//! - `ProcedureEvolver` (+0.1 per success, −0.15 per failure, deleted under
+//!   0.2) received every outcome and **was never run**: its log grew for the
+//!   life of the conversation and nothing read it.
+//!
+//! Now there is one rule, in the store, and it keeps the evolver's good parts
+//! (partial outcomes, statistics, asking a model why a procedure fails):
+//!
+//! 1. **One count per procedure and model.** What fails with one model may
+//!    work with another, so changing the model does not inherit a verdict. A
+//!    model with no outcomes yet starts from what the others learnt, weighed
+//!    as [`POOL_WEIGHT`] observations: it informs without deciding.
+//! 2. **The count is a distribution, not a number.** It starts from the
+//!    procedure's initial confidence as if it had been used [`PRIOR_WEIGHT`]
+//!    times, so that confidence is not thrown away.
+//! 3. **It is offered while there is doubt.** While the optimistic side of the
+//!    distribution (mean + [`DOUBT_Z`] standard deviations) reaches
+//!    [`OFFER_FLOOR`], it is offered; one failure leaves a lot of doubt.
+//!    When it no longer does, it is **archived for that model**: nothing is
+//!    deleted, and the reason and date are kept.
+//! 4. **Everything is recorded**: every outcome, including those ignored while
+//!    learning is frozen, and every archive and restore. The last
+//!    [`HISTORY_PER_PROCEDURE`] per procedure stay in memory; the whole history
+//!    goes to an append-only file when the store has one
+//!    ([`ProceduralStore::set_history_file`]).
+//!
+//! Deterministic on purpose: the same state gives the same prompt.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use super::procedural::{ProceduralStore, Procedure};
+use crate::error::{AdvancedMemoryError, AiError};
+
+/// The model an outcome is recorded against when nobody said which one
+/// answered: outcomes from before V541, and those reported to the memory
+/// service, which does not know.
+pub const UNKNOWN_MODEL: &str = "unknown";
+
+/// How many uses the initial confidence counts as.
+pub const PRIOR_WEIGHT: f64 = 2.0;
+
+/// The most that the other models' outcomes weigh for a model, in
+/// observations.
+pub const POOL_WEIGHT: f64 = 3.0;
+
+/// Standard deviations above the mean that still count as doubt: the
+/// one-sided 95 % point of a normal.
+pub const DOUBT_Z: f64 = 1.645;
+
+/// A procedure is offered while the optimistic side of its distribution
+/// reaches this. Chosen so that a built-in procedure (initial confidence 0.8)
+/// is archived after ten failures in a row, and a new one (0.5) after seven,
+/// while one failure, or three in ten, keeps it offered.
+pub const OFFER_FLOOR: f64 = 0.3;
+
+/// Entries of history kept in memory per procedure. The file keeps them all.
+pub const HISTORY_PER_PROCEDURE: usize = 50;
+
+/// What followed a procedure's use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum FeedbackOutcome {
+    /// It worked.
+    Success,
+    /// It did not.
+    Failure,
+    /// It partly worked, with a score from 0.0 (not at all) to 1.0 (fully).
+    Partial { score: f64 },
+}
+
+impl FeedbackOutcome {
+    /// The outcome as a score from 0.0 to 1.0.
+    pub fn score(&self) -> f64 {
+        match self {
+            Self::Success => 1.0,
+            Self::Failure => 0.0,
+            Self::Partial { score } => *score,
+        }
+    }
+}
+
+impl From<bool> for FeedbackOutcome {
+    fn from(success: bool) -> Self {
+        if success {
+            Self::Success
+        } else {
+            Self::Failure
+        }
+    }
+}
+
+/// Who said how a procedure went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum OutcomeSource {
+    /// The caller said so: a person rating the answer, or code that knows.
+    Explicit,
+}
+
+/// One report of how following a procedure went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ProcedureFeedback {
+    pub procedure_id: String,
+    pub outcome: FeedbackOutcome,
+    /// The model that answered, as `provider/model`. [`UNKNOWN_MODEL`] when
+    /// nobody knows.
+    pub model: String,
+    pub source: OutcomeSource,
+    /// How many observations this report counts as. 1.0 for a person's
+    /// rating; less for a weaker signal.
+    pub weight: f64,
+    /// An excerpt of what happened, for whoever reviews the history.
+    pub context: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+impl ProcedureFeedback {
+    /// A report of `outcome` for `procedure_id`, explicit, weighing one
+    /// observation, from an unknown model, now.
+    pub fn new(procedure_id: impl Into<String>, outcome: FeedbackOutcome) -> Self {
+        Self {
+            procedure_id: procedure_id.into(),
+            outcome,
+            model: UNKNOWN_MODEL.to_string(),
+            source: OutcomeSource::Explicit,
+            weight: 1.0,
+            context: String::new(),
+            timestamp: chrono::Utc::now(),
+        }
+    }
+}
+
+with_setters!(ProcedureFeedback {
+    with_procedure_id -> procedure_id: String,
+    with_outcome -> outcome: FeedbackOutcome,
+    with_timestamp -> timestamp: chrono::DateTime<chrono::Utc>,
+    with_model -> model: String,
+    with_source -> source: OutcomeSource,
+    with_weight -> weight: f64,
+    with_context -> context: String,
+});
+
+/// Outcomes of one procedure with one model, as weighted counts. A partial
+/// outcome of 0.7 adds 0.7 to `successes` and 0.3 to `failures`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelTally {
+    pub successes: f64,
+    pub failures: f64,
+}
+
+impl ModelTally {
+    /// Observations counted, in total.
+    pub fn total(&self) -> f64 {
+        self.successes + self.failures
+    }
+
+    fn plus(self, other: ModelTally) -> ModelTally {
+        ModelTally {
+            successes: self.successes + other.successes,
+            failures: self.failures + other.failures,
+        }
+    }
+
+    /// The same proportions, weighing at most `max` observations.
+    fn capped(self, max: f64) -> ModelTally {
+        let total = self.total();
+        if total <= max || total <= 0.0 {
+            return self;
+        }
+        let k = max / total;
+        ModelTally {
+            successes: self.successes * k,
+            failures: self.failures * k,
+        }
+    }
+}
+
+/// Why and when a procedure stopped being offered for one model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArchiveNote {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub reason: String,
+}
+
+/// Where a procedure stands for one model, or for all of them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Standing {
+    /// Expected success rate.
+    pub mean: f64,
+    /// The optimistic side: mean + [`DOUBT_Z`] standard deviations.
+    pub upper: f64,
+    /// Observations of this model's own (or of all, for the aggregate).
+    pub observations: f64,
+}
+
+/// The rule itself. `prior` is the initial confidence, `own` the model's
+/// outcomes and `pooled` the others', already capped.
+pub(crate) fn standing(prior: f64, own: ModelTally, pooled: ModelTally) -> Standing {
+    let prior = if prior.is_finite() {
+        prior.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let alpha = prior * PRIOR_WEIGHT + own.successes + pooled.successes;
+    let beta = (1.0 - prior) * PRIOR_WEIGHT + own.failures + pooled.failures;
+    let n = alpha + beta;
+    let mean = alpha / n;
+    let variance = alpha * beta / (n * n * (n + 1.0));
+    Standing {
+        mean,
+        upper: mean + DOUBT_Z * variance.sqrt(),
+        observations: own.total(),
+    }
+}
+
+impl Procedure {
+    /// The initial confidence, as the rule reads it.
+    pub fn prior(&self) -> f64 {
+        self.initial_confidence.unwrap_or(self.confidence)
+    }
+
+    /// Where this procedure stands for `model`, or for all models together
+    /// when `model` is `None`.
+    pub fn standing(&self, model: Option<&str>) -> Standing {
+        let prior = self.prior();
+        match model {
+            None => {
+                let all = self
+                    .outcomes_by_model
+                    .values()
+                    .fold(ModelTally::default(), |acc, t| acc.plus(*t));
+                standing(prior, all, ModelTally::default())
+            }
+            Some(m) => {
+                let own = self.outcomes_by_model.get(m).copied().unwrap_or_default();
+                let others = self
+                    .outcomes_by_model
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != m)
+                    .fold(ModelTally::default(), |acc, (_, t)| acc.plus(*t));
+                standing(prior, own, others.capped(POOL_WEIGHT))
+            }
+        }
+    }
+
+    /// Whether this procedure is archived for `model`. Never for `None`:
+    /// archiving is per model.
+    pub fn is_archived_for(&self, model: Option<&str>) -> bool {
+        model.is_some_and(|m| self.archived_for.contains_key(m))
+    }
+
+    /// Whether the rule offers this procedure for `model`: not archived for
+    /// it, and with doubt left that it reaches [`OFFER_FLOOR`].
+    pub fn is_offered_for(&self, model: Option<&str>) -> bool {
+        !self.is_archived_for(model) && self.standing(model).upper >= OFFER_FLOOR
+    }
+
+    /// Bring a procedure saved before V541 to the rule's shape. Idempotent.
+    ///
+    /// A saved procedure with outcomes kept only `success_count` and
+    /// `failure_count`, and its confidence was the success rate, so its
+    /// initial confidence is lost: a built-in one gets its built-in value
+    /// back, any other 0.5. Its counts become the account of
+    /// [`UNKNOWN_MODEL`]. One failure no longer leaves it at 0, so it is
+    /// offered again --- which is the point.
+    pub(crate) fn normalize(&mut self) {
+        if self.initial_confidence.is_none() {
+            let counted = self.success_count + self.failure_count;
+            let prior = if counted == 0 {
+                self.confidence
+            } else {
+                super::procedural::default_procedures()
+                    .into_iter()
+                    .find(|d| d.id == self.id)
+                    .map(|d| d.confidence)
+                    .unwrap_or(0.5)
+            };
+            self.initial_confidence = Some(if prior.is_finite() {
+                prior.clamp(0.0, 1.0)
+            } else {
+                0.5
+            });
+            if counted > 0 && self.outcomes_by_model.is_empty() {
+                self.outcomes_by_model.insert(
+                    UNKNOWN_MODEL.to_string(),
+                    ModelTally {
+                        successes: self.success_count as f64,
+                        failures: self.failure_count as f64,
+                    },
+                );
+            }
+        }
+        self.confidence = self.standing(None).mean;
+    }
+}
+
+/// What a recorded outcome did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordEffect {
+    /// Counted.
+    Applied,
+    /// Counted, and with it the procedure is no longer offered for that
+    /// model: archived.
+    Archived,
+    /// Learning is frozen: recorded in the history as ignored, nothing else.
+    IgnoredFrozen,
+}
+
+/// One line of a procedure's history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub at: chrono::DateTime<chrono::Utc>,
+    pub procedure_id: String,
+    pub model: String,
+    pub event: HistoryEvent,
+}
+
+/// What happened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HistoryEvent {
+    /// An outcome, counted.
+    Outcome {
+        score: f64,
+        weight: f64,
+        source: OutcomeSource,
+        context: String,
+    },
+    /// An outcome that arrived while learning was frozen, and changed nothing.
+    Ignored {
+        reason: String,
+        score: f64,
+        weight: f64,
+        source: OutcomeSource,
+        context: String,
+    },
+    /// No longer offered for this model.
+    Archived {
+        reason: String,
+        mean: f64,
+        upper: f64,
+    },
+    /// Offered again for this model.
+    Restored { reason: String },
+}
+
+/// How learning has gone in this store since it was created or loaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcedureStatistics {
+    /// Outcomes counted.
+    pub outcomes_applied: usize,
+    /// Outcomes that arrived while learning was frozen.
+    pub outcomes_ignored: usize,
+    /// Mean score of the outcomes counted; 0.0 when there are none.
+    pub mean_score: f64,
+    /// Mean confidence over all procedures; 0.0 for an empty store.
+    pub avg_confidence: f64,
+    /// Procedures with at least one outcome, saved or not.
+    pub procedures_with_outcomes: usize,
+    /// (procedure, model) pairs archived.
+    pub archived_pairs: usize,
+}
+
+/// A model's reading of why a procedure fails.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailureAnalysis {
+    /// The cause it identified.
+    pub cause: String,
+    /// What it suggests changing.
+    pub suggestion: String,
+}
+
+impl FailureAnalysis {
+    /// Read a model's answer, `{"cause": "...", "suggestion": "..."}`
+    /// anywhere in it: bare, in a code block, or between sentences, which is
+    /// where small models put it. `None` when there is no such object.
+    pub fn parse(response: &str) -> Option<Self> {
+        let json = crate::llm_enhance::extract_json(response).or_else(|| {
+            let start = response.find('{')?;
+            let end = response.rfind('}')?;
+            (start < end).then(|| &response[start..=end])
+        })?;
+        let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+        let text = |k: &str, default: &str| {
+            val.get(k)
+                .and_then(|s| s.as_str())
+                .unwrap_or(default)
+                .to_string()
+        };
+        Some(Self {
+            cause: text("cause", "unknown"),
+            suggestion: text("suggestion", "no suggestion"),
+        })
+    }
+}
+
+/// The store's learning state: the history in memory, the file, the switch.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Learning {
+    pub(crate) frozen: bool,
+    pub(crate) history: BTreeMap<String, VecDeque<HistoryEntry>>,
+    pub(crate) history_file: Option<std::path::PathBuf>,
+    pub(crate) applied: usize,
+    pub(crate) ignored: usize,
+    pub(crate) score_sum: f64,
+}
+
+impl ProceduralStore {
+    /// Record how following a procedure went. The one way outcomes reach the
+    /// store; [`update_outcome`](Self::update_outcome) is this with a plain
+    /// success or failure from an unknown model.
+    ///
+    /// Errors for an id the store does not have, and for a score outside
+    /// 0..=1 or a weight that is not a positive number: a bad report is not
+    /// quietly turned into a good one.
+    pub fn record(&mut self, feedback: ProcedureFeedback) -> Result<RecordEffect, AiError> {
+        let score = feedback.outcome.score();
+        if !(0.0..=1.0).contains(&score) {
+            return Err(invalid("the score must be a number from 0 to 1"));
+        }
+        if !(feedback.weight.is_finite() && feedback.weight > 0.0) {
+            return Err(invalid("the weight must be a positive number"));
+        }
+        let idx = self
+            .procedures
+            .iter()
+            .position(|p| p.id == feedback.procedure_id)
+            .ok_or_else(|| {
+                AiError::AdvancedMemory(AdvancedMemoryError::EntityNotFound {
+                    name: feedback.procedure_id.clone(),
+                })
+            })?;
+        let model = if feedback.model.trim().is_empty() {
+            UNKNOWN_MODEL.to_string()
+        } else {
+            feedback.model.clone()
+        };
+
+        if self.learning.frozen {
+            self.learning.ignored += 1;
+            self.log(HistoryEntry {
+                at: feedback.timestamp,
+                procedure_id: feedback.procedure_id,
+                model,
+                event: HistoryEvent::Ignored {
+                    reason: "learning is frozen".to_string(),
+                    score,
+                    weight: feedback.weight,
+                    source: feedback.source,
+                    context: feedback.context,
+                },
+            });
+            return Ok(RecordEffect::IgnoredFrozen);
+        }
+
+        let p = &mut self.procedures[idx];
+        let tally = p.outcomes_by_model.entry(model.clone()).or_default();
+        tally.successes += score * feedback.weight;
+        tally.failures += (1.0 - score) * feedback.weight;
+        if score >= 0.5 {
+            p.success_count += 1;
+        } else {
+            p.failure_count += 1;
+        }
+        p.confidence = p.standing(None).mean;
+        let now_standing = p.standing(Some(&model));
+        let archive = !p.archived_for.contains_key(&model) && now_standing.upper < OFFER_FLOOR;
+        let reason = format!(
+            "{:.1} outcomes with this model; the most it can plausibly succeed is {:.0} %, under {:.0} %",
+            now_standing.observations,
+            now_standing.upper * 100.0,
+            OFFER_FLOOR * 100.0
+        );
+        if archive {
+            p.archived_for.insert(
+                model.clone(),
+                ArchiveNote {
+                    at: feedback.timestamp,
+                    reason: reason.clone(),
+                },
+            );
+        }
+
+        self.learning.applied += 1;
+        self.learning.score_sum += score;
+        self.log(HistoryEntry {
+            at: feedback.timestamp,
+            procedure_id: feedback.procedure_id.clone(),
+            model: model.clone(),
+            event: HistoryEvent::Outcome {
+                score,
+                weight: feedback.weight,
+                source: feedback.source,
+                context: feedback.context,
+            },
+        });
+        if archive {
+            self.log(HistoryEntry {
+                at: feedback.timestamp,
+                procedure_id: feedback.procedure_id,
+                model,
+                event: HistoryEvent::Archived {
+                    reason,
+                    mean: now_standing.mean,
+                    upper: now_standing.upper,
+                },
+            });
+            return Ok(RecordEffect::Archived);
+        }
+        Ok(RecordEffect::Applied)
+    }
+
+    /// Offer procedure `id` to `model` again. Its outcomes are kept, so if
+    /// they still say it fails, the next failure archives it again. `false`
+    /// when it was not archived for that model.
+    pub fn restore(&mut self, id: &str, model: &str, reason: &str) -> Result<bool, AiError> {
+        let p = self
+            .procedures
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| {
+                AiError::AdvancedMemory(AdvancedMemoryError::EntityNotFound {
+                    name: id.to_string(),
+                })
+            })?;
+        if p.archived_for.remove(model).is_none() {
+            return Ok(false);
+        }
+        self.log(HistoryEntry {
+            at: chrono::Utc::now(),
+            procedure_id: id.to_string(),
+            model: model.to_string(),
+            event: HistoryEvent::Restored {
+                reason: reason.to_string(),
+            },
+        });
+        Ok(true)
+    }
+
+    /// Mirrors `LearningFreezeConfig::freeze_procedures`. While frozen,
+    /// procedures are still offered and outcomes still arrive, but they are
+    /// only written down as ignored: nothing they say changes a count, a
+    /// confidence or an archive. A store shared by several holders is frozen
+    /// for all of them.
+    pub fn set_frozen(&mut self, frozen: bool) {
+        self.learning.frozen = frozen;
+    }
+
+    /// Whether learning is frozen.
+    pub fn is_frozen(&self) -> bool {
+        self.learning.frozen
+    }
+
+    /// Append every history entry, from now on, to `path` as one JSON object
+    /// per line. Nothing in it is ever rewritten.
+    pub fn set_history_file(&mut self, path: impl Into<std::path::PathBuf>) {
+        self.learning.history_file = Some(path.into());
+    }
+
+    /// The history file, if the store has one.
+    pub fn history_file(&self) -> Option<&std::path::Path> {
+        self.learning.history_file.as_deref()
+    }
+
+    /// Where the history of a store saved at `store_path` goes:
+    /// `procedures.json` → `procedures.history.jsonl`.
+    pub fn history_path_for(store_path: &std::path::Path) -> std::path::PathBuf {
+        store_path.with_extension("history.jsonl")
+    }
+
+    /// The last [`HISTORY_PER_PROCEDURE`] entries of procedure `id`'s history,
+    /// oldest first. The file, when there is one, has them all.
+    pub fn history(&self, id: &str) -> Vec<HistoryEntry> {
+        self.learning
+            .history
+            .get(id)
+            .map(|h| h.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// How learning has gone since this store was created or loaded.
+    pub fn statistics(&self) -> ProcedureStatistics {
+        let n = self.procedures.len();
+        ProcedureStatistics {
+            outcomes_applied: self.learning.applied,
+            outcomes_ignored: self.learning.ignored,
+            mean_score: if self.learning.applied == 0 {
+                0.0
+            } else {
+                self.learning.score_sum / self.learning.applied as f64
+            },
+            avg_confidence: if n == 0 {
+                0.0
+            } else {
+                self.procedures.iter().map(|p| p.confidence).sum::<f64>() / n as f64
+            },
+            procedures_with_outcomes: self
+                .procedures
+                .iter()
+                .filter(|p| p.outcomes_by_model.values().any(|t| t.total() > 0.0))
+                .count(),
+            archived_pairs: self.procedures.iter().map(|p| p.archived_for.len()).sum(),
+        }
+    }
+
+    /// A prompt asking a model why procedure `id` fails, from the failures
+    /// in its history (score under 0.5, at most the last ten). `None` when the
+    /// store does not have it or it has not failed.
+    pub fn failure_analysis_prompt(&self, id: &str, context: &str) -> Option<String> {
+        let p = self.get(id)?;
+        let failures: Vec<HistoryEntry> = self
+            .history(id)
+            .into_iter()
+            .filter(|e| matches!(&e.event, HistoryEvent::Outcome { score, .. } if *score < 0.5))
+            .collect();
+        if failures.is_empty() {
+            return None;
+        }
+        let mut prompt = String::from(
+            "A procedure keeps failing. Say why, and what to change in its steps. \
+             Return JSON: {\"cause\":\"...\",\"suggestion\":\"...\"}\n\n",
+        );
+        prompt.push_str(&format!("Procedure: {}\n", p.name));
+        prompt.push_str(&format!(
+            "When it applies: {}\n",
+            crate::llm_enhance::prompt_wrap(&p.condition)
+        ));
+        for (i, step) in p.steps.iter().enumerate() {
+            prompt.push_str(&format!(
+                "Step {}: {}\n",
+                i + 1,
+                crate::llm_enhance::prompt_wrap(step)
+            ));
+        }
+        prompt.push_str(&format!(
+            "Context: {}\n",
+            crate::llm_enhance::prompt_wrap(context)
+        ));
+        prompt.push_str(&format!("Failures recorded: {}\n", failures.len()));
+        let skip = failures.len().saturating_sub(10);
+        for (i, e) in failures.iter().skip(skip).enumerate() {
+            let what = match &e.event {
+                HistoryEvent::Outcome { context, .. } => context.as_str(),
+                _ => "",
+            };
+            prompt.push_str(&format!(
+                "{}. [{}, {}] {}\n",
+                i + 1,
+                e.at.format("%Y-%m-%d %H:%M"),
+                e.model,
+                crate::llm_enhance::prompt_wrap(what)
+            ));
+        }
+        Some(prompt)
+    }
+
+    /// Why procedure `id` fails. With a model that answers, its reading;
+    /// otherwise, or if its answer cannot be read, a count of the failures.
+    pub fn analyze_failures(
+        &self,
+        id: &str,
+        context: &str,
+        llm: Option<&dyn crate::llm_enhance::LlmEnhancer>,
+    ) -> FailureAnalysis {
+        if let (Some(enhancer), Some(prompt)) = (llm, self.failure_analysis_prompt(id, context)) {
+            if enhancer.is_available() {
+                if let Some(analysis) = enhancer
+                    .generate(&prompt, 300)
+                    .ok()
+                    .and_then(|r| FailureAnalysis::parse(&r))
+                {
+                    return analysis;
+                }
+            }
+        }
+        let failures = self.get(id).map(|p| p.failure_count).unwrap_or(0);
+        FailureAnalysis {
+            cause: format!("Procedure failed {} time(s)", failures),
+            suggestion: "Review the procedure's steps against its recorded failures".to_string(),
+        }
+    }
+
+    fn log(&mut self, entry: HistoryEntry) {
+        if let Some(path) = &self.learning.history_file {
+            if let Err(e) = append_line(path, &entry) {
+                // Recording must not fail because the log could not be
+                // written; saying so is the least it owes.
+                eprintln!(
+                    "[procedural] history not written to {}: {e}",
+                    path.display()
+                );
+            }
+        }
+        let ring = self
+            .learning
+            .history
+            .entry(entry.procedure_id.clone())
+            .or_default();
+        if ring.len() == HISTORY_PER_PROCEDURE {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+    }
+}
+
+fn invalid(reason: &str) -> AiError {
+    AiError::AdvancedMemory(AdvancedMemoryError::StoreFailed {
+        memory_type: "procedural".to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+fn append_line(path: &std::path::Path, entry: &HistoryEntry) -> std::io::Result<()> {
+    use std::io::Write;
+    let line = serde_json::to_string(entry)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{line}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with(id: &str, initial: f64) -> ProceduralStore {
+        let mut s = ProceduralStore::new(10);
+        s.add(Procedure {
+            id: id.to_string(),
+            name: id.to_string(),
+            condition: "deploy rust".to_string(),
+            steps: vec!["build".to_string()],
+            confidence: initial,
+            ..Default::default()
+        });
+        s
+    }
+
+    fn fail(s: &mut ProceduralStore, id: &str, model: &str) -> RecordEffect {
+        s.record(ProcedureFeedback::new(id, FeedbackOutcome::Failure).with_model(model.to_string()))
+            .expect("recorded")
+    }
+
+    #[test]
+    fn one_failure_leaves_doubt_and_the_procedure_is_still_offered() {
+        // The trap this rule replaces: one failure put the rate at 0, under the
+        // floor, and what is not offered never gets the outcome that would
+        // bring it back.
+        let mut s = store_with("p", 0.5);
+        fail(&mut s, "p", "m");
+        let p = s.get("p").expect("there");
+        assert!((p.confidence - 1.0 / 3.0).abs() < 1e-9, "{}", p.confidence);
+        assert!(p.is_offered_for(Some("m")));
+        assert_eq!(s.find_applicable("deploy rust", Some("m"), 5).len(), 1);
+    }
+
+    #[test]
+    fn the_initial_confidence_is_not_thrown_away_by_the_first_outcome() {
+        let mut s = store_with("p", 0.8);
+        s.record(ProcedureFeedback::new("p", FeedbackOutcome::Success))
+            .expect("recorded");
+        let c = s.get("p").expect("there").confidence;
+        // (0.8 * 2 + 1) / 3, not 1/1 and not 0.8 + 0.1.
+        assert!((c - 2.6 / 3.0).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn a_built_in_procedure_is_archived_on_its_tenth_failure_in_a_row_and_kept() {
+        let mut s = store_with("p", 0.8);
+        for i in 1..=9 {
+            assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Applied, "failure {i}");
+        }
+        assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Archived);
+        let p = s.get("p").expect("archived is not deleted");
+        assert!(p.is_archived_for(Some("m")));
+        assert!(s.find_applicable("deploy rust", Some("m"), 5).is_empty());
+        assert!(p.archived_for["m"].reason.contains("10.0 outcomes"));
+    }
+
+    #[test]
+    fn a_new_procedure_is_archived_on_its_seventh_failure_in_a_row() {
+        let mut s = store_with("p", 0.5);
+        for _ in 1..=6 {
+            assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Applied);
+        }
+        assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Archived);
+    }
+
+    #[test]
+    fn three_successes_in_ten_keep_a_procedure_offered() {
+        let mut s = store_with("p", 0.8);
+        for i in 0..10 {
+            let outcome = FeedbackOutcome::from(i % 3 == 0 && i < 9);
+            s.record(ProcedureFeedback::new("p", outcome).with_model("m".to_string()))
+                .expect("recorded");
+        }
+        assert!(s.get("p").expect("there").is_offered_for(Some("m")));
+    }
+
+    #[test]
+    fn what_fails_with_one_model_is_still_offered_to_another() {
+        let mut s = store_with("p", 0.8);
+        for _ in 0..10 {
+            fail(&mut s, "p", "small");
+        }
+        let p = s.get("p").expect("there");
+        assert!(!p.is_offered_for(Some("small")));
+        assert!(
+            p.is_offered_for(Some("big")),
+            "{:?}",
+            p.standing(Some("big"))
+        );
+        assert_eq!(s.find_applicable("deploy rust", Some("big"), 5).len(), 1);
+    }
+
+    #[test]
+    fn the_other_models_inform_a_new_one_but_weigh_at_most_three_observations() {
+        let mut s = store_with("p", 0.5);
+        for _ in 0..100 {
+            s.record(
+                ProcedureFeedback::new("p", FeedbackOutcome::Success).with_model("a".to_string()),
+            )
+            .expect("recorded");
+        }
+        let fresh = s.get("p").expect("there").standing(Some("b"));
+        // prior 1 + 1, plus 3 pooled successes: (1 + 3) / (2 + 3).
+        assert!((fresh.mean - 0.8).abs() < 1e-9, "{fresh:?}");
+        assert_eq!(fresh.observations, 0.0);
+    }
+
+    #[test]
+    fn a_partial_outcome_counts_partly() {
+        let mut s = store_with("p", 0.5);
+        s.record(ProcedureFeedback::new(
+            "p",
+            FeedbackOutcome::Partial { score: 0.75 },
+        ))
+        .expect("recorded");
+        let p = s.get("p").expect("there");
+        let t = p.outcomes_by_model[UNKNOWN_MODEL];
+        assert_eq!((t.successes, t.failures), (0.75, 0.25));
+        assert!((p.confidence - 1.75 / 3.0).abs() < 1e-9);
+        assert_eq!(p.success_count, 1, "0.75 is more success than failure");
+    }
+
+    #[test]
+    fn a_weak_signal_moves_the_count_less() {
+        let mut s = store_with("p", 0.5);
+        s.record(ProcedureFeedback::new("p", FeedbackOutcome::Failure).with_weight(0.4))
+            .expect("recorded");
+        let t = s.get("p").expect("there").outcomes_by_model[UNKNOWN_MODEL];
+        assert_eq!((t.successes, t.failures), (0.0, 0.4));
+    }
+
+    #[test]
+    fn a_bad_report_is_refused_not_repaired() {
+        let mut s = store_with("p", 0.5);
+        for bad in [
+            ProcedureFeedback::new("p", FeedbackOutcome::Partial { score: 1.5 }),
+            ProcedureFeedback::new("p", FeedbackOutcome::Partial { score: f64::NAN }),
+            ProcedureFeedback::new("p", FeedbackOutcome::Success).with_weight(0.0),
+            ProcedureFeedback::new("p", FeedbackOutcome::Success).with_weight(f64::INFINITY),
+            ProcedureFeedback::new("nobody", FeedbackOutcome::Success),
+        ] {
+            assert!(s.record(bad).is_err());
+        }
+        assert_eq!(s.statistics().outcomes_applied, 0);
+        assert!(s.history("p").is_empty());
+    }
+
+    #[test]
+    fn frozen_learning_writes_the_outcome_down_and_changes_nothing() {
+        let mut s = store_with("p", 0.5);
+        s.set_frozen(true);
+        for _ in 0..20 {
+            assert_eq!(fail(&mut s, "p", "m"), RecordEffect::IgnoredFrozen);
+        }
+        let p = s.get("p").expect("there");
+        assert_eq!((p.success_count, p.failure_count), (0, 0));
+        assert!(p.outcomes_by_model.is_empty());
+        assert!(p.archived_for.is_empty());
+        assert_eq!(p.confidence, 0.5);
+        let h = s.history("p");
+        assert_eq!(h.len(), 20);
+        assert!(matches!(h[0].event, HistoryEvent::Ignored { .. }));
+        assert_eq!(s.statistics().outcomes_ignored, 20);
+
+        s.set_frozen(false);
+        assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Applied);
+    }
+
+    #[test]
+    fn restoring_offers_it_again_and_keeps_what_it_learnt() {
+        let mut s = store_with("p", 0.5);
+        for _ in 0..7 {
+            fail(&mut s, "p", "m");
+        }
+        assert!(s.restore("p", "m", "steps rewritten").expect("there"));
+        assert!(
+            !s.restore("p", "m", "again").expect("there"),
+            "not archived now"
+        );
+        let p = s.get("p").expect("there");
+        assert!(!p.is_archived_for(Some("m")));
+        assert_eq!(p.failure_count, 7);
+        assert!(matches!(
+            s.history("p").last().map(|e| &e.event),
+            Some(HistoryEvent::Restored { .. })
+        ));
+        // Its outcomes still say it fails: the next failure archives it again.
+        assert_eq!(fail(&mut s, "p", "m"), RecordEffect::Archived);
+    }
+
+    #[test]
+    fn the_history_in_memory_keeps_the_last_fifty_and_the_file_keeps_all() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("procedures.history.jsonl");
+        let mut s = store_with("p", 0.99);
+        s.set_history_file(&file);
+        for i in 0..60 {
+            s.record(
+                ProcedureFeedback::new("p", FeedbackOutcome::Success)
+                    .with_context(format!("turn {i}")),
+            )
+            .expect("recorded");
+        }
+        let h = s.history("p");
+        assert_eq!(h.len(), HISTORY_PER_PROCEDURE);
+        assert!(
+            matches!(&h[0].event, HistoryEvent::Outcome { context, .. } if context == "turn 10")
+        );
+
+        let text = std::fs::read_to_string(&file).expect("written");
+        let lines: Vec<HistoryEntry> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("one entry per line"))
+            .collect();
+        assert_eq!(lines.len(), 60);
+        assert!(text.contains("\"event\":\"outcome\""));
+    }
+
+    #[test]
+    fn a_store_saved_before_v541_is_read_with_its_counts_as_the_unknown_model() {
+        let json = r#"[
+            {"id":"default_deploy","name":"Deploy","condition":"deploy",
+             "steps":["go"],"success_count":0,"failure_count":1,"confidence":0.0},
+            {"id":"mine","name":"Mine","condition":"mine","steps":["go"],
+             "success_count":3,"failure_count":1,"confidence":0.75},
+            {"id":"fresh","name":"Fresh","condition":"fresh","steps":["go"],
+             "confidence":0.9}
+        ]"#;
+        let mut s = ProceduralStore::new(10);
+        s.from_json(json).expect("old shape still reads");
+
+        let deploy = s.get("default_deploy").expect("there");
+        assert_eq!(deploy.initial_confidence, Some(0.75), "the built-in value");
+        assert_eq!(deploy.outcomes_by_model[UNKNOWN_MODEL].failures, 1.0);
+        assert!(
+            deploy.is_offered_for(Some("any/model")),
+            "one failure no longer silences it"
+        );
+
+        let mine = s.get("mine").expect("there");
+        assert_eq!(mine.initial_confidence, Some(0.5));
+        assert!((mine.confidence - 4.0 / 6.0).abs() < 1e-9);
+
+        let fresh = s.get("fresh").expect("there");
+        assert_eq!(fresh.initial_confidence, Some(0.9));
+        assert!((fresh.confidence - 0.9).abs() < 1e-9);
+
+        // And it saves in the new shape, which reads back the same.
+        let again = s.to_json().expect("saves");
+        let mut t = ProceduralStore::new(10);
+        t.from_json(&again).expect("reads");
+        assert_eq!(t.get("mine").map(|p| p.confidence), Some(mine.confidence));
+    }
+
+    #[test]
+    fn statistics_count_what_was_learnt() {
+        let mut s = store_with("p", 0.5);
+        s.record(ProcedureFeedback::new("p", FeedbackOutcome::Success))
+            .expect("recorded");
+        s.record(ProcedureFeedback::new(
+            "p",
+            FeedbackOutcome::Partial { score: 0.5 },
+        ))
+        .expect("recorded");
+        let st = s.statistics();
+        assert_eq!(st.outcomes_applied, 2);
+        assert!((st.mean_score - 0.75).abs() < 1e-9);
+        assert_eq!(st.procedures_with_outcomes, 1);
+        assert_eq!(st.archived_pairs, 0);
+        assert!(st.avg_confidence > 0.5);
+    }
+
+    #[test]
+    fn failure_analysis_reads_the_recorded_failures() {
+        let mut s = store_with("p", 0.5);
+        assert!(
+            s.failure_analysis_prompt("p", "ctx").is_none(),
+            "no failures"
+        );
+        s.record(
+            ProcedureFeedback::new("p", FeedbackOutcome::Failure)
+                .with_model("m".to_string())
+                .with_context("step 3 timed out".to_string()),
+        )
+        .expect("recorded");
+        let prompt = s.failure_analysis_prompt("p", "ctx").expect("one failure");
+        assert!(prompt.contains("step 3 timed out"));
+        assert!(prompt.contains("Step 1: build") || prompt.contains("build"));
+        assert!(prompt.contains(", m]"), "which model failed");
+    }
+
+    #[test]
+    fn analyze_failures_without_a_model_counts_them() {
+        let mut s = store_with("p", 0.5);
+        fail(&mut s, "p", "m");
+        fail(&mut s, "p", "m");
+        let a = s.analyze_failures("p", "test", None);
+        assert!(a.cause.contains("2 time(s)"), "{}", a.cause);
+    }
+
+    #[test]
+    fn analyze_failures_with_a_model_uses_its_reading() {
+        let mut s = store_with("p", 0.5);
+        fail(&mut s, "p", "m");
+        let mock = crate::llm_enhance::MockLlm::new(
+            "{\"cause\":\"timeout in step 3\",\"suggestion\":\"increase timeout\"}",
+        );
+        let a = s.analyze_failures("p", "step 3 timed out", Some(&mock));
+        assert_eq!(a.cause, "timeout in step 3");
+        assert_eq!(a.suggestion, "increase timeout");
+    }
+
+    #[test]
+    fn analyze_failures_falls_back_when_the_model_fails() {
+        let mut s = store_with("p", 0.5);
+        fail(&mut s, "p", "m");
+        let failing = crate::llm_enhance::FailingMockLlm;
+        let a = s.analyze_failures("p", "context", Some(&failing));
+        assert!(a.cause.contains("1 time(s)"));
+    }
+
+    #[test]
+    fn a_failure_analysis_is_read_from_anywhere_in_the_answer() {
+        let a =
+            FailureAnalysis::parse("Sure! {\"cause\":\"x\",\"suggestion\":\"y\"} Hope it helps")
+                .expect("found");
+        assert_eq!((a.cause.as_str(), a.suggestion.as_str()), ("x", "y"));
+        assert!(FailureAnalysis::parse("no json here").is_none());
+    }
+}

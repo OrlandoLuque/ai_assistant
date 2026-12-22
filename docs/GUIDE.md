@@ -6377,7 +6377,7 @@ let validator = StreamingValidator::new(compiled_grammar);
 
 ## 111. Memory Evolution (v5)
 
-**What**: Three enhancements to the advanced memory system (Section 95). `EnhancedConsolidator` extracts semantic facts (subject-predicate-object triples) from episodic memories using pattern-based and keyword extractors, storing them in a deduplicated `FactStore`. `TemporalGraph` builds a directed graph of events with causal chains, supporting path queries, temporal range filtering, and root cause analysis. `ProcedureEvolver` applies a MemRL-inspired loop that evolves procedural memories based on execution feedback -- reinforcing successful procedures and mutating underperforming ones.
+**What**: Three enhancements to the advanced memory system (Section 95). `EnhancedConsolidator` extracts semantic facts (subject-predicate-object triples) from episodic memories using pattern-based and keyword extractors, storing them in a deduplicated `FactStore`. `TemporalGraph` builds a directed graph of events with causal chains, supporting path queries, temporal range filtering, and root cause analysis. Procedures learn from execution feedback in the `ProceduralStore` itself (V541): each outcome moves a count kept per procedure **and model**, a procedure is offered while there is still doubt that it works, and one that fails without doubt is archived for that model --- kept, with the reason, never deleted and never rewritten on its own. Until V541 a separate `ProcedureEvolver` received every outcome and was never run, and this section said it "mutated" procedures, which nothing did.
 
 **Why**: Raw episodic memory grows without bound and lacks structure. Consolidation extracts reusable knowledge (facts, causal patterns, procedures) that agents can leverage for better reasoning. Temporal graphs answer "what caused X?" questions. Procedure evolution enables self-improving agents.
 
@@ -6387,8 +6387,7 @@ use ai_assistant::advanced_memory::{
     EnhancedConsolidator, ConsolidationSchedule,
     SemanticFact,
     TemporalGraph,
-    ProcedureEvolver, EvolutionConfig,
-    ProceduralStore, Procedure,
+    ProceduralStore, Procedure, ProcedureFeedback, FeedbackOutcome,
 };
 
 // --- Enhanced Consolidation ---
@@ -6421,23 +6420,25 @@ println!("Causal chain to 'Deployed fix': {:?}", chain);
 let events = graph.events_in_range(1000, 1200)?;
 println!("Events between t=1000 and t=1200: {}", events.len());
 
-// --- Procedure Evolution (MemRL) ---
-let config = EvolutionConfig {
-    mutation_rate: 0.2,
-    min_executions_before_evolve: 3,
-    reward_threshold: 0.7,
-    ..EvolutionConfig::default()
-};
-let mut evolver = ProcedureEvolver::new(config);
-
-// Register a procedure and provide feedback
-// evolver.register_procedure(procedure)?;
-// evolver.record_execution("proc-1", 0.9)?; // success
-// evolver.record_execution("proc-1", 0.3)?; // failure
-// let evolved = evolver.evolve()?;
+// --- Procedures that learn from outcomes (V541) ---
+let mut store = ProceduralStore::new(50);
+store.add(Procedure {
+    id: "proc-1".to_string(),
+    name: "Deploy".to_string(),
+    condition: "deploy rust".to_string(),
+    steps: vec!["cargo test".to_string(), "cargo build --release".to_string()],
+    confidence: 0.8, // initial confidence, kept as if it were two uses
+    ..Default::default()
+});
+store.record(
+    ProcedureFeedback::new("proc-1", FeedbackOutcome::Partial { score: 0.7 })
+        .with_model("Ollama/qwen2.5:7b".to_string()),
+)?;
+let offered = store.find_applicable("deploy the rust app", Some("Ollama/qwen2.5:7b"), 5);
+let history = store.history("proc-1"); // outcomes, archives, restores
 ```
 
-**Key types**: `EnhancedConsolidator`, `ConsolidationSchedule`, `SemanticFact`, `FactStore`, `TemporalGraph`, `ProcedureEvolver`, `EvolutionConfig`
+**Key types**: `EnhancedConsolidator`, `ConsolidationSchedule`, `SemanticFact`, `FactStore`, `TemporalGraph`, `ProceduralStore`, `ProcedureFeedback`, `FeedbackOutcome`
 
 **Feature flag**: `advanced-memory`
 
@@ -9528,10 +9529,10 @@ cargo run --bin ai_test_harness --features full -- --category=fallback_resilienc
 Wires the existing `ProceduralStore` into the conversation pipeline so workflow procedures are automatically injected into the system prompt and outcomes are tracked.
 
 ### Procedural Memory
-- `ProceduralStore.find_relevant()` — keyword match with min ratio (30%), min confidence (0.1), max results
+- `ProceduralStore::find_applicable()` — keyword match with min ratio (30%), the rule of doubt for the conversation's model (V541), max results
 - `build_procedural_context()` — formats matching procedures as `--- WORKFLOW GUIDELINES ---` with token budget (500)
 - Injected in all 5 `send_message*` variants after memory context, before resolved references
-- Outcome tracking in `poll_response` updates confidence via `ProcedureEvolver`
+- Outcomes are recorded by whoever knows how the answer went (`record_procedure_outcome`, `last_procedures_used`). Until V541 `poll_response` called any answer longer than 20 characters a success
 
 ### CRUD API
 ```rust
@@ -9558,8 +9559,8 @@ ai.load_procedures(Path::new("procedures.json"), 50).unwrap();
 ### One store with the memory service (V536)
 The memory service learns procedures by consolidating episodes. Give its store
 to the conversation and the two use the same one: what consolidation learns is
-offered in the prompt, and the outcome of each turn moves the confidence the
-service ranks by.
+offered in the prompt, and the outcomes the conversation records move the counts
+the service ranks by.
 
 ```rust
 let svc = start_memory_service(MemoryServiceConfig::default());
@@ -9572,13 +9573,41 @@ with the service's thread behind a lock, and a borrow cannot outlive the lock.
 
 Since V538 both sides also answer by the same rule,
 `ProceduralStore::find_applicable`: at least 30 % of a procedure's condition
-words in the context (`MATCH_RATIO`), steps to follow, a confidence of at least
-0.1 (`MIN_CONFIDENCE`), most confident first and at most five (`FIND_LIMIT`).
-Before, `MemoryHandle::find_procedures` matched on one shared word with no
-confidence floor, so the service kept offering a procedure the conversation had
-stopped putting in its prompt. Confidence is the success rate once an outcome is
-recorded, so a procedure that has failed and never succeeded is no longer
-offered by either; it stays in the store.
+words in the context (`MATCH_RATIO`), steps to follow, best first and at most
+five (`FIND_LIMIT`). Before, `MemoryHandle::find_procedures` matched on one
+shared word with no confidence floor, so the service kept offering a procedure
+the conversation had stopped putting in its prompt.
+
+### How procedures learn (V541)
+Until V541 the confidence was the success rate: one failure with no success put
+it at 0, under the floor it was no longer offered, and what is not offered gets
+no outcomes --- so it never came back. Now:
+
+- **One count per procedure and model** (`provider/model`). What fails with one
+  model may work with another. A model with no outcomes yet starts from what the
+  others learnt, weighed as at most three observations (`POOL_WEIGHT`).
+- **The initial confidence is kept** as if it were two uses (`PRIOR_WEIGHT`), so
+  a built-in procedure at 0.8 is not thrown away by its first outcome.
+- **Offered while there is doubt**: while mean + 1.645 standard deviations
+  reaches 0.3 (`OFFER_FLOOR`). One failure leaves it offered; a built-in
+  procedure is archived for that model on its tenth failure in a row, a new one
+  (0.5) on its seventh. Archived means kept, with the reason and date;
+  `restore_procedure` offers it again.
+- **Outcomes can be partial** (`FeedbackOutcome::Partial`) and weighted
+  (`ProcedureFeedback::with_weight`).
+- **Everything is recorded**: the last 50 entries per procedure in memory
+  (`procedure_history`), all of them in `<store>.history.jsonl` beside a saved
+  store, including outcomes ignored while learning is frozen.
+- **`freeze_procedures` is honoured** through `set_procedure_learning_frozen`:
+  outcomes are written down as ignored and change nothing. Until V541 nothing
+  read the flag.
+- **Nothing is recorded by itself.** An answer that merely arrived is not one
+  that worked; `last_procedures_used()` says which procedures to rate.
+
+The memory service does not know which model answers, so its lookups read every
+model's outcomes together, and its `record_procedure_outcome` counts against
+`UNKNOWN_MODEL`. A store saved before V541 is read with its counts as that
+model's, and a procedure silenced by one failure is offered again.
 
 ### Testing
 10 unit tests covering CRUD, persistence, context formatting, find_relevant filtering.

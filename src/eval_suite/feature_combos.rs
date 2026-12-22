@@ -1546,6 +1546,7 @@ mod tests {
                 confidence,
                 created_from: vec![],
                 tags: vec![],
+                ..Default::default()
             }
         }
 
@@ -1755,6 +1756,7 @@ mod tests {
                 confidence: 0.8,
                 created_from: vec![],
                 tags: vec!["mc".to_string()],
+                ..Default::default()
             });
 
             // Second "run": look up procedure for new MC problem
@@ -1949,6 +1951,7 @@ mod tests {
                 confidence: 0.9,
                 created_from: vec![],
                 tags: vec![],
+                ..Default::default()
             });
 
             // 3. Knowledge graph
@@ -3367,6 +3370,7 @@ mod tests {
                 confidence: 0.9,
                 created_from: vec!["eq/bcn/1".into(), "eq/cph/2".into()],
                 tags: vec!["numeric".into()],
+                ..Default::default()
             });
             procedural.add(Procedure {
                 id: "proc_entity".into(),
@@ -3381,6 +3385,7 @@ mod tests {
                 confidence: 0.85,
                 created_from: vec!["eq/cph/1".into(), "eq/sgp/1".into()],
                 tags: vec!["entity".into()],
+                ..Default::default()
             });
 
             assert!(!procedural
@@ -3646,6 +3651,7 @@ mod tests {
                 confidence: 0.9,
                 created_from: vec![],
                 tags: vec![],
+                ..Default::default()
             });
             procedural.add(Procedure {
                 id: "proc_comparison".into(),
@@ -3660,6 +3666,7 @@ mod tests {
                 confidence: 0.85,
                 created_from: vec![],
                 tags: vec![],
+                ..Default::default()
             });
 
             // 3. Agent setup

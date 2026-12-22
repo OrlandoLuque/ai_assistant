@@ -6,41 +6,29 @@
 //! API break: the facade's public methods keep their names and signatures and
 //! simply delegate.
 //!
-//! The reason to extract it is the invariant, not the field count. "Procedural
-//! memory is on" means **two** fields are `Some` together: a `ProceduralStore`
-//! to hold the procedures and a `ProcedureEvolver` to track their confidence
-//! from outcomes. That pairing was kept by hand in two separate places on the
-//! facade, each building the evolver with its own copy of
-//! `ProcedureEvolver::new(EvolutionConfig::default())` — and one of them
-//! (`load_procedures`) had to remember to check whether the evolver already
-//! existed. Here it is one method, so there is one place that can be wrong.
+//! Until V541 "procedural memory is on" meant two fields `Some` together: the
+//! store and a `ProcedureEvolver` beside it, which received every outcome and
+//! was never run. V541 folded what the evolver had (partial outcomes, a
+//! history, failure analysis) into the store itself, so there is one thing
+//! that learns and it is the store.
 //!
 //! Since V536 the store is a [`SharedProceduralStore`], so it can be the very
 //! store a memory service consolidates into (see [`share`](ProceduralMemory::share)).
-//! The evolver stays here, per conversation: it is the history of what this
-//! conversation reported, not part of the store.
 
-use crate::advanced_memory::{
-    EvolutionConfig, ProceduralStore, ProcedureEvolver, SharedProceduralStore,
-};
+use crate::advanced_memory::{ProceduralStore, SharedProceduralStore};
 
-/// Procedures the assistant injects into the system prompt, and their feedback.
+/// Procedures the assistant injects into the system prompt.
 ///
 /// Fields are `pub(crate)` because the methods that read them are
 /// `impl AiAssistant` blocks in sibling modules; see `KnowledgeStore` for the
-/// same reasoning. What is *not* `pub(crate)` is the pairing rule: the only way
-/// to turn this on is [`enable`](Self::enable) or [`adopt`](Self::adopt), and
-/// both leave the store and the evolver consistent.
+/// same reasoning.
 pub(crate) struct ProceduralMemory {
-    /// Workflow procedures, checklists and methodologies. `Some` means
-    /// procedural memory is enabled. Possibly shared with a memory service or
-    /// another conversation (V536).
+    /// Workflow procedures, checklists and methodologies, and what they have
+    /// learnt. `Some` means procedural memory is enabled. Possibly shared with
+    /// a memory service or another conversation (V536).
     pub(crate) store: Option<SharedProceduralStore>,
-    /// Confidence tracking for those procedures via outcome feedback. `Some`
-    /// whenever `store` is `Some`.
-    pub(crate) evolver: Option<ProcedureEvolver>,
-    /// IDs of the procedures injected in the current turn, for outcome
-    /// tracking. Empty when nothing was injected, and cleared on `disable`.
+    /// IDs of the procedures injected for the last answer, so whoever knows
+    /// how it went can say so. Replaced at each prompt, cleared on `disable`.
     pub(crate) active_ids: Vec<String>,
 }
 
@@ -51,11 +39,10 @@ impl Default for ProceduralMemory {
 }
 
 impl ProceduralMemory {
-    /// Disabled: no store, no evolver, nothing injected.
+    /// Disabled: no store, nothing injected.
     pub(crate) fn new() -> Self {
         Self {
             store: None,
-            evolver: None,
             active_ids: Vec::new(),
         }
     }
@@ -65,7 +52,6 @@ impl ProceduralMemory {
     pub(crate) fn enable(&mut self, max_procedures: usize) {
         self.store = Some(SharedProceduralStore::with_capacity(max_procedures));
         self.active_ids.clear();
-        self.ensure_evolver();
     }
 
     /// Enable with a store that was built elsewhere (e.g. loaded from a file).
@@ -78,12 +64,18 @@ impl ProceduralMemory {
     /// that loads a file keeps sharing it, and the service sees the file's
     /// procedures too. Swapping in a private store instead would cut the link
     /// without a word, which is the defect sharing exists to remove.
-    pub(crate) fn adopt(&mut self, store: ProceduralStore) {
+    ///
+    /// Frozen learning stays frozen (V541): the switch belongs to whoever
+    /// froze it, not to the file, and loading one must not thaw it quietly.
+    pub(crate) fn adopt(&mut self, mut store: ProceduralStore) {
         match &self.store {
-            Some(shared) => *shared.lock() = store,
+            Some(shared) => {
+                let mut current = shared.lock();
+                store.set_frozen(current.is_frozen());
+                *current = store;
+            }
             None => self.store = Some(SharedProceduralStore::new(store)),
         }
-        self.ensure_evolver();
     }
 
     /// Use `store`, which someone else also uses: a memory service's
@@ -94,7 +86,6 @@ impl ProceduralMemory {
     pub(crate) fn share(&mut self, store: SharedProceduralStore) {
         self.store = Some(store);
         self.active_ids.clear();
-        self.ensure_evolver();
     }
 
     /// Discard everything, including the ids injected this turn.
@@ -107,21 +98,12 @@ impl ProceduralMemory {
     /// procedures.
     pub(crate) fn disable(&mut self) {
         self.store = None;
-        self.evolver = None;
         self.active_ids.clear();
     }
 
     /// Whether procedural memory is enabled.
     pub(crate) fn is_enabled(&self) -> bool {
         self.store.is_some()
-    }
-
-    /// The one place that builds an evolver, and the one that decides it must
-    /// exist whenever a store does.
-    fn ensure_evolver(&mut self) {
-        if self.evolver.is_none() {
-            self.evolver = Some(ProcedureEvolver::new(EvolutionConfig::default()));
-        }
     }
 }
 
@@ -134,24 +116,21 @@ mod tests {
         let p = ProceduralMemory::new();
         assert!(!p.is_enabled());
         assert!(p.store.is_none());
-        assert!(p.evolver.is_none());
         assert!(p.active_ids.is_empty());
     }
 
     #[test]
-    fn enabling_pairs_the_store_with_an_evolver() {
-        // The invariant this type exists for: "enabled" is never half-enabled.
+    fn enabling_gives_an_empty_store_that_learns() {
         let mut p = ProceduralMemory::new();
         p.enable(8);
         assert!(p.is_enabled());
-        assert!(
-            p.evolver.is_some(),
-            "a store without an evolver cannot take outcome feedback"
-        );
+        let store = p.store.as_ref().expect("enabled");
+        assert!(store.lock().is_empty());
+        assert!(!store.lock().is_frozen());
     }
 
     #[test]
-    fn adopting_a_store_keeps_it_and_still_pairs_an_evolver() {
+    fn adopting_a_store_keeps_its_procedures() {
         let mut p = ProceduralMemory::new();
         let mut store = ProceduralStore::new(4);
         store.add(crate::advanced_memory::Procedure {
@@ -162,7 +141,6 @@ mod tests {
             ..Default::default()
         });
         p.adopt(store);
-        assert!(p.evolver.is_some());
         assert_eq!(
             p.store.as_ref().map(|s| s.lock().len()),
             Some(1),
@@ -231,20 +209,20 @@ mod tests {
         p.active_ids = vec!["p1".to_string()];
         p.share(SharedProceduralStore::with_capacity(4));
         assert!(p.active_ids.is_empty());
-        assert!(p.evolver.is_some(), "sharing is enabling too");
+        assert!(p.is_enabled(), "sharing is enabling too");
     }
 
     #[test]
-    fn adopting_twice_does_not_replace_a_live_evolver() {
-        // `load_procedures` can be called on an already-enabled assistant. The
-        // evolver holds accumulated confidence, so rebuilding it would silently
-        // throw that away — which is why `ensure_evolver` checks first.
+    fn loading_a_file_into_a_frozen_store_does_not_thaw_it() {
+        // V541: `load_procedures` replaces the store's contents, and a file
+        // carries no switch. Taking the file's (unfrozen) state would undo a
+        // freeze with nobody saying so.
         let mut p = ProceduralMemory::new();
         p.enable(4);
-        let first = p.evolver.as_ref().map(|e| e as *const _);
+        let shared = p.store.clone().expect("enabled");
+        shared.lock().set_frozen(true);
         p.adopt(ProceduralStore::new(4));
-        let second = p.evolver.as_ref().map(|e| e as *const _);
-        assert_eq!(first, second, "the evolver must be the same instance");
+        assert!(shared.lock().is_frozen(), "still frozen after the load");
     }
 
     #[test]
@@ -256,7 +234,6 @@ mod tests {
         p.active_ids = vec!["p1".to_string(), "p2".to_string()];
         p.disable();
         assert!(!p.is_enabled());
-        assert!(p.evolver.is_none());
         assert!(
             p.active_ids.is_empty(),
             "ids of procedures that no longer exist must not survive"

@@ -88,14 +88,16 @@ impl AdvancedMemoryManager {
 
     /// The procedures that apply to `context`, by
     /// [`ProceduralStore::find_applicable`]: the same rule, and the same
-    /// limit, as the conversation's own lookup (V538).
+    /// limit, as the conversation's own lookup (V538). With no model named,
+    /// because the manager does not know which one will answer: every model's
+    /// outcomes are read together (V541).
     ///
     /// Copies since V536: the store is shared behind a lock, and a reference
     /// cannot outlive the lock.
     pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
         self.procedural
             .lock()
-            .find_applicable(context, ProceduralStore::FIND_LIMIT)
+            .find_applicable(context, None, ProceduralStore::FIND_LIMIT)
             .into_iter()
             .cloned()
             .collect()

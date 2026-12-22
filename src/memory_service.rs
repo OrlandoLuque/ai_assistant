@@ -180,8 +180,9 @@ impl MemoryServiceHandle {
     ///
     /// Give it to a conversation with
     /// `AiAssistant::share_procedural_store` and the two use one store: what
-    /// consolidation learns is offered in that conversation's prompt, and how
-    /// each turn went moves the same confidence the service ranks by (V536).
+    /// consolidation learns is offered in that conversation's prompt, and the
+    /// outcomes the conversation records move the same counts the service
+    /// ranks by (V536).
     /// Before, each had its own store and neither saw the other's.
     ///
     /// The store is shared through a lock, not through this service's channel,
@@ -535,9 +536,12 @@ fn load_from_disk(
         }
     }
     if let Some(v) = data.get("procedures") {
-        if let Err(e) = manager.procedural.lock().from_json(&v.to_string()) {
+        let mut procedural = manager.procedural.lock();
+        if let Err(e) = procedural.from_json(&v.to_string()) {
             eprintln!("[memory_service] procedures not loaded: {e}");
         }
+        // What the procedures learn is appended beside the state file (V541).
+        procedural.set_history_file(format!("{path}.procedures-history.jsonl"));
     }
     if let Some(v) = data.get("entities") {
         if let Err(e) = manager.entities.from_json(&v.to_string()) {
@@ -616,13 +620,14 @@ impl MemoryHandle {
             .send(MemoryCommand::Episodic(EpisodicCmd::Consolidate));
     }
 
-    /// The procedures that apply to `context`, most confident first: the
-    /// same answer the conversation gets from the same store, by
+    /// The procedures that apply to `context`, best first: the same rule the
+    /// conversation uses on the same store,
     /// [`ProceduralStore::find_applicable`](crate::advanced_memory::ProceduralStore::find_applicable)
     /// (V538). At least 30 % of a procedure's condition words must be in
-    /// `context`, it must have steps, and its confidence must be at least 0.1,
-    /// so a procedure that has failed and never succeeded is not offered. At
-    /// most five.
+    /// `context`, it must have steps, and it must still be in doubt that it
+    /// works (V541): one failure does not silence it, a long run of them does.
+    /// The service does not know which model will answer, so it reads every
+    /// model's outcomes together. At most five.
     ///
     /// Until V538 this matched on one shared word with no confidence floor,
     /// so the service kept offering what the conversation had dropped.
@@ -643,12 +648,14 @@ impl MemoryHandle {
             .unwrap_or_default()
     }
 
-    /// Say whether following procedure `id` worked. Its confidence becomes
-    /// its success rate, which is the order [`find_procedures`](Self::find_procedures)
-    /// answers in, and below 0.1 it is no longer offered at all (V538): one
-    /// failure with no success is enough. It stays in the store, readable
-    /// through [`MemoryServiceHandle::procedural_store`]. An unknown id changes
-    /// nothing.
+    /// Say whether following procedure `id` worked. Counted against
+    /// [`UNKNOWN_MODEL`](crate::advanced_memory::UNKNOWN_MODEL), because the
+    /// service does not know which model answered; a conversation that does
+    /// should report through
+    /// [`AiAssistant::record_procedure_outcome`](crate::AiAssistant::record_procedure_outcome)
+    /// on the shared store. When the outcomes leave no doubt that it fails it
+    /// stops being offered and is archived, not deleted (V541). An unknown id
+    /// changes nothing.
     pub fn record_procedure_outcome(&self, id: &str, success: bool) {
         let _ = self
             .sender
@@ -1060,21 +1067,40 @@ mod tests {
             "a context sharing no word with the condition"
         );
 
-        // A failure makes its confidence the success rate: 0 of 1. That is
-        // under the floor, so it is no longer offered (V538) --- and it is
-        // still kept, which the shared store shows.
+        // One failure leaves doubt, so it is still offered (V541). Until V541
+        // it made the confidence the success rate, 0 of 1, and silenced it
+        // for good.
         handle.record_procedure_outcome(&id, false);
         let store = svc.procedural_store();
-        let kept = settle(
+        let once = settle(
             || store.lock().get(&id).cloned(),
             |p| p.as_ref().is_some_and(|p| p.failure_count == 1),
         )
         .expect("a procedure that failed is kept");
-        assert_eq!((kept.success_count, kept.failure_count), (0, 1));
-        assert_eq!(kept.confidence, 0.0);
+        assert!(
+            (once.confidence - 1.0 / 3.0).abs() < 1e-9,
+            "{}",
+            once.confidence
+        );
+        assert!(
+            handle.find_procedures("search").iter().any(|p| p.id == id),
+            "one failure silenced it"
+        );
+
+        // Seven in a row leave no doubt: no longer offered, and still kept.
+        for _ in 0..6 {
+            handle.record_procedure_outcome(&id, false);
+        }
+        let kept = settle(
+            || store.lock().get(&id).cloned(),
+            |p| p.as_ref().is_some_and(|p| p.failure_count == 7),
+        )
+        .expect("a procedure that keeps failing is kept");
+        assert_eq!((kept.success_count, kept.failure_count), (0, 7));
+        assert!(kept.is_archived_for(Some(crate::advanced_memory::UNKNOWN_MODEL)));
         assert!(
             handle.find_procedures("search").iter().all(|p| p.id != id),
-            "a procedure that has only failed is still offered"
+            "a procedure that has only failed, seven times, is still offered"
         );
 
         // An id nobody has changes nothing, and the service keeps answering.
@@ -1083,7 +1109,7 @@ mod tests {
         // been applied once this answers.
         let _ = handle.find_procedures("search");
         let it = store.lock().get(&id).cloned().expect("still there");
-        assert_eq!((it.success_count, it.failure_count), (0, 1));
+        assert_eq!((it.success_count, it.failure_count), (0, 7));
         svc.shutdown();
     }
 
@@ -1510,8 +1536,12 @@ mod tests {
             &["call someone"],
         ));
         ai.add_procedure(procedure("no-steps", "deploy rust", &[]));
-        ai.record_procedure_outcome("failed", false)
-            .expect("the procedure is in the shared store");
+        // Seven failures in a row: the rule of doubt stops offering it (V541),
+        // where one was enough under the rate rule of V538.
+        for _ in 0..7 {
+            ai.record_procedure_outcome("failed", false)
+                .expect("the procedure is in the shared store");
+        }
 
         let ids =
             |found: Vec<Procedure>| -> Vec<String> { found.into_iter().map(|p| p.id).collect() };
