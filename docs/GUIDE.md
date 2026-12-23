@@ -9609,6 +9609,27 @@ model's outcomes together, and its `record_procedure_outcome` counts against
 `UNKNOWN_MODEL`. A store saved before V541 is read with its counts as that
 model's, and a procedure silenced by one failure is offered again.
 
+### Where outcomes come from (V542)
+- **The person**: `rate_last_answer(score)` scores the last answer from 0 to 1.
+  Every procedure that was in its prompt gets the score, weighed by how well it
+  fit the question (`Procedure::condition_match`): one that matched its whole
+  condition counts an observation, one that matched half counts half.
+- **A judge model**: `judge_last_answer(&judge)` asks any `LlmEnhancer` to score
+  the answer and records it at 0.7 of an observation (`JUDGE_WEIGHT`). A score
+  that cannot be read records nothing. Each source rates an answer once.
+- **Audit a judge before trusting it**: `audit_judge(&judge, &default_judge_cases())`
+  scores eight good and eight bad answers (a wrong product, an inverted
+  comparison, the wrong language, a made-up API...). `is_trustworthy()` needs
+  every bad answer rejected. Measured on 2026-12-23 without reasoning, **no local
+  model passed**: Bonsai 1.7B, 4B and 8B, Ternary 4B, and both 27B models each
+  approved the wrong multiplication or the inverted Rust comparison.
+- **Not a source: the next message.** The library's `SentimentAnalyzer` caught 3
+  of 30 corrections in a test of follow-up messages (1 of 25 in Spanish), so
+  reading the next message with it would mostly record thanks --- the length rule
+  again.
+- The memory service takes a model too: `find_procedures_for(context, model)` and
+  `record_procedure_feedback(feedback)`.
+
 ### Testing
 10 unit tests covering CRUD, persistence, context formatting, find_relevant filtering.
 

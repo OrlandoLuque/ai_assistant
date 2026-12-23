@@ -56,11 +56,16 @@ pub enum EpisodicCmd {
     /// rule since V538. Response via rendezvous channel.
     FindProcedures {
         context: String,
+        /// The model that will answer, as `provider/model`; `None` reads every
+        /// model's outcomes together (V542).
+        model: Option<String>,
         reply: mpsc::SyncSender<Vec<Procedure>>,
     },
     /// Record whether following a procedure worked, which is what moves its
     /// confidence (V533).
     ProcedureOutcome { id: String, success: bool },
+    /// Record a full report: model, partial score, weight, source (V542).
+    ProcedureFeedback(crate::advanced_memory::ProcedureFeedback),
 }
 
 /// Commands for the entity store.
@@ -343,8 +348,17 @@ fn process_episodic(cmd: EpisodicCmd, manager: &mut AdvancedMemoryManager) {
         EpisodicCmd::Consolidate => {
             manager.consolidate();
         }
-        EpisodicCmd::FindProcedures { context, reply } => {
-            let _ = reply.send(manager.find_procedures(&context));
+        EpisodicCmd::FindProcedures {
+            context,
+            model,
+            reply,
+        } => {
+            let _ = reply.send(manager.find_procedures_for(&context, model.as_deref()));
+        }
+        EpisodicCmd::ProcedureFeedback(feedback) => {
+            // Fire-and-forget like `ProcedureOutcome`: an unknown id or a bad
+            // score has nobody to be told to.
+            let _ = manager.procedural.lock().record(feedback);
         }
         EpisodicCmd::ProcedureOutcome { id, success } => {
             // An id nobody has is a no-op, the same as `update_entity` on a
@@ -635,9 +649,18 @@ impl MemoryHandle {
     /// [`consolidate`](Self::consolidate) produced could be written to disk
     /// and never asked for. Blocks with 100ms timeout, like the other queries.
     pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
+        self.find_procedures_for(context, None)
+    }
+
+    /// [`find_procedures`](Self::find_procedures) for the model that will
+    /// answer, as `provider/model` (V542): what is archived for that model is
+    /// left out, and its own outcomes weigh more than the others'. The same
+    /// answer a conversation on that model gets from the same store.
+    pub fn find_procedures_for(&self, context: &str, model: Option<&str>) -> Vec<Procedure> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(0);
         let cmd = MemoryCommand::Episodic(EpisodicCmd::FindProcedures {
             context: context.to_string(),
+            model: model.map(str::to_string),
             reply: reply_tx,
         });
         if self.sender.send(cmd).is_err() {
@@ -663,6 +686,19 @@ impl MemoryHandle {
                 id: id.to_string(),
                 success,
             }));
+    }
+
+    /// Record a full report of how following a procedure went: which model
+    /// answered, a partial score, a weight, the source (V542). Prefer it to
+    /// [`record_procedure_outcome`](Self::record_procedure_outcome) whenever
+    /// the model is known. Fire-and-forget: an unknown id or a score out of
+    /// range changes nothing.
+    pub fn record_procedure_feedback(&self, feedback: crate::advanced_memory::ProcedureFeedback) {
+        let _ = self
+            .sender
+            .send(MemoryCommand::Episodic(EpisodicCmd::ProcedureFeedback(
+                feedback,
+            )));
     }
 
     /// Add an entity record.
@@ -1505,6 +1541,48 @@ mod tests {
                 .iter()
                 .any(|p| p.id == "by-hand"),
             "the service does not see what the conversation added"
+        );
+        svc.shutdown();
+    }
+
+    #[test]
+    fn the_service_answers_for_the_model_that_will_answer() {
+        // V542: what fails with one model is still offered to another, and
+        // the service can be told which one is asking.
+        let svc = start_memory_service(MemoryServiceConfig::default());
+        let handle = svc.handle();
+        let store = svc.procedural_store();
+        store.lock().add(Procedure {
+            id: "p".to_string(),
+            name: "Deploy".to_string(),
+            condition: "deploy rust".to_string(),
+            steps: vec!["build".to_string()],
+            ..Default::default()
+        });
+        for _ in 0..7 {
+            handle.record_procedure_feedback(
+                crate::advanced_memory::ProcedureFeedback::new(
+                    "p",
+                    crate::advanced_memory::FeedbackOutcome::Failure,
+                )
+                .with_model("Ollama/small".to_string()),
+            );
+        }
+        let it = settle(
+            || store.lock().get("p").cloned(),
+            |p| p.as_ref().is_some_and(|p| p.failure_count == 7),
+        )
+        .expect("there");
+        assert!(it.is_archived_for(Some("Ollama/small")));
+        assert!(handle
+            .find_procedures_for("deploy rust", Some("Ollama/small"))
+            .is_empty());
+        assert_eq!(
+            handle
+                .find_procedures_for("deploy rust", Some("Ollama/big"))
+                .len(),
+            1,
+            "another model is still offered it"
         );
         svc.shutdown();
     }

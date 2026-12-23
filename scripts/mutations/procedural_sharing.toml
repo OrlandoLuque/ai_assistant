@@ -124,7 +124,7 @@ id = "M7"
 file = "src/advanced_memory/manager.rs"
 filter = "memory_service::tests::the_service_and_the_conversation_offer_the_same_procedures"
 invariant = "el servicio y la conversacion contestan con la misma regla sobre el mismo almacen"
-before = """            .find_applicable(context, None, ProceduralStore::FIND_LIMIT)"""
+before = """            .find_applicable(context, model, ProceduralStore::FIND_LIMIT)"""
 after = """            .find_by_condition(context)"""
 occurrences = 1
 

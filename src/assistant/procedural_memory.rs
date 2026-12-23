@@ -30,6 +30,12 @@ pub(crate) struct ProceduralMemory {
     /// IDs of the procedures injected for the last answer, so whoever knows
     /// how it went can say so. Replaced at each prompt, cleared on `disable`.
     pub(crate) active_ids: Vec<String>,
+    /// The message those procedures were chosen for: what a judge reads, and
+    /// what each procedure's credit is measured against (V542).
+    pub(crate) last_question: String,
+    /// Who has already rated the last answer, so one source cannot count it
+    /// twice (V542). Emptied when a new prompt picks procedures.
+    pub(crate) rated_by: Vec<crate::advanced_memory::OutcomeSource>,
 }
 
 impl Default for ProceduralMemory {
@@ -44,6 +50,8 @@ impl ProceduralMemory {
         Self {
             store: None,
             active_ids: Vec::new(),
+            last_question: String::new(),
+            rated_by: Vec::new(),
         }
     }
 

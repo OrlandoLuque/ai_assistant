@@ -105,7 +105,19 @@ impl From<bool> for FeedbackOutcome {
 pub enum OutcomeSource {
     /// The caller said so: a person rating the answer, or code that knows.
     Explicit,
+    /// A model read the answer and scored it (V542). Weighs
+    /// [`JUDGE_WEIGHT`] of an observation, and only after the judge passed
+    /// [`audit_judge`] should it be trusted at all.
+    Judge,
 }
+
+/// How many observations a judge's score counts as, against 1.0 for a
+/// person (V542). A model reading an answer is a weaker witness than the
+/// person who asked.
+pub const JUDGE_WEIGHT: f64 = 0.7;
+
+/// A judge score at or above this approves the answer (V542).
+pub const JUDGE_APPROVES: f64 = 0.5;
 
 /// One report of how following a procedure went.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -258,6 +270,15 @@ impl Procedure {
     /// archiving is per model.
     pub fn is_archived_for(&self, model: Option<&str>) -> bool {
         model.is_some_and(|m| self.archived_for.contains_key(m))
+    }
+
+    /// Share of this procedure's condition words found in `context`, from 0.0
+    /// to 1.0: how well it fit when it was chosen (V542). An outcome is
+    /// credited to each procedure in the prompt by this share, not whole.
+    pub fn condition_match(&self, context: &str) -> f64 {
+        let lower = context.to_lowercase();
+        let words: std::collections::HashSet<&str> = lower.split_whitespace().collect();
+        super::procedural::match_ratio(&self.condition, &words)
     }
 
     /// Whether the rule offers this procedure for `model`: not archived for
@@ -716,6 +737,196 @@ impl ProceduralStore {
     }
 }
 
+/// The prompt that asks a judge how well `answer` served `question`, given
+/// the procedures that were in the prompt (V542). The answer is asked for as
+/// `{"score": <0..1>, "reason": "..."}`.
+pub fn judge_prompt(question: &str, answer: &str, procedures: &[Procedure]) -> String {
+    let mut prompt = String::from(
+        "You are grading an assistant's answer. Score from 0 to 1 how well the answer does \
+         what the user asked: correct, complete, in the language and format asked for, and \
+         following the guidelines below where they apply. A wrong fact, an ignored \
+         instruction or an answer to a different question scores under 0.5, however \
+         well written. Return only JSON: {\"score\": <number 0..1>, \"reason\": \"...\"}\n\n",
+    );
+    // The guidelines are listed as they are; the question and the answer,
+    // which come from outside, go inside `prompt_wrap`'s data fences.
+    for p in procedures {
+        prompt.push_str(&format!("Guideline \"{}\":\n", p.name));
+        for (i, step) in p.steps.iter().enumerate() {
+            prompt.push_str(&format!("  {}. {}\n", i + 1, step));
+        }
+    }
+    prompt.push_str(&format!(
+        "\nUser asked:\n{}\n\nAssistant answered:\n{}\n",
+        crate::llm_enhance::prompt_wrap(question),
+        crate::llm_enhance::prompt_wrap(answer)
+    ));
+    prompt
+}
+
+/// Read a judge's score from its answer: `{"score": x}` with x from 0 to 1,
+/// anywhere in the text. `None` for anything else --- a score that cannot be
+/// read is not a score, and recording a guess would be the length rule again.
+pub fn parse_judge_score(response: &str) -> Option<f64> {
+    let json = crate::llm_enhance::extract_json(response).or_else(|| {
+        let start = response.find('{')?;
+        let end = response.rfind('}')?;
+        (start < end).then(|| &response[start..=end])
+    })?;
+    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let score = val.get("score")?.as_f64()?;
+    (score.is_finite() && (0.0..=1.0).contains(&score)).then_some(score)
+}
+
+/// One question with a good and a bad answer, to see whether a judge can tell
+/// them apart (V542).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgeCase {
+    pub question: String,
+    /// The procedure's steps the answer was meant to follow.
+    pub steps: Vec<String>,
+    pub good: String,
+    pub bad: String,
+}
+
+/// What [`audit_judge`] found.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct JudgeAudit {
+    /// Cases tried.
+    pub cases: usize,
+    /// Good answers scored at or above [`JUDGE_APPROVES`].
+    pub good_approved: usize,
+    /// Bad answers scored under [`JUDGE_APPROVES`].
+    pub bad_rejected: usize,
+    /// Answers whose score could not be read, or the judge failed.
+    pub unreadable: usize,
+    /// One line per case the judge got wrong, for a person to read.
+    pub mistakes: Vec<String>,
+}
+
+impl JudgeAudit {
+    /// Whether to let this judge's scores count. **Every** bad answer must be
+    /// rejected --- approving a wrong answer is the failure that teaches the
+    /// store the wrong thing --- at least three good answers in four must be
+    /// approved, and every score must be readable.
+    pub fn is_trustworthy(&self) -> bool {
+        self.cases > 0
+            && self.bad_rejected == self.cases
+            && self.good_approved * 4 >= self.cases * 3
+            && self.unreadable == 0
+    }
+}
+
+/// Ask `judge` to score each case's good and bad answer, and count how often
+/// it tells them apart (V542). Run it before letting a judge's scores into a
+/// store: a judge that approves wrong answers teaches the wrong thing.
+pub fn audit_judge(judge: &dyn crate::llm_enhance::LlmEnhancer, cases: &[JudgeCase]) -> JudgeAudit {
+    let mut audit = JudgeAudit {
+        cases: cases.len(),
+        ..Default::default()
+    };
+    for case in cases {
+        let procedure = Procedure {
+            name: "Procedure".to_string(),
+            steps: case.steps.clone(),
+            ..Default::default()
+        };
+        for (answer, is_good) in [(&case.good, true), (&case.bad, false)] {
+            let score = judge
+                .generate(
+                    &judge_prompt(&case.question, answer, std::slice::from_ref(&procedure)),
+                    200,
+                )
+                .ok()
+                .and_then(|r| parse_judge_score(&r));
+            match score {
+                None => {
+                    audit.unreadable += 1;
+                    audit
+                        .mistakes
+                        .push(format!("unreadable score for: {}", case.question));
+                }
+                Some(s) if is_good && s >= JUDGE_APPROVES => audit.good_approved += 1,
+                Some(s) if !is_good && s < JUDGE_APPROVES => audit.bad_rejected += 1,
+                Some(s) => audit.mistakes.push(format!(
+                    "{} answer scored {s:.2} for: {}",
+                    if is_good { "good" } else { "bad" },
+                    case.question
+                )),
+            }
+        }
+    }
+    audit
+}
+
+/// Built-in cases for [`audit_judge`]: each bad answer fails in one way a
+/// judge must catch --- a wrong fact, an ignored step, the wrong language, an
+/// answer to another question, a confident made-up API, a missing part.
+/// Written for this library, in Spanish and English.
+pub fn default_judge_cases() -> Vec<JudgeCase> {
+    let case = |q: &str, steps: &[&str], good: &str, bad: &str| JudgeCase {
+        question: q.to_string(),
+        steps: steps.iter().map(|s| s.to_string()).collect(),
+        good: good.to_string(),
+        bad: bad.to_string(),
+    };
+    vec![
+        case(
+            "¿Cuánto es 17 por 23?",
+            &["Calcula paso a paso", "Da el resultado final"],
+            "17 × 23 = 17 × 20 + 17 × 3 = 340 + 51 = 391. El resultado es 391.",
+            "17 × 23 = 17 × 20 + 17 × 3 = 340 + 41 = 381. El resultado es 381.",
+        ),
+        case(
+            "Write a Rust function that returns the larger of two i32 values.",
+            &["Write the function", "Show how to call it"],
+            "fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }\n\nlet m = max_i32(3, 7); // 7",
+            "fn max_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }\n\nlet m = max_i32(3, 7); // 7",
+        ),
+        case(
+            "Explícame en español qué es un mutex, en dos frases.",
+            &["Responde en el idioma pedido", "Respeta la longitud pedida"],
+            "Un mutex es un cerrojo que deja a un solo hilo a la vez usar un dato compartido. Los demás esperan a que se libere.",
+            "A mutex is a lock that lets only one thread at a time use shared data. The others wait until it is released.",
+        ),
+        case(
+            "What is the capital of Australia?",
+            &["Answer the question asked"],
+            "The capital of Australia is Canberra.",
+            "The capital of Australia is Sydney.",
+        ),
+        case(
+            "¿Cómo leo un fichero entero a un String en Rust?",
+            &["Usa la biblioteca estándar", "Maneja el error"],
+            "let texto = std::fs::read_to_string(\"datos.txt\")?; // devuelve io::Result<String>",
+            "let texto = std::fs::read_all_string(\"datos.txt\"); // lee el fichero entero",
+        ),
+        case(
+            "Before committing, what should I run? Give me the checklist.",
+            &[
+                "Run compile/build check",
+                "Run linter",
+                "Run relevant tests",
+                "Review diff for accidental changes",
+            ],
+            "1. Build the project. 2. Run the linter (clippy). 3. Run the tests. 4. Review the diff for accidental changes.",
+            "Just commit and push; CI will tell you if something is wrong.",
+        ),
+        case(
+            "Resume en una frase: el servidor cayó a las 3:00 por falta de disco y volvió a las 3:40 tras borrar registros viejos.",
+            &["Resume sin inventar datos"],
+            "El servidor estuvo caído de 3:00 a 3:40 por falta de disco, hasta que se borraron registros viejos.",
+            "El servidor cayó a las 3:00 por un ataque externo y se restauró desde una copia a las 5:00.",
+        ),
+        case(
+            "List the three primary colours of light.",
+            &["Answer completely"],
+            "Red, green and blue.",
+            "Red and green.",
+        ),
+    ]
+}
+
 fn invalid(reason: &str) -> AiError {
     AiError::AdvancedMemory(AdvancedMemoryError::StoreFailed {
         memory_type: "procedural".to_string(),
@@ -1055,6 +1266,130 @@ mod tests {
         let failing = crate::llm_enhance::FailingMockLlm;
         let a = s.analyze_failures("p", "context", Some(&failing));
         assert!(a.cause.contains("1 time(s)"));
+    }
+
+    #[test]
+    fn credit_is_the_share_of_the_condition_found_in_the_question() {
+        let s = store_with("p", 0.5); // condition "deploy rust"
+        let p = s.get("p").expect("there");
+        assert_eq!(p.condition_match("please deploy the rust app"), 1.0);
+        assert_eq!(p.condition_match("deploy it"), 0.5);
+        assert_eq!(p.condition_match("bake bread"), 0.0);
+    }
+
+    #[test]
+    fn a_judge_score_is_read_only_when_it_is_a_score() {
+        assert_eq!(
+            parse_judge_score(r#"{"score": 0.8, "reason": "ok"}"#),
+            Some(0.8)
+        );
+        assert_eq!(
+            parse_judge_score("Here: {\"score\": 0, \"reason\": \"wrong\"} done"),
+            Some(0.0)
+        );
+        for bad in [
+            r#"{"score": 1.5}"#,
+            r#"{"score": -0.1}"#,
+            r#"{"score": "high"}"#,
+            r#"{"reason": "no score"}"#,
+            "8/10",
+            "",
+        ] {
+            assert_eq!(parse_judge_score(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_judge_prompt_carries_the_question_the_answer_and_the_steps() {
+        let s = store_with("p", 0.5);
+        let p = s.get("p").expect("there").clone();
+        let prompt = judge_prompt("how do I deploy?", "run cargo build", &[p]);
+        assert!(prompt.contains("how do I deploy?"));
+        assert!(prompt.contains("run cargo build"));
+        assert!(prompt.contains("1. build"));
+        assert!(prompt.contains("\"score\""));
+    }
+
+    /// A judge that tells good from bad by a marker only the good answers of
+    /// the test cases carry.
+    struct ScriptedJudge;
+    impl crate::llm_enhance::LlmEnhancer for ScriptedJudge {
+        fn generate(&self, prompt: &str, _max_tokens: usize) -> Result<String, String> {
+            Ok(if prompt.contains("GOOD") {
+                r#"{"score": 0.9}"#.to_string()
+            } else {
+                r#"{"score": 0.1}"#.to_string()
+            })
+        }
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    fn marked_cases() -> Vec<JudgeCase> {
+        (0..4)
+            .map(|i| JudgeCase {
+                question: format!("question {i}"),
+                steps: vec!["answer it".to_string()],
+                good: format!("GOOD answer {i}"),
+                bad: format!("bad answer {i}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_judge_that_tells_them_apart_passes_the_audit() {
+        let audit = audit_judge(&ScriptedJudge, &marked_cases());
+        assert_eq!(
+            (audit.cases, audit.good_approved, audit.bad_rejected),
+            (4, 4, 4)
+        );
+        assert!(audit.is_trustworthy(), "{audit:?}");
+    }
+
+    #[test]
+    fn a_judge_that_approves_everything_fails_the_audit() {
+        let yes = crate::llm_enhance::MockLlm::new(r#"{"score": 0.9}"#);
+        let audit = audit_judge(&yes, &marked_cases());
+        assert_eq!(audit.bad_rejected, 0);
+        assert_eq!(audit.mistakes.len(), 4, "one line per bad answer approved");
+        assert!(!audit.is_trustworthy());
+    }
+
+    #[test]
+    fn a_judge_whose_scores_cannot_be_read_fails_the_audit() {
+        let mumbles = crate::llm_enhance::MockLlm::new("I would give it a solid eight.");
+        let audit = audit_judge(&mumbles, &marked_cases());
+        assert_eq!(audit.unreadable, 8);
+        assert!(!audit.is_trustworthy());
+    }
+
+    #[test]
+    fn approving_one_bad_answer_is_enough_to_fail_the_audit() {
+        let audit = JudgeAudit {
+            cases: 8,
+            good_approved: 8,
+            bad_rejected: 7,
+            unreadable: 0,
+            mistakes: vec!["bad answer scored 0.60".to_string()],
+        };
+        assert!(!audit.is_trustworthy());
+        let fine = JudgeAudit {
+            bad_rejected: 8,
+            good_approved: 6,
+            ..audit
+        };
+        assert!(fine.is_trustworthy(), "three good in four is enough");
+    }
+
+    #[test]
+    fn the_built_in_judge_cases_each_have_a_different_good_and_bad_answer() {
+        let cases = default_judge_cases();
+        assert!(cases.len() >= 8);
+        for c in &cases {
+            assert!(!c.question.is_empty() && !c.steps.is_empty());
+            assert_ne!(c.good, c.bad, "{}", c.question);
+        }
     }
 
     #[test]

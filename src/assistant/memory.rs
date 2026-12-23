@@ -489,6 +489,135 @@ impl AiAssistant {
         self.procedural.active_ids.clone()
     }
 
+    /// Say how the last answer went, from 0.0 (useless) to 1.0 (exactly
+    /// right): the person's rating (V542).
+    ///
+    /// Every procedure that was in the prompt for it gets the score, weighed
+    /// by how well it fit the question ([`Procedure::condition_match`](crate::advanced_memory::Procedure::condition_match)):
+    /// one that matched every word of its condition counts a whole
+    /// observation, one that matched a third counts a third. Returns one
+    /// effect per procedure; empty when the last answer used none.
+    ///
+    /// Rating the same answer twice is an error: the second would count it
+    /// again.
+    #[cfg(feature = "advanced-memory")]
+    pub fn rate_last_answer(
+        &mut self,
+        score: f64,
+    ) -> Result<Vec<crate::advanced_memory::RecordEffect>, crate::error::AiError> {
+        self.record_for_last_answer(score, crate::advanced_memory::OutcomeSource::Explicit, 1.0)
+    }
+
+    /// Ask `judge` how well the last answer served the question, and record
+    /// its score for every procedure in that prompt, at
+    /// [`JUDGE_WEIGHT`](crate::advanced_memory::JUDGE_WEIGHT) of an
+    /// observation times how well each fit (V542).
+    ///
+    /// `Ok(None)` when the last answer used no procedure, the judge is not
+    /// available, or its score cannot be read --- and then nothing is
+    /// recorded: not knowing is not "it went well". Audit a judge with
+    /// [`audit_judge`](crate::advanced_memory::audit_judge) before trusting
+    /// it: one that approves wrong answers teaches the store the wrong thing.
+    #[cfg(feature = "advanced-memory")]
+    pub fn judge_last_answer(
+        &mut self,
+        judge: &dyn crate::llm_enhance::LlmEnhancer,
+    ) -> Result<Option<f64>, crate::error::AiError> {
+        if self.procedural.active_ids.is_empty() || !judge.is_available() {
+            return Ok(None);
+        }
+        let Some(answer) = self
+            .conversation
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.content.clone())
+        else {
+            return Ok(None);
+        };
+        let procedures: Vec<crate::advanced_memory::Procedure> = match &self.procedural.store {
+            Some(store) => {
+                let store = store.lock();
+                self.procedural
+                    .active_ids
+                    .iter()
+                    .filter_map(|id| store.get(id).cloned())
+                    .collect()
+            }
+            None => return Ok(None),
+        };
+        let prompt = crate::advanced_memory::judge_prompt(
+            &self.procedural.last_question,
+            &answer,
+            &procedures,
+        );
+        let Some(score) = judge
+            .generate(&prompt, 200)
+            .ok()
+            .and_then(|r| crate::advanced_memory::parse_judge_score(&r))
+        else {
+            return Ok(None);
+        };
+        self.record_for_last_answer(
+            score,
+            crate::advanced_memory::OutcomeSource::Judge,
+            crate::advanced_memory::JUDGE_WEIGHT,
+        )?;
+        Ok(Some(score))
+    }
+
+    /// The one place an answer's outcome reaches the procedures that were in
+    /// its prompt: credit by fit, once per source.
+    #[cfg(feature = "advanced-memory")]
+    fn record_for_last_answer(
+        &mut self,
+        score: f64,
+        source: crate::advanced_memory::OutcomeSource,
+        weight: f64,
+    ) -> Result<Vec<crate::advanced_memory::RecordEffect>, crate::error::AiError> {
+        if self.procedural.rated_by.contains(&source) {
+            return Err(crate::error::AiError::AdvancedMemory(
+                crate::error::AdvancedMemoryError::StoreFailed {
+                    memory_type: "procedural".to_string(),
+                    reason: "the last answer was already rated by this source".to_string(),
+                },
+            ));
+        }
+        let Some(store) = self.procedural.store.clone() else {
+            return Ok(Vec::new());
+        };
+        let model = self.procedure_model();
+        let question = &self.procedural.last_question;
+        let excerpt: String = question.chars().take(200).collect();
+        let mut effects = Vec::new();
+        let mut store = store.lock();
+        for id in &self.procedural.active_ids {
+            let Some(fit) = store.get(id).map(|p| p.condition_match(question)) else {
+                continue; // removed since: nothing to credit
+            };
+            if fit <= 0.0 {
+                continue;
+            }
+            effects.push(
+                store.record(
+                    crate::advanced_memory::ProcedureFeedback::new(
+                        id.clone(),
+                        crate::advanced_memory::FeedbackOutcome::Partial { score },
+                    )
+                    .with_model(model.clone())
+                    .with_source(source)
+                    .with_weight(weight * fit)
+                    .with_context(excerpt.clone()),
+                )?,
+            );
+        }
+        drop(store);
+        if !self.procedural.active_ids.is_empty() {
+            self.procedural.rated_by.push(source);
+        }
+        Ok(effects)
+    }
+
     /// Freeze or unfreeze what procedures learn: the runtime switch of
     /// `LearningFreezeConfig::freeze_procedures` (V541). Frozen, outcomes are
     /// written to the history as ignored and change nothing. A shared store is
@@ -670,6 +799,8 @@ impl AiAssistant {
         // A turn that injects nothing used nothing: what the last answer used
         // must not be carried into this one.
         self.procedural.active_ids.clear();
+        self.procedural.rated_by.clear();
+        self.procedural.last_question = user_message.to_string();
         let model = self.procedure_model();
         // Copied out so the lock is released before formatting: a shared
         // store's other holders wait on it (V536).

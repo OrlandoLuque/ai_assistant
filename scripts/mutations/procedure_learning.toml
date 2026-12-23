@@ -114,3 +114,70 @@ invariant = "en memoria se guardan los ultimos cincuenta resultados por procedim
 before = """        if ring.len() == HISTORY_PER_PROCEDURE {"""
 after = """        if false {"""
 occurrences = 1
+
+# ===========================================================================
+# V542: de donde sale cada resultado
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# M9: la nota entera para todos los procedimientos del prompt
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M9"
+file = "src/assistant/memory.rs"
+filter = "assistant::tests::rating_the_last_answer_credits_each_procedure_by_how_well_it_fit"
+invariant = "cada procedimiento del prompt recibe la nota ponderada por lo bien que encajaba, no entera"
+before = """                    .with_weight(weight * fit)"""
+after = """                    .with_weight(weight)"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M10: la misma respuesta se puede puntuar dos veces
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M10"
+file = "src/assistant/memory.rs"
+filter = "assistant::tests::the_same_answer_cannot_be_rated_twice_by_the_same_source"
+invariant = "una fuente no puede contar dos veces la misma respuesta"
+before = """        if self.procedural.rated_by.contains(&source) {"""
+after = """        if false {"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M11: una nota ilegible se convierte en una nota
+# ---------------------------------------------------------------------------
+# La regla de la longitud otra vez: inventar una nota donde no la hay.
+[[mutation]]
+id = "M11"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::a_judge_score_is_read_only_when_it_is_a_score"
+invariant = "una nota fuera de 0..1 no se recorta hasta parecer buena: no es una nota"
+before = """    (score.is_finite() && (0.0..=1.0).contains(&score)).then_some(score)"""
+after = """    Some(score.clamp(0.0, 1.0))"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M12: un juez que aprueba una respuesta mala pasa la auditoria
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M12"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::approving_one_bad_answer_is_enough_to_fail_the_audit"
+invariant = "para fiarse de un juez tiene que rechazar TODAS las respuestas malas"
+before = """            && self.bad_rejected == self.cases"""
+after = """            && self.bad_rejected * 4 >= self.cases * 3"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M13: el juez pesa como una persona
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M13"
+file = "src/assistant/memory.rs"
+filter = "assistant::tests::a_judge_counts_less_than_a_person"
+invariant = "la nota de un juez cuenta 0,7 de una observacion, no una entera"
+before = """            crate::advanced_memory::JUDGE_WEIGHT,
+        )?;"""
+after = """            1.0,
+        )?;"""
+occurrences = 1

@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v426 (2026-12-23) - V542: un procedimiento solo podia aprender si alguien llamaba a mano con su id; ahora la persona puntua la respuesta, un juez puede hacerlo tras pasar una auditoria, y medido esta noche ningun modelo local la pasa (0.2.509)
+
+Commit 2 de 3 del diseno de los procedimientos: de donde sale cada resultado.
+
+**Las fuentes:**
+- **La persona:** `AiAssistant::rate_last_answer(nota)`, de 0 a 1. Cada procedimiento que estaba
+  en el prompt de esa respuesta recibe la nota **ponderada por lo bien que encajaba**
+  (`Procedure::condition_match`: la proporcion de palabras de su condicion que habia en la
+  pregunta), no entera.
+- **Un juez:** `judge_last_answer(&juez)` pide a cualquier `LlmEnhancer` una nota en JSON y la
+  apunta a 0,7 de una observacion (`JUDGE_WEIGHT`). Una nota ilegible o fuera de 0..1 no apunta
+  nada: no saber no es «bien».
+- **Una vez por fuente:** puntuar dos veces la misma respuesta es un error; el juez y la persona
+  si pueden puntuar los dos.
+- **El servicio de memoria:** `find_procedures_for(contexto, modelo)` y
+  `record_procedure_feedback`, para quien sabe que modelo contesta.
+
+**Auditar al juez antes de fiarse:** `audit_judge(&juez, &default_judge_cases())`. Son 8 preguntas
+propias, cada una con una respuesta buena y otra mala que falla de una forma concreta: un producto
+mal sumado, una comparacion invertida, otro idioma, una API inventada, un paso olvidado, un
+resumen que inventa, una respuesta incompleta. `is_trustworthy()` exige rechazar **todas** las
+malas, aprobar tres de cada cuatro buenas y leer todas las notas.
+
+**Medido esta noche** (`llama-server` Vulkan del kit, sin razonamiento, con los 8 casos):
+
+| juez | buenas aprobadas | malas rechazadas |
+|---|---|---|
+| Bonsai 1.7B | 8 | 1 |
+| Bonsai 4B | 8 | 4 |
+| Ternary 4B g64 | 8 | 1 |
+| Bonsai 8B | 8 | 1 |
+| Bonsai 27B | 8 | 5 |
+| Ternary 2 27B | 7 | 6 (y una ilegible) |
+
+**Ninguno pasa.** Las dos 27B aprueban con 1,0 la multiplicacion mal hecha y la funcion de Rust
+con la comparacion al reves. Antes de creerlo se miraron las respuestas en crudo: son fallos del
+modelo, no del instrumento («La respuesta es correcta en terminos de calculo» ante 340 + 41 = 381).
+Por eso el juez existe y no se usa solo: elegir uno (en la nube, o un 27B con razonamiento)
+queda para el autor, con la auditoria como puerta.
+
+**Lo que no se hace, medido:** el siguiente mensaje de la persona como fuente. El
+`SentimentAnalyzer` de la libreria, sobre 30 correcciones y 30 continuaciones propias, marca 3 de
+las 30 correcciones (1 de 25 en espanol) y 15 de las continuaciones: apuntaria casi solo
+agradecimientos, que es la regla de la longitud otra vez. La fuente queda apagada, como decia el
+diseno. Un detector de correcciones hecho a medida necesitaria ejemplos escritos por otra persona:
+medirlo con los mios seria circular.
+
+**Verificacion:** 5 mutaciones nuevas (M9-M13 de `procedure_learning.toml`), las 5 mueren; ensayo de las 129 especificaciones; bateria de puertas 35 de 35 en verde. Tests: 9.307 con `FEATURES_STD` (+14; 4 ignorados), 7.503 con `--features full`, 7.957 con `FEATURES_NETWORK` y 5.395 con el minimo de ocho, que no trae la memoria avanzada.
+
 ## [Unreleased] - v425 (2026-12-22) - V541: un procedimiento que fallaba una vez no volvia a ofrecerse nunca, y el `ProcedureEvolver` que debia corregirlo no se ejecutaba; ahora aprenden con una sola regla, por modelo y con duda (0.2.508)
 
 Commit 1 de 3 del diseno `ai_assistant_plans/2026-12-22_procedimientos_una_regla.md`, aprobado

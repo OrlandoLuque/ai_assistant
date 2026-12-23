@@ -3378,6 +3378,117 @@ ws ::= " "*"#;
         assert!(ai.procedural.active_ids.is_empty());
     }
 
+    /// An assistant whose last prompt used two procedures: one matching every
+    /// word of its condition, one matching half, and a last answer.
+    #[cfg(feature = "advanced-memory")]
+    fn answered_with_two_procedures() -> AiAssistant {
+        let mut ai = AiAssistant::new();
+        ai.enable_procedural_memory(50);
+        ai.add_procedure(make_test_procedure(
+            "full",
+            "Deploy",
+            "deploy rust",
+            vec!["build"],
+            0.5,
+        ));
+        ai.add_procedure(make_test_procedure(
+            "half",
+            "Release",
+            "deploy kubernetes",
+            vec!["tag"],
+            0.5,
+        ));
+        let ctx = ai.build_procedural_context("deploy rust now", 5, 500);
+        assert!(ctx.contains("Deploy") && ctx.contains("Release"), "{ctx}");
+        ai.conversation
+            .push(crate::messages::ChatMessage::assistant(
+                "cargo build --release, then ship",
+            ));
+        ai
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn rating_the_last_answer_credits_each_procedure_by_how_well_it_fit() {
+        let mut ai = answered_with_two_procedures();
+        let effects = ai.rate_last_answer(0.0).expect("rated");
+        assert_eq!(effects.len(), 2);
+        let model = ai.procedure_model();
+        let tally = |id: &str| {
+            ai.list_procedures()
+                .into_iter()
+                .find(|p| p.id == id)
+                .expect("there")
+                .outcomes_by_model[&model]
+        };
+        assert_eq!(tally("full").failures, 1.0, "fit 2/2: a whole observation");
+        assert_eq!(tally("half").failures, 0.5, "fit 1/2: half of one");
+        let history = ai.procedure_history("full");
+        assert_eq!(history.len(), 1);
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn the_same_answer_cannot_be_rated_twice_by_the_same_source() {
+        let mut ai = answered_with_two_procedures();
+        ai.rate_last_answer(1.0).expect("first rating");
+        assert!(ai.rate_last_answer(1.0).is_err(), "would count it twice");
+        // A judge is another source: it may still score the same answer.
+        let judge = crate::llm_enhance::MockLlm::new(r#"{"score": 0.8}"#);
+        assert_eq!(ai.judge_last_answer(&judge).expect("judged"), Some(0.8));
+        // And a new prompt is a new answer to rate.
+        ai.build_procedural_context("deploy rust again", 5, 500);
+        assert!(ai.rate_last_answer(1.0).is_ok());
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn a_judge_counts_less_than_a_person() {
+        let mut ai = answered_with_two_procedures();
+        let judge = crate::llm_enhance::MockLlm::new(r#"{"score": 0.0, "reason": "wrong"}"#);
+        assert_eq!(ai.judge_last_answer(&judge).expect("judged"), Some(0.0));
+        let model = ai.procedure_model();
+        let full = ai
+            .list_procedures()
+            .into_iter()
+            .find(|p| p.id == "full")
+            .expect("there");
+        assert_eq!(
+            full.outcomes_by_model[&model].failures,
+            crate::advanced_memory::JUDGE_WEIGHT
+        );
+        assert!(matches!(
+            ai.procedure_history("full")[0].event,
+            crate::advanced_memory::HistoryEvent::Outcome {
+                source: crate::advanced_memory::OutcomeSource::Judge,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn a_judge_whose_score_cannot_be_read_records_nothing() {
+        let mut ai = answered_with_two_procedures();
+        let mumbles = crate::llm_enhance::MockLlm::new("pretty good I think");
+        assert_eq!(ai.judge_last_answer(&mumbles).expect("no error"), None);
+        assert!(ai.procedure_history("full").is_empty());
+        let failing = crate::llm_enhance::FailingMockLlm;
+        assert_eq!(ai.judge_last_answer(&failing).expect("no error"), None);
+        assert!(ai.procedure_history("full").is_empty());
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn an_answer_that_used_no_procedure_has_nothing_to_rate() {
+        let mut ai = AiAssistant::new();
+        ai.enable_procedural_memory(50);
+        ai.build_procedural_context("anything", 5, 500);
+        assert!(ai.rate_last_answer(1.0).expect("nothing to do").is_empty());
+        let judge = crate::llm_enhance::MockLlm::new(r#"{"score": 1.0}"#);
+        assert_eq!(ai.judge_last_answer(&judge).expect("nothing to do"), None);
+    }
+
     // === V75: Cost tracking tests ===
 
     #[test]

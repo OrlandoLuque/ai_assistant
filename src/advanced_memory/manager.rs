@@ -95,9 +95,15 @@ impl AdvancedMemoryManager {
     /// Copies since V536: the store is shared behind a lock, and a reference
     /// cannot outlive the lock.
     pub fn find_procedures(&self, context: &str) -> Vec<Procedure> {
+        self.find_procedures_for(context, None)
+    }
+
+    /// [`find_procedures`](Self::find_procedures) for the model that will
+    /// answer (V542); `None` reads every model's outcomes together.
+    pub fn find_procedures_for(&self, context: &str, model: Option<&str>) -> Vec<Procedure> {
         self.procedural
             .lock()
-            .find_applicable(context, None, ProceduralStore::FIND_LIMIT)
+            .find_applicable(context, model, ProceduralStore::FIND_LIMIT)
             .into_iter()
             .cloned()
             .collect()

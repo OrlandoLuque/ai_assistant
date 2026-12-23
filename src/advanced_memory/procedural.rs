@@ -679,7 +679,7 @@ impl ProceduralStore {
 
 /// Share of `condition`'s words that are in `ctx_words`; 0.0 for an empty
 /// condition.
-fn match_ratio(condition: &str, ctx_words: &std::collections::HashSet<&str>) -> f64 {
+pub(crate) fn match_ratio(condition: &str, ctx_words: &std::collections::HashSet<&str>) -> f64 {
     let cond_lower = condition.to_lowercase();
     let cond_words: Vec<&str> = cond_lower.split_whitespace().collect();
     if cond_words.is_empty() {
