@@ -1268,7 +1268,7 @@ impl A2AError {
                 Some("Check current task status before attempting state transitions")
             }
             A2AError::AgentNotFound { .. } => {
-                Some("Discover agents first via .well-known/agent.json endpoint")
+                Some("Register the agent's card in the AgentDirectory first, or read it with A2AClient::agent_card")
             }
             A2AError::ProtocolError { .. } => {
                 Some("Check JSON-RPC request format and supported methods")

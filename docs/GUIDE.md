@@ -2892,7 +2892,7 @@ fn main() {
 
 **What**: A complete autonomous agent system that allows AI agents to operate independently, make decisions, execute tools, manage tasks, and collaborate — with configurable safety policies and human oversight.
 
-**Feature flags**: `autonomous`, `scheduler`, `butler`, `browser`, `distributed-agents`. None are included in `full` — opt-in only.
+**Feature flags**: `autonomous`, `scheduler`, `butler`, `browser`, `distributed-agents`. `full` includes `butler`, and `butler` brings `autonomous` with it; `scheduler`, `browser` and `distributed-agents` are opt-in. This line said none of the five was in `full`.
 
 ### Architecture Overview
 
@@ -3058,21 +3058,24 @@ session.close()?;
 
 ### Multi-Agent Sessions
 
-Multiple agents collaborating on a shared task:
+Several autonomous agents under one orchestrator, with one task board (requires `multi-agent` and `autonomous`):
 
 ```rust
-use ai_assistant::AiAssistant;
+use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
 
-let mut assistant = AiAssistant::default();
-let session = assistant.create_multi_agent_session("Build a web app");
-session.add_agent("architect", "design-agent");
-session.add_agent("developer", "coding-assistant");
-session.add_agent("reviewer", "paranoid");
+// `None`: approve interactions automatically. Pass a handler to ask a person.
+let mut session = MultiAgentSession::new("Build a web app", OrchestrationStrategy::BestFit, None);
+session.add_agent(architect, AgentRole::Analyst);   // each one an `AutonomousAgent`
+session.add_agent(developer, AgentRole::Executor);
+session.add_agent(reviewer, AgentRole::Reviewer);
+let output = session.run_agent("developer", "Write the login endpoint")?;
 ```
+
+The session is built directly: `AiAssistant` has no method that creates one (this section showed a `create_multi_agent_session` that never existed). The agents do not talk to each other through it. `run_agent` runs one agent on one description and adds a row to the board; it does not mark the orchestrator's task as done, so `summary().progress` does not move on its own.
 
 ### Distributed Agents
 
-Task distribution across multiple nodes (requires `distributed-agents` feature):
+A ledger of which node has which task (requires `distributed-agents` feature). It keeps the bookkeeping **in this process**: nothing is sent to another node and no agent is run. A task stays queued until some caller claims it and reports a result, and carrying tasks between machines is the caller's job:
 
 ```rust
 use ai_assistant::distributed::NodeId;
@@ -3085,7 +3088,7 @@ let task_id = manager.submit_task("Process dataset", "data-worker", 5);
 
 ### Browser & Distributed Agents on AiAssistant
 
-Both browser tools and distributed agents are wired directly into `AiAssistant` for convenient access:
+`AiAssistant` can hold a browser session and a distributed-agents ledger for you. For the ledger that is all it does: it creates it and hands it back, and nothing in the assistant submits or claims a task:
 
 ```rust
 use ai_assistant::AiAssistant;
@@ -6130,7 +6133,7 @@ println!("This call cost: ${:.4}", cost);
 
 ## 107. Conversation Patterns & Agent Handoffs
 
-**What**: Six named multi-agent conversation patterns and first-class agent handoffs. Patterns: **Swarm** (agents pull from a shared task queue), **Debate** (agents argue, a judge synthesizes), **RoundRobin** (agents speak in order, output chains), **Sequential** (linear pipeline A->B->C), **NestedChat** (master agent triggers sub-conversations), **Broadcast** (input sent to all agents, all responses collected). Handoffs let one agent transfer a conversation to another with configurable context transfer policies (Full, Summary, LastN, None) and circular-handoff detection.
+**What**: Six named multi-agent conversation patterns and first-class agent handoffs. Patterns: **Swarm** (agents pull from a shared task queue), **Debate** (agents argue, a judge synthesizes), **RoundRobin** (agents speak in order, output chains), **Sequential** (linear pipeline A->B->C), **NestedChat** (master agent triggers sub-conversations), **Broadcast** (input sent to all agents, all responses collected). A handoff records that one agent passes a conversation to another, with the context policy it asks for (Full, Summary, LastN, None). The manager holds no conversation, so it **transfers and summarizes nothing**: `transferred_messages` is what the policy asks for, for the caller to carry out. `detect_circular_handoff` says whether the same two agents just handed it the other way; `request_handoff` does not call it, because handing a conversation back is ordinary.
 
 **Why**: Different multi-agent tasks call for different coordination topologies. A debate pattern works for adversarial fact-checking, round-robin for iterative refinement, broadcast for parallel brainstorming. Handoffs enable specialization: a general agent can route to domain experts, transferring exactly as much context as needed.
 
@@ -6195,10 +6198,12 @@ let request = HandoffRequest::new(
     ContextTransferPolicy::LastN(5),
 );
 let result = mgr.request_handoff(request)?;
-println!("Handoff {}: transferred {} messages",
-    if result.success { "succeeded" } else { "failed" },
-    result.transferred_messages,
-);
+// What the policy asks for, not what was moved: the manager has no history.
+println!("Handoff recorded: the policy asks for {} messages", result.transferred_messages);
+// Refuse a ping-pong yourself, if you want to:
+if mgr.detect_circular_handoff("legal", "general") {
+    println!("general just handed this to legal");
+}
 ```
 
 **Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `PatternResponder`, `PatternTurn`, `TurnKind`, `LlmPatternResponder`, `SimulatedResponder`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
@@ -9651,7 +9656,11 @@ model's, and a procedure silenced by one failure is offered again.
   comparison, the wrong language, a made-up API...). `is_trustworthy()` needs
   every bad answer rejected. Measured on 2026-12-23 without reasoning, **no local
   model passed**: Bonsai 1.7B, 4B and 8B, Ternary 4B, and both 27B models each
-  approved the wrong multiplication or the inverted Rust comparison.
+  approved the wrong multiplication or the inverted Rust comparison. **With
+  reasoning** (2026-12-24, 3,000 tokens of room) the two 27B models still did
+  not pass: one rejected 7 of the 8 bad answers and the other 6, both approving
+  the inverted comparison, and a second run of the first approved the wrong
+  multiplication too. No judge is switched on by default.
 - **Not a source: the next message.** The library's `SentimentAnalyzer` caught 3
   of 30 corrections in a test of follow-up messages (1 of 25 in Spanish), so
   reading the next message with it would mostly record thanks --- the length rule
@@ -10336,9 +10345,10 @@ let result = agent.run("Analyze the codebase for security issues")?;
 ### Multi-Agent Setup
 
 ```rust
-use ai_assistant::MultiAgentSession;
+use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
 
-let mut session = MultiAgentSession::new("code-review");
+let mut session =
+    MultiAgentSession::new("code-review", OrchestrationStrategy::BestFit, None);
 
 // Add agents with different roles and policies
 let reviewer = AutonomousAgent::builder("reviewer", gen.clone())
@@ -10351,9 +10361,10 @@ let fixer = AutonomousAgent::builder("fixer", gen.clone())
     .methodology(AgentMethodology::fast())
     .build();
 
-session.add_agent("reviewer", reviewer);
-session.add_agent("fixer", fixer);
-// Shared TaskBoard + InteractionManager
+session.add_agent(reviewer, AgentRole::Reviewer);
+session.add_agent(fixer, AgentRole::Executor);
+// The session has a TaskBoard and an InteractionManager of its own. It does
+// not hand them to the agents: give each agent its own when you build it.
 ```
 
 ---

@@ -150,7 +150,7 @@ The table below is a selection, not the inventory.
 - **Butler Advisor**: 37 optimization recommendations across 6 categories
 - **FreshContext Advisor API**: Library-level diagnostic reporting (effectiveness, warnings) — usable from code and GUI
 - **Memory integration**: Optional MemoryManager with auto-injection in FreshContext mode
-- **Distributed agents**: Task distribution across nodes with heartbeats and MapReduce
+- **Distributed agents**: an in-process ledger of nodes, tasks, heartbeats and map-reduce jobs. It sends nothing between nodes and runs no agent: the caller moves tasks and results
 
 ### Advanced Model Routing (`full` feature)
 - **Bandit algorithms**: Thompson Sampling, UCB1, epsilon-greedy

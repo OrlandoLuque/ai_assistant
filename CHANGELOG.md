@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v436 (2026-12-24) - V552: la guia ensenaba una `create_multi_agent_session` que no existe, traspasos que «detectan ciclos» y agentes distribuidos «conectados al asistente»; ahora dice lo que hace el codigo (0.2.519)
+
+Salio de pasar un auditor por `multi_agent.rs`, `a2a_protocol.rs` y
+`distributed_agents.rs` buscando lo que esta construido y probado pero no hace
+lo que su nombre o su documentacion dicen. Doce hallazgos, comprobados uno a uno
+contra el codigo antes de tocar nada. Este commit es solo de documentacion; los
+arreglos de codigo van en V553 a V555.
+
+| donde | lo que decia | lo que hay |
+|---|---|---|
+| GUIDE §107 | traspasos con «circular-handoff detection» y transferencia de contexto | `request_handoff` apunta el traspaso; no transfiere ni resume nada y no llama a `detect_circular_handoff` |
+| GUIDE, sesiones multiagente (dos ejemplos) | `assistant.create_multi_agent_session(..)`, `MultiAgentSession::new("x")`, `add_agent("rol", "perfil")` | el metodo no existe; `new` lleva tres argumentos y `add_agent` un agente y un rol |
+| GUIDE y README, agentes distribuidos | «Task distribution across multiple nodes», «wired directly into `AiAssistant`» | un libro en memoria; el asistente lo crea y lo devuelve, nada mas |
+| GUIDE, features | «None are included in `full`» | `full` trae `butler`, y `butler` trae `autonomous` |
+| CONCEPTS, enjambre y difusion | agentes que delegan en el mas apto; respuestas en paralelo | reparto por turno; uno detras de otro |
+| CONCEPTS, AGENTS.md | TOML, autenticacion, habilidades; feature `core` | cabeceras Markdown con cinco campos; feature `a2a` |
+| CONCEPTS, puente ACP | traduce tareas y artefactos; feature `multi-agent` | convierte un mensaje cada vez, con perdidas; feature `a2a` |
+| ejemplo `multi_agent.rs` | «parallel execution strategy», «best-fit agents» | la estrategia solo empareja tareas con agentes |
+| pista de `A2AError::AgentNotFound` | «Discover agents first via .well-known/agent.json» | nada sirve ni lee esa ruta |
+
+En CONCEPTS la explicacion general del concepto se conserva y se anade, marcado
+como «In `ai_assistant`», lo que hace esta implementacion.
+
+**Lo que NO es:** no se ha arreglado lo que falta, se ha dejado de prometer. Lo
+que seria trabajo de verdad queda apuntado: envio real de notificaciones push,
+tareas A2A asincronas, distribucion real entre nodos, transferencia de contexto
+en un traspaso y un gancho para `TerminationCondition::Custom`.
+
+**Verificacion:** solo documentacion y comentarios. Bateria: en V555.
+
 ## [Unreleased] - v435 (2026-12-24) - V551: la bateria de extremo a extremo decia 585 tests en CI y 609 en la web; medida hoy son 694 en 135 categorias (0.2.518)
 
 `ai_test_harness --all` se midio por ultima vez en julio (609). El comentario y

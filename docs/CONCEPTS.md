@@ -2782,7 +2782,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 ## 85. Conversation Patterns
 
-**The fundamental idea**: Multi-agent systems need structured ways for agents to interact. Conversation patterns are named topologies that define how messages flow between agents. **Swarm**: agents dynamically delegate to whichever peer is best suited for the current subtask. **Debate**: agents take opposing positions and argue, with a judge agent synthesizing the conclusion. **RoundRobin**: agents take sequential turns, each building on the previous agent's output. **Sequential**: agents form a pipeline where each agent's output becomes the next agent's input. **NestedChat**: an agent can spawn a sub-conversation with a subset of agents to resolve a subtask before returning to the main conversation. **Broadcast**: a message is sent to all agents simultaneously, and their responses are collected in parallel.
+**The fundamental idea**: Multi-agent systems need structured ways for agents to interact. Conversation patterns are named topologies that define how messages flow between agents. **Swarm**: agents dynamically delegate to whichever peer is best suited for the current subtask. **Debate**: agents take opposing positions and argue, with a judge agent synthesizing the conclusion. **RoundRobin**: agents take sequential turns, each building on the previous agent's output. **Sequential**: agents form a pipeline where each agent's output becomes the next agent's input. **NestedChat**: an agent can spawn a sub-conversation with a subset of agents to resolve a subtask before returning to the main conversation. **Broadcast**: a message is sent to all agents simultaneously, and their responses are collected in parallel. *In `ai_assistant`*: a swarm hands the queue's tasks to the agents in rotation (no agent chooses or delegates), and a broadcast asks the agents one after another, each without seeing the others' answers; what each agent says comes from the model or function given to the runner (V544).
 
 **Feature flag**: `multi-agent`
 
@@ -2902,17 +2902,17 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 ## 100. AGENTS.md Convention
 
-**The fundamental idea**: The AGENTS.md convention is a standardized file format placed in a repository's root (similar to README.md) that describes the agent capabilities available in that project. It specifies the agent's name, description, supported protocols (A2A, ACP, MCP), endpoints, authentication requirements, and available skills. Tools and CI systems can parse AGENTS.md to automatically discover and register agents. The format uses TOML front matter for machine-readable metadata and Markdown body for human-readable documentation, serving both audiences in a single file.
+**The fundamental idea**: The AGENTS.md convention is a standardized file format placed in a repository's root (similar to README.md) that describes the agent capabilities available in that project. It specifies the agent's name, description, supported protocols (A2A, ACP, MCP), endpoints, authentication requirements, and available skills. Tools and CI systems can parse AGENTS.md to automatically discover and register agents. The format uses TOML front matter for machine-readable metadata and Markdown body for human-readable documentation, serving both audiences in a single file. *In `ai_assistant`*: `AgentsMdParser` reads `## Agent: <name>` headings with five bulleted fields (description, protocols, endpoint, capabilities, version). It reads no TOML, has no authentication or skills fields, opens no file by itself (it takes the text), and registers nothing in the `AgentDirectory`.
 
-**Feature flag**: `core`
+**Feature flag**: `a2a`
 
 ---
 
 ## 101. Agent Communication Protocol (ACP)
 
-**The fundamental idea**: ACP is a protocol developed by Google and BeeAI for agent-to-agent interoperability, complementary to A2A. While A2A focuses on task delegation with structured task objects, ACP uses a simpler message-passing model inspired by chat completions APIs. The ACP Bridge translates between A2A task format and ACP message format bidirectionally, allowing agents built for one protocol to communicate with agents built for the other. Incoming A2A tasks are decomposed into ACP message sequences, and ACP responses are wrapped back into A2A task artifacts.
+**The fundamental idea**: ACP is a protocol developed by Google and BeeAI for agent-to-agent interoperability, complementary to A2A. While A2A focuses on task delegation with structured task objects, ACP uses a simpler message-passing model inspired by chat completions APIs. The ACP Bridge translates between A2A task format and ACP message format bidirectionally, allowing agents built for one protocol to communicate with agents built for the other. Incoming A2A tasks are decomposed into ACP message sequences, and ACP responses are wrapped back into A2A task artifacts. *In `ai_assistant`*: `AcpBridge` converts **one message** at a time in each direction; it does not touch tasks or artifacts, every message converted from ACP comes back with the agent's role, and a card built from an ACP descriptor has invented skill descriptions and no auth schemes, so a round trip does not return the same card.
 
-**Feature flag**: `multi-agent`
+**Feature flag**: `a2a`
 
 ---
 

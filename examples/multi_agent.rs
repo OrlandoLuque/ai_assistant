@@ -7,7 +7,9 @@
 use ai_assistant::{Agent, AgentOrchestrator, AgentRole, AgentTask, OrchestrationStrategy};
 
 fn main() {
-    // Create an orchestrator with parallel execution strategy
+    // Create an orchestrator. The strategy only decides how tasks are paired
+    // with idle agents: nothing is executed, and `Parallel` assigns exactly
+    // like `Sequential`.
     let mut orchestrator = AgentOrchestrator::new(OrchestrationStrategy::Parallel);
 
     // Register agents with different roles (using builder pattern)
@@ -58,7 +60,7 @@ fn main() {
         status.total_tasks, status.pending_tasks, status.in_progress_tasks
     );
 
-    // Auto-assign available tasks to best-fit agents
+    // Auto-assign available tasks to idle agents, as the strategy says
     let assignments = orchestrator.auto_assign_tasks();
     println!("\nAuto-assignments:");
     for (task_id, agent_id) in &assignments {
