@@ -1,0 +1,68 @@
+# Las mutaciones del cliente A2A (V546).
+#
+# Hasta V546 `A2AClient` construia la peticion JSON-RPC y no la enviaba. Lo
+# que decide ahora es que significa cada cosa que puede volver: un error
+# JSON-RPC, un estado que no es 2xx, un 2xx que no es una respuesta, y una
+# respuesta que es de otra peticion.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a2a_client.toml
+
+features = "full,a2a"
+filter = "a2a_protocol"
+
+[[mutation]]
+id = "M1"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::a_2xx_that_is_not_an_answer_to_this_request_is_not_taken_as_one"
+invariant = "una respuesta con el id de otra peticion no se entrega como propia"
+before = """        if rpc.id != request.id {"""
+after = """        if false {"""
+occurrences = 1
+
+# El no-2xx llega como Ok en este puerto: cada sitio tiene que decidirlo.
+[[mutation]]
+id = "M2"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::a_status_that_is_not_2xx_is_an_error_with_the_start_of_its_body"
+invariant = "un estado que no es 2xx es un error aunque el cuerpo parezca una respuesta"
+before = """        if !response.is_success() {
+            let text = String::from_utf8_lossy(&response.body);"""
+after = """        if false {
+            let text = String::from_utf8_lossy(&response.body);"""
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::the_client_sends_and_reads_the_four_methods_the_server_answers"
+invariant = "la cabecera de autenticacion viaja en la peticion"
+before = """            http = http.header(name, value);"""
+after = """            let _ = (name, value);"""
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::an_allowlisted_server_gets_the_sender_and_refuses_without_it"
+invariant = "quien envia la tarea viaja en los parametros, para los agentes con lista de permitidos"
+before = """            map.insert("sender_agent".to_string(), serde_json::json!(sender));"""
+after = """            let _ = (sender, map);"""
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::printing_the_client_does_not_print_its_credential"
+invariant = "imprimir el cliente no imprime su credencial"
+before = """                &self.auth_header.as_ref().map(|(name, _)| name),"""
+after = """                &self.auth_header,"""
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::the_client_sends_and_reads_the_four_methods_the_server_answers"
+invariant = "el plazo configurado es el de la peticion"
+before = """        http.timeout = self.timeout;"""
+after = """        http.timeout = Self::DEFAULT_TIMEOUT;"""
+occurrences = 1

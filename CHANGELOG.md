@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v430 (2026-12-24) - V546: el cliente A2A construia la peticion y no la enviaba, y el ejemplo de la guia usaba llamadas que no existen; ahora envia por el puerto HttpClient y dice que significa cada cosa que puede volver (0.2.513)
+
+**Lo que fallaba.** `A2AClient` tenia `new`, `with_api_key` y `build_request`, y
+nada mas: devolvia un `JsonRpcRequest` y ahi se acababa. El §94 de la guia
+ensenaba `agents[0].send_task(task).await?`, `Skill::new`, un `A2ATask::new` con
+dos argumentos y un `result.status().is_completed()`: ninguno existe.
+
+**Lo que hay ahora.** `call(metodo, parametros)` envia la peticion por el puerto
+`HttpClient` del crate, y `agent_card`, `send_task`, `get_task` y `cancel_task`
+son los cuatro metodos que contesta `A2AServer`. Que significa cada respuesta:
+
+| lo que vuelve | resultado |
+|---|---|
+| nada | `A2AClientError::Transport` |
+| un error JSON-RPC, **con el estado HTTP que sea** | `Rpc`: el agente se explico |
+| un estado que no es 2xx y sin error JSON-RPC en el cuerpo | `Http`, con el principio del cuerpo (500 caracteres) |
+| un 2xx que no es una respuesta JSON-RPC, o sin resultado | `InvalidResponse` |
+| un 2xx con el `id` de otra peticion | `IdMismatch` |
+| un resultado con otra forma que la que promete el metodo | `InvalidResponse` |
+
+El error JSON-RPC se lee antes que el estado porque los servidores no se ponen de
+acuerdo en que estado lo lleva, y el error es la parte que sirve. El no-2xx llega
+como `Ok` en este puerto, asi que aqui hay una decision explicita: una pagina 404
+que resulte ser JSON con un `result` sigue siendo un 404.
+
+**Cambia la API publica:** `A2AClient` gana dos campos privados (el transporte y
+el plazo), asi que ya no se puede construir con un literal; `new` sigue igual. Su
+`Debug` deja de imprimir el valor de la cabecera de autenticacion.
+
+**Lo que NO es:**
+
+- Es sincrono. No hace flujo ni recibe notificaciones push.
+- No descubre agentes: `.well-known/agent.json` sigue sin leerse. El directorio
+  es el de memoria.
+- Probado contra el `A2AServer` de este crate en el mismo proceso y contra
+  respuestas preparadas, no contra un agente A2A de otro fabricante.
+- No hay un servidor HTTP que sirva `A2AServer`: `handle_request` recibe el
+  texto, y quien lo exponga pone el transporte.
+
+**Verificacion:** 9 pruebas nuevas, entre ellas una que hace hablar al cliente
+con el servidor a traves de un transporte de ida y vuelta; 6 mutaciones nuevas
+(`a2a_client.toml`), mueren las 6. Bateria y cifras: en V550, que cierra la tanda.
+
 ## [Unreleased] - v429 (2026-12-24) - V545: dos flujos que volcaban a disco en el mismo instante compartian fichero temporal y cada uno leia de vuelta los trozos del otro (0.2.512)
 
 **Lo que fallaba.** `DiskSpillBuffer` nombraba su fichero de volcado

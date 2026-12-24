@@ -5419,24 +5419,41 @@ let suggestions = reflector.analyze(&optimized, &eval_results).await?;
 **Why**: Multi-agent systems need a standard way for agents to discover each other and delegate work. A2A provides that standard, enabling interoperability with any A2A-compliant agent (not just those built with this crate).
 
 ```rust
-use ai_assistant::{A2ATask, AgentCard, AgentDirectory, AgentSkill};
+use ai_assistant::{
+    A2AClient, A2AClientError, A2AMessage, A2ATaskStatus, AgentCard, AgentDirectory, AgentSkill,
+    MessageRole,
+};
 
-// Publish an agent card
-let card = AgentCard::new("research-agent", "https://localhost:8080")
-    .with_skill(Skill::new("web_search", "Search the web for information"))
-    .with_skill(Skill::new("summarize", "Summarize long documents"));
+// An agent card, and a directory to find agents by what they can do
+let card = AgentCard::new(
+    "research-agent",
+    "Searches and summarizes",
+    "https://agents.example/research",
+)
+.with_skill(AgentSkill::new("web_search", "Search the web", vec!["search".into()]))
+.with_skill(AgentSkill::new("summarize", "Summarize long documents", vec![]));
 
-// Register in a directory and discover agents by skill
 let mut directory = AgentDirectory::new();
 directory.register(card);
-let agents = directory.find_by_skill("web_search");
+let found = directory.find_by_skill("summarize");
 
-// Send a task (JSON-RPC 2.0 under the hood)
-let task = A2ATask::new("summarize", serde_json::json!({"text": long_doc}));
-let result = agents[0].send_task(task).await?;
-// Lifecycle: submitted -> working -> completed/failed
-assert!(result.status().is_completed());
+// Send it a task: JSON-RPC 2.0 over HTTP, through the crate's `HttpClient` port
+let client = A2AClient::new(&found[0].url).with_api_key("Authorization", "Bearer <token>");
+match client.send_task(&A2AMessage::text(MessageRole::User, "Summarize this: ..."), None) {
+    Ok(task) => {
+        // Lifecycle: submitted -> working -> completed / failed / cancelled
+        assert_eq!(task.status, A2ATaskStatus::Completed);
+        let again = client.get_task(&task.id)?;
+        println!("{} messages", again.messages.len());
+    }
+    // The agent understood the call and says why not
+    Err(A2AClientError::Rpc(e)) => eprintln!("refused ({}): {}", e.code, e.message),
+    // No answer, a bare HTTP error, or something that is not an answer to this request
+    Err(other) => eprintln!("{other}"),
+}
 ```
+
+**The client sends since V546.** Until then `A2AClient` built the JSON-RPC request and nothing sent it, and the example here used calls that did not exist. `call(method, params)` posts to the agent's endpoint; `agent_card`, `send_task`, `get_task` and `cancel_task` are the four methods `A2AServer` answers. A JSON-RPC error is returned as `A2AClientError::Rpc` **whatever the HTTP status**, a non-2xx without one as `Http` with the start of its body, and a response carrying another request's id as `IdMismatch` rather than as the answer. `with_http_client` swaps the transport, which is how it is tested without a network. It is synchronous, and it does not stream or receive push notifications.
 
 **Feature flag**: `a2a`
 

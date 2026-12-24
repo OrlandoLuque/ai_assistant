@@ -971,25 +971,113 @@ impl A2AServer {
 // A2A Client
 // =============================================================================
 
+/// Why a call to a remote agent did not return a result (V546).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum A2AClientError {
+    /// The request never got an answer: no route, refused, timed out.
+    Transport(String),
+    /// The server answered with a status that is not 2xx and no JSON-RPC
+    /// error in the body. `body` is at most its first 500 characters.
+    Http { status: u16, body: String },
+    /// The remote agent answered with a JSON-RPC error: it understood the
+    /// call and says why not. Whatever the HTTP status was.
+    Rpc(JsonRpcError),
+    /// A 2xx whose body is not a JSON-RPC response, or has neither a result
+    /// nor an error, or a result of another shape than the method promises.
+    InvalidResponse(String),
+    /// The response carries another request's id. Taking it would hand the
+    /// caller somebody else's answer.
+    IdMismatch { sent: String, received: String },
+}
+
+impl fmt::Display for A2AClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "A2A request not delivered: {e}"),
+            Self::Http { status, body } => write!(f, "A2A server answered HTTP {status}: {body}"),
+            Self::Rpc(e) => write!(f, "A2A agent refused ({}): {}", e.code, e.message),
+            Self::InvalidResponse(e) => write!(f, "A2A response not understood: {e}"),
+            Self::IdMismatch { sent, received } => {
+                write!(f, "A2A response is for request {received}, not for {sent}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for A2AClientError {}
+
+impl PartialEq for JsonRpcError {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code && self.message == other.message && self.data == other.data
+    }
+}
+
 /// A client for making A2A protocol requests to remote agents.
-#[derive(Debug)]
+///
+/// Until V546 it built the JSON-RPC request and stopped there: nothing sent
+/// it. Now [`call`](Self::call) does, through the crate's
+/// [`HttpClient`](crate::http_client::HttpClient) port, and
+/// [`agent_card`](Self::agent_card), [`send_task`](Self::send_task),
+/// [`get_task`](Self::get_task) and [`cancel_task`](Self::cancel_task) are
+/// the four methods [`A2AServer`] answers.
 pub struct A2AClient {
+    /// The agent's JSON-RPC endpoint: requests are POSTed here.
     pub base_url: String,
     pub auth_header: Option<(String, String)>,
+    /// The transport. Injectable so the client can be tested without a
+    /// network, and pointed at another transport.
+    client: std::sync::Arc<dyn crate::http_client::HttpClient>,
+    timeout: std::time::Duration,
+}
+
+impl fmt::Debug for A2AClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("A2AClient")
+            .field("base_url", &self.base_url)
+            // The value is a credential: say that there is one, not which.
+            .field(
+                "auth_header",
+                &self.auth_header.as_ref().map(|(name, _)| name),
+            )
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl A2AClient {
+    /// How long a call waits unless [`with_timeout`](Self::with_timeout) says
+    /// otherwise.
+    pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Create a new client targeting the given base URL.
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             base_url: url.into(),
             auth_header: None,
+            client: std::sync::Arc::new(crate::http_client::UreqClient),
+            timeout: Self::DEFAULT_TIMEOUT,
         }
     }
 
     /// Set an API key or other auth header (builder pattern).
     pub fn with_api_key(mut self, header: impl Into<String>, value: impl Into<String>) -> Self {
         self.auth_header = Some((header.into(), value.into()));
+        self
+    }
+
+    /// The same client over another transport (V546).
+    pub fn with_http_client(
+        mut self,
+        client: std::sync::Arc<dyn crate::http_client::HttpClient>,
+    ) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// How long a call waits for its answer (V546).
+    pub fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -1005,6 +1093,116 @@ impl A2AClient {
             params,
             id: serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
         }
+    }
+
+    /// Send `method` to the remote agent and return its result (V546).
+    ///
+    /// What each outcome means:
+    ///
+    /// | what came back | result |
+    /// |---|---|
+    /// | nothing | [`A2AClientError::Transport`] |
+    /// | a JSON-RPC error, **with any HTTP status** | [`A2AClientError::Rpc`]: the agent explained itself |
+    /// | not 2xx, and no JSON-RPC error in the body | [`A2AClientError::Http`], with the start of the body |
+    /// | 2xx that is not a JSON-RPC response, or has no result | [`A2AClientError::InvalidResponse`] |
+    /// | 2xx with a result for another request's id | [`A2AClientError::IdMismatch`] |
+    /// | 2xx with a result for this request | the result |
+    ///
+    /// A JSON-RPC error is read before the status because servers disagree
+    /// on which status carries one, and the error is the useful part.
+    pub fn call(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, A2AClientError> {
+        let request = self.build_request(method, params);
+        let body = serde_json::to_value(&request)
+            .map_err(|e| A2AClientError::InvalidResponse(format!("request not serialized: {e}")))?;
+        let mut http = crate::http_client::HttpRequest::post_json(&self.base_url, &body)
+            .map_err(|e| A2AClientError::Transport(e.to_string()))?
+            .header("Accept", "application/json");
+        http.timeout = self.timeout;
+        if let Some((name, value)) = &self.auth_header {
+            http = http.header(name, value);
+        }
+        let response = self
+            .client
+            .send(&http)
+            .map_err(|e| A2AClientError::Transport(format!("{e:#}")))?;
+
+        let parsed = serde_json::from_slice::<JsonRpcResponse>(&response.body);
+        if let Ok(JsonRpcResponse {
+            error: Some(error), ..
+        }) = &parsed
+        {
+            return Err(A2AClientError::Rpc(error.clone()));
+        }
+        if !response.is_success() {
+            let text = String::from_utf8_lossy(&response.body);
+            return Err(A2AClientError::Http {
+                status: response.status,
+                body: text.chars().take(500).collect(),
+            });
+        }
+        let rpc = parsed.map_err(|e| {
+            A2AClientError::InvalidResponse(format!("not a JSON-RPC response: {e}"))
+        })?;
+        if rpc.id != request.id {
+            return Err(A2AClientError::IdMismatch {
+                sent: request.id.to_string(),
+                received: rpc.id.to_string(),
+            });
+        }
+        rpc.result.ok_or_else(|| {
+            A2AClientError::InvalidResponse("neither a result nor an error".to_string())
+        })
+    }
+
+    /// `call`, with the result read as `T`.
+    fn call_as<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> Result<T, A2AClientError> {
+        let result = self.call(method, params)?;
+        serde_json::from_value(result).map_err(|e| {
+            A2AClientError::InvalidResponse(format!(
+                "the result of {method} has another shape: {e}"
+            ))
+        })
+    }
+
+    /// The remote agent's card: `agent/card`.
+    pub fn agent_card(&self) -> Result<AgentCard, A2AClientError> {
+        self.call_as("agent/card", None)
+    }
+
+    /// Send `message` as a new task, `tasks/send`, and return the task as the
+    /// agent left it. `sender_agent` is who is asking, for agents that only
+    /// accept tasks from an allowlist.
+    pub fn send_task(
+        &self,
+        message: &A2AMessage,
+        sender_agent: Option<&str>,
+    ) -> Result<A2ATask, A2AClientError> {
+        let mut params = serde_json::json!({ "message": message });
+        if let (Some(sender), Some(map)) = (sender_agent, params.as_object_mut()) {
+            map.insert("sender_agent".to_string(), serde_json::json!(sender));
+        }
+        self.call_as("tasks/send", Some(params))
+    }
+
+    /// A task by its id: `tasks/get`.
+    pub fn get_task(&self, task_id: &str) -> Result<A2ATask, A2AClientError> {
+        self.call_as("tasks/get", Some(serde_json::json!({ "task_id": task_id })))
+    }
+
+    /// Cancel a task: `tasks/cancel`. Returns the task as cancelled.
+    pub fn cancel_task(&self, task_id: &str) -> Result<A2ATask, A2AClientError> {
+        self.call_as(
+            "tasks/cancel",
+            Some(serde_json::json!({ "task_id": task_id })),
+        )
     }
 }
 
@@ -2416,6 +2614,224 @@ mod tests {
         let req1 = client.build_request("m1", None);
         let req2 = client.build_request("m2", None);
         assert_ne!(req1.id, req2.id);
+    }
+
+    // ---- V546: the client sends ----
+
+    /// A transport that hands the request to an [`A2AServer`] in this
+    /// process, so client and server are tested against each other.
+    struct Loopback {
+        server: A2AServer,
+        seen: Mutex<Vec<crate::http_client::HttpRequest>>,
+    }
+
+    impl crate::http_client::HttpClient for Loopback {
+        fn send(
+            &self,
+            request: &crate::http_client::HttpRequest,
+        ) -> anyhow::Result<crate::http_client::HttpResponse> {
+            self.seen.lock().expect("seen").push(request.clone());
+            let body = String::from_utf8(request.body.clone().unwrap_or_default())?;
+            Ok(crate::http_client::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: self.server.handle_request(&body).into_bytes(),
+            })
+        }
+
+        fn send_streaming(
+            &self,
+            _request: &crate::http_client::HttpRequest,
+        ) -> anyhow::Result<crate::http_client::HttpStream> {
+            anyhow::bail!("the A2A client does not stream")
+        }
+    }
+
+    fn client_to(server: A2AServer) -> (A2AClient, std::sync::Arc<Loopback>) {
+        let transport = std::sync::Arc::new(Loopback {
+            server,
+            seen: Mutex::new(Vec::new()),
+        });
+        let client = A2AClient::new("http://echo.local/a2a")
+            .with_api_key("Authorization", "Bearer sk-123")
+            .with_timeout(std::time::Duration::from_secs(7))
+            .with_http_client(transport.clone());
+        (client, transport)
+    }
+
+    fn canned(status: u16, body: &str) -> A2AClient {
+        A2AClient::new("http://agent.local/a2a").with_http_client(std::sync::Arc::new(
+            crate::http_client::CannedHttpClient::new(status, body),
+        ))
+    }
+
+    #[test]
+    fn the_client_sends_and_reads_the_four_methods_the_server_answers() {
+        let (client, transport) = client_to(make_echo_server());
+        assert_eq!(client.agent_card().expect("card").name, "EchoAgent");
+
+        let task = client
+            .send_task(&A2AMessage::text(MessageRole::User, "hello"), None)
+            .expect("sent");
+        assert_eq!(task.status, A2ATaskStatus::Completed);
+        let fetched = client.get_task(&task.id).expect("fetched");
+        assert_eq!(fetched.id, task.id);
+        assert_eq!(fetched.messages.len(), task.messages.len());
+
+        let seen = transport.seen.lock().expect("seen");
+        assert_eq!(seen.len(), 3);
+        let first = &seen[0];
+        assert_eq!(first.url, "http://echo.local/a2a");
+        assert_eq!(first.timeout, std::time::Duration::from_secs(7));
+        let header = |name: &str| {
+            first
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(header("Authorization"), Some("Bearer sk-123"));
+        assert_eq!(header("Content-Type"), Some("application/json"));
+    }
+
+    #[test]
+    fn what_the_remote_agent_refuses_arrives_as_its_own_error() {
+        let (client, _) = client_to(make_echo_server());
+        match client.get_task("no-such-task") {
+            Err(A2AClientError::Rpc(e)) => assert_eq!(e.code, TASK_NOT_FOUND),
+            other => panic!("expected the agent's error, got {other:?}"),
+        }
+        match client.call("tasks/explode", None) {
+            Err(A2AClientError::Rpc(e)) => assert_eq!(e.code, METHOD_NOT_FOUND),
+            other => panic!("expected the agent's error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_allowlisted_server_gets_the_sender_and_refuses_without_it() {
+        let server = make_echo_server();
+        server.allow_agent("planner");
+        let (client, _) = client_to(server);
+        let message = A2AMessage::text(MessageRole::User, "hello");
+        match client.send_task(&message, None) {
+            Err(A2AClientError::Rpc(e)) => assert_eq!(e.code, UNAUTHORIZED_AGENT),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(client.send_task(&message, Some("planner")).is_ok());
+    }
+
+    #[test]
+    fn a_json_rpc_error_is_read_whatever_the_http_status() {
+        let body = r#"{"jsonrpc":"2.0","result":null,"error":{"code":-32003,"message":"no","data":null},"id":null}"#;
+        for status in [200, 401, 500] {
+            assert_eq!(
+                canned(status, body).call("tasks/send", None),
+                Err(A2AClientError::Rpc(JsonRpcError {
+                    code: UNAUTHORIZED_AGENT,
+                    message: "no".to_string(),
+                    data: None,
+                })),
+                "HTTP {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_that_is_not_2xx_is_an_error_with_the_start_of_its_body() {
+        let long = "x".repeat(900);
+        match canned(502, &long).call("agent/card", None) {
+            Err(A2AClientError::Http { status, body }) => {
+                assert_eq!((status, body.len()), (502, 500));
+            }
+            other => panic!("expected the status, got {other:?}"),
+        }
+        // A 404 page that happens to be JSON with a `result` is still a 404.
+        let page = r#"{"jsonrpc":"2.0","result":{"name":"x"},"error":null,"id":"1"}"#;
+        assert!(matches!(
+            canned(404, page).call("agent/card", None),
+            Err(A2AClientError::Http { status: 404, .. })
+        ));
+    }
+
+    #[test]
+    fn a_2xx_that_is_not_an_answer_to_this_request_is_not_taken_as_one() {
+        assert!(matches!(
+            canned(200, "<html>welcome</html>").call("agent/card", None),
+            Err(A2AClientError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            canned(
+                200,
+                r#"{"jsonrpc":"2.0","result":null,"error":null,"id":"x"}"#
+            )
+            .call("agent/card", None),
+            Err(A2AClientError::IdMismatch { .. })
+        ));
+        // Somebody else's answer: well-formed, with a result, another id.
+        let other = r#"{"jsonrpc":"2.0","result":{"secret":1},"error":null,"id":"other-request"}"#;
+        match canned(200, other).call("agent/card", None) {
+            Err(A2AClientError::IdMismatch { received, .. }) => {
+                assert_eq!(received, "\"other-request\"");
+            }
+            other => panic!("expected an id mismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_of_another_shape_is_not_a_task() {
+        // The echo server answers `agent/card` with a card; asked as a task
+        // it must not come back as a half-empty one.
+        struct CardAsTask(A2AServer);
+        impl crate::http_client::HttpClient for CardAsTask {
+            fn send(
+                &self,
+                request: &crate::http_client::HttpRequest,
+            ) -> anyhow::Result<crate::http_client::HttpResponse> {
+                let mut rpc: JsonRpcRequest =
+                    serde_json::from_slice(request.body.as_deref().unwrap_or_default())?;
+                rpc.method = "agent/card".to_string();
+                Ok(crate::http_client::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: self
+                        .0
+                        .handle_request(&serde_json::to_string(&rpc)?)
+                        .into_bytes(),
+                })
+            }
+            fn send_streaming(
+                &self,
+                _request: &crate::http_client::HttpRequest,
+            ) -> anyhow::Result<crate::http_client::HttpStream> {
+                anyhow::bail!("not used")
+            }
+        }
+        let client = A2AClient::new("http://agent.local/a2a")
+            .with_http_client(std::sync::Arc::new(CardAsTask(make_echo_server())));
+        assert!(matches!(
+            client.get_task("t1"),
+            Err(A2AClientError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn a_request_that_is_never_answered_is_a_transport_error() {
+        let client = A2AClient::new("http://agent.local/a2a")
+            .with_http_client(std::sync::Arc::new(crate::http_client::FailingHttpClient));
+        assert!(matches!(
+            client.agent_card(),
+            Err(A2AClientError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn printing_the_client_does_not_print_its_credential() {
+        let client = A2AClient::new("http://agent.local").with_api_key("X-Key", "sk-secret");
+        let shown = format!("{client:?}");
+        assert!(
+            shown.contains("X-Key") && !shown.contains("sk-secret"),
+            "{shown}"
+        );
     }
 
     // ---- Directory tests ----
