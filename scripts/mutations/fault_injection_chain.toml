@@ -1,0 +1,40 @@
+# El inyector de fallos en la cadena de proveedores (V547).
+#
+# `set_fault_injector` estaba enganchado a `generate_with_fallback` y no lo
+# llamaba nadie, ni una prueba: el camino de caos no habia corrido nunca. Al
+# ejercitarlo aparecio que un fallo inyectado en todos los proveedores volvia
+# como «no hay proveedores disponibles», tirando los errores recien apuntados.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/fault_injection_chain.toml
+
+features = "full"
+filter = "providers"
+
+[[mutation]]
+id = "M1"
+file = "src/providers.rs"
+filter = "faults_on_every_provider_are_reported_as_failures_naming_each_rule"
+invariant = "un fallo inyectado cuenta como un intento que fallo, no como un proveedor que no estaba"
+before = """                    tried_any = true;
+                    continue;"""
+after = """                    continue;"""
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/providers.rs"
+filter = "repeated_injected_faults_open_the_circuit_and_it_recovers_when_they_stop"
+invariant = "los fallos inyectados cuentan para el cortacircuitos como los reales"
+before = """                    errors.push((name.clone(), format!("Injected fault: {}", fault_desc)));
+                    self.record_failure(name);"""
+after = """                    errors.push((name.clone(), format!("Injected fault: {}", fault_desc)));"""
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/providers.rs"
+filter = "a_fault_injected_on_the_primary_falls_back_without_calling_it"
+invariant = "al proveedor con un fallo inyectado no se le llama"
+before = """                if result.injected {"""
+after = """                if false && result.injected {"""
+occurrences = 1

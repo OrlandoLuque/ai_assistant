@@ -2635,6 +2635,11 @@ impl ResilientProviderRegistry {
                     log::warn!("[llm] fault_injected provider={} rule={}", name, fault_desc);
                     errors.push((name.clone(), format!("Injected fault: {}", fault_desc)));
                     self.record_failure(name);
+                    // An injected fault stands for an attempt that failed.
+                    // Without this, faults on every provider came back as
+                    // «no provider available» and the errors just collected
+                    // were dropped (V547).
+                    tried_any = true;
                     continue;
                 }
             }
@@ -3587,6 +3592,106 @@ mod resilient_registry_tests {
             }
             other => panic!("Expected AllProvidersFailed, got {:?}", other),
         }
+    }
+
+    // -- Resilience under injected faults (V547) ---------------------------
+    //
+    // `set_fault_injector` was wired into the loop above and nothing called
+    // it, not even a test: the chaos path had never run.
+
+    fn injector(
+        rules: Vec<crate::fault_injection::FaultRule>,
+    ) -> std::sync::Arc<crate::fault_injection::FaultInjector> {
+        let mut injector = crate::fault_injection::FaultInjector::with_seed(7);
+        for rule in rules {
+            injector.add_rule(rule);
+        }
+        std::sync::Arc::new(injector)
+    }
+
+    #[test]
+    fn a_fault_injected_on_the_primary_falls_back_without_calling_it() {
+        use crate::fault_injection::{FaultRule, FaultTarget};
+        let mut reg = ResilientProviderRegistry::new(primary());
+        reg.add_fallback(fallback("backup", 1));
+        reg.set_fault_injector(injector(vec![FaultRule::error(
+            "primary-down",
+            FaultTarget::Named("primary".to_string()),
+            "boom",
+            1.0,
+        )]));
+
+        let mut called = Vec::new();
+        let (value, name) = reg
+            .generate_with_fallback(|p| -> Result<String, String> {
+                called.push(p.name.clone());
+                Ok(format!("ok from {}", p.name))
+            })
+            .expect("the fallback answers");
+        assert_eq!(
+            (value.as_str(), name.as_str()),
+            ("ok from backup", "backup")
+        );
+        assert_eq!(called, vec!["backup"], "the faulted provider is not called");
+    }
+
+    #[test]
+    fn faults_on_every_provider_are_reported_as_failures_naming_each_rule() {
+        use crate::fault_injection::{FaultRule, FaultTarget};
+        let mut reg = ResilientProviderRegistry::new(primary());
+        reg.add_fallback(fallback("backup", 1));
+        reg.set_fault_injector(injector(vec![FaultRule::timeout(
+            "everything-times-out",
+            FaultTarget::All,
+            1.0,
+        )]));
+
+        let result = reg.generate_with_fallback(|_| -> Result<String, String> {
+            panic!("no provider may be called")
+        });
+        match result {
+            Err(ResilientError::AllProvidersFailed { errors }) => {
+                let names: Vec<&str> = errors.iter().map(|(n, _)| n.as_str()).collect();
+                assert_eq!(names, vec!["primary", "backup"]);
+                assert!(errors
+                    .iter()
+                    .all(|(_, e)| e.contains("everything-times-out")));
+            }
+            other => panic!("expected every provider to have failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn repeated_injected_faults_open_the_circuit_and_it_recovers_when_they_stop() {
+        use crate::fault_injection::{FaultRule, FaultTarget};
+        let mut reg = ResilientProviderRegistry::new(primary());
+        reg.add_fallback(fallback("backup", 1));
+        reg.set_max_failures(2);
+        let mut flaky = FaultRule::error(
+            "two-bad-requests",
+            FaultTarget::Named("primary".to_string()),
+            "boom",
+            1.0,
+        );
+        flaky.max_injections = Some(2);
+        reg.set_fault_injector(injector(vec![flaky]));
+
+        let answer = |reg: &mut ResilientProviderRegistry| {
+            reg.generate_with_fallback(|p| -> Result<String, String> { Ok(p.name.clone()) })
+                .expect("somebody answers")
+                .1
+        };
+        assert_eq!(answer(&mut reg), "backup");
+        assert!(!reg.is_circuit_open("primary"), "one failure of two");
+        assert_eq!(answer(&mut reg), "backup");
+        assert!(reg.is_circuit_open("primary"), "the second fault opens it");
+        // The rule is spent, but the circuit is open: still the fallback.
+        assert_eq!(answer(&mut reg), "backup");
+        // Once the recovery time has passed the primary gets one try; the
+        // faults have stopped, so it answers and the circuit closes.
+        reg.set_recovery_secs(0);
+        assert_eq!(answer(&mut reg), "primary");
+        assert!(!reg.is_circuit_open("primary"));
     }
 
     #[test]

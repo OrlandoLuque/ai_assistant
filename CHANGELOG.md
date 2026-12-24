@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v431 (2026-12-24) - V547: el inyector de fallos estaba enganchado a la cadena de proveedores y nadie lo llamaba, ni una prueba; al usarlo, los fallos en todos los proveedores volvian como «no hay proveedores» (0.2.514)
+
+**Lo que fallaba.** `ResilientProviderRegistry::set_fault_injector` existia, el
+bucle de `generate_with_fallback` lo consultaba, y no lo llamaba nadie. El camino
+de caos no habia corrido nunca. A la pregunta «¿hay pruebas de resiliencia?» la
+respuesta era: las piezas si, la prueba que las junta no.
+
+**Lo que aparecio al usarlo.** Un fallo inyectado en un proveedor apuntaba el
+error y pasaba al siguiente sin marcar que se habia intentado nada. Con fallos en
+todos, la funcion devolvia `NoAvailableProviders` y tiraba los errores que
+acababa de apuntar. Ahora un fallo inyectado cuenta como un intento que fallo, y
+el resultado es `AllProvidersFailed` con cada proveedor y su regla.
+
+**Tres pruebas:** el fallo en el principal cae al de respaldo sin llamar al
+principal; fallos en todos se informan nombrando cada regla; fallos repetidos
+abren el cortacircuitos, y cuando dejan de llegar y pasa el plazo de recuperacion
+el principal vuelve a contestar y el circuito se cierra.
+
+**Lo que NO es:** el codigo corregido solo existe en pruebas y con la feature
+`chaos-testing`; en una compilacion normal no hay inyector. No inyecta latencia
+real ni respuestas corruptas en la cadena: la cadena solo distingue «hubo fallo».
+
+**Verificacion:** 3 mutaciones nuevas (`fault_injection_chain.toml`), mueren las 3.
+
 ## [Unreleased] - v430 (2026-12-24) - V546: el cliente A2A construia la peticion y no la enviaba, y el ejemplo de la guia usaba llamadas que no existen; ahora envia por el puerto HttpClient y dice que significa cada cosa que puede volver (0.2.513)
 
 **Lo que fallaba.** `A2AClient` tenia `new`, `with_api_key` y `build_request`, y
