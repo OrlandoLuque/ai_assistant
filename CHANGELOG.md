@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v433 (2026-12-24) - V549: `plugins.rs` prometia «Dynamic loading: Load plugins at runtime» y solo registra objetos compilados dentro del programa (0.2.516)
+
+Un plugin es un tipo de Rust que se entrega al `PluginManager` como
+`Box<dyn Plugin>`. No se carga codigo de disco: no hay `.dll` ni `.so`. La
+cabecera del modulo dice ahora lo que hace ---registrar, activar, desactivar y
+quitar plugins mientras el programa corre--- y que no carga bibliotecas nativas.
+
+**Lo que NO es:** no cambia codigo. Y que no se carguen bibliotecas nativas sigue
+siendo un hecho del codigo, no una decision escrita en ningun sitio.
+
+**Verificacion:** solo un comentario de documentacion; la puerta de enlaces lo lee.
+
 ## [Unreleased] - v432 (2026-12-24) - V548: el ejemplo de `TemporalGraph` de la guia llamaba a tres metodos que no existen y prometia consultas por rango de tiempo que no hay (0.2.515)
 
 El §111 de `docs/GUIDE.md` usaba `add_event`, `causal_chain` y `events_in_range`.

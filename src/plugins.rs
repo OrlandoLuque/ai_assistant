@@ -8,7 +8,13 @@
 //! - **Provider plugins**: Add custom AI providers
 //! - **Processor plugins**: Transform messages before/after
 //! - **Hook plugins**: React to events
-//! - **Dynamic loading**: Load plugins at runtime
+//! - **Registration at runtime**: plugins are registered, enabled, disabled
+//!   and unregistered while the program runs
+//!
+//! A plugin is a Rust type compiled into the program and handed to the
+//! [`PluginManager`] as a `Box<dyn Plugin>`. Nothing here loads code from
+//! disk: there is no `.dll` / `.so` loading. This line said "Dynamic loading:
+//! Load plugins at runtime" until V549, which reads as exactly that.
 //!
 //! # Example
 //!
