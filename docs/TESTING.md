@@ -6,16 +6,24 @@ The project has two testing layers:
 
 | Layer | Tests | Run Command |
 |-------|-------|-------------|
-| Unit tests (`#[test]`) | 7,469 | `cargo test --lib --features "full,autonomous,scheduler,butler,browser,distributed-agents,containers,audio,workflows,prompt-signatures,a2a,voice-agent,media-generation,distillation,constrained-decoding,hitl,webrtc,devtools,eval-suite,chaos-testing"` |
-| Integration tests | 38 | `cargo test --test integration_tests --features full` |
-| Test harness (CLI) | ~436 | `cargo run --bin ai_test_harness -- --all` (sin P2P) |
-| Distributed networking tests | 115 | `cargo test --features "full,distributed-network"` |
-| P2P tests | 32 | `cargo test --features "full,p2p" --lib -- p2p::` |
-| Autonomous agent tests | 255 | `cargo test --features "full,autonomous,scheduler,butler,browser,distributed-agents"` |
-| Test harness P2P categories | 16 | `cargo run --bin ai_test_harness --features "full,p2p" -- --category=p2p_nat` |
-| Benchmarks | 42 | `cargo bench --bench core_benchmarks --features full` |
+| Unit tests, the set CI runs (`FEATURES_STD`) | 9,355 | `cargo test --features "$FEATURES_STD" --lib` (the list is in `.github/workflows/ci.yml`) |
+| Unit tests, `full` alone | 7,538 | `cargo test --features full --lib` |
+| Unit tests, the other CI set (`FEATURES_NETWORK`) | 7,992 | `cargo test --features "full,distributed-network,p2p,gpu-sharing,server-axum,server-cluster" --lib` |
+| Unit tests, the eight-feature minimum | 5,401 | `cargo test --no-default-features --features "$FEATURES_MIN" --lib` |
+| Integration tests | 171 | `cargo test --features full --test '*'` (nine files; `tests/integration_tests.rs` alone is 38) |
+| Test harness (CLI, regression gate) | 694 in 135 categories | `cargo run --bin ai_test_harness --features "full,browser" -- --all` |
+| Distributed networking | 187 beyond `full` | `cargo test --features "full,distributed-network" --lib` (7,725 in all) |
+| P2P tests | 37 | `cargo test --features "full,p2p" --lib -- p2p::` |
+| Benchmarks | 44 | `cargo bench --bench core_benchmarks --features full` (`bench_function` calls in that file) |
 
-**Total: 7,469 tests** (lib tests, verified with `cargo test --features "full,autonomous,scheduler,butler,browser,distributed-agents,containers,audio,workflows,prompt-signatures,a2a,voice-agent,media-generation,distillation,constrained-decoding,hitl,webrtc,devtools,eval-suite,chaos-testing" --lib`)
+Measured on 2026-12-24 at 0.2.523, each row with the command beside it. The sets overlap ---
+`FEATURES_STD` and `FEATURES_NETWORK` both contain `full` --- so the rows are **not additive** and
+no total is given. `autonomous` has no row of its own: `full` already brings it, through `butler`.
+
+This table said 7,469 unit tests, 38 integration tests, a harness of "~436", 115 distributed
+and 32 P2P until that date. Three of those could not have come from the command printed beside
+them, and nothing checks this file: the README's and the website's figures are gated, this one
+is not.
 
 ## Quick Start
 

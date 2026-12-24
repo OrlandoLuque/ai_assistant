@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v440 (2026-12-24) - V556: la tabla de tests de `docs/TESTING.md` decia 7.469 y una bateria de «~436»; cuatro de sus filas no podian salir del comando que llevaban al lado (0.2.523)
+
+`docs/TESTING.md` y la tabla equivalente de la web llevaban meses sin medirse, y
+ninguna puerta los mira. Medido todo el 2026-12-24, cada fila con su comando:
+
+| fila | decia | medido |
+|---|---|---|
+| tests de libreria | 7.469 | 9.355 con el conjunto de CI; `full` a solas 7.538 |
+| tests de integracion | 38 | 171 en nueve ficheros; 38 es solo `tests/integration_tests.rs` |
+| bateria de extremo a extremo | ~436 | 694 en 135 categorias (V551) |
+| red distribuida | 115 | 187 mas que `full`; el comando impreso corre la suite entera, 7.725 |
+| P2P | 32 | 37 |
+| agentes autonomos | 255 | la fila desaparece: `full` ya trae `autonomous`, y su comando corre lo mismo que `full` |
+| benchmarks | 42 en el .md, 44 en la web | 44 |
+
+La web decia de si misma que cinco filas «carry an earlier measurement and were
+not re-run»; ya no hace falta decirlo.
+
+**Lo que NO es:** sigue sin haber puerta para este fichero. `AGENT_SYSTEM_DESIGN.md`
+lleva una tabla parecida con cifras de cuando se diseno (2.360 tests de nucleo);
+es un documento historico y no se ha tocado. La fila de las categorias P2P de la
+bateria (16) se ha quitado en vez de medirla.
+
+**Verificacion:** las siete medidas de arriba; solo documentacion.
+
 ## [Unreleased] - v439 (2026-12-24) - V555: una tarea que dependia de otra desconocida se asignaba igual, y la «sintesis» de varias respuestas era la mas larga sin que nada lo dijera (0.2.522)
 
 Dos cosas de `multi_agent.rs` que salieron de la misma auditoria. Van juntas
