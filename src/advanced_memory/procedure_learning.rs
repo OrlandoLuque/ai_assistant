@@ -345,7 +345,7 @@ impl Procedure {
     /// credited to each procedure in the prompt by this share, not whole.
     pub fn condition_match(&self, context: &str) -> f64 {
         let lower = context.to_lowercase();
-        let words: std::collections::HashSet<&str> = lower.split_whitespace().collect();
+        let words: std::collections::HashSet<&str> = super::procedural::words(&lower).collect();
         super::procedural::match_ratio(&self.condition, &words)
     }
 
@@ -1903,6 +1903,24 @@ mod tests {
                 .expect("found");
         assert_eq!((a.cause.as_str(), a.suggestion.as_str()), ("x", "y"));
         assert!(FailureAnalysis::parse("no json here").is_none());
+    }
+
+    #[test]
+    fn punctuation_does_not_decide_whether_a_procedure_applies() {
+        // The trap: "rust?" was not "rust", so the same question matched or
+        // not depending on where its words fell in the sentence.
+        let s = store_with("p", 0.8);
+        let p = s.get("p").expect("there");
+        for question in [
+            "deploy rust",
+            "How do I deploy Rust?",
+            "Rust: deploy, please!",
+            "(deploy) \"rust\".",
+        ] {
+            assert_eq!(p.condition_match(question), 1.0, "{question}");
+            assert_eq!(s.find_applicable(question, None, 5).len(), 1, "{question}");
+        }
+        assert_eq!(p.condition_match("deployment of rusty things"), 0.0);
     }
 
     // ----- V543: what is archived is looked at again -----

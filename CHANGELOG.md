@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v434 (2026-12-24) - V550: «rust?» no era la palabra «rust», asi que un procedimiento se ofrecia o no segun donde cayeran sus palabras en la frase (0.2.517)
+
+**Lo que fallaba.** Las busquedas de procedimientos partian la pregunta y la
+condicion por espacios. La condicion «deploy rust» casaba con «deploy rust now»
+y no con «How do I deploy Rust?», porque la ultima palabra era `rust?`.
+
+**El arreglo.** Una sola definicion de palabra, `procedural::words`: tramos de
+letras y cifras. La usan las cinco busquedas del almacen y `condition_match`, que
+es lo que reparte el credito de una nota. Los dos lados se parten igual.
+
+**Lo que cambia para lo ya guardado:** una condicion con guion o punto cuenta
+ahora mas palabras («follow-up» son dos, «node.js» son dos), asi que su
+proporcion de coincidencia puede moverse. «c++» y «c#» pasan a ser la palabra
+«c»: el coste de no tener una lista de excepciones.
+
+**Lo que NO es:** no hay raices ni sinonimos: «deployment» sigue sin ser
+«deploy». Y otros modulos siguen partiendo por espacios para sus propias
+comparaciones; este cambio es solo de los procedimientos.
+
+**Verificacion:** 1 prueba y 1 mutacion nuevas (M23), muere. **La tanda V546-V550
+se verifico con una sola bateria de puertas: 35 de 35 en verde.** Tests de la tanda: 9.349 con `FEATURES_STD` (+14: 9 de V546, 3 de V547, 1 de V548 y 1 de V550; 4 ignorados), 7.536 con `--features full` (+5: `a2a` no esta en `full`), 7.990 con `FEATURES_NETWORK` (+5) y 5.401 con el minimo de ocho (+3: los de `providers`).
+
 ## [Unreleased] - v433 (2026-12-24) - V549: `plugins.rs` prometia «Dynamic loading: Load plugins at runtime» y solo registra objetos compilados dentro del programa (0.2.516)
 
 Un plugin es un tipo de Rust que se entrega al `PluginManager` como

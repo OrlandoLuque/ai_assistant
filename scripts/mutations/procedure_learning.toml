@@ -299,3 +299,19 @@ before = """        store.revisit_archived(chrono::Utc::now());"""
 after = """        let _ = &mut store;"""
 occurrences = 1
 
+# ===========================================================================
+# V550: que es una palabra
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# M23: la puntuacion decide si un procedimiento aplica
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M23"
+file = "src/advanced_memory/procedural.rs"
+filter = "advanced_memory::procedure_learning::tests::punctuation_does_not_decide_whether_a_procedure_applies"
+invariant = "«rust?» es la palabra «rust»: la puntuacion no decide si un procedimiento aplica"
+before = """    text.split(|c: char| !c.is_alphanumeric())"""
+after = """    text.split(char::is_whitespace)"""
+occurrences = 1
+

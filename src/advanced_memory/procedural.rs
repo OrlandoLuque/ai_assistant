@@ -397,14 +397,14 @@ impl ProceduralStore {
     /// answers with since V538: that is [`find_applicable`](Self::find_applicable).
     pub fn find_by_condition(&self, context: &str) -> Vec<&Procedure> {
         let ctx_lower = context.to_lowercase();
-        let ctx_words: std::collections::HashSet<&str> = ctx_lower.split_whitespace().collect();
+        let ctx_words: std::collections::HashSet<&str> = words(&ctx_lower).collect();
 
         let mut matches: Vec<(f64, &Procedure)> = self
             .procedures
             .iter()
             .filter_map(|p| {
                 let cond_lower = p.condition.to_lowercase();
-                let cond_words: Vec<&str> = cond_lower.split_whitespace().collect();
+                let cond_words: Vec<&str> = words(&cond_lower).collect();
                 let matching = cond_words.iter().filter(|w| ctx_words.contains(*w)).count();
                 if matching > 0 {
                     Some((p.confidence, p))
@@ -540,7 +540,7 @@ impl ProceduralStore {
         max_results: usize,
     ) -> Vec<&Procedure> {
         let ctx_lower = context.to_lowercase();
-        let ctx_words: std::collections::HashSet<&str> = ctx_lower.split_whitespace().collect();
+        let ctx_words: std::collections::HashSet<&str> = words(&ctx_lower).collect();
         let mut matches: Vec<(f64, &Procedure)> = self
             .procedures
             .iter()
@@ -576,7 +576,7 @@ impl ProceduralStore {
         max_results: usize,
     ) -> Vec<&Procedure> {
         let ctx_lower = context.to_lowercase();
-        let ctx_words: std::collections::HashSet<&str> = ctx_lower.split_whitespace().collect();
+        let ctx_words: std::collections::HashSet<&str> = words(&ctx_lower).collect();
 
         let mut matches: Vec<(f64, &Procedure)> = self
             .procedures
@@ -699,11 +699,24 @@ impl ProceduralStore {
     }
 }
 
+/// The words of `text` as the lookups compare them: runs of letters and
+/// digits, so punctuation never makes two words differ (V550).
+///
+/// Until V550 the split was on whitespace alone, so the "rust" of a
+/// condition did not match the "rust?" that ends a question, and a procedure
+/// was offered or not depending on where in the sentence its words fell.
+/// Both sides are split the same way: a condition "follow-up" is the words
+/// "follow" and "up", in the condition and in the question alike.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+}
+
 /// Share of `condition`'s words that are in `ctx_words`; 0.0 for an empty
 /// condition.
 pub(crate) fn match_ratio(condition: &str, ctx_words: &std::collections::HashSet<&str>) -> f64 {
     let cond_lower = condition.to_lowercase();
-    let cond_words: Vec<&str> = cond_lower.split_whitespace().collect();
+    let cond_words: Vec<&str> = words(&cond_lower).collect();
     if cond_words.is_empty() {
         return 0.0;
     }
