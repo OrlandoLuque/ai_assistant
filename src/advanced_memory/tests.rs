@@ -860,6 +860,38 @@ fn test_manager_find_procedures() {
     assert!(!results.is_empty());
 }
 
+/// The temporal-graph example of `docs/GUIDE.md` section 111, as code that
+/// runs. Until V548 that example called `add_event`, `causal_chain` and
+/// `events_in_range`, none of which exist.
+#[test]
+fn the_guides_temporal_graph_example_runs() {
+    let mut graph = TemporalGraph::new();
+    let causes = |from: &str, to: &str| TemporalEdge {
+        from_episode_id: from.to_string(),
+        to_episode_id: to.to_string(),
+        edge_type: TemporalEdgeType::Causes,
+        confidence: 0.9,
+        created_at: chrono::Utc::now(),
+    };
+    graph.add_edge(causes("bug-reported", "logs-read"));
+    graph.add_edge(causes("logs-read", "root-cause-found"));
+    graph.add_edge(causes("root-cause-found", "fix-deployed"));
+
+    let chain = graph.get_causal_chain("bug-reported");
+    assert_eq!(chain, vec!["logs-read", "root-cause-found", "fix-deployed"]);
+
+    let why = graph.query_temporal(&TemporalQuery::new(
+        TemporalQueryType::WhatCaused,
+        "fix-deployed",
+    ));
+    assert_eq!(why, vec!["root-cause-found"]);
+
+    let mut consolidator = EnhancedConsolidator::new(ConsolidationSchedule::EveryNEpisodes(10));
+    let result = consolidator.consolidate(&[]);
+    assert_eq!(result.facts_extracted, 0);
+    assert!(consolidator.get_facts().find_by_subject("Rust").is_empty());
+}
+
 #[test]
 fn the_manager_lookup_revisits_what_was_archived_long_ago() {
     let mut mgr = AdvancedMemoryManager::new();

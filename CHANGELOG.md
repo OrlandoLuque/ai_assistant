@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v432 (2026-12-24) - V548: el ejemplo de `TemporalGraph` de la guia llamaba a tres metodos que no existen y prometia consultas por rango de tiempo que no hay (0.2.515)
+
+El §111 de `docs/GUIDE.md` usaba `add_event`, `causal_chain` y `events_in_range`.
+El tipo real trabaja con aristas entre episodios (`add_edge`,
+`get_causal_chain`, `query_temporal`) y no tiene consulta por rango. El ejemplo
+esta reescrito con la API real, igual que los comentarios del consolidador
+(`get_facts()`, no `fact_store()`), y una prueba nueva ejecuta el mismo codigo
+para que no vuelva a separarse.
+
+**Lo que NO es:** el resto de ejemplos de la guia siguen sin compilarse en CI
+salvo sus `use`; este se encontro leyendo, no con una puerta.
+
+**Verificacion:** 1 prueba nueva; solo documentacion y prueba.
+
 ## [Unreleased] - v431 (2026-12-24) - V547: el inyector de fallos estaba enganchado a la cadena de proveedores y nadie lo llamaba, ni una prueba; al usarlo, los fallos en todos los proveedores volvian como «no hay proveedores» (0.2.514)
 
 **Lo que fallaba.** `ResilientProviderRegistry::set_fault_injector` existia, el

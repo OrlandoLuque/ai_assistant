@@ -6403,7 +6403,7 @@ let validator = StreamingValidator::new(compiled_grammar);
 
 ## 111. Memory Evolution (v5)
 
-**What**: Three enhancements to the advanced memory system (Section 95). `EnhancedConsolidator` extracts semantic facts (subject-predicate-object triples) from episodic memories using pattern-based and keyword extractors, storing them in a deduplicated `FactStore`. `TemporalGraph` builds a directed graph of events with causal chains, supporting path queries, temporal range filtering, and root cause analysis. Procedures learn from execution feedback in the `ProceduralStore` itself (V541): each outcome moves a count kept per procedure **and model**, a procedure is offered while there is still doubt that it works, and one that fails without doubt is archived for that model --- kept, with the reason, never deleted and never rewritten on its own. Until V541 a separate `ProcedureEvolver` received every outcome and was never run, and this section said it "mutated" procedures, which nothing did.
+**What**: Three enhancements to the advanced memory system (Section 95). `EnhancedConsolidator` extracts semantic facts (subject-predicate-object triples) from episodic memories using pattern-based and keyword extractors, storing them in a deduplicated `FactStore`. `TemporalGraph` is a directed graph of typed edges between episodes (before, after, causes, enabled by, co-occurs): it follows causal chains forward and answers what caused, followed, preceded or co-occurred with an episode. Edges are added by hand or inferred from episodes' timestamps and shared keywords. It has no query by time range. Procedures learn from execution feedback in the `ProceduralStore` itself (V541): each outcome moves a count kept per procedure **and model**, a procedure is offered while there is still doubt that it works, and one that fails without doubt is archived for that model --- kept, with the reason, never deleted and never rewritten on its own. Until V541 a separate `ProcedureEvolver` received every outcome and was never run, and this section said it "mutated" procedures, which nothing did.
 
 **Why**: Raw episodic memory grows without bound and lacks structure. Consolidation extracts reusable knowledge (facts, causal patterns, procedures) that agents can leverage for better reasoning. Temporal graphs answer "what caused X?" questions. Procedure evolution enables self-improving agents.
 
@@ -6411,40 +6411,43 @@ let validator = StreamingValidator::new(compiled_grammar);
 use ai_assistant::advanced_memory::{
     EpisodicStore, Episode,
     EnhancedConsolidator, ConsolidationSchedule,
-    SemanticFact,
-    TemporalGraph,
+    TemporalEdge, TemporalEdgeType, TemporalGraph, TemporalQuery, TemporalQueryType,
     ProceduralStore, Procedure, ProcedureFeedback, FeedbackOutcome,
 };
 
 // --- Enhanced Consolidation ---
 let mut consolidator = EnhancedConsolidator::new(ConsolidationSchedule::EveryNEpisodes(10));
 
-// After accumulating episodes, consolidate into semantic facts
-// consolidator.consolidate(&episodes)?;
-
-// Query extracted facts
-// let facts = consolidator.fact_store().find_by_subject("Rust");
-// for fact in facts {
+// After accumulating episodes, run the extractors you added over them:
+// consolidator.add_extractor(Box::new(my_extractor));
+// let result = consolidator.consolidate(&episodes);   // facts_extracted, facts_new, facts_merged
+// for fact in consolidator.get_facts().find_by_subject("Rust") {
 //     println!("{} {} {}", fact.subject, fact.predicate, fact.object);
 // }
 
 // --- Temporal Memory Graph ---
 let mut graph = TemporalGraph::new();
 
-// Add events with timestamps and causal links
-graph.add_event("e1", "User reported bug", 1000, vec![])?;
-graph.add_event("e2", "Investigated logs", 1100, vec!["e1".to_string()])?;
-graph.add_event("e3", "Found root cause", 1200, vec!["e2".to_string()])?;
-graph.add_event("e4", "Deployed fix", 1300, vec!["e3".to_string()])?;
+// Edges between episode ids. `auto_link_temporal` and `auto_detect_causal`
+// infer them from episodes instead.
+let causes = |from: &str, to: &str| TemporalEdge {
+    from_episode_id: from.to_string(),
+    to_episode_id: to.to_string(),
+    edge_type: TemporalEdgeType::Causes,
+    confidence: 0.9,
+    created_at: chrono::Utc::now(),
+};
+graph.add_edge(causes("bug-reported", "logs-read"));
+graph.add_edge(causes("logs-read", "root-cause-found"));
+graph.add_edge(causes("root-cause-found", "fix-deployed"));
 
-// Query causal chains
-let chain = graph.causal_chain("e4")?;
-println!("Causal chain to 'Deployed fix': {:?}", chain);
-// -> ["e1", "e2", "e3", "e4"]
+// What a given episode led to, in order (the start is not included)
+let chain = graph.get_causal_chain("bug-reported");
+assert_eq!(chain, vec!["logs-read", "root-cause-found", "fix-deployed"]);
 
-// Find events in a time range
-let events = graph.events_in_range(1000, 1200)?;
-println!("Events between t=1000 and t=1200: {}", events.len());
+// What caused an episode, one step back
+let why = graph.query_temporal(&TemporalQuery::new(TemporalQueryType::WhatCaused, "fix-deployed"));
+assert_eq!(why, vec!["root-cause-found"]);
 
 // --- Procedures that learn from outcomes (V541) ---
 let mut store = ProceduralStore::new(50);
