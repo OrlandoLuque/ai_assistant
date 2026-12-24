@@ -1361,11 +1361,16 @@ pub enum ConversationPattern {
 pub enum TerminationCondition {
     /// Stop after a fixed number of rounds.
     MaxRounds(usize),
-    /// Stop when all agents agree (consensus detected).
+    /// Stop when the last answer of every agent is **the same text**. That
+    /// is the whole test: nothing compares meaning, so two agents that agree
+    /// in different words have not reached it, and models rarely repeat each
+    /// other exactly. With a model, bound the run with `max_rounds`.
     Consensus,
     /// Stop when the judge agent makes a decision.
     JudgeDecision,
-    /// Stop based on a custom condition description.
+    /// A description of a condition the caller evaluates. **The runner never
+    /// stops on it**: nothing here reads the string, and there is no hook to
+    /// evaluate it. It is carried so a caller can find it in the config.
     Custom(String),
 }
 

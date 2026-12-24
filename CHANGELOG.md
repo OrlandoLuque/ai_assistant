@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v441 (2026-12-24) - V557: una tarea A2A cuyo manejador fallaba se guardaba como fallida y el error no decia cual era, asi que no se podia consultar (0.2.524)
+
+En `A2AServer`, cuando el manejador de `tasks/send` devuelve un error, la tarea
+se guarda en estado `Failed` y el cliente recibe un error JSON-RPC. Ese error
+llevaba `data: None`: la tarea existia en el servidor y quien la envio no tenia
+su identificador para pedirla. Ahora el error lleva `{"task_id": "..."}` en
+`data`, y `tasks/get` con ese id devuelve la tarea fallida con lo que se pidio.
+
+De paso, la documentacion de dos condiciones de parada de los patrones dice lo
+que hacen: `Consensus` compara el texto exacto de las ultimas respuestas, y
+`Custom` no para nunca porque nada la evalua.
+
+**Lo que NO es:** las tareas siguen siendo sincronas; una tarea fallida no se
+puede reintentar ni cancelar.
+
+**Verificacion:** 1 prueba que va del cliente al servidor y vuelve, y 1 mutacion
+(M8 de `a2a_client.toml`), muere. Bateria de puertas: 35 de 35 en verde, sobre el arbol que lleva tambien V556. Tests: 9.355 con `FEATURES_STD` (+1; 4 ignorados); `full` (7.538), `FEATURES_NETWORK` (7.992) y el minimo (5.401) no se mueven, porque `a2a` solo esta en el conjunto de CI.
+
 ## [Unreleased] - v440 (2026-12-24) - V556: la tabla de tests de `docs/TESTING.md` decia 7.469 y una bateria de «~436»; cuatro de sus filas no podian salir del comando que llevaban al lado (0.2.523)
 
 `docs/TESTING.md` y la tabla equivalente de la web llevaban meses sin medirse, y

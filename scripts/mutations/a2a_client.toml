@@ -84,3 +84,15 @@ after = """                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !allowed.is_empty() && !self.allowed_agents.is_poisoned() {"""
 occurrences = 1
 
+# ===========================================================================
+# V557: una tarea fallida que no se podia pedir
+# ===========================================================================
+[[mutation]]
+id = "M8"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::a_task_whose_handler_failed_can_be_fetched_from_its_error"
+invariant = "el error de una tarea que fallo dice que tarea fue"
+before = """                        data: Some(failed_task),"""
+after = """                        data: None.or(Some(failed_task)).filter(|_| false),"""
+occurrences = 1
+

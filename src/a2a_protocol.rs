@@ -862,6 +862,11 @@ impl A2AServer {
             Err(e) => {
                 // Handler failed — mark the task as Failed and store it
                 let _ = task.transition(A2ATaskStatus::Failed);
+                // The error names the task. It was stored as failed and the
+                // caller was told nothing that would let it ask for it
+                // (V557): `data` was empty, so the failed task was kept and
+                // unreachable.
+                let failed_task = serde_json::json!({ "task_id": task.id.clone() });
                 if let Ok(mut tasks) = self.tasks.lock() {
                     tasks.insert(task.id.clone(), task);
                     Self::evict_tasks_if_needed(&mut tasks);
@@ -871,7 +876,7 @@ impl A2AServer {
                     JsonRpcError {
                         code: INTERNAL_ERROR,
                         message: format!("Handler error: {}", e),
-                        data: None,
+                        data: Some(failed_task),
                     },
                 )
             }
@@ -2723,6 +2728,24 @@ mod tests {
         };
         assert_eq!(header("Authorization"), Some("Bearer sk-123"));
         assert_eq!(header("Content-Type"), Some("application/json"));
+    }
+
+    #[test]
+    fn a_task_whose_handler_failed_can_be_fetched_from_its_error() {
+        let (client, _) = client_to(make_failing_server());
+        let error = match client.send_task(&A2AMessage::text(MessageRole::User, "hello"), None) {
+            Err(A2AClientError::Rpc(e)) => e,
+            other => panic!("expected the handler's failure, got {other:?}"),
+        };
+        let task_id = error
+            .data
+            .as_ref()
+            .and_then(|d| d.get("task_id"))
+            .and_then(|v| v.as_str())
+            .expect("the error names the task it failed");
+        let task = client.get_task(task_id).expect("the failed task is there");
+        assert_eq!(task.status, A2ATaskStatus::Failed);
+        assert_eq!(task.messages.len(), 1, "what was asked is kept");
     }
 
     #[test]
