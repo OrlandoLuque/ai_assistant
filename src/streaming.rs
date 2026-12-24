@@ -796,6 +796,9 @@ impl DiskSpillBuffer {
     }
 
     /// Evict the oldest half of in-memory chunks to disk.
+    ///
+    /// The file is opened with `create_new`: a name that already exists is
+    /// refused instead of shared (V545).
     fn evict_to_disk(&mut self) -> Result<(), StreamError> {
         use std::io::Write;
 
@@ -811,13 +814,9 @@ impl DiskSpillBuffer {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let path = dir.join(format!(
-                "stream_spill_{}_{}.tmp",
-                std::process::id(),
-                unique_id
-            ));
+            let path = dir.join(spill_file_name(unique_id));
             let file = std::fs::OpenOptions::new()
-                .create(true)
+                .create_new(true)
                 .append(true)
                 .open(&path)
                 .map_err(|_| StreamError::Cancelled)?;
@@ -869,6 +868,19 @@ impl Drop for DiskSpillBuffer {
     fn drop(&mut self) {
         self.cleanup_spill_file();
     }
+}
+
+/// The name of a spill file created at `nanos` since the epoch (V545).
+///
+/// The clock alone does not make it unique: two buffers that spilled at the
+/// same instant, from two threads, got the same name, and the file was opened
+/// with `create(true)`, so both wrote to it and each stream read back the
+/// other's chunks mixed with its own. It showed as two tests failing together
+/// once in a while. The counter makes the name unique within this process.
+fn spill_file_name(nanos: u128) -> String {
+    static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("stream_spill_{}_{}_{}.tmp", std::process::id(), nanos, seq)
 }
 
 #[cfg(test)]
@@ -1106,6 +1118,71 @@ mod tests {
 
         let result = buf.drain_all().unwrap();
         assert_eq!(result, "Hello World");
+    }
+
+    #[test]
+    fn two_spill_files_named_at_the_same_instant_get_different_names() {
+        // The same instant, on purpose: this is what two threads see.
+        let names: std::collections::HashSet<String> =
+            (0..100).map(|_| spill_file_name(1_700_000_000)).collect();
+        assert_eq!(names.len(), 100);
+    }
+
+    #[test]
+    fn every_buffer_reads_back_its_own_chunks_and_nobody_elses() {
+        // Spilled from eight threads released together.
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    for round in 0..8 {
+                        let id = t * 100 + round;
+                        let mut buf =
+                            DiskSpillBuffer::with_config(DiskSpillConfig::with_threshold(20));
+                        for part in 0..3 {
+                            buf.push(format!("{id:04}-{part:05}")).expect("pushed");
+                        }
+                        assert!(buf.has_spilled());
+                        assert_eq!(
+                            buf.drain_all().expect("drained"),
+                            format!("{id:04}-00000{id:04}-00001{id:04}-00002")
+                        );
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("no buffer read another's chunks");
+        }
+    }
+
+    #[test]
+    fn buffers_that_spill_one_after_another_each_have_their_own_file() {
+        let mut buffers: Vec<DiskSpillBuffer> = (0..64)
+            .map(|i| {
+                let mut buf = DiskSpillBuffer::with_config(DiskSpillConfig::with_threshold(20));
+                for part in 0..3 {
+                    buf.push(format!("{i:04}-{part:05}")).expect("pushed");
+                }
+                assert!(buf.has_spilled());
+                buf
+            })
+            .collect();
+        let paths: std::collections::HashSet<std::path::PathBuf> = buffers
+            .iter()
+            .filter_map(|b| b.spill_path.clone())
+            .collect();
+        assert_eq!(paths.len(), 64, "one file per buffer");
+        for (i, buf) in buffers.iter_mut().enumerate() {
+            let all = buf.drain_all().expect("drained");
+            assert_eq!(
+                all,
+                format!("{i:04}-00000{i:04}-00001{i:04}-00002"),
+                "buffer {i} reads back its own chunks and nobody else's"
+            );
+        }
     }
 
     #[test]

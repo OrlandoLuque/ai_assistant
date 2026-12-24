@@ -1,0 +1,22 @@
+# El fichero de volcado a disco de un flujo (V545).
+#
+# El nombre era `stream_spill_<pid>_<nanosegundos>.tmp` y se abria con
+# `create(true)`. En Windows el reloj no avanza en cada llamada, asi que dos
+# buferes que volcaban en el mismo tic compartian fichero y cada flujo leia de
+# vuelta los trozos del otro mezclados con los suyos. Se vio como dos pruebas
+# que fallaban a la vez, de tarde en tarde. Solo pasa entre hilos: en fila, crear
+# el fichero tarda mas que un tic, y por eso la mutacion se prueba sobre el nombre.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/streaming_spill.toml
+
+features = "advanced-streaming"
+filter = "streaming"
+
+[[mutation]]
+id = "M1"
+file = "src/streaming.rs"
+filter = "streaming::tests::two_spill_files_named_at_the_same_instant_get_different_names"
+invariant = "dos ficheros de volcado nombrados en el mismo instante tienen nombres distintos"
+before = """    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);"""
+after = """    let seq = SPILL_SEQ.load(std::sync::atomic::Ordering::Relaxed);"""
+occurrences = 1

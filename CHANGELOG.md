@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v429 (2026-12-24) - V545: dos flujos que volcaban a disco en el mismo instante compartian fichero temporal y cada uno leia de vuelta los trozos del otro (0.2.512)
+
+**Lo que fallaba.** `DiskSpillBuffer` nombraba su fichero de volcado
+`stream_spill_<pid>_<nanosegundos>.tmp` y lo abria con `create(true)`. Dos buferes
+que volcaban en el mismo instante, desde dos hilos, obtenian el mismo nombre, y
+como `create(true)` abre un fichero que ya existe, los dos escribian en el. Al
+leer de vuelta, cada flujo recibia sus trozos mezclados con los del otro.
+
+**Como se encontro.** La bateria de puertas de V544 salio roja en el conjunto
+minimo con dos pruebas de `streaming` caidas a la vez, y la salida de una traia
+dentro, entre sus `AAAAAAAAAA` y `BBBBBBBBBB`, los cuarenta trozos numerados de
+la otra. No era una prueba inestable: era el defecto, visto por una vez.
+
+**El arreglo.** El nombre lleva ademas un contador del proceso
+(`spill_file_name`), y el fichero se abre con `create_new`, que rechaza un nombre
+que ya existe en vez de compartirlo.
+
+**Lo que NO es:**
+
+- No hay constancia de que haya pasado fuera de las pruebas. Hace falta que dos
+  flujos del mismo proceso pasen del umbral de memoria (10 MiB por defecto) en
+  el mismo instante del reloj.
+- Entre dos PROCESOS el nombre ya llevaba el pid; eso no cambia.
+- Mi primera prueba no discriminaba: sesenta y cuatro buferes en fila nunca
+  chocan, porque crear el fichero tarda mas que un tic, y la mutacion sobrevivio.
+  La que queda prueba el nombre a un instante fijo, y otra lo hace con ocho hilos
+  soltados a la vez.
+
+**Verificacion:** 1 mutacion nueva (`streaming_spill.toml`), muere. Bateria de puertas 35 de 35 en verde. Tests, con V544 y V545 juntos: 9.335 con `FEATURES_STD` (+13: 10 de V544 y 3 de V545; 4 ignorados), 7.531 con `--features full`, 7.985 con `FEATURES_NETWORK` y 5.398 con el minimo de ocho (+3: `streaming` esta en el minimo y `multi_agent` no). Las lineas de codigo pasan de 574K a 578K: medidas, 578.146.
+
 ## [Unreleased] - v428 (2026-12-24) - V544: los seis patrones de conversacion entre agentes no llamaban a ningun modelo y fabricaban cada respuesta con una frase fija; ahora contesta lo que se les inyecte, y sin nada que conteste lo dicen (0.2.511)
 
 **Lo que fallaba.** `PatternRunner` (debate, enjambre, rueda, cadena, anidado y
