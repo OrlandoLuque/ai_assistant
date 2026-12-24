@@ -988,8 +988,9 @@ jobs:
     name: Functional Test Battery
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    # V154 (#1A): the in-repo `ai_test_harness` runs 585 functional tests
-    # across 131 categories. It is NOT cfg-gated like the lib unit tests,
+    # V154 (#1A): the in-repo `ai_test_harness` runs 694 functional tests
+    # across 135 categories (measured 2026-12-24, V551; it said 585 and 131,
+    # which was the count of V154). It is NOT cfg-gated like the lib unit tests,
     # so it catches a class of bug the `test` job above structurally
     # cannot — feature-graph breaks (a `dep:X` vs feature `X` drift that
     # disables a code path AND its gated tests at once; see V152), heuristic
@@ -1011,10 +1012,10 @@ jobs:
       #
       # Va antes de la bateria y en este trabajo porque el binario ya esta
       # compilado aqui: el paso cuesta segundos. Y va primero porque falla en
-      # milisegundos, asi que no tiene sentido esperar a los 585 tests.
+      # milisegundos, asi que no tiene sentido esperar a los 694 tests.
       - name: Feature coverage ratchet
         run: cargo test --bin ai_test_harness --features "full,browser" -- feature_matrix::tests
-      - name: Run full battery (585 tests / 131 categories)
+      - name: Run full battery (694 tests / 135 categories)
         # --all runs every category; --no-color keeps logs clean. Two
         # tests are skipped automatically when Ollama is not reachable
         # (CI has no Ollama), which does not fail the run.

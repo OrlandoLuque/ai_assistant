@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v435 (2026-12-24) - V551: la bateria de extremo a extremo decia 585 tests en CI y 609 en la web; medida hoy son 694 en 135 categorias (0.2.518)
+
+`ai_test_harness --all` se midio por ultima vez en julio (609). El comentario y
+el nombre del paso en `ci.yml` seguian en 585 y 131 categorias, que es la cifra
+de V154, y la web daba 609 con un comando al que le faltaban las features y que
+por tanto no arranca.
+
+Medido el 2026-12-24 con el comando de CI,
+`cargo run --bin ai_test_harness --features "full,browser" -- --all --no-color`:
+**694 tests en 135 categorias, todos en verde**, en 88 segundos. Dos se saltan
+solos porque aqui no habia Ollama ni servidor local en marcha, igual que en CI,
+y hay otras 8 categorias que miden modelos y solo corren con `--benchmarks`.
+
+**Lo que NO es:** en `ci.yml` cambian un comentario y el nombre de un paso, no lo
+que se ejecuta. Las otras filas de esa tabla de la web (tests de integracion, de
+red distribuida y P2P) no se han vuelto a medir.
+
+**Verificacion:** la bateria de extremo a extremo, entera; las puertas que leen
+`ci.yml` y la web. No se repitio la bateria de puertas completa: no cambia
+codigo.
+
 ## [Unreleased] - v434 (2026-12-24) - V550: «rust?» no era la palabra «rust», asi que un procedimiento se ofrecia o no segun donde cayeran sus palabras en la frase (0.2.517)
 
 **Lo que fallaba.** Las busquedas de procedimientos partian la pregunta y la
