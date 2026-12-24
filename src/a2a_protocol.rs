@@ -2,7 +2,21 @@
 //!
 //! This module implements the Google A2A protocol for inter-agent communication,
 //! including agent discovery via AgentCards, task lifecycle management, JSON-RPC 2.0
-//! transport, push notifications, and an agent directory for skill-based lookup.
+//! transport, and an agent directory for skill-based lookup.
+//!
+//! What it does **not** do, so the names are not read as more than they are:
+//!
+//! - **Push notifications are not sent.** [`A2AServer::register_push`] stores a
+//!   configuration and nothing delivers to it.
+//! - **A task is finished when `tasks/send` returns.** The handler runs inside
+//!   the call, so a task is stored already completed or failed: there is no
+//!   task in progress to poll or cancel, and `input_required` is never entered.
+//! - **`sender_agent` is a label the caller writes, not authentication.** See
+//!   [`A2AServer::set_allowed_agents`]. A card's `auth_schemes` are advertised
+//!   and enforced by nothing here.
+//! - **Nothing serves or fetches `.well-known/agent.json`.** A card is read
+//!   with the `agent/card` method, and [`A2AServer::handle_request`] takes the
+//!   request as text: whoever exposes it brings the HTTP server.
 //!
 //! Gated behind the `a2a` feature flag.
 
@@ -497,7 +511,8 @@ impl JsonRpcResponse {
 // Push Notifications
 // =============================================================================
 
-/// A push notification sent when a task's status changes.
+/// The shape of a push notification about a task's status. Nothing in this
+/// crate sends one: see the module documentation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushNotification {
     pub task_id: String,
@@ -582,17 +597,27 @@ impl A2AServer {
     /// When non-empty, only `tasks/send` requests whose `sender_agent` param
     /// matches an entry in this set will be accepted; all others are rejected
     /// with `UNAUTHORIZED_AGENT`. An empty set disables the check (open mode).
+    ///
+    /// **This is not authentication.** `sender_agent` is a field of the
+    /// request that the caller fills in, so anyone who knows an allowed name
+    /// passes. It keeps out callers that do not name themselves, and routes
+    /// by declared sender; proving who the caller is belongs to the transport
+    /// in front of this server (TLS client certificates, a verified token).
+    /// It applies to `tasks/send` only: `agent/card`, `tasks/get` and
+    /// `tasks/cancel` are answered to anyone.
     pub fn set_allowed_agents(&self, agents: HashSet<String>) {
-        if let Ok(mut allowed) = self.allowed_agents.lock() {
-            *allowed = agents;
-        }
+        *self
+            .allowed_agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = agents;
     }
 
     /// Add a single agent identifier to the allowlist.
     pub fn allow_agent(&self, agent_id: impl Into<String>) {
-        if let Ok(mut allowed) = self.allowed_agents.lock() {
-            allowed.insert(agent_id.into());
-        }
+        self.allowed_agents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(agent_id.into());
     }
 
     /// Return a reference to the agent card.
@@ -733,8 +758,14 @@ impl A2AServer {
     }
 
     fn handle_tasks_send(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-        // --- Authentication: check sender against allowlist ---
-        if let Ok(allowed) = self.allowed_agents.lock() {
+        // --- Declared sender against the allowlist (a label, not proof) ---
+        // A poisoned lock is read anyway: skipping the check because the
+        // list could not be read would let everybody in (V553).
+        {
+            let allowed = self
+                .allowed_agents
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !allowed.is_empty() {
                 let sender = request
                     .params
@@ -3067,6 +3098,35 @@ mod tests {
     }
 
     // ---- Allowed-agents authorization tests ----
+
+    #[test]
+    fn an_allowlist_that_could_not_be_locked_cleanly_still_refuses() {
+        // A thread panicked while holding the list. Until V553 the check was
+        // `if let Ok(..) = lock()`, so from then on everybody was let in.
+        let server = std::sync::Arc::new(make_echo_server());
+        server.allow_agent("planner");
+        let poisoner = server.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.allowed_agents.lock().expect("first lock");
+            panic!("poison the allowlist");
+        })
+        .join();
+        assert!(server.allowed_agents.is_poisoned());
+
+        let message =
+            serde_json::to_value(A2AMessage::text(MessageRole::User, "hi")).expect("json");
+        let ask = |params: serde_json::Value| -> JsonRpcResponse {
+            serde_json::from_str(&server.handle_request(&rpc_request("tasks/send", Some(params))))
+                .expect("a response")
+        };
+        let refused = ask(serde_json::json!({ "message": message.clone() }));
+        assert_eq!(refused.error.map(|e| e.code), Some(UNAUTHORIZED_AGENT));
+        let allowed = ask(serde_json::json!({ "message": message, "sender_agent": "planner" }));
+        assert!(allowed.error.is_none(), "{:?}", allowed.error);
+        // And the list can still be changed.
+        server.allow_agent("reviewer");
+        server.set_allowed_agents(HashSet::new());
+    }
 
     #[test]
     fn test_server_allowed_agents_rejects_unknown_sender() {

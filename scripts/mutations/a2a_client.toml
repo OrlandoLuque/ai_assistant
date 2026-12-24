@@ -66,3 +66,21 @@ invariant = "el plazo configurado es el de la peticion"
 before = """        http.timeout = self.timeout;"""
 after = """        http.timeout = Self::DEFAULT_TIMEOUT;"""
 occurrences = 1
+
+# ===========================================================================
+# V553: la lista de permitidos del servidor
+# ===========================================================================
+
+# La forma de antes: `if let Ok(..) = lock()`, que con el cerrojo envenenado se
+# saltaba la comprobacion y dejaba pasar a todos.
+[[mutation]]
+id = "M7"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol::tests::an_allowlist_that_could_not_be_locked_cleanly_still_refuses"
+invariant = "si la lista de permitidos no se pudo bloquear limpiamente, se sigue comprobando"
+before = """                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !allowed.is_empty() {"""
+after = """                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !allowed.is_empty() && !self.allowed_agents.is_poisoned() {"""
+occurrences = 1
+

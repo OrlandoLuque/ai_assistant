@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v437 (2026-12-24) - V553: la lista de permitidos del servidor A2A se llamaba autenticacion sin serlo, y si su cerrojo quedaba envenenado dejaba pasar a todo el mundo (0.2.520)
+
+**Dos cosas en `A2AServer`:**
+
+- **Fallaba abierto.** La comprobacion era `if let Ok(allowed) = lock()`. Si un
+  hilo entraba en panico con el cerrojo cogido, a partir de ahi `lock()` devolvia
+  `Err`, la comprobacion se saltaba y cualquier remitente pasaba. Ahora se lee la
+  lista igualmente. Lo mismo `set_allowed_agents` y `allow_agent`, que en ese
+  estado no hacian nada sin decirlo.
+- **No es autenticacion, y lo decia.** `sender_agent` es un campo de la peticion
+  que escribe quien llama: quien conozca un nombre permitido, pasa. La
+  documentacion lo dice ahora, y que solo se aplica a `tasks/send`.
+
+La cabecera del modulo dice ademas lo que el modulo no hace: no envia
+notificaciones push (`register_push` guarda la configuracion y nadie entrega),
+una tarea esta terminada cuando `tasks/send` vuelve, `auth_schemes` se anuncia y
+nadie lo exige, y nada sirve ni lee `.well-known/agent.json`.
+
+**Lo que NO es:** no anade autenticacion. Probar quien llama es cosa del
+transporte que se ponga delante (certificado de cliente, un token verificado).
+
+**Verificacion:** 1 prueba que envenena el cerrojo de verdad y 1 mutacion (M7 de
+`a2a_client.toml`), muere.
+
 ## [Unreleased] - v436 (2026-12-24) - V552: la guia ensenaba una `create_multi_agent_session` que no existe, traspasos que «detectan ciclos» y agentes distribuidos «conectados al asistente»; ahora dice lo que hace el codigo (0.2.519)
 
 Salio de pasar un auditor por `multi_agent.rs`, `a2a_protocol.rs` y
