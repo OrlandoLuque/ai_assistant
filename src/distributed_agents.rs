@@ -1,7 +1,24 @@
-//! Distributed agents — multi-node agent execution
+//! Distributed agents — a ledger of which node has which task
 //!
-//! Runs autonomous agents across distributed nodes using the existing
-//! DHT, CRDT, and coordinator infrastructure.
+//! [`DistributedAgentManager`] keeps, **in this process**, the nodes that
+//! were registered, the tasks submitted, who claimed each and what result was
+//! reported, plus map-reduce jobs as a list of map tasks and their results.
+//!
+//! It is bookkeeping, and the names promise more than that:
+//!
+//! - **Nothing is sent to another node.** There is no transport, DHT or CRDT
+//!   here: the only thing this module takes from `distributed` is the
+//!   `NodeId` type. Whoever uses it carries tasks and results between nodes.
+//! - **Nothing is executed.** No agent is run for a task; a task stays
+//!   `Queued` until some caller claims it and reports a result.
+//! - **Map-reduce is not run either.** The caller records each map result and
+//!   the reduce result; the manager checks that they belong to the job and
+//!   arrive in order.
+//! - **Heartbeats are recorded and acted on by nothing**: a stale node's task
+//!   is not requeued.
+//!
+//! This header said "Runs autonomous agents across distributed nodes using
+//! the existing DHT, CRDT, and coordinator infrastructure" until V552.
 
 use crate::distributed::NodeId;
 use std::collections::HashMap;
@@ -331,8 +348,16 @@ impl DistributedAgentManager {
     /// Record a result for one map task inside a map-reduce job.
     /// If all map tasks now have results the job status transitions to `Reducing`.
     /// Returns `true` if the result was recorded.
+    ///
+    /// `false` for a `task_desc` that is not one of the job's map tasks
+    /// (V554). Until then any string was accepted, and since the job moved to
+    /// `Reducing` on a count, results for tasks nobody asked for could finish
+    /// the map phase with the real ones still missing.
     pub fn record_map_result(&mut self, job_id: &str, task_desc: &str, result: &str) -> bool {
         if let Some(job) = self.mr_jobs.get_mut(job_id) {
+            if !job.map_tasks.iter().any(|t| t == task_desc) {
+                return false;
+            }
             // Only accept results while still in Pending or Mapping phase.
             match job.status {
                 MapReduceStatus::Pending => {
@@ -365,8 +390,15 @@ impl DistributedAgentManager {
     }
 
     /// Store the reduce result and mark the job as completed.
+    ///
+    /// `false` unless the job is in `Reducing`, that is, unless every map
+    /// task has its result (V554). Until then a job could be completed from
+    /// any state, including with no map result at all.
     pub fn complete_reduce(&mut self, job_id: &str, result: &str) -> bool {
         if let Some(job) = self.mr_jobs.get_mut(job_id) {
+            if !matches!(job.status, MapReduceStatus::Reducing) {
+                return false;
+            }
             job.reduce_result = Some(result.to_string());
             job.status = MapReduceStatus::Completed;
             true
@@ -580,6 +612,33 @@ mod tests {
 
         let job = mgr.get_mr_job(&id).unwrap();
         assert!(matches!(job.status, MapReduceStatus::Reducing));
+    }
+
+    #[test]
+    fn a_map_result_for_a_task_the_job_does_not_have_is_refused() {
+        let mut mgr = make_manager();
+        let id = mgr.submit_map_reduce(vec!["a".into(), "b".into()], "mapper", "reduce", "reducer");
+        assert!(!mgr.record_map_result(&id, "not-a-task", "x"));
+        assert!(!mgr.record_map_result(&id, "also-not", "y"));
+        let job = mgr.get_mr_job(&id).unwrap();
+        assert!(job.map_results.is_empty());
+        assert!(
+            matches!(job.status, MapReduceStatus::Pending),
+            "two strangers do not finish a two-task map phase"
+        );
+    }
+
+    #[test]
+    fn a_job_is_not_reduced_before_its_map_phase_is_complete() {
+        let mut mgr = make_manager();
+        let id = mgr.submit_map_reduce(vec!["a".into(), "b".into()], "mapper", "reduce", "reducer");
+        assert!(!mgr.complete_reduce(&id, "too early"), "nothing mapped");
+        mgr.record_map_result(&id, "a", "result-a");
+        assert!(!mgr.complete_reduce(&id, "still early"), "one of two");
+        assert!(mgr.get_mr_job(&id).unwrap().reduce_result.is_none());
+        mgr.record_map_result(&id, "b", "result-b");
+        assert!(mgr.complete_reduce(&id, "now"));
+        assert!(!mgr.complete_reduce(&id, "twice"), "already completed");
     }
 
     // 11. test_map_reduce_reduce

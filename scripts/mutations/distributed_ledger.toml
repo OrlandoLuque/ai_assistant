@@ -1,0 +1,27 @@
+# El libro de tareas de los agentes distribuidos (V554).
+#
+# `DistributedAgentManager` no envia ni ejecuta nada: apunta. Lo minimo que se
+# le pide a un libro es que no acepte apuntes que no cuadran.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/distributed_ledger.toml
+
+features = "full,distributed-agents"
+filter = "distributed_agents"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_agents.rs"
+filter = "distributed_agents::tests::a_map_result_for_a_task_the_job_does_not_have_is_refused"
+invariant = "un resultado de una tarea que el trabajo no tiene no cuenta para terminar la fase de map"
+before = """            if !job.map_tasks.iter().any(|t| t == task_desc) {"""
+after = """            if false {"""
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_agents.rs"
+filter = "distributed_agents::tests::a_job_is_not_reduced_before_its_map_phase_is_complete"
+invariant = "un trabajo no se da por reducido antes de tener todos sus resultados de map"
+before = """            if !matches!(job.status, MapReduceStatus::Reducing) {"""
+after = """            if false {"""
+occurrences = 1

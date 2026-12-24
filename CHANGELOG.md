@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v438 (2026-12-24) - V554: el libro de agentes distribuidos aceptaba resultados de tareas que el trabajo no tenia y daba por reducido un trabajo sin resultados (0.2.521)
+
+`DistributedAgentManager` no envia nada a otro nodo ni ejecuta ningun agente:
+apunta nodos, tareas y resultados en este proceso. La cabecera del modulo decia
+«Runs autonomous agents across distributed nodes using the existing DHT, CRDT,
+and coordinator infrastructure»; lo unico que toma de `distributed` es el tipo
+`NodeId`. Ahora dice lo que es.
+
+Y dos apuntes que no cuadraban:
+
+- `record_map_result` aceptaba cualquier texto como tarea, y como la fase de map
+  se daba por terminada al igualar el numero, dos resultados de tareas ajenas
+  cerraban una fase de dos con las de verdad sin hacer. Ahora se rechazan.
+- `complete_reduce` marcaba el trabajo como completado desde cualquier estado,
+  tambien sin ningun resultado de map. Ahora exige que la fase de map haya
+  terminado.
+
+**Lo que NO es:** sigue sin haber distribucion. Los latidos se apuntan y nadie
+actua sobre ellos, y `claim_task` no comprueba que el nodo este registrado ni que
+su perfil sea el de la tarea.
+
+**Verificacion:** 2 pruebas y 2 mutaciones nuevas (`distributed_ledger.toml`),
+mueren las 2.
+
 ## [Unreleased] - v437 (2026-12-24) - V553: la lista de permitidos del servidor A2A se llamaba autenticacion sin serlo, y si su cerrojo quedaba envenenado dejaba pasar a todo el mundo (0.2.520)
 
 **Dos cosas en `A2AServer`:**
