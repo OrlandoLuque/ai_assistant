@@ -1,0 +1,22 @@
+# Lo que apunta el orquestador (V555).
+#
+# Salio de auditar `multi_agent.rs` buscando lo que promete mas de lo que hace.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/multi_agent_bookkeeping.toml
+
+features = "full"
+filter = "multi_agent"
+
+# Hasta V555 una dependencia que el orquestador no conocia se saltaba.
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_task_that_depends_on_an_unknown_task_is_not_assigned"
+invariant = "una dependencia que no existe no es una dependencia cumplida"
+before = """                Some(dep_task) if dep_task.status == TaskStatus::Completed => {}
+                _ => return Err(OrchestrationError::DependencyNotMet),"""
+after = """                Some(dep_task) if dep_task.status != TaskStatus::Completed => {
+                    return Err(OrchestrationError::DependencyNotMet)
+                }
+                _ => {}"""
+occurrences = 1

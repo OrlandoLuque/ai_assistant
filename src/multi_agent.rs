@@ -182,11 +182,21 @@ impl AgentTask {
 }
 
 /// Orchestration strategy
+/// How [`AgentOrchestrator::auto_assign_tasks`] pairs tasks with idle agents.
+///
+/// It is an **assignment** policy and nothing else: the orchestrator runs no
+/// task under any of them, it only records who has which. And only two of the
+/// five differ today: `BestFit` picks an agent with the task's required role,
+/// `RoundRobin` pairs the i-th task with the i-th idle agent, and
+/// `Sequential`, `Parallel` and `Pipeline` all take the first idle agent.
+/// The three names are kept for callers that already use them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OrchestrationStrategy {
     Sequential,
+    /// Assigns like `Sequential`. Nothing runs in parallel.
     Parallel,
+    /// Assigns like `Sequential`. No output is piped between tasks.
     Pipeline,
     RoundRobin,
     BestFit,
@@ -253,11 +263,13 @@ impl AgentOrchestrator {
         };
 
         // Check dependencies
+        // A dependency the orchestrator does not know is not a completed
+        // one. Until V555 it was skipped, so a task that depended on a
+        // mistyped or never-added id was assigned as if nothing held it.
         for dep_id in &dependencies {
-            if let Some(dep_task) = self.tasks.get(dep_id) {
-                if dep_task.status != TaskStatus::Completed {
-                    return Err(OrchestrationError::DependencyNotMet);
-                }
+            match self.tasks.get(dep_id) {
+                Some(dep_task) if dep_task.status == TaskStatus::Completed => {}
+                _ => return Err(OrchestrationError::DependencyNotMet),
             }
         }
 
@@ -2503,11 +2515,20 @@ impl HandoffManager {
             .any(|h| h.success && h.from_agent == to && h.to_agent == from)
     }
 
-    /// Execute a handoff request.
+    /// Record a handoff request.
     ///
-    /// Validates that both agents exist, checks for circular handoffs, computes
-    /// the number of messages that would be transferred based on the policy,
-    /// and records the result.
+    /// Validates that both agents are registered and differ, and writes the
+    /// handoff down. **It transfers nothing**: the manager holds no
+    /// conversation, so `transferred_messages` is what the policy asks for
+    /// (`LastN(5)` says 5 whatever the history holds, `Summary` says 1 and
+    /// nothing is summarized, `Full` says `usize::MAX`), for the caller to
+    /// carry out. And it does **not** refuse a hand-back: handing a
+    /// conversation back to where it came from is ordinary. A caller that
+    /// wants to stop two agents passing it to and fro asks
+    /// [`detect_circular_handoff`](Self::detect_circular_handoff) first.
+    ///
+    /// This said "checks for circular handoffs" until V552, and nothing here
+    /// did.
     pub fn request_handoff(
         &mut self,
         request: HandoffRequest,
@@ -2565,13 +2586,33 @@ impl Default for HandoffManager {
 // LLM Enhancement: Multi-Agent Response Synthesis (V68)
 // ============================================================================
 
-/// Result of LLM-based response synthesis from multiple agents.
+/// Who produced a [`ResponseSynthesis`] (V555).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SynthesisSource {
+    /// A model read the responses and wrote one.
+    Model,
+    /// No model did: this is the longest response, unchanged, and the
+    /// confidence is a fixed number, not a measurement.
+    LongestResponse,
+    /// There were no responses.
+    Nothing,
+}
+
+/// One answer out of several agents' responses.
 #[derive(Debug, Clone)]
 pub struct ResponseSynthesis {
     /// The synthesized best answer.
     pub synthesis: String,
-    /// Confidence in the synthesis (0.0 to 1.0).
+    /// Confidence in the synthesis (0.0 to 1.0). With
+    /// [`SynthesisSource::LongestResponse`] it is 0.7 for a single response
+    /// and 0.5 otherwise: a constant.
     pub confidence: f64,
+    /// Whether a model wrote this or it is the longest response (V555).
+    /// Until then the two could not be told apart: a model that was missing,
+    /// switched off, down or unreadable all returned the longest string with
+    /// the same shape as a synthesis.
+    pub source: SynthesisSource,
 }
 
 /// Configuration for multi-agent response synthesis.
@@ -2638,6 +2679,7 @@ impl ResponseSynthesizer {
                     return Some(ResponseSynthesis {
                         synthesis: synthesis.to_string(),
                         confidence: confidence.clamp(0.0, 1.0),
+                        source: SynthesisSource::Model,
                     });
                 }
             }
@@ -2661,6 +2703,7 @@ impl ResponseSynthesizer {
             ResponseSynthesis {
                 synthesis: String::new(),
                 confidence: 0.0,
+                source: SynthesisSource::Nothing,
             }
         } else {
             let best = responses
@@ -2670,6 +2713,7 @@ impl ResponseSynthesizer {
             ResponseSynthesis {
                 synthesis: best.1.to_string(),
                 confidence: if responses.len() == 1 { 0.7 } else { 0.5 },
+                source: SynthesisSource::LongestResponse,
             }
         };
 
@@ -4310,6 +4354,51 @@ mod tests {
             let _im = session.interaction_manager();
             // Just verify we can access it without panic
         }
+    }
+
+    #[test]
+    fn a_task_that_depends_on_an_unknown_task_is_not_assigned() {
+        let mut orch = AgentOrchestrator::new(OrchestrationStrategy::Sequential);
+        orch.register_agent(Agent::new("a1", "Agent", AgentRole::Executor));
+        let mut task = AgentTask::new("t1", "depends on a typo");
+        task.dependencies.push("no-such-task".to_string());
+        orch.add_task(task);
+        assert_eq!(
+            orch.assign_task("t1", "a1"),
+            Err(OrchestrationError::DependencyNotMet)
+        );
+    }
+
+    #[test]
+    fn a_synthesis_says_whether_a_model_wrote_it() {
+        let responses = [("a", "short"), ("b", "a much longer response")];
+        let on = ResponseSynthesizer::new(SynthesisConfig { llm_enhanced: true });
+        let model = crate::llm_enhance::MockLlm::new(r#"{"synthesis":"merged","confidence":0.9}"#);
+        let by_model = on.synthesize_responses_with_llm(&responses, Some(&model));
+        assert_eq!(
+            (by_model.synthesis.as_str(), by_model.source),
+            ("merged", SynthesisSource::Model)
+        );
+
+        // Every way of not having a model's answer says so.
+        let prose = crate::llm_enhance::MockLlm::new("I think b is right.");
+        let down = crate::llm_enhance::MockLlm::failing();
+        let off = ResponseSynthesizer::new(SynthesisConfig {
+            llm_enhanced: false,
+        });
+        for fallback in [
+            on.synthesize_responses_with_llm(&responses, None),
+            on.synthesize_responses_with_llm(&responses, Some(&prose)),
+            on.synthesize_responses_with_llm(&responses, Some(&down)),
+            off.synthesize_responses_with_llm(&responses, Some(&model)),
+        ] {
+            assert_eq!(fallback.synthesis, "a much longer response");
+            assert_eq!(fallback.source, SynthesisSource::LongestResponse);
+        }
+        assert_eq!(
+            on.synthesize_responses_with_llm(&[], None).source,
+            SynthesisSource::Nothing
+        );
     }
 
     // ----- V544: something answers for the agents, or the run says so -----

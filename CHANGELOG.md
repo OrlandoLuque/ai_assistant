@@ -5,6 +5,41 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v439 (2026-12-24) - V555: una tarea que dependia de otra desconocida se asignaba igual, y la «sintesis» de varias respuestas era la mas larga sin que nada lo dijera (0.2.522)
+
+Dos cosas de `multi_agent.rs` que salieron de la misma auditoria. Van juntas
+porque comparten fichero y prueba contigua; son independientes.
+
+**1. Dependencias desconocidas.** En `AgentOrchestrator::assign_task` las
+dependencias se comprobaban con `if let Some(dep) = self.tasks.get(id)`: una
+dependencia mal escrita, o de una tarea que nunca se anadio, se saltaba. Ahora
+una dependencia desconocida es una dependencia sin cumplir.
+
+**2. De donde sale una sintesis.**
+`ResponseSynthesizer::synthesize_responses_with_llm` devuelve la sintesis de un
+modelo si lo hay, esta activado, contesta y se le entiende. Si falla cualquiera
+de las cuatro cosas devuelve **la respuesta mas larga** con una confianza fija
+(0,7 con una sola respuesta, 0,5 con varias). `ResponseSynthesis` solo llevaba
+el texto y la confianza, asi que las dos tenian la misma forma, y por defecto
+(`llm_enhanced: false`) el resultado es siempre la mas larga aunque se le pase
+un modelo. Ahora lleva `source`: `Model`, `LongestResponse` o `Nothing`.
+
+De paso, la documentacion de `OrchestrationStrategy` dice lo que es: una
+politica de emparejar tareas con agentes libres, que no ejecuta nada, y en la que
+`Parallel` y `Pipeline` asignan hoy igual que `Sequential`. Y la de
+`HandoffManager::request_handoff` deja de decir que comprueba ciclos.
+
+**Cambia la API publica:** un campo publico mas en `ResponseSynthesis`.
+
+**Lo que NO es:** las tres estrategias siguen siendo la misma; el sintetizador
+sigue sin que nadie lo llame fuera de su modulo; y que un traspaso no rechace la
+vuelta es deliberado, porque devolver una conversacion a quien la paso es lo
+normal.
+
+**Verificacion:** 2 pruebas y 2 mutaciones nuevas (`multi_agent_bookkeeping.toml`
+y `response_synthesis.toml`), mueren las 2. **La tanda V552-V555 se verifico con
+una sola bateria de puertas: 35 de 35 en verde.** Tests de la tanda: 9.354 con `FEATURES_STD` (+5: 1 de V553, 2 de V554 y 2 de V555; 4 ignorados), 7.538 con `--features full` (+2: `a2a` y `distributed-agents` no estan en `full`), 7.992 con `FEATURES_NETWORK` (+2) y 5.401 con el minimo de ocho (sin cambio).
+
 ## [Unreleased] - v438 (2026-12-24) - V554: el libro de agentes distribuidos aceptaba resultados de tareas que el trabajo no tenia y daba por reducido un trabajo sin resultados (0.2.521)
 
 `DistributedAgentManager` no envia nada a otro nodo ni ejecuta ningun agente:

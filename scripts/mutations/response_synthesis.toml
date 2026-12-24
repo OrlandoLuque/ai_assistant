@@ -1,0 +1,16 @@
+# De donde sale una sintesis de varias respuestas (V556).
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/response_synthesis.toml
+
+features = "full"
+filter = "multi_agent"
+
+# Hasta V556 la respuesta mas larga y la sintesis de un modelo eran indistinguibles.
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_synthesis_says_whether_a_model_wrote_it"
+invariant = "una sintesis que no escribio un modelo lo dice"
+before = """                source: SynthesisSource::LongestResponse,"""
+after = """                source: SynthesisSource::Model,"""
+occurrences = 1

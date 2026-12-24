@@ -875,7 +875,8 @@ pub use multi_agent::{
     HandoffRequest, HandoffResult, LlmPatternResponder, MessageBus, MessageType,
     OrchestrationError, OrchestrationStatus, OrchestrationStrategy, PatternAgent, PatternConfig,
     PatternMessage, PatternResponder, PatternResult, PatternRunner, PatternTurn, SharedContext,
-    SimulatedResponder, TaskDispatcher, TaskStatus, TerminationCondition, TurnKind,
+    SimulatedResponder, SynthesisSource, TaskDispatcher, TaskStatus, TerminationCondition,
+    TurnKind,
 };
 
 #[cfg(feature = "multi-agent")]
