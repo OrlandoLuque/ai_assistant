@@ -6117,20 +6117,28 @@ println!("This call cost: ${:.4}", cost);
 
 **Why**: Different multi-agent tasks call for different coordination topologies. A debate pattern works for adversarial fact-checking, round-robin for iterative refinement, broadcast for parallel brainstorming. Handoffs enable specialization: a general agent can route to domain experts, transferring exactly as much context as needed.
 
+**Who speaks, and what says it (V544)**: the pattern decides who speaks, in what order and on what; a **responder** produces what each agent says. `with_llm(model, max_tokens)` asks any `LlmEnhancer`, with a prompt made of the agent's system prompt, its role, the subject, the last eight messages and what the turn is for (`pattern_prompt`); what other agents said goes in as data. `with_responder` takes any `Fn(&PatternTurn) -> Result<String, String>`. **Without a responder `run` returns `OrchestrationError::NoResponder`**, and a turn that cannot be answered ends the run with `ResponderFailed`, keeping what was said until then. Until V544 no pattern called a model: every "response" was a fixed sentence echoing its input, and the agents' system prompts were never read. That placeholder text still exists for tests and for seeing a pattern's shape, as `SimulatedResponder`, and has to be asked for by name.
+
+What each agent is given: in a **debate** the judge does not argue, and decides on the whole transcript; in a **pipeline** each stage gets the output of the one before; in a **nested chat** the sub-agents get what the master delegated and the master gets their answers; in a **broadcast** no agent sees another's answer. `TerminationCondition::Consensus` still compares the last answers for exact equality, which models rarely produce: with a model, bound the run with `max_rounds`.
+
 ```rust
 use ai_assistant::multi_agent::{
     ConversationPattern, PatternRunner, PatternConfig, PatternAgent,
-    TerminationCondition,
     HandoffManager, HandoffRequest, ContextTransferPolicy,
 };
+use std::sync::Arc;
+
+// Any `LlmEnhancer`: a provider-backed one in an application.
+let model: Arc<dyn ai_assistant::llm_enhance::LlmEnhancer> =
+    Arc::new(ai_assistant::llm_enhance::MockLlm::new("..."));
 
 // --- Debate Pattern ---
 let config = PatternConfig::new()
-    .with_max_rounds(5)
-    .with_termination(TerminationCondition::JudgeDecision)
+    .with_max_rounds(2)
     .with_judge("judge-1");
 
-let mut runner = PatternRunner::new(ConversationPattern::Debate, config);
+let mut runner = PatternRunner::new(ConversationPattern::Debate, config)
+    .with_llm(model.clone(), 300);
 runner.add_agent(PatternAgent::new(
     "pro-1", "Proponent", "debater",
     "Argue in favor of the proposition.",
@@ -6152,7 +6160,8 @@ if let Some(verdict) = &result.final_output {
 
 // --- Broadcast Pattern ---
 let config = PatternConfig::new().with_max_rounds(1);
-let mut broadcast = PatternRunner::new(ConversationPattern::Broadcast, config);
+let mut broadcast = PatternRunner::new(ConversationPattern::Broadcast, config)
+    .with_llm(model, 300);
 broadcast.add_agent(PatternAgent::new("a1", "Analyst", "analyst", "Analyze from a financial perspective."));
 broadcast.add_agent(PatternAgent::new("a2", "Engineer", "engineer", "Analyze from a technical perspective."));
 let result = broadcast.run("Evaluate this startup idea")?;
@@ -6175,7 +6184,7 @@ println!("Handoff {}: transferred {} messages",
 );
 ```
 
-**Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
+**Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `PatternResponder`, `PatternTurn`, `TurnKind`, `LlmPatternResponder`, `SimulatedResponder`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
 
 **Feature flag**: `multi-agent`
 

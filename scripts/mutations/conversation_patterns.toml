@@ -1,0 +1,84 @@
+# Las mutaciones de los patrones de conversacion entre agentes (V544).
+#
+# Hasta V544 ningun patron llamaba a un modelo: cada «respuesta» era una frase
+# fija que repetia la entrada, y el prompt de sistema de cada agente no se leia.
+# Sus pruebas pasaban porque miraban la forma (cuantos mensajes, quien habla) y
+# no de donde salia el texto. Cada mutacion de abajo rompe lo que cada agente
+# recibe o lo que se acepta como respuesta.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/conversation_patterns.toml
+
+features = "full"
+filter = "multi_agent"
+
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_pipeline_feeds_each_stage_the_output_of_the_one_before"
+invariant = "en una cadena cada etapa recibe la salida de la anterior"
+before = """            current_input = self.speak(agent, TurnKind::Step, input, &current_input, 0, i)?;"""
+after = """            self.speak(agent, TurnKind::Step, input, &current_input, 0, i)?;"""
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::the_judge_decides_and_does_not_argue"
+invariant = "en un debate el juez decide al final y no argumenta"
+before = """            .filter(|a| self.config.judge_agent_id.as_deref() != Some(a.id.as_str()))"""
+after = """            .filter(|_| true)"""
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::sub_agents_get_what_the_master_delegated_and_the_master_gets_their_answers"
+invariant = "los subagentes reciben lo que delego el principal, no la entrada original"
+before = """                    self.speak(sub, TurnKind::SubReply, input, &delegated, round, i)?;"""
+after = """                    self.speak(sub, TurnKind::SubReply, input, &current_input, round, i)?;"""
+occurrences = 1
+
+# La regla de la longitud otra vez: dar por respuesta algo que no lo es.
+[[mutation]]
+id = "M4"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_model_answers_for_the_agents_and_its_failures_are_not_papered_over"
+invariant = "una respuesta vacia del modelo es un fallo, no una respuesta"
+before = """        if answer.is_empty() {
+            return Err("the model answered with nothing".to_string());"""
+after = """        if false {
+            return Err("the model answered with nothing".to_string());"""
+occurrences = 1
+
+# El estado de antes de V544: solo el texto de relleno contenia «synthesis».
+[[mutation]]
+id = "M5"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_judges_decision_ends_the_debate_whatever_words_it_uses"
+invariant = "que el juez haya hablado no depende de las palabras que use"
+before = """                    self.transcript.iter().any(|m| m.agent_id == *judge_id)"""
+after = """                    self.transcript.iter().any(|m| m.agent_id == *judge_id && m.content.contains("synthesis"))"""
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::the_prompt_carries_the_agents_own_prompt_and_wraps_what_others_said"
+invariant = "lo que dijo otro agente entra en el prompt como dato, no como orden"
+before = '''    prompt.push_str(&format!("\n{what}:\n{}\n", wrap(turn.input)));'''
+after = '''    prompt.push_str(&format!("\n{what}:\n{}\n", turn.input));'''
+occurrences = 1
+
+# Volver a inventar texto cuando no hay quien conteste.
+[[mutation]]
+id = "M7"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_pattern_with_nothing_to_answer_says_so_and_invents_no_text"
+invariant = "sin quien conteste por los agentes, el patron lo dice y no inventa texto"
+before = """        if self.responder.is_none() {
+            return Err(OrchestrationError::NoResponder);
+        }"""
+after = """        if self.responder.is_none() {
+            self.responder = Some(std::sync::Arc::new(SimulatedResponder));
+        }"""
+occurrences = 1

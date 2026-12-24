@@ -5,6 +5,69 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v428 (2026-12-24) - V544: los seis patrones de conversacion entre agentes no llamaban a ningun modelo y fabricaban cada respuesta con una frase fija; ahora contesta lo que se les inyecte, y sin nada que conteste lo dicen (0.2.511)
+
+**Lo que fallaba.** `PatternRunner` (debate, enjambre, rueda, cadena, anidado y
+difusion) devolvia una transcripcion con turnos, rondas y un resultado final sin
+que ningun modelo hubiera contestado nada: cada «respuesta» era
+`"[nombre] pipeline step 0: processed '...'"` o su equivalente, y el prompt de
+sistema de cada agente no se leia nunca. El comentario de `run` lo decia («each
+agent's response is simulated»); la guia, en el §107, lo ensenaba como agentes
+que debaten y sacan un veredicto. Sus pruebas pasaban porque miraban la forma
+---cuantos mensajes, quien habla--- y no de donde salia el texto.
+
+**Como se encontro.** Preguntando como se comunican los agentes entre si y
+leyendo el cuerpo de `run_sequential` en vez de su firma.
+
+**Lo que hay ahora:**
+
+- **El patron decide quien habla, en que orden y sobre que; un `PatternResponder`
+  produce lo que dice.** `with_llm(modelo, max_tokens)` pregunta a cualquier
+  `LlmEnhancer`; `with_responder` acepta cualquier
+  `Fn(&PatternTurn) -> Result<String, String>`.
+- **Sin nada que conteste, `run` devuelve `OrchestrationError::NoResponder`.** Un
+  turno que no se puede contestar corta la ejecucion con `ResponderFailed` (el
+  agente y el motivo) y conserva lo dicho hasta entonces. Una respuesta vacia del
+  modelo es un fallo, no una respuesta.
+- **El prompt** (`pattern_prompt`): el prompt de sistema del agente, su papel, el
+  tema, los ultimos ocho mensajes y para que es el turno. Lo que dijeron los
+  otros agentes entra como dato, para que la respuesta de uno no le de ordenes al
+  siguiente.
+- **Lo que recibe cada uno, que antes daba igual porque nadie lo leia:**
+
+  | patron | antes | ahora |
+  |---|---|---|
+  | debate | el juez argumentaba como uno mas | el juez no argumenta y decide viendo todo el debate |
+  | anidado | cada subagente recibia la respuesta del subagente anterior | cada uno recibe lo que delego el principal, y el principal sus respuestas |
+  | difusion | --- | ningun agente ve lo que contesto otro |
+  | cadena | igual | cada etapa recibe la salida de la anterior |
+
+- **`TerminationCondition::JudgeDecision`** miraba si el texto del juez contenia la
+  palabra «synthesis», que solo escribia la frase de relleno. Ahora es que el juez
+  haya hablado.
+- El texto de relleno sigue existiendo como **`SimulatedResponder`**, para pruebas
+  y para ver la forma de un patron sin modelo, y hay que pedirlo por su nombre.
+  Las 27 pruebas que ya habia lo usan y no cambian.
+
+**Cambia la API publica:** quien llamara a `PatternRunner::new(..).run(..)` recibe
+ahora `NoResponder` hasta que le de un `with_llm` o un `with_responder`. Dentro de
+este repositorio no lo llamaba nadie fuera de su modulo. `OrchestrationError`
+gana dos variantes (ya era `#[non_exhaustive]`).
+
+**Lo que NO es:**
+
+- No conecta los patrones a nada: siguen sin usarlos el asistente, el servidor ni
+  la linea de comandos. Lo que cambia es que, quien los use, obtiene respuestas de
+  un modelo o un error, y no texto inventado.
+- `LlmEnhancer` es sincrono y sin flujo: un debate de tres agentes y cinco rondas
+  son dieciseis llamadas, una detras de otra. La difusion tampoco va en paralelo.
+- `TerminationCondition::Consensus` sigue comparando las ultimas respuestas por
+  igualdad exacta, que con un modelo casi nunca se da. La guia lo dice ahora.
+- No esta medido con un modelo real: las pruebas usan un doble. Que un 4B
+  debata bien es otra pregunta, y no la contesta este cambio.
+
+**Verificacion:** 7 mutaciones nuevas (`conversation_patterns.toml`), mueren las 7; ensayo de las 146 especificaciones; bateria de puertas 35 de 35 en verde sobre el arbol que lleva tambien V545. Tests: +10 en `multi_agent`, que esta en los tres conjuntos grandes y no en el minimo. Las cifras publicas se actualizan una sola vez, en V545, que es el commit siguiente y se verifico con la misma bateria.
+
 ## [Unreleased] - v427 (2026-12-24) - V543: un procedimiento «restaurado» seguia sin ofrecerse porque sus fallos lo dejaban bajo el suelo; ahora lo archivado vuelve a prueba a los 30 dias o a mano, se pueden proponer pasos nuevos y aceptarlos crea una version (0.2.510)
 
 Commit 3 de 3 del diseno de los procedimientos: revisitar lo archivado.
