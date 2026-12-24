@@ -3443,6 +3443,88 @@ ws ::= " "*"#;
 
     #[cfg(feature = "advanced-memory")]
     #[test]
+    fn a_procedure_archived_long_ago_is_back_in_the_prompt_on_trial() {
+        let mut ai = AiAssistant::new();
+        ai.enable_procedural_memory(50);
+        ai.add_procedure(make_test_procedure(
+            "full",
+            "Deploy",
+            "deploy rust",
+            vec!["build"],
+            0.5,
+        ));
+        let model = ai.procedure_model();
+        let fail_at = |ai: &mut AiAssistant, days: i64| {
+            ai.record_procedure_feedback(
+                crate::advanced_memory::ProcedureFeedback::new(
+                    "full",
+                    crate::advanced_memory::FeedbackOutcome::Failure,
+                )
+                .with_timestamp(chrono::Utc::now() - chrono::Duration::days(days)),
+            )
+            .expect("recorded")
+        };
+        for _ in 0..7 {
+            fail_at(&mut ai, 5);
+        }
+        assert!(
+            ai.build_procedural_context("deploy rust now", 5, 500)
+                .is_empty(),
+            "archived five days ago: not yet"
+        );
+        // The same failures, dated beyond the period: restore and archive
+        // again by hand would date it today, so a second store says it.
+        let mut old = AiAssistant::new();
+        old.enable_procedural_memory(50);
+        old.add_procedure(make_test_procedure(
+            "full",
+            "Deploy",
+            "deploy rust",
+            vec!["build"],
+            0.5,
+        ));
+        for _ in 0..7 {
+            fail_at(&mut old, 45);
+        }
+        let ctx = old.build_procedural_context("deploy rust now", 5, 500);
+        assert!(ctx.contains("Deploy"), "{ctx}");
+        let p = &old.list_procedures()[0];
+        assert!(p.is_on_trial_for(Some(&model)));
+        assert_eq!(old.find_procedures("deploy rust now").len(), 1);
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
+    fn a_proposal_goes_through_the_conversation_and_changes_nothing_until_accepted() {
+        let mut ai = answered_with_two_procedures();
+        ai.rate_last_answer(0.0).expect("rated");
+        let llm = crate::llm_enhance::MockLlm::new(
+            r#"{"cause":"skips the tests","steps":["test","build"]}"#,
+        );
+        let pid = ai
+            .propose_procedure_steps_with("full", &llm)
+            .expect("ok")
+            .expect("proposed");
+        assert_eq!(ai.procedure_proposals(true).len(), 1);
+        assert_eq!(ai.procedure_proposals(true)[0].1.by, ai.procedure_model());
+        assert_eq!(ai.accept_procedure_proposal(&pid).expect("accepted"), 2);
+        let full = ai
+            .list_procedures()
+            .into_iter()
+            .find(|p| p.id == "full")
+            .expect("there");
+        assert_eq!(full.steps, vec!["test", "build"]);
+        let by_hand = ai
+            .propose_procedure_steps("half", vec!["tag".into(), "push".into()], "r", "me")
+            .expect("proposed");
+        ai.reject_procedure_proposal(&by_hand, "no")
+            .expect("rejected");
+        assert!(ai.procedure_proposals(true).is_empty());
+        assert!(ai.archive_procedure("half", "by hand").expect("there"));
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    #[test]
     fn a_judge_counts_less_than_a_person() {
         let mut ai = answered_with_two_procedures();
         let judge = crate::llm_enhance::MockLlm::new(r#"{"score": 0.0, "reason": "wrong"}"#);

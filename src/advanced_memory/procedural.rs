@@ -34,6 +34,24 @@ pub struct Procedure {
     /// (V541). Archiving is logical: the procedure stays.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub archived_for: std::collections::BTreeMap<String, super::ArchiveNote>,
+    /// Models this procedure is back on trial for (V543): offered whatever
+    /// its count says, until the next outcomes decide.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub on_trial_for: std::collections::BTreeMap<String, super::TrialNote>,
+    /// Which version of the steps this is, from 1 (V543). Accepting a
+    /// proposal makes the next one and keeps the old in `previous_versions`.
+    #[serde(default = "first_version")]
+    pub version: u32,
+    /// The steps this procedure had before, with the outcomes they earned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_versions: Vec<super::ProcedureVersion>,
+    /// New steps somebody proposed for this procedure. None applies itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proposals: Vec<super::ProcedureProposal>,
+}
+
+fn first_version() -> u32 {
+    1
 }
 
 fn default_confidence() -> f64 {
@@ -55,6 +73,10 @@ impl Default for Procedure {
             initial_confidence: None,
             outcomes_by_model: std::collections::BTreeMap::new(),
             archived_for: std::collections::BTreeMap::new(),
+            on_trial_for: std::collections::BTreeMap::new(),
+            version: 1,
+            previous_versions: Vec::new(),
+            proposals: Vec::new(),
         }
     }
 }

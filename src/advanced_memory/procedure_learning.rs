@@ -31,6 +31,15 @@
 //!    [`HISTORY_PER_PROCEDURE`] per procedure stay in memory; the whole history
 //!    goes to an append-only file when the store has one
 //!    ([`ProceduralStore::set_history_file`]).
+//! 5. **What is archived is looked at again** (V543). After
+//!    [`REVISIT_AFTER_DAYS`] an archived procedure goes back **on trial** for
+//!    that model: it is offered whatever its count says, and the next
+//!    outcomes decide. A person can put it on trial at any time
+//!    ([`ProceduralStore::restore`]) or archive it by hand
+//!    ([`ProceduralStore::archive`]). New steps can be **proposed**, by a
+//!    person or by a model reading the failures; a proposal never applies
+//!    itself, and accepting it makes a new version that keeps the old one
+//!    with the outcomes it earned.
 //!
 //! Deterministic on purpose: the same state gives the same prompt.
 
@@ -62,6 +71,11 @@ pub const DOUBT_Z: f64 = 1.645;
 /// is archived after ten failures in a row, and a new one (0.5) after seven,
 /// while one failure, or three in ten, keeps it offered.
 pub const OFFER_FLOOR: f64 = 0.3;
+
+/// Days after which an archived procedure goes back on trial for that model
+/// (V543), unless the store was told otherwise
+/// ([`ProceduralStore::set_revisit_after_days`]).
+pub const REVISIT_AFTER_DAYS: i64 = 30;
 
 /// Entries of history kept in memory per procedure. The file keeps them all.
 pub const HISTORY_PER_PROCEDURE: usize = 50;
@@ -205,6 +219,60 @@ pub struct ArchiveNote {
     pub reason: String,
 }
 
+/// Since when and why a procedure is on trial for one model (V543).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrialNote {
+    pub since: chrono::DateTime<chrono::Utc>,
+    pub reason: String,
+}
+
+/// The steps a procedure had before a proposal replaced them, with the
+/// outcomes those steps earned (V543). Kept so a version can be read, and
+/// judged, after it is gone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureVersion {
+    pub version: u32,
+    pub steps: Vec<String>,
+    pub replaced_at: chrono::DateTime<chrono::Utc>,
+    /// The proposal that replaced it.
+    pub replaced_by: String,
+    #[serde(default)]
+    pub success_count: usize,
+    #[serde(default)]
+    pub failure_count: usize,
+    #[serde(default)]
+    pub outcomes_by_model: BTreeMap<String, ModelTally>,
+}
+
+/// What became of a proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProposalStatus {
+    Pending,
+    Accepted,
+    Rejected,
+}
+
+/// New steps proposed for a procedure (V543). It lives in the procedure it
+/// is about and changes nothing until somebody accepts it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureProposal {
+    /// `<procedure id>.p<n>`.
+    pub id: String,
+    /// The version of the procedure it was written against. A proposal for
+    /// steps that have since been replaced cannot be accepted.
+    pub base_version: u32,
+    /// Who proposed it: a person's name, or `provider/model`.
+    pub by: String,
+    pub steps: Vec<String>,
+    pub rationale: String,
+    pub proposed_at: chrono::DateTime<chrono::Utc>,
+    pub status: ProposalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Where a procedure stands for one model, or for all of them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Standing {
@@ -281,10 +349,18 @@ impl Procedure {
         super::procedural::match_ratio(&self.condition, &words)
     }
 
+    /// Whether this procedure is on trial for `model` (V543). Never for
+    /// `None`: like archiving, a trial is per model.
+    pub fn is_on_trial_for(&self, model: Option<&str>) -> bool {
+        model.is_some_and(|m| self.on_trial_for.contains_key(m))
+    }
+
     /// Whether the rule offers this procedure for `model`: not archived for
-    /// it, and with doubt left that it reaches [`OFFER_FLOOR`].
+    /// it, and either on trial or with doubt left that it reaches
+    /// [`OFFER_FLOOR`].
     pub fn is_offered_for(&self, model: Option<&str>) -> bool {
-        !self.is_archived_for(model) && self.standing(model).upper >= OFFER_FLOOR
+        !self.is_archived_for(model)
+            && (self.is_on_trial_for(model) || self.standing(model).upper >= OFFER_FLOOR)
     }
 
     /// Bring a procedure saved before V541 to the rule's shape. Idempotent.
@@ -376,6 +452,21 @@ pub enum HistoryEvent {
     },
     /// Offered again for this model.
     Restored { reason: String },
+    /// Back on trial for this model: offered whatever its count says until
+    /// the next outcomes decide (V543).
+    Trial { reason: String },
+    /// The trial ended with the procedure offered by the rule again.
+    TrialPassed { mean: f64, upper: f64 },
+    /// New steps were proposed. `model` is who proposed them.
+    Proposed {
+        proposal_id: String,
+        rationale: String,
+    },
+    /// A proposal became the procedure's steps, as `version`. `model` is
+    /// `*`: it holds for every model.
+    ProposalAccepted { proposal_id: String, version: u32 },
+    /// A proposal was turned down. `model` is `*`.
+    ProposalRejected { proposal_id: String, reason: String },
 }
 
 /// How learning has gone in this store since it was created or loaded.
@@ -393,6 +484,10 @@ pub struct ProcedureStatistics {
     pub procedures_with_outcomes: usize,
     /// (procedure, model) pairs archived.
     pub archived_pairs: usize,
+    /// (procedure, model) pairs on trial (V543).
+    pub on_trial_pairs: usize,
+    /// Proposals nobody has decided on yet (V543).
+    pub pending_proposals: usize,
 }
 
 /// A model's reading of why a procedure fails.
@@ -429,14 +524,30 @@ impl FailureAnalysis {
 }
 
 /// The store's learning state: the history in memory, the file, the switch.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Learning {
+    /// Days before an archived procedure goes back on trial; `None`, never.
+    pub(crate) revisit_after_days: Option<i64>,
     pub(crate) frozen: bool,
     pub(crate) history: BTreeMap<String, VecDeque<HistoryEntry>>,
     pub(crate) history_file: Option<std::path::PathBuf>,
     pub(crate) applied: usize,
     pub(crate) ignored: usize,
     pub(crate) score_sum: f64,
+}
+
+impl Default for Learning {
+    fn default() -> Self {
+        Self {
+            revisit_after_days: Some(REVISIT_AFTER_DAYS),
+            frozen: false,
+            history: BTreeMap::new(),
+            history_file: None,
+            applied: 0,
+            ignored: 0,
+            score_sum: 0.0,
+        }
+    }
 }
 
 impl ProceduralStore {
@@ -498,9 +609,23 @@ impl ProceduralStore {
         }
         p.confidence = p.standing(None).mean;
         let now_standing = p.standing(Some(&model));
-        let archive = !p.archived_for.contains_key(&model) && now_standing.upper < OFFER_FLOOR;
+        // On trial the count alone does not archive: that is what a trial
+        // is. A failure does, if the count still says it fails; a success
+        // keeps the trial open until the count clears the floor (V543).
+        let on_trial = p.on_trial_for.contains_key(&model);
+        let under_floor = now_standing.upper < OFFER_FLOOR;
+        let archive = if on_trial {
+            score < 0.5 && under_floor
+        } else {
+            !p.archived_for.contains_key(&model) && under_floor
+        };
+        let trial_passed = on_trial && !under_floor;
+        if archive || trial_passed {
+            p.on_trial_for.remove(&model);
+        }
         let reason = format!(
-            "{:.1} outcomes with this model; the most it can plausibly succeed is {:.0} %, under {:.0} %",
+            "{}{:.1} outcomes with this model; the most it can plausibly succeed is {:.0} %, under {:.0} %",
+            if on_trial { "failed its trial: " } else { "" },
             now_standing.observations,
             now_standing.upper * 100.0,
             OFFER_FLOOR * 100.0
@@ -528,6 +653,17 @@ impl ProceduralStore {
                 context: feedback.context,
             },
         });
+        if trial_passed {
+            self.log(HistoryEntry {
+                at: feedback.timestamp,
+                procedure_id: feedback.procedure_id.clone(),
+                model: model.clone(),
+                event: HistoryEvent::TrialPassed {
+                    mean: now_standing.mean,
+                    upper: now_standing.upper,
+                },
+            });
+        }
         if archive {
             self.log(HistoryEntry {
                 at: feedback.timestamp,
@@ -544,24 +680,30 @@ impl ProceduralStore {
         Ok(RecordEffect::Applied)
     }
 
-    /// Offer procedure `id` to `model` again. Its outcomes are kept, so if
-    /// they still say it fails, the next failure archives it again. `false`
-    /// when it was not archived for that model.
+    /// Offer procedure `id` to `model` again, **on trial**: its outcomes are
+    /// kept, so it is offered whatever they say and the next ones decide. A
+    /// failure archives it again while the count still says it fails; a
+    /// success keeps the trial open until the count clears the floor.
+    /// `false` when it was not archived for that model.
+    ///
+    /// Until V543 this only removed the archive note. The outcomes that had
+    /// archived it still kept it under the floor, so it was "restored" and
+    /// still never offered.
     pub fn restore(&mut self, id: &str, model: &str, reason: &str) -> Result<bool, AiError> {
-        let p = self
-            .procedures
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or_else(|| {
-                AiError::AdvancedMemory(AdvancedMemoryError::EntityNotFound {
-                    name: id.to_string(),
-                })
-            })?;
+        let now = chrono::Utc::now();
+        let p = self.procedure_mut(id)?;
         if p.archived_for.remove(model).is_none() {
             return Ok(false);
         }
+        p.on_trial_for.insert(
+            model.to_string(),
+            TrialNote {
+                since: now,
+                reason: reason.to_string(),
+            },
+        );
         self.log(HistoryEntry {
-            at: chrono::Utc::now(),
+            at: now,
             procedure_id: id.to_string(),
             model: model.to_string(),
             event: HistoryEvent::Restored {
@@ -569,6 +711,328 @@ impl ProceduralStore {
             },
         });
         Ok(true)
+    }
+
+    /// Stop offering procedure `id` to `model`, by hand (V543). Nothing is
+    /// deleted. `false` when it was already archived for that model.
+    pub fn archive(&mut self, id: &str, model: &str, reason: &str) -> Result<bool, AiError> {
+        if model.trim().is_empty() {
+            return Err(invalid("archiving is per model: name one"));
+        }
+        let now = chrono::Utc::now();
+        let p = self.procedure_mut(id)?;
+        if p.archived_for.contains_key(model) {
+            return Ok(false);
+        }
+        p.on_trial_for.remove(model);
+        p.archived_for.insert(
+            model.to_string(),
+            ArchiveNote {
+                at: now,
+                reason: reason.to_string(),
+            },
+        );
+        let st = p.standing(Some(model));
+        self.log(HistoryEntry {
+            at: now,
+            procedure_id: id.to_string(),
+            model: model.to_string(),
+            event: HistoryEvent::Archived {
+                reason: reason.to_string(),
+                mean: st.mean,
+                upper: st.upper,
+            },
+        });
+        Ok(true)
+    }
+
+    /// Days before an archived procedure goes back on trial. `None`: never
+    /// on its own. Starts at [`REVISIT_AFTER_DAYS`].
+    pub fn set_revisit_after_days(&mut self, days: Option<i64>) {
+        self.learning.revisit_after_days = days;
+    }
+
+    /// See [`set_revisit_after_days`](Self::set_revisit_after_days).
+    pub fn revisit_after_days(&self) -> Option<i64> {
+        self.learning.revisit_after_days
+    }
+
+    /// Put back on trial every procedure archived for a model at least
+    /// [`revisit_after_days`](Self::revisit_after_days) before `now` (V543),
+    /// and say which: `(procedure id, model)`. A model, or the steps, may
+    /// have changed since; one more look is cheap and a verdict that can
+    /// never be revised is the trap V541 removed. If the trial fails the
+    /// archive is dated again, so the next look is a whole period away.
+    ///
+    /// Nothing while learning is frozen, and nothing when the period is
+    /// `None`. The conversation and the memory service call this before
+    /// they look procedures up.
+    pub fn revisit_archived(
+        &mut self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<(String, String)> {
+        let days = match self.learning.revisit_after_days {
+            Some(days) if !self.learning.frozen => days,
+            _ => return Vec::new(),
+        };
+        let mut due: Vec<(String, String, i64)> = Vec::new();
+        for p in &mut self.procedures {
+            let models: Vec<(String, i64)> = p
+                .archived_for
+                .iter()
+                .map(|(m, note)| (m.clone(), (now - note.at).num_days()))
+                .filter(|(_, age)| *age >= days)
+                .collect();
+            for (m, age) in models {
+                p.archived_for.remove(&m);
+                p.on_trial_for.insert(
+                    m.clone(),
+                    TrialNote {
+                        since: now,
+                        reason: format!("archived {age} days ago"),
+                    },
+                );
+                due.push((p.id.clone(), m, age));
+            }
+        }
+        for (id, model, age) in &due {
+            self.log(HistoryEntry {
+                at: now,
+                procedure_id: id.clone(),
+                model: model.clone(),
+                event: HistoryEvent::Trial {
+                    reason: format!("archived {age} days ago"),
+                },
+            });
+        }
+        due.into_iter().map(|(id, m, _)| (id, m)).collect()
+    }
+
+    /// Propose new steps for procedure `id` (V543). Nothing changes until
+    /// [`accept_proposal`](Self::accept_proposal). Returns the proposal's id.
+    ///
+    /// Errors for an unknown procedure, for no steps, and for steps equal to
+    /// the ones it already has.
+    pub fn propose(
+        &mut self,
+        id: &str,
+        steps: Vec<String>,
+        rationale: &str,
+        by: &str,
+    ) -> Result<String, AiError> {
+        let steps: Vec<String> = steps
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if steps.is_empty() {
+            return Err(invalid("a proposal needs at least one step"));
+        }
+        let now = chrono::Utc::now();
+        let p = self.procedure_mut(id)?;
+        if p.steps == steps {
+            return Err(invalid(
+                "the proposal has the steps the procedure already has",
+            ));
+        }
+        let proposal_id = format!("{}.p{}", p.id, p.proposals.len() + 1);
+        let by = if by.trim().is_empty() {
+            UNKNOWN_MODEL
+        } else {
+            by
+        };
+        p.proposals.push(ProcedureProposal {
+            id: proposal_id.clone(),
+            base_version: p.version,
+            by: by.to_string(),
+            steps,
+            rationale: rationale.to_string(),
+            proposed_at: now,
+            status: ProposalStatus::Pending,
+            decided_at: None,
+        });
+        self.log(HistoryEntry {
+            at: now,
+            procedure_id: id.to_string(),
+            model: by.to_string(),
+            event: HistoryEvent::Proposed {
+                proposal_id: proposal_id.clone(),
+                rationale: rationale.to_string(),
+            },
+        });
+        Ok(proposal_id)
+    }
+
+    /// A prompt asking a model for new steps for procedure `id`, from the
+    /// failures in its history. `None` when the store does not have it or it
+    /// has not failed.
+    pub fn revision_prompt(&self, id: &str, context: &str) -> Option<String> {
+        let failures = self.failure_analysis_prompt(id, context)?;
+        let (_, facts) = failures.split_once("\n\n")?;
+        Some(format!(
+            "A procedure keeps failing. Rewrite its steps so it stops failing. \
+             Return JSON: {{\"cause\":\"...\",\"steps\":[\"...\",\"...\"]}}\n\n{facts}"
+        ))
+    }
+
+    /// Ask a model for new steps for procedure `id` and keep its answer as a
+    /// proposal, by `by` (V543). `None` when there are no failures to read,
+    /// the model does not answer, or its answer has no usable steps: nothing
+    /// is proposed rather than something invented.
+    pub fn propose_from_failures(
+        &mut self,
+        id: &str,
+        context: &str,
+        llm: &dyn crate::llm_enhance::LlmEnhancer,
+        by: &str,
+    ) -> Result<Option<String>, AiError> {
+        self.procedure_mut(id)?;
+        let Some(prompt) = self.revision_prompt(id, context) else {
+            return Ok(None);
+        };
+        if !llm.is_available() {
+            return Ok(None);
+        }
+        let Some((cause, steps)) = llm
+            .generate(&prompt, 400)
+            .ok()
+            .and_then(|r| parse_proposed_steps(&r))
+        else {
+            return Ok(None);
+        };
+        match self.propose(id, steps, &cause, by) {
+            Ok(pid) => Ok(Some(pid)),
+            // The model answered with the steps it already has.
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Every proposal, with the id of the procedure it is about, oldest
+    /// first within each procedure. `pending_only` leaves out the decided.
+    pub fn proposals(&self, pending_only: bool) -> Vec<(String, ProcedureProposal)> {
+        self.procedures
+            .iter()
+            .flat_map(|p| p.proposals.iter().map(move |x| (p.id.clone(), x.clone())))
+            .filter(|(_, x)| !pending_only || x.status == ProposalStatus::Pending)
+            .collect()
+    }
+
+    /// Make proposal `proposal_id` the procedure's steps, and return the new
+    /// version number (V543).
+    ///
+    /// The old steps are kept in `previous_versions` **with the outcomes
+    /// they earned**, and the new ones start from the procedure's initial
+    /// confidence with no outcomes, no archive and no trial: those verdicts
+    /// were about other steps.
+    ///
+    /// Errors for an unknown or already decided proposal, and for one written
+    /// against a version that has since been replaced.
+    pub fn accept_proposal(&mut self, proposal_id: &str) -> Result<u32, AiError> {
+        let now = chrono::Utc::now();
+        let p = self
+            .procedures
+            .iter_mut()
+            .find(|p| p.proposals.iter().any(|x| x.id == proposal_id))
+            .ok_or_else(|| invalid("no such proposal"))?;
+        let version = p.version;
+        let Some(proposal) = p.proposals.iter_mut().find(|x| x.id == proposal_id) else {
+            return Err(invalid("no such proposal"));
+        };
+        if proposal.status != ProposalStatus::Pending {
+            return Err(invalid("the proposal was already decided"));
+        }
+        if proposal.base_version != version {
+            return Err(invalid(
+                "the proposal was written against steps that have since been replaced",
+            ));
+        }
+        proposal.status = ProposalStatus::Accepted;
+        proposal.decided_at = Some(now);
+        let new_steps = proposal.steps.clone();
+        let old = ProcedureVersion {
+            version,
+            steps: std::mem::replace(&mut p.steps, new_steps),
+            replaced_at: now,
+            replaced_by: proposal_id.to_string(),
+            success_count: std::mem::take(&mut p.success_count),
+            failure_count: std::mem::take(&mut p.failure_count),
+            outcomes_by_model: std::mem::take(&mut p.outcomes_by_model),
+        };
+        p.previous_versions.push(old);
+        p.archived_for.clear();
+        p.on_trial_for.clear();
+        p.version = version + 1;
+        p.confidence = p.standing(None).mean;
+        let id = p.id.clone();
+        self.log(HistoryEntry {
+            at: now,
+            procedure_id: id,
+            model: "*".to_string(),
+            event: HistoryEvent::ProposalAccepted {
+                proposal_id: proposal_id.to_string(),
+                version: version + 1,
+            },
+        });
+        Ok(version + 1)
+    }
+
+    /// Turn proposal `proposal_id` down. It stays, marked, with the reason
+    /// in the history.
+    pub fn reject_proposal(&mut self, proposal_id: &str, reason: &str) -> Result<(), AiError> {
+        let now = chrono::Utc::now();
+        let p = self
+            .procedures
+            .iter_mut()
+            .find(|p| p.proposals.iter().any(|x| x.id == proposal_id))
+            .ok_or_else(|| invalid("no such proposal"))?;
+        let Some(proposal) = p.proposals.iter_mut().find(|x| x.id == proposal_id) else {
+            return Err(invalid("no such proposal"));
+        };
+        if proposal.status != ProposalStatus::Pending {
+            return Err(invalid("the proposal was already decided"));
+        }
+        proposal.status = ProposalStatus::Rejected;
+        proposal.decided_at = Some(now);
+        let id = p.id.clone();
+        self.log(HistoryEntry {
+            at: now,
+            procedure_id: id,
+            model: "*".to_string(),
+            event: HistoryEvent::ProposalRejected {
+                proposal_id: proposal_id.to_string(),
+                reason: reason.to_string(),
+            },
+        });
+        Ok(())
+    }
+
+    /// The whole history written to `path`, oldest first, and how many of
+    /// its lines could not be read (V543). The store in memory keeps only the
+    /// last [`HISTORY_PER_PROCEDURE`] per procedure; an auditor wants all.
+    pub fn read_history_file(
+        path: &std::path::Path,
+    ) -> std::io::Result<(Vec<HistoryEntry>, usize)> {
+        let text = std::fs::read_to_string(path)?;
+        let mut entries = Vec::new();
+        let mut unreadable = 0;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<HistoryEntry>(line) {
+                Ok(e) => entries.push(e),
+                Err(_) => unreadable += 1,
+            }
+        }
+        Ok((entries, unreadable))
+    }
+
+    fn procedure_mut(&mut self, id: &str) -> Result<&mut Procedure, AiError> {
+        self.procedures
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| {
+                AiError::AdvancedMemory(AdvancedMemoryError::EntityNotFound {
+                    name: id.to_string(),
+                })
+            })
     }
 
     /// Mirrors `LearningFreezeConfig::freeze_procedures`. While frozen,
@@ -634,6 +1098,13 @@ impl ProceduralStore {
                 .filter(|p| p.outcomes_by_model.values().any(|t| t.total() > 0.0))
                 .count(),
             archived_pairs: self.procedures.iter().map(|p| p.archived_for.len()).sum(),
+            on_trial_pairs: self.procedures.iter().map(|p| p.on_trial_for.len()).sum(),
+            pending_proposals: self
+                .procedures
+                .iter()
+                .flat_map(|p| p.proposals.iter())
+                .filter(|x| x.status == ProposalStatus::Pending)
+                .count(),
         }
     }
 
@@ -927,6 +1398,35 @@ pub fn default_judge_cases() -> Vec<JudgeCase> {
     ]
 }
 
+/// Read a model's proposed steps, `{"cause": "...", "steps": ["...", ...]}`
+/// anywhere in its answer (V543): the cause and from one to twenty non-empty
+/// steps. `None` otherwise.
+pub fn parse_proposed_steps(response: &str) -> Option<(String, Vec<String>)> {
+    let json = crate::llm_enhance::extract_json(response).or_else(|| {
+        let start = response.find('{')?;
+        let end = response.rfind('}')?;
+        (start < end).then(|| &response[start..=end])
+    })?;
+    let val = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let steps: Vec<String> = val
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .filter_map(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if steps.is_empty() || steps.len() > 20 {
+        return None;
+    }
+    let cause = val
+        .get("cause")
+        .and_then(|c| c.as_str())
+        .unwrap_or("no cause given")
+        .to_string();
+    Some((cause, steps))
+}
+
 fn invalid(reason: &str) -> AiError {
     AiError::AdvancedMemory(AdvancedMemoryError::StoreFailed {
         memory_type: "procedural".to_string(),
@@ -1129,6 +1629,10 @@ mod tests {
         let p = s.get("p").expect("there");
         assert!(!p.is_archived_for(Some("m")));
         assert_eq!(p.failure_count, 7);
+        // Until V543 it stopped here: no longer archived, and still under the
+        // floor, so never offered.
+        assert!(p.is_offered_for(Some("m")), "restored means offered");
+        assert_eq!(s.find_applicable("deploy rust", Some("m"), 5).len(), 1);
         assert!(matches!(
             s.history("p").last().map(|e| &e.event),
             Some(HistoryEvent::Restored { .. })
@@ -1399,5 +1903,331 @@ mod tests {
                 .expect("found");
         assert_eq!((a.cause.as_str(), a.suggestion.as_str()), ("x", "y"));
         assert!(FailureAnalysis::parse("no json here").is_none());
+    }
+
+    // ----- V543: what is archived is looked at again -----
+
+    fn fail_at(
+        s: &mut ProceduralStore,
+        id: &str,
+        model: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> RecordEffect {
+        s.record(
+            ProcedureFeedback::new(id, FeedbackOutcome::Failure)
+                .with_model(model.to_string())
+                .with_timestamp(at),
+        )
+        .expect("recorded")
+    }
+
+    fn succeed(s: &mut ProceduralStore, id: &str, model: &str) -> RecordEffect {
+        s.record(ProcedureFeedback::new(id, FeedbackOutcome::Success).with_model(model.to_string()))
+            .expect("recorded")
+    }
+
+    #[test]
+    fn a_success_on_trial_keeps_it_offered_until_the_count_clears_the_floor() {
+        let mut s = store_with("p", 0.5);
+        // Fifteen failures: one success cannot lift this over the floor.
+        for _ in 0..15 {
+            fail(&mut s, "p", "m");
+        }
+        s.restore("p", "m", "the model was updated").expect("there");
+        assert_eq!(succeed(&mut s, "p", "m"), RecordEffect::Applied);
+        let p = s.get("p").expect("there");
+        assert!(p.standing(Some("m")).upper < OFFER_FLOOR, "still under");
+        assert!(p.is_on_trial_for(Some("m")) && p.is_offered_for(Some("m")));
+        succeed(&mut s, "p", "m");
+        succeed(&mut s, "p", "m");
+        let p = s.get("p").expect("there");
+        assert!(!p.is_on_trial_for(Some("m")), "the trial is over");
+        assert!(p.is_offered_for(Some("m")), "and the rule offers it");
+        assert!(matches!(
+            s.history("p").last().map(|e| &e.event),
+            Some(HistoryEvent::TrialPassed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_failure_on_trial_archives_it_again_with_a_new_date() {
+        let mut s = store_with("p", 0.5);
+        let now = chrono::Utc::now();
+        let long_ago = now - chrono::Duration::days(40);
+        for _ in 0..7 {
+            fail_at(&mut s, "p", "m", long_ago);
+        }
+        assert_eq!(
+            s.revisit_archived(now),
+            vec![("p".to_string(), "m".to_string())]
+        );
+        assert_eq!(fail_at(&mut s, "p", "m", now), RecordEffect::Archived);
+        let p = s.get("p").expect("there");
+        assert!(!p.is_on_trial_for(Some("m")));
+        assert_eq!(p.archived_for["m"].at, now);
+        assert!(p.archived_for["m"].reason.starts_with("failed its trial"));
+        // The next look is a whole period away from the failed trial.
+        assert!(s
+            .revisit_archived(now + chrono::Duration::days(29))
+            .is_empty());
+        assert_eq!(
+            s.revisit_archived(now + chrono::Duration::days(30)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn an_archived_procedure_goes_back_on_trial_after_the_period_and_not_before() {
+        let mut s = store_with("p", 0.5);
+        let now = chrono::Utc::now();
+        for _ in 0..7 {
+            fail_at(&mut s, "p", "m", now - chrono::Duration::days(10));
+        }
+        assert!(s.revisit_archived(now).is_empty(), "ten days is not thirty");
+        assert!(!s.get("p").expect("there").is_offered_for(Some("m")));
+
+        let later = now + chrono::Duration::days(20);
+        assert_eq!(s.revisit_archived(later).len(), 1);
+        let p = s.get("p").expect("there");
+        assert!(p.is_offered_for(Some("m")) && !p.is_archived_for(Some("m")));
+        assert_eq!(p.failure_count, 7, "what it learnt is kept");
+        assert_eq!(s.find_applicable("deploy rust", Some("m"), 5).len(), 1);
+        assert!(matches!(
+            s.history("p").last().map(|e| &e.event),
+            Some(HistoryEvent::Trial { .. })
+        ));
+        assert!(s.revisit_archived(later).is_empty(), "once");
+    }
+
+    #[test]
+    fn nothing_goes_back_on_trial_when_frozen_or_when_the_period_is_off() {
+        let now = chrono::Utc::now();
+        let old = now - chrono::Duration::days(400);
+        let archived = || {
+            let mut s = store_with("p", 0.5);
+            for _ in 0..7 {
+                fail_at(&mut s, "p", "m", old);
+            }
+            s
+        };
+        let mut frozen = archived();
+        frozen.set_frozen(true);
+        assert!(frozen.revisit_archived(now).is_empty());
+        assert!(frozen.get("p").expect("there").is_archived_for(Some("m")));
+
+        let mut off = archived();
+        assert_eq!(off.revisit_after_days(), Some(REVISIT_AFTER_DAYS));
+        off.set_revisit_after_days(None);
+        assert!(off.revisit_archived(now).is_empty());
+
+        let mut short = archived();
+        short.set_revisit_after_days(Some(500));
+        assert!(short.revisit_archived(now).is_empty());
+        short.set_revisit_after_days(Some(400));
+        assert_eq!(short.revisit_archived(now).len(), 1);
+    }
+
+    #[test]
+    fn archiving_by_hand_is_per_model_and_deletes_nothing() {
+        let mut s = store_with("p", 0.9);
+        assert!(s.archive("p", "m", "wrong for this model").expect("there"));
+        assert!(!s.archive("p", "m", "again").expect("there"), "already");
+        assert!(s.archive("p", "", "nobody").is_err());
+        assert!(s.archive("nope", "m", "x").is_err());
+        let p = s.get("p").expect("there");
+        assert!(!p.is_offered_for(Some("m")));
+        assert!(p.is_offered_for(Some("other")));
+        assert_eq!(p.archived_for["m"].reason, "wrong for this model");
+        assert!(matches!(
+            s.history("p").last().map(|e| &e.event),
+            Some(HistoryEvent::Archived { .. })
+        ));
+    }
+
+    #[test]
+    fn accepting_a_proposal_makes_a_new_version_and_keeps_the_old_with_its_outcomes() {
+        let mut s = store_with("p", 0.5);
+        for _ in 0..7 {
+            fail(&mut s, "p", "m");
+        }
+        let pid = s
+            .propose(
+                "p",
+                vec![" test ".to_string(), String::new(), "build".to_string()],
+                "it never ran the tests",
+                "a person",
+            )
+            .expect("proposed");
+        assert_eq!(pid, "p.p1");
+        let before = s.get("p").expect("there");
+        assert_eq!(before.steps, vec!["build"], "a proposal changes nothing");
+        assert_eq!(s.proposals(true).len(), 1);
+
+        assert_eq!(s.accept_proposal(&pid).expect("accepted"), 2);
+        let p = s.get("p").expect("there");
+        assert_eq!(p.version, 2);
+        assert_eq!(p.steps, vec!["test", "build"]);
+        let old = &p.previous_versions[0];
+        assert_eq!((old.version, old.failure_count), (1, 7));
+        assert_eq!(old.steps, vec!["build"]);
+        assert_eq!(old.outcomes_by_model["m"].failures, 7.0);
+        assert_eq!(old.replaced_by, "p.p1");
+        // The verdict was about the old steps.
+        assert!(p.outcomes_by_model.is_empty() && p.archived_for.is_empty());
+        assert_eq!(p.failure_count, 0);
+        assert!((p.confidence - 0.5).abs() < 1e-9);
+        assert!(p.is_offered_for(Some("m")));
+        assert!(s.proposals(true).is_empty());
+        assert_eq!(s.proposals(false)[0].1.status, ProposalStatus::Accepted);
+        assert!(s.accept_proposal(&pid).is_err(), "already decided");
+    }
+
+    #[test]
+    fn a_proposal_for_steps_that_were_replaced_cannot_be_accepted() {
+        let mut s = store_with("p", 0.5);
+        let first = s
+            .propose("p", vec!["a".to_string()], "one", "x")
+            .expect("proposed");
+        let second = s
+            .propose("p", vec!["b".to_string()], "two", "x")
+            .expect("proposed");
+        s.accept_proposal(&first).expect("accepted");
+        assert!(s.accept_proposal(&second).is_err(), "written against v1");
+        assert_eq!(s.get("p").expect("there").steps, vec!["a"]);
+        s.reject_proposal(&second, "stale").expect("rejected");
+        assert!(s.reject_proposal(&second, "twice").is_err());
+        assert_eq!(s.proposals(false)[1].1.status, ProposalStatus::Rejected);
+        assert!(s.accept_proposal("p.p9").is_err());
+    }
+
+    #[test]
+    fn a_proposal_needs_steps_and_they_must_differ() {
+        let mut s = store_with("p", 0.5);
+        assert!(s.propose("p", vec!["  ".to_string()], "r", "x").is_err());
+        assert!(s.propose("p", vec!["build".to_string()], "r", "x").is_err());
+        assert!(s.propose("nope", vec!["a".to_string()], "r", "x").is_err());
+        assert!(s.get("p").expect("there").proposals.is_empty());
+    }
+
+    #[test]
+    fn a_model_proposes_from_the_failures_and_nothing_when_it_cannot() {
+        let mut s = store_with("p", 0.5);
+        let model = crate::llm_enhance::MockLlm::new(
+            "Sure. {\"cause\": \"no tests\", \"steps\": [\"run the tests\", \"build\"]} Done.",
+        );
+        assert_eq!(
+            s.propose_from_failures("p", "ctx", &model, "Ollama/x")
+                .expect("ok"),
+            None,
+            "nothing failed yet: nothing to read"
+        );
+        fail(&mut s, "p", "m");
+        let prompt = s.revision_prompt("p", "ctx").expect("has failures");
+        assert!(
+            prompt.contains("\"steps\"") && prompt.contains("Step 1"),
+            "{prompt}"
+        );
+
+        let pid = s
+            .propose_from_failures("p", "ctx", &model, "Ollama/x")
+            .expect("ok")
+            .expect("proposed");
+        let (_, proposal) = &s.proposals(true)[0];
+        assert_eq!(proposal.id, pid);
+        assert_eq!(proposal.steps, vec!["run the tests", "build"]);
+        assert_eq!(
+            (proposal.by.as_str(), proposal.rationale.as_str()),
+            ("Ollama/x", "no tests")
+        );
+        assert_eq!(
+            s.get("p").expect("there").steps,
+            vec!["build"],
+            "not applied"
+        );
+
+        let prose = crate::llm_enhance::MockLlm::new("I would add a test step.");
+        assert_eq!(
+            s.propose_from_failures("p", "ctx", &prose, "x")
+                .expect("ok"),
+            None
+        );
+        let down = crate::llm_enhance::MockLlm::failing();
+        assert_eq!(
+            s.propose_from_failures("p", "ctx", &down, "x").expect("ok"),
+            None
+        );
+        assert_eq!(s.proposals(false).len(), 1);
+        assert!(s.propose_from_failures("nope", "ctx", &model, "x").is_err());
+    }
+
+    #[test]
+    fn proposed_steps_are_read_only_when_they_are_steps() {
+        let (cause, steps) =
+            parse_proposed_steps(r#"{"cause":"c","steps":[" a ","",3,"b"]}"#).expect("steps");
+        assert_eq!(
+            (cause.as_str(), steps),
+            ("c", vec!["a".to_string(), "b".to_string()])
+        );
+        assert!(parse_proposed_steps(r#"{"cause":"c","steps":[]}"#).is_none());
+        assert!(parse_proposed_steps(r#"{"cause":"c","steps":"a, b"}"#).is_none());
+        assert!(parse_proposed_steps(r#"{"cause":"c"}"#).is_none());
+        let many: Vec<String> = (0..21).map(|i| format!("\"s{i}\"")).collect();
+        assert!(parse_proposed_steps(&format!("{{\"steps\":[{}]}}", many.join(","))).is_none());
+    }
+
+    #[test]
+    fn trials_versions_and_proposals_survive_a_save_and_old_files_are_version_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("procedures.json");
+        let mut s = store_with("p", 0.5);
+        s.propose("p", vec!["a".to_string()], "one", "x")
+            .expect("proposed");
+        s.accept_proposal("p.p1").expect("accepted");
+        s.propose("p", vec!["b".to_string()], "two", "x")
+            .expect("proposed");
+        s.archive("p", "m", "by hand").expect("there");
+        s.restore("p", "m", "second thoughts").expect("there");
+        s.save_to_file(&file).expect("saved");
+
+        let loaded = ProceduralStore::load_from_file(&file, 10).expect("loaded");
+        let p = loaded.get("p").expect("there");
+        assert_eq!(p.version, 2);
+        assert_eq!(p.previous_versions.len(), 1);
+        assert_eq!(p.proposals.len(), 2);
+        assert!(p.is_on_trial_for(Some("m")));
+
+        let old = r#"[{"id":"q","name":"q","condition":"deploy rust","steps":["build"]}]"#;
+        let mut before = ProceduralStore::new(10);
+        before.from_json(old).expect("read");
+        let q = before.get("q").expect("there");
+        assert_eq!(q.version, 1);
+        assert!(q.proposals.is_empty() && q.on_trial_for.is_empty());
+    }
+
+    #[test]
+    fn the_history_file_is_read_whole_and_says_what_it_could_not_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("procedures.history.jsonl");
+        let mut s = store_with("p", 0.5);
+        s.set_history_file(&file);
+        for _ in 0..7 {
+            fail(&mut s, "p", "m");
+        }
+        s.restore("p", "m", "look again").expect("there");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .expect("open");
+            writeln!(f, "not json").expect("written");
+        }
+        let (entries, unreadable) = ProceduralStore::read_history_file(&file).expect("read");
+        assert_eq!(
+            (entries.len(), unreadable),
+            (9, 1),
+            "7 outcomes, archive, restore"
+        );
+        assert!(matches!(entries[8].event, HistoryEvent::Restored { .. }));
     }
 }

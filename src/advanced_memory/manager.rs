@@ -101,8 +101,10 @@ impl AdvancedMemoryManager {
     /// [`find_procedures`](Self::find_procedures) for the model that will
     /// answer (V542); `None` reads every model's outcomes together.
     pub fn find_procedures_for(&self, context: &str, model: Option<&str>) -> Vec<Procedure> {
-        self.procedural
-            .lock()
+        let mut store = self.procedural.lock();
+        // What was archived long enough ago goes back on trial first (V543).
+        store.revisit_archived(chrono::Utc::now());
+        store
             .find_applicable(context, model, ProceduralStore::FIND_LIMIT)
             .into_iter()
             .cloned()

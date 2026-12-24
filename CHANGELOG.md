@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v427 (2026-12-24) - V543: un procedimiento «restaurado» seguia sin ofrecerse porque sus fallos lo dejaban bajo el suelo; ahora lo archivado vuelve a prueba a los 30 dias o a mano, se pueden proponer pasos nuevos y aceptarlos crea una version (0.2.510)
+
+Commit 3 de 3 del diseno de los procedimientos: revisitar lo archivado.
+
+**El defecto, que era de V541.** `restore` quitaba la nota de archivo y nada mas.
+Los mismos fallos que habian archivado el procedimiento seguian contando, asi que
+su lado optimista seguia bajo el suelo y `is_offered_for` seguia diciendo que no.
+Estaba «restaurado» y no volvia a salir nunca: la trampa que V541 quitaba, por
+otra puerta. La prueba se llamaba «restoring offers it again» y solo comprobaba
+que ya no estaba archivado; ahora comprueba que se ofrece.
+
+**Lo que hay ahora:**
+
+- **A prueba.** Un procedimiento a prueba para un modelo se ofrece diga lo que
+  diga su cuenta, y lo que pase decide: un fallo lo archiva otra vez mientras la
+  cuenta siga diciendo que falla, y fecha el archivo de nuevo; un acierto mantiene
+  la prueba abierta hasta que la cuenta pasa el suelo. Lo que aprendio se conserva.
+- **Solo, a los 30 dias** (`REVISIT_AFTER_DAYS`, `set_revisit_after_days`; `None`
+  lo apaga). `revisit_archived(now)` lo hacen las tres busquedas ---la
+  conversacion, su `find_procedures` y el gestor de memoria--- antes de buscar,
+  asi que el mismo turno que lo encuentra vencido ya puede ofrecerlo. Con el
+  aprendizaje congelado, nada vuelve a prueba.
+- **A mano.** `restore` pone a prueba; `archive(id, modelo, motivo)` es nuevo.
+- **Propuestas.** `propose` (una persona) y `propose_from_failures` (un modelo
+  lee los fallos registrados). Viven dentro de su procedimiento y no se aplican
+  solas. Una respuesta sin pasos legibles no propone nada.
+- **Versiones.** `accept_proposal` convierte los pasos de la propuesta en la
+  version siguiente. Los viejos quedan en `previous_versions` **con los
+  resultados que tuvieron**, y los nuevos empiezan con la confianza inicial, sin
+  resultados y sin archivo: aquel veredicto era sobre otros pasos. Una propuesta
+  escrita contra pasos ya reemplazados no se puede aceptar.
+- **Auditoria.** `ai_cli procedures list|show|restore|archive|proposals|propose|accept|reject --file <almacen.json>`
+  y un binario nuevo, `ai_procedures_gui`, que ensena lo mismo y no cambia nada:
+  junto a cada cosa pone el comando de `ai_cli` que la cambia.
+- En la conversacion: `archive_procedure`, `propose_procedure_steps`,
+  `propose_procedure_steps_with`, `procedure_proposals`,
+  `accept_procedure_proposal`, `reject_procedure_proposal`.
+
+**Lo que NO es:**
+
+- Nadie pide una propuesta a un modelo por su cuenta al archivar. El diseno lo
+  daba como opcional; lo decide quien integra, y con que modelo.
+- El auditor de la GUI es de solo lectura. Aceptar una propuesta no tiene marcha
+  atras automatica (la version vieja se conserva, pero no hay «volver a la
+  version 1»), y por eso se hace desde la linea de comandos, a proposito.
+- `ai_cli procedures` trabaja sobre el fichero guardado. Si una conversacion lo
+  tiene abierto y lo guarda despues, gana la ultima escritura.
+- El servicio de memoria (el hilo) no expone todavia propuestas ni archivo a
+  mano; si la vuelta a prueba, porque pasa por el gestor.
+
+**Ficheros de antes:** se leen como version 1, sin propuestas ni pruebas. Los
+campos nuevos de `Procedure` son `on_trial_for`, `version`,
+`previous_versions` y `proposals`.
+
+**Verificacion:** 12 mutaciones nuevas (M14-M22 de `procedure_learning.toml`, mas M2 reescrita sobre la linea nueva), mueren todas; ensayo de las 138 especificaciones; `ai_cli procedures` ejercitado de extremo a extremo sobre un almacen de prueba; bateria de puertas 35 de 35 en verde. Tests: 9.322 con `FEATURES_STD` (+15; 4 ignorados), 7.518 con `--features full`, 7.972 con `FEATURES_NETWORK` y 5.395 con el minimo. Ficheros fuente: 581 (+1). Binarios: 42 (+1).
+
 ## [Unreleased] - v426 (2026-12-23) - V542: un procedimiento solo podia aprender si alguien llamaba a mano con su id; ahora la persona puntua la respuesta, un juez puede hacerlo tras pasar una auditoria, y medido esta noche ningun modelo local la pasa (0.2.509)
 
 Commit 2 de 3 del diseno de los procedimientos: de donde sale cada resultado.

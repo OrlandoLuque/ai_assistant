@@ -5,7 +5,7 @@ shipped by the `ai_assistant` crate. It is kept in lockstep with the
 companion page
 [`ai_assistant-website/binaries.html`](../../ai_assistant-website/binaries.html).
 
-> **Total binaries: 41**
+> **Total binaries: 42**
 >
 > Each binary is a first-class consumer of the library and is gated behind
 > the feature flags listed below. Binaries with `required-features` that
@@ -68,6 +68,7 @@ Each binary has a dedicated page in [`docs/binaries/`](binaries/) — click the 
 | 39 | `ai_backup` | Setup & Ops | `backup` | Encrypted, signed backup archives (create / restore / verify) |
 | 40 | `mock_llama_server` | Testing | `vision` | Stand-in for `llama-server` used by `embedded_server` integration tests |
 | 41 | `ai_mcp_server` **(V305)** | Server | `tools` | MCP server over stdio (JSON-RPC 2.0) — the real transport, not the example |
+| 42 | `ai_procedures_gui` **(V543)** | Self-Learning | `advanced-memory`, `gui-pro` | Read-only auditor of what procedures learnt: standing per model, versions, proposals, history. Its CLI is `ai_cli procedures` |
 
 ## Detailed descriptions
 

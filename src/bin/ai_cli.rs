@@ -161,6 +161,8 @@ fn main() -> ExitCode {
         "benchmark" => cmd_benchmark(&command_args[1..]),
         "retrieval" => cmd_retrieval(&command_args[1..]),
         "recipes" => cmd_recipes(&command_args[1..]),
+        #[cfg(feature = "advanced-memory")]
+        "procedures" => cmd_procedures(&command_args[1..]),
         other => {
             eprintln!("Error: unknown command '{}'\n", other);
             print_usage();
@@ -310,6 +312,19 @@ fn print_usage() {
     println!("    run <name> [--var k=v ...] [--provider X] [--model Y]");
     println!("                                     Execute a recipe end-to-end");
     println!("    share <name> [--out <path>]      Produce a portable single-file bundle");
+    #[cfg(feature = "advanced-memory")]
+    {
+        println!("  procedures <subcommand> --file <store.json>");
+        println!("                                 Audit what procedures learnt (V543)");
+        println!("    list [--model M]                 Every procedure and where it stands");
+        println!("    show <id>                        Steps, versions, proposals, history");
+        println!("    restore <id> --model M           Offer it again, on trial");
+        println!("    archive <id> --model M --reason R");
+        println!("    proposals [--all]                Proposed new steps");
+        println!("    propose <id> --step S [--step S ...] --rationale R [--by WHO]");
+        println!("    accept <proposal-id>             Make it the next version");
+        println!("    reject <proposal-id> --reason R");
+    }
     println!("    --user-dir <path>                Override user-global recipe dir");
     println!("    --project-dir <path>             Override project recipe dir");
     println!("  test [options]                 Run tests (lib or harness), save results");
@@ -5866,6 +5881,390 @@ fn cmd_recipes_share(args: &[String]) -> ExitCode {
 // =============================================================================
 // Tests (V77 — cost subcommand helpers)
 // =============================================================================
+
+// ============================================================================
+// procedures: the auditor of what procedures learnt (V543)
+// ============================================================================
+
+#[cfg(feature = "advanced-memory")]
+fn cmd_procedures(args: &[String]) -> ExitCode {
+    const USAGE: &str = "Usage: ai_cli procedures <list|show|restore|archive|proposals|propose|accept|reject> --file <store.json> [options]
+
+  list [--model M]                       every procedure and where it stands
+  show <id>                              steps, versions, proposals and history
+  restore <id> --model M [--reason R]    offer it to M again, on trial
+  archive <id> --model M --reason R      stop offering it to M (nothing is deleted)
+  proposals [--all]                      pending proposals (--all: decided too)
+  propose <id> --step S [--step S ...] --rationale R [--by WHO]
+  accept <proposal-id>                   its steps become the next version
+  reject <proposal-id> --reason R
+
+The store is the JSON file the library saves (`save_procedures`). Its history is
+the `.history.jsonl` beside it. Commands that change something save the file.";
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let Some(file) = get_arg(args, "--file").map(PathBuf::from) else {
+        eprintln!("Error: --file <store.json> is required\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let mut store =
+        match ai_assistant::advanced_memory::ProceduralStore::load_from_file(&file, usize::MAX) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: cannot read {}: {e}", file.display());
+                return ExitCode::from(1);
+            }
+        };
+    // The first argument after the subcommand that is not a flag or its value.
+    let positional = procedures_positional(&args[1..]);
+    let need = |what: &str| -> Result<String, ExitCode> {
+        positional.clone().ok_or_else(|| {
+            eprintln!("Error: {what} is required\n\n{USAGE}");
+            ExitCode::from(2)
+        })
+    };
+    let flag = |name: &str| -> Result<String, ExitCode> {
+        get_arg(args, name).ok_or_else(|| {
+            eprintln!("Error: {name} is required\n\n{USAGE}");
+            ExitCode::from(2)
+        })
+    };
+    let outcome: Result<Option<String>, String> = (|| match args[0].as_str() {
+        "list" => {
+            procedures_list(&store, get_arg(args, "--model").as_deref());
+            Ok(None)
+        }
+        "show" => {
+            let id = need("<id>").map_err(|_| String::new())?;
+            procedures_show(&store, &file, &id)
+        }
+        "restore" => {
+            let id = need("<id>").map_err(|_| String::new())?;
+            let model = flag("--model").map_err(|_| String::new())?;
+            let reason = get_arg(args, "--reason").unwrap_or_else(|| "restored by hand".into());
+            match store.restore(&id, &model, &reason) {
+                Ok(true) => Ok(Some(format!("{id}: on trial for {model}"))),
+                Ok(false) => Err(format!("{id} is not archived for {model}")),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "archive" => {
+            let id = need("<id>").map_err(|_| String::new())?;
+            let model = flag("--model").map_err(|_| String::new())?;
+            let reason = flag("--reason").map_err(|_| String::new())?;
+            match store.archive(&id, &model, &reason) {
+                Ok(true) => Ok(Some(format!("{id}: archived for {model}"))),
+                Ok(false) => Err(format!("{id} is already archived for {model}")),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "proposals" => {
+            procedures_proposals(&store, !args.iter().any(|a| a == "--all"));
+            Ok(None)
+        }
+        "propose" => {
+            let id = need("<id>").map_err(|_| String::new())?;
+            let rationale = flag("--rationale").map_err(|_| String::new())?;
+            let by = get_arg(args, "--by").unwrap_or_else(|| "a person".into());
+            let steps: Vec<String> = args
+                .windows(2)
+                .filter(|w| w[0] == "--step")
+                .map(|w| w[1].clone())
+                .collect();
+            store
+                .propose(&id, steps, &rationale, &by)
+                .map(|pid| Some(format!("proposed as {pid}")))
+                .map_err(|e| e.to_string())
+        }
+        "accept" => {
+            let pid = need("<proposal-id>").map_err(|_| String::new())?;
+            store
+                .accept_proposal(&pid)
+                .map(|v| Some(format!("{pid} accepted: version {v}")))
+                .map_err(|e| e.to_string())
+        }
+        "reject" => {
+            let pid = need("<proposal-id>").map_err(|_| String::new())?;
+            let reason = flag("--reason").map_err(|_| String::new())?;
+            store
+                .reject_proposal(&pid, &reason)
+                .map(|()| Some(format!("{pid} rejected")))
+                .map_err(|e| e.to_string())
+        }
+        other => Err(format!(
+            "unknown procedures subcommand '{other}'\n\n{USAGE}"
+        )),
+    })();
+    match outcome {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(done)) => match store.save_to_file(&file) {
+            Ok(_) => {
+                println!("{done}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: not saved to {}: {e}", file.display());
+                ExitCode::from(1)
+            }
+        },
+        // A missing argument already printed its own message.
+        Err(e) if e.is_empty() => ExitCode::from(2),
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The first argument that is neither a flag nor the value of one.
+#[cfg(feature = "advanced-memory")]
+fn procedures_positional(args: &[String]) -> Option<String> {
+    const WITH_VALUE: [&str; 6] = [
+        "--file",
+        "--model",
+        "--reason",
+        "--step",
+        "--rationale",
+        "--by",
+    ];
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if WITH_VALUE.contains(&a.as_str()) {
+            iter.next();
+        } else if !a.starts_with("--") {
+            return Some(a.clone());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "advanced-memory")]
+fn procedures_state(p: &ai_assistant::advanced_memory::Procedure, model: &str) -> String {
+    let st = p.standing(Some(model));
+    let state = if p.is_archived_for(Some(model)) {
+        "archived"
+    } else if p.is_on_trial_for(Some(model)) {
+        "on trial"
+    } else if p.is_offered_for(Some(model)) {
+        "offered"
+    } else {
+        "not offered"
+    };
+    format!(
+        "{state} (expects {:.0} %, at most {:.0} %, {:.1} outcomes)",
+        st.mean * 100.0,
+        st.upper * 100.0,
+        st.observations
+    )
+}
+
+#[cfg(feature = "advanced-memory")]
+fn procedures_models(p: &ai_assistant::advanced_memory::Procedure) -> Vec<String> {
+    let mut models: std::collections::BTreeSet<String> =
+        p.outcomes_by_model.keys().cloned().collect();
+    models.extend(p.archived_for.keys().cloned());
+    models.extend(p.on_trial_for.keys().cloned());
+    models.into_iter().collect()
+}
+
+#[cfg(feature = "advanced-memory")]
+fn procedures_list(store: &ai_assistant::advanced_memory::ProceduralStore, model: Option<&str>) {
+    let stats = store.statistics();
+    println!(
+        "{} procedures, {} archived pairs, {} on trial, {} pending proposals",
+        store.len(),
+        stats.archived_pairs,
+        stats.on_trial_pairs,
+        stats.pending_proposals
+    );
+    for p in store.all() {
+        let pending = p
+            .proposals
+            .iter()
+            .filter(|x| x.status == ai_assistant::advanced_memory::ProposalStatus::Pending)
+            .count();
+        println!(
+            "\n{}  v{}  {}  (confidence {:.2}{})",
+            p.id,
+            p.version,
+            p.name,
+            p.confidence,
+            if pending > 0 {
+                format!(", {pending} pending proposal(s)")
+            } else {
+                String::new()
+            }
+        );
+        let models = match model {
+            Some(m) => vec![m.to_string()],
+            None => procedures_models(p),
+        };
+        if models.is_empty() {
+            println!("    no outcomes yet");
+        }
+        for m in models {
+            println!("    {m}: {}", procedures_state(p, &m));
+        }
+    }
+}
+
+#[cfg(feature = "advanced-memory")]
+fn procedures_show(
+    store: &ai_assistant::advanced_memory::ProceduralStore,
+    file: &std::path::Path,
+    id: &str,
+) -> Result<Option<String>, String> {
+    use ai_assistant::advanced_memory::{HistoryEvent, ProceduralStore};
+    let p = store
+        .get(id)
+        .ok_or_else(|| format!("no procedure '{id}'"))?;
+    println!("{}  v{}  {}", p.id, p.version, p.name);
+    println!("When: {}", p.condition);
+    for (i, step) in p.steps.iter().enumerate() {
+        println!("  {}. {step}", i + 1);
+    }
+    println!(
+        "Initial confidence {:.2}; now {:.2}",
+        p.prior(),
+        p.confidence
+    );
+    for m in procedures_models(p) {
+        println!("  {m}: {}", procedures_state(p, &m));
+        if let Some(note) = p.archived_for.get(&m) {
+            println!(
+                "      archived {}: {}",
+                note.at.format("%Y-%m-%d"),
+                note.reason
+            );
+        }
+        if let Some(note) = p.on_trial_for.get(&m) {
+            println!(
+                "      on trial since {}: {}",
+                note.since.format("%Y-%m-%d"),
+                note.reason
+            );
+        }
+    }
+    for v in &p.previous_versions {
+        println!(
+            "\nVersion {} (replaced {} by {}; {} successes, {} failures):",
+            v.version,
+            v.replaced_at.format("%Y-%m-%d"),
+            v.replaced_by,
+            v.success_count,
+            v.failure_count
+        );
+        for (i, step) in v.steps.iter().enumerate() {
+            println!("  {}. {step}", i + 1);
+        }
+    }
+    for x in &p.proposals {
+        println!(
+            "\nProposal {} ({:?}, by {}, {}, against v{}): {}",
+            x.id,
+            x.status,
+            x.by,
+            x.proposed_at.format("%Y-%m-%d"),
+            x.base_version,
+            x.rationale
+        );
+        for (i, step) in x.steps.iter().enumerate() {
+            println!("  {}. {step}", i + 1);
+        }
+    }
+    let history_file = ProceduralStore::history_path_for(file);
+    match ProceduralStore::read_history_file(&history_file) {
+        Ok((entries, unreadable)) => {
+            let mine: Vec<_> = entries.iter().filter(|e| e.procedure_id == id).collect();
+            println!(
+                "\nHistory ({} entries, times in UTC, {}):",
+                mine.len(),
+                history_file.display()
+            );
+            for e in mine {
+                let what = match &e.event {
+                    HistoryEvent::Outcome {
+                        score,
+                        weight,
+                        source,
+                        context,
+                    } => {
+                        format!("outcome {score:.2} x{weight:.2} ({source:?}) {context}")
+                    }
+                    HistoryEvent::Ignored { reason, score, .. } => {
+                        format!("ignored {score:.2}: {reason}")
+                    }
+                    HistoryEvent::Archived { reason, .. } => format!("ARCHIVED: {reason}"),
+                    HistoryEvent::Restored { reason } => format!("RESTORED: {reason}"),
+                    HistoryEvent::Trial { reason } => format!("ON TRIAL: {reason}"),
+                    HistoryEvent::TrialPassed { upper, .. } => {
+                        format!("TRIAL PASSED: at most {:.0} %", upper * 100.0)
+                    }
+                    HistoryEvent::Proposed {
+                        proposal_id,
+                        rationale,
+                    } => {
+                        format!("PROPOSED {proposal_id}: {rationale}")
+                    }
+                    HistoryEvent::ProposalAccepted {
+                        proposal_id,
+                        version,
+                    } => {
+                        format!("ACCEPTED {proposal_id}: version {version}")
+                    }
+                    HistoryEvent::ProposalRejected {
+                        proposal_id,
+                        reason,
+                    } => {
+                        format!("REJECTED {proposal_id}: {reason}")
+                    }
+                    _ => "(an event this version does not know)".to_string(),
+                };
+                println!(
+                    "  {}  {:<24} {what}",
+                    e.at.format("%Y-%m-%d %H:%M"),
+                    e.model
+                );
+            }
+            if unreadable > 0 {
+                println!("  ({unreadable} line(s) of the file could not be read)");
+            }
+        }
+        Err(_) => println!("\nNo history file at {}", history_file.display()),
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "advanced-memory")]
+fn procedures_proposals(
+    store: &ai_assistant::advanced_memory::ProceduralStore,
+    pending_only: bool,
+) {
+    let all = store.proposals(pending_only);
+    if all.is_empty() {
+        println!(
+            "No {}proposals.",
+            if pending_only { "pending " } else { "" }
+        );
+        return;
+    }
+    for (procedure, x) in all {
+        println!(
+            "{}  {:?}  for {procedure} v{}  by {}  {}",
+            x.id,
+            x.status,
+            x.base_version,
+            x.by,
+            x.proposed_at.format("%Y-%m-%d")
+        );
+        println!("    why: {}", x.rationale);
+        for (i, step) in x.steps.iter().enumerate() {
+            println!("    {}. {step}", i + 1);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

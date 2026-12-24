@@ -35,8 +35,8 @@ id = "M2"
 file = "src/advanced_memory/procedure_learning.rs"
 filter = "advanced_memory::procedure_learning::tests::a_new_procedure_is_archived_on_its_seventh_failure_in_a_row"
 invariant = "se archiva cuando ya no queda duda de que falla, no cuando la media baja"
-before = """        let archive = !p.archived_for.contains_key(&model) && now_standing.upper < OFFER_FLOOR;"""
-after = """        let archive = !p.archived_for.contains_key(&model) && now_standing.mean < OFFER_FLOOR;"""
+before = """        let under_floor = now_standing.upper < OFFER_FLOOR;"""
+after = """        let under_floor = now_standing.mean < OFFER_FLOOR;"""
 occurrences = 1
 
 # ---------------------------------------------------------------------------
@@ -181,3 +181,121 @@ before = """            crate::advanced_memory::JUDGE_WEIGHT,
 after = """            1.0,
         )?;"""
 occurrences = 1
+
+# ===========================================================================
+# V543: lo archivado se vuelve a mirar
+# ===========================================================================
+
+# ---------------------------------------------------------------------------
+# M14: restaurar no vuelve a ofrecer
+# ---------------------------------------------------------------------------
+# El defecto de V541: `restore` quitaba la nota de archivo y los mismos fallos
+# seguian dejandolo bajo el suelo, asi que estaba «restaurado» y no se ofrecia.
+[[mutation]]
+id = "M14"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::restoring_offers_it_again_and_keeps_what_it_learnt"
+invariant = "lo que esta a prueba se ofrece diga lo que diga su cuenta"
+before = """            && (self.is_on_trial_for(model) || self.standing(model).upper >= OFFER_FLOOR)"""
+after = """            && self.standing(model).upper >= OFFER_FLOOR"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M15: un acierto a prueba lo archiva
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M15"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::a_success_on_trial_keeps_it_offered_until_the_count_clears_the_floor"
+invariant = "a prueba solo un fallo vuelve a archivar; un acierto mantiene la prueba abierta"
+before = """            score < 0.5 && under_floor"""
+after = """            under_floor"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M16: vuelve a prueba antes del plazo
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M16"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::an_archived_procedure_goes_back_on_trial_after_the_period_and_not_before"
+invariant = "lo archivado vuelve a prueba pasado el plazo, no antes"
+before = """                .filter(|(_, age)| *age >= days)"""
+after = """                .filter(|(_, age)| *age >= 0)"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M17: vuelve a prueba con el aprendizaje congelado
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M17"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::nothing_goes_back_on_trial_when_frozen_or_when_the_period_is_off"
+invariant = "congelado, nada cambia de estado por si solo"
+before = """            Some(days) if !self.learning.frozen => days,"""
+after = """            Some(days) => days,"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M18: los pasos nuevos heredan el veredicto de los viejos
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M18"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::accepting_a_proposal_makes_a_new_version_and_keeps_the_old_with_its_outcomes"
+invariant = "aceptar una propuesta quita los archivos: eran un veredicto sobre otros pasos"
+before = """        p.archived_for.clear();
+        p.on_trial_for.clear();"""
+after = """        p.on_trial_for.clear();"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M19: se acepta una propuesta escrita contra pasos que ya no existen
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M19"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::a_proposal_for_steps_that_were_replaced_cannot_be_accepted"
+invariant = "una propuesta solo vale contra la version para la que se escribio"
+before = """        if proposal.base_version != version {"""
+after = """        if false {"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M20: la version vieja pierde lo que aprendio
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M20"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::accepting_a_proposal_makes_a_new_version_and_keeps_the_old_with_its_outcomes"
+invariant = "la version anterior se conserva con los resultados que tuvo"
+before = """            outcomes_by_model: std::mem::take(&mut p.outcomes_by_model),"""
+after = """            outcomes_by_model: BTreeMap::new(),"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M21: una respuesta sin pasos se convierte en propuesta
+# ---------------------------------------------------------------------------
+[[mutation]]
+id = "M21"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "advanced_memory::procedure_learning::tests::proposed_steps_are_read_only_when_they_are_steps"
+invariant = "sin pasos legibles no hay propuesta: no se inventa una"
+before = """    if steps.is_empty() || steps.len() > 20 {"""
+after = """    if steps.len() > 20 {"""
+occurrences = 1
+
+# ---------------------------------------------------------------------------
+# M22: la vuelta a prueba existe y nadie la llama
+# ---------------------------------------------------------------------------
+# La forma de este proyecto de tener algo hecho y sin conectar: el
+# `ProcedureEvolver` recibia todos los resultados y no se ejecutaba nunca.
+[[mutation]]
+id = "M22"
+file = "src/advanced_memory/manager.rs"
+filter = "revisits_what_was_archived_long_ago"
+invariant = "buscar procedimientos vuelve a poner a prueba lo archivado hace mas del plazo"
+before = """        store.revisit_archived(chrono::Utc::now());"""
+after = """        let _ = &mut store;"""
+occurrences = 1
+

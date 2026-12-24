@@ -408,16 +408,19 @@ impl AiAssistant {
     pub fn find_procedures(&self, query: &str) -> Vec<crate::advanced_memory::Procedure> {
         let model = self.procedure_model();
         match &self.procedural.store {
-            Some(store) => store
-                .lock()
-                .find_applicable(
-                    query,
-                    Some(&model),
-                    crate::advanced_memory::ProceduralStore::FIND_LIMIT,
-                )
-                .into_iter()
-                .cloned()
-                .collect(),
+            Some(store) => {
+                let mut store = store.lock();
+                store.revisit_archived(chrono::Utc::now());
+                store
+                    .find_applicable(
+                        query,
+                        Some(&model),
+                        crate::advanced_memory::ProceduralStore::FIND_LIMIT,
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            }
             None => Vec::new(),
         }
     }
@@ -661,7 +664,8 @@ impl AiAssistant {
     }
 
     /// Offer procedure `id` to this conversation's model again after it was
-    /// archived for it. `Ok(false)` when it was not archived (V541).
+    /// archived for it, on trial: the next outcomes decide (V543).
+    /// `Ok(false)` when it was not archived.
     #[cfg(feature = "advanced-memory")]
     pub fn restore_procedure(
         &mut self,
@@ -672,6 +676,100 @@ impl AiAssistant {
         match &self.procedural.store {
             Some(store) => store.lock().restore(id, &model, reason),
             None => Ok(false),
+        }
+    }
+
+    /// Stop offering procedure `id` to this conversation's model, by hand
+    /// (V543). Nothing is deleted. `Ok(false)` when it already was archived.
+    #[cfg(feature = "advanced-memory")]
+    pub fn archive_procedure(
+        &mut self,
+        id: &str,
+        reason: &str,
+    ) -> Result<bool, crate::error::AiError> {
+        let model = self.procedure_model();
+        match &self.procedural.store {
+            Some(store) => store.lock().archive(id, &model, reason),
+            None => Ok(false),
+        }
+    }
+
+    /// Propose new steps for procedure `id` (V543). Nothing changes until
+    /// [`accept_procedure_proposal`](Self::accept_procedure_proposal).
+    /// Returns the proposal's id.
+    #[cfg(feature = "advanced-memory")]
+    pub fn propose_procedure_steps(
+        &mut self,
+        id: &str,
+        steps: Vec<String>,
+        rationale: &str,
+        by: &str,
+    ) -> Result<String, crate::error::AiError> {
+        self.with_procedures(|store| store.propose(id, steps, rationale, by))
+    }
+
+    /// Ask `llm` for new steps for procedure `id`, from its recorded
+    /// failures, and keep the answer as a proposal by this conversation's
+    /// model (V543). `Ok(None)` when there is nothing to read or the answer
+    /// has no usable steps.
+    #[cfg(feature = "advanced-memory")]
+    pub fn propose_procedure_steps_with(
+        &mut self,
+        id: &str,
+        llm: &dyn crate::llm_enhance::LlmEnhancer,
+    ) -> Result<Option<String>, crate::error::AiError> {
+        let by = self.procedure_model();
+        let context = self.procedural.last_question.clone();
+        self.with_procedures(|store| store.propose_from_failures(id, &context, llm, &by))
+    }
+
+    /// Every proposal with the id of its procedure; `pending_only` leaves
+    /// out the decided ones (V543).
+    #[cfg(feature = "advanced-memory")]
+    pub fn procedure_proposals(
+        &self,
+        pending_only: bool,
+    ) -> Vec<(String, crate::advanced_memory::ProcedureProposal)> {
+        self.procedural
+            .store
+            .as_ref()
+            .map(|s| s.lock().proposals(pending_only))
+            .unwrap_or_default()
+    }
+
+    /// Make a proposal the procedure's steps: a new version, with the old
+    /// one and its outcomes kept (V543). Returns the new version number.
+    #[cfg(feature = "advanced-memory")]
+    pub fn accept_procedure_proposal(
+        &mut self,
+        proposal_id: &str,
+    ) -> Result<u32, crate::error::AiError> {
+        self.with_procedures(|store| store.accept_proposal(proposal_id))
+    }
+
+    /// Turn a proposal down (V543).
+    #[cfg(feature = "advanced-memory")]
+    pub fn reject_procedure_proposal(
+        &mut self,
+        proposal_id: &str,
+        reason: &str,
+    ) -> Result<(), crate::error::AiError> {
+        self.with_procedures(|store| store.reject_proposal(proposal_id, reason))
+    }
+
+    #[cfg(feature = "advanced-memory")]
+    fn with_procedures<T>(
+        &self,
+        f: impl FnOnce(&mut crate::advanced_memory::ProceduralStore) -> Result<T, crate::error::AiError>,
+    ) -> Result<T, crate::error::AiError> {
+        match &self.procedural.store {
+            Some(store) => f(&mut store.lock()),
+            None => Err(crate::error::AiError::AdvancedMemory(
+                crate::error::AdvancedMemoryError::StoreFailed {
+                    memory_type: "procedural".to_string(),
+                    reason: "procedural memory is not enabled".to_string(),
+                },
+            )),
         }
     }
 
@@ -805,12 +903,17 @@ impl AiAssistant {
         // Copied out so the lock is released before formatting: a shared
         // store's other holders wait on it (V536).
         let matches: Vec<crate::advanced_memory::Procedure> = match &self.procedural.store {
-            Some(s) => s
-                .lock()
-                .find_applicable(user_message, Some(&model), max_procedures)
-                .into_iter()
-                .cloned()
-                .collect(),
+            Some(s) => {
+                let mut store = s.lock();
+                // What was archived long enough ago goes back on trial
+                // before the lookup, so this very turn can offer it (V543).
+                store.revisit_archived(chrono::Utc::now());
+                store
+                    .find_applicable(user_message, Some(&model), max_procedures)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            }
             None => return String::new(),
         };
         if matches.is_empty() {

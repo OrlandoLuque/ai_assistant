@@ -1,0 +1,354 @@
+//! `ai_procedures_gui` — visual auditor of what procedures learnt (V543).
+//!
+//! Build: cargo build --release --bin ai_procedures_gui --features "advanced-memory,gui-pro"
+//! Run:   cargo run --bin ai_procedures_gui --features "advanced-memory,gui-pro"
+//!
+//! Read-only audit of a procedural store: the JSON file the library saves
+//! with `save_procedures`, and the `.history.jsonl` beside it. Shows every
+//! procedure with where it stands for each model (offered, on trial,
+//! archived, and why), its previous versions with the outcomes they earned,
+//! the proposals for new steps, and its whole history.
+//!
+//! It changes nothing. Restoring, archiving and deciding on a proposal are
+//! `ai_cli procedures <restore|archive|accept|reject>`, and the window shows
+//! the command for the thing you are looking at. Per memory rule
+//! `feedback_auditable_subsystems`.
+
+use ai_assistant::advanced_memory::{
+    HistoryEntry, HistoryEvent, ProceduralStore, Procedure, ProposalStatus,
+};
+use eframe::egui;
+use std::path::PathBuf;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ai_procedures — Procedures Auditor")
+            .with_inner_size([1100.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "ai_procedures_gui",
+        options,
+        Box::new(|_cc| Box::new(ProceduresAuditApp::default())),
+    )
+}
+
+struct ProceduresAuditApp {
+    file_input: String,
+    store: Option<ProceduralStore>,
+    history: Vec<HistoryEntry>,
+    unreadable_history_lines: usize,
+    selected: Option<String>,
+    status: String,
+}
+
+impl Default for ProceduresAuditApp {
+    fn default() -> Self {
+        // An argument on the command line is the store to open.
+        let file_input = std::env::args().nth(1).unwrap_or_else(|| {
+            let mut p = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            p.push("procedures.json");
+            p.display().to_string()
+        });
+        let mut app = Self {
+            file_input,
+            store: None,
+            history: Vec::new(),
+            unreadable_history_lines: 0,
+            selected: None,
+            status: "Press 'Reload' to read the store.".into(),
+        };
+        if PathBuf::from(&app.file_input).is_file() {
+            app.reload();
+        }
+        app
+    }
+}
+
+/// Where `p` stands for `model`, in words and with the colour that goes
+/// with them. Never colour alone.
+fn state_of(p: &Procedure, model: &str) -> (&'static str, egui::Color32) {
+    if p.is_archived_for(Some(model)) {
+        ("archived", egui::Color32::from_rgb(220, 90, 90))
+    } else if p.is_on_trial_for(Some(model)) {
+        ("on trial", egui::Color32::from_rgb(230, 180, 60))
+    } else if p.is_offered_for(Some(model)) {
+        ("offered", egui::Color32::from_rgb(90, 190, 110))
+    } else {
+        ("not offered", egui::Color32::from_rgb(220, 90, 90))
+    }
+}
+
+fn models_of(p: &Procedure) -> Vec<String> {
+    let mut models: std::collections::BTreeSet<String> =
+        p.outcomes_by_model.keys().cloned().collect();
+    models.extend(p.archived_for.keys().cloned());
+    models.extend(p.on_trial_for.keys().cloned());
+    models.into_iter().collect()
+}
+
+fn describe(event: &HistoryEvent) -> String {
+    match event {
+        HistoryEvent::Outcome {
+            score,
+            weight,
+            source,
+            context,
+        } => format!("outcome {score:.2} x{weight:.2} ({source:?}) {context}"),
+        HistoryEvent::Ignored { reason, score, .. } => format!("ignored {score:.2}: {reason}"),
+        HistoryEvent::Archived { reason, .. } => format!("ARCHIVED: {reason}"),
+        HistoryEvent::Restored { reason } => format!("RESTORED: {reason}"),
+        HistoryEvent::Trial { reason } => format!("ON TRIAL: {reason}"),
+        HistoryEvent::TrialPassed { upper, .. } => {
+            format!("TRIAL PASSED: at most {:.0} %", upper * 100.0)
+        }
+        HistoryEvent::Proposed {
+            proposal_id,
+            rationale,
+        } => format!("PROPOSED {proposal_id}: {rationale}"),
+        HistoryEvent::ProposalAccepted {
+            proposal_id,
+            version,
+        } => format!("ACCEPTED {proposal_id}: version {version}"),
+        HistoryEvent::ProposalRejected {
+            proposal_id,
+            reason,
+        } => format!("REJECTED {proposal_id}: {reason}"),
+        _ => "(an event this version does not know)".to_string(),
+    }
+}
+
+impl eframe::App for ProceduresAuditApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Store file:");
+                ui.add(egui::TextEdit::singleline(&mut self.file_input).desired_width(520.0));
+                if ui.button("Reload").clicked() {
+                    self.reload();
+                }
+                ui.label(&self.status);
+            });
+        });
+
+        egui::SidePanel::left("procedures-list")
+            .resizable(true)
+            .default_width(300.0)
+            .show(ctx, |ui| {
+                let Some(store) = &self.store else {
+                    ui.label("No store loaded.");
+                    return;
+                };
+                let stats = store.statistics();
+                ui.heading(format!("Procedures ({})", store.len()));
+                ui.label(format!(
+                    "{} archived, {} on trial, {} pending proposal(s)",
+                    stats.archived_pairs, stats.on_trial_pairs, stats.pending_proposals
+                ));
+                ui.separator();
+                let mut clicked = None;
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for p in store.all() {
+                        let pending = p
+                            .proposals
+                            .iter()
+                            .filter(|x| x.status == ProposalStatus::Pending)
+                            .count();
+                        let mut label = format!("{}  v{}", p.id, p.version);
+                        if !p.archived_for.is_empty() {
+                            label.push_str(&format!("  [{} archived]", p.archived_for.len()));
+                        }
+                        if !p.on_trial_for.is_empty() {
+                            label.push_str(&format!("  [{} on trial]", p.on_trial_for.len()));
+                        }
+                        if pending > 0 {
+                            label.push_str(&format!("  [{pending} proposal(s)]"));
+                        }
+                        let selected = self.selected.as_deref() == Some(p.id.as_str());
+                        if ui.selectable_label(selected, label).clicked() {
+                            clicked = Some(p.id.clone());
+                        }
+                    }
+                });
+                if clicked.is_some() {
+                    self.selected = clicked;
+                }
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let Some(store) = &self.store else {
+                ui.label("Give the path of a procedural store and press 'Reload'.");
+                ui.label("It is the JSON file the library writes with `save_procedures`.");
+                return;
+            };
+            let Some(p) = self.selected.as_deref().and_then(|id| store.get(id)) else {
+                ui.label("Select a procedure from the list to inspect it.");
+                return;
+            };
+            egui::ScrollArea::vertical()
+                .id_source("detail")
+                .show(ui, |ui| self.show_detail(ui, p));
+        });
+    }
+}
+
+impl ProceduresAuditApp {
+    fn reload(&mut self) {
+        let file = PathBuf::from(&self.file_input);
+        match ProceduralStore::load_from_file(&file, usize::MAX) {
+            Ok(store) => {
+                let history_file = ProceduralStore::history_path_for(&file);
+                match ProceduralStore::read_history_file(&history_file) {
+                    Ok((entries, unreadable)) => {
+                        self.history = entries;
+                        self.unreadable_history_lines = unreadable;
+                        self.status = format!(
+                            "{} procedure(s), {} history entries",
+                            store.len(),
+                            self.history.len()
+                        );
+                    }
+                    Err(_) => {
+                        self.history.clear();
+                        self.unreadable_history_lines = 0;
+                        self.status =
+                            format!("{} procedure(s), no history file beside it", store.len());
+                    }
+                }
+                if let Some(sel) = &self.selected {
+                    if store.get(sel).is_none() {
+                        self.selected = None;
+                    }
+                }
+                self.store = Some(store);
+            }
+            Err(e) => {
+                self.store = None;
+                self.history.clear();
+                self.selected = None;
+                self.status = format!("Cannot read {}: {e}", file.display());
+            }
+        }
+    }
+
+    fn show_detail(&self, ui: &mut egui::Ui, p: &Procedure) {
+        ui.heading(format!("{}  (version {})", p.name, p.version));
+        ui.label(format!("id: {}", p.id));
+        ui.label(format!("When: {}", p.condition));
+        for (i, step) in p.steps.iter().enumerate() {
+            ui.label(format!("  {}. {step}", i + 1));
+        }
+        ui.label(format!(
+            "Initial confidence {:.2}; over all models now {:.2}",
+            p.prior(),
+            p.confidence
+        ));
+
+        ui.separator();
+        ui.strong("Where it stands, per model");
+        let models = models_of(p);
+        if models.is_empty() {
+            ui.label("No outcomes yet: it is offered on its initial confidence.");
+        }
+        for m in &models {
+            let (state, colour) = state_of(p, m);
+            let st = p.standing(Some(m));
+            ui.horizontal(|ui| {
+                ui.colored_label(colour, "●");
+                ui.label(format!(
+                    "{m}: {state} — expects {:.0} %, at most {:.0} %, {:.1} outcomes",
+                    st.mean * 100.0,
+                    st.upper * 100.0,
+                    st.observations
+                ));
+            });
+            if let Some(note) = p.archived_for.get(m) {
+                ui.label(format!(
+                    "      archived {}: {}",
+                    note.at.format("%Y-%m-%d"),
+                    note.reason
+                ));
+                ui.monospace(format!(
+                    "      ai_cli procedures restore {} --model \"{m}\" --file \"{}\"",
+                    p.id, self.file_input
+                ));
+            }
+            if let Some(note) = p.on_trial_for.get(m) {
+                ui.label(format!(
+                    "      on trial since {}: {}",
+                    note.since.format("%Y-%m-%d"),
+                    note.reason
+                ));
+            }
+        }
+
+        if !p.proposals.is_empty() {
+            ui.separator();
+            ui.strong("Proposals");
+        }
+        for x in &p.proposals {
+            ui.label(format!(
+                "{} — {:?}, by {}, {}, written against version {}",
+                x.id,
+                x.status,
+                x.by,
+                x.proposed_at.format("%Y-%m-%d"),
+                x.base_version
+            ));
+            ui.label(format!("    why: {}", x.rationale));
+            for (i, step) in x.steps.iter().enumerate() {
+                ui.label(format!("    {}. {step}", i + 1));
+            }
+            if x.status == ProposalStatus::Pending {
+                ui.monospace(format!(
+                    "    ai_cli procedures accept {} --file \"{}\"",
+                    x.id, self.file_input
+                ));
+            }
+        }
+
+        if !p.previous_versions.is_empty() {
+            ui.separator();
+            ui.strong("Previous versions");
+        }
+        for v in &p.previous_versions {
+            ui.label(format!(
+                "Version {} — replaced {} by {}; it earned {} successes and {} failures",
+                v.version,
+                v.replaced_at.format("%Y-%m-%d"),
+                v.replaced_by,
+                v.success_count,
+                v.failure_count
+            ));
+            for (i, step) in v.steps.iter().enumerate() {
+                ui.label(format!("    {}. {step}", i + 1));
+            }
+        }
+
+        ui.separator();
+        let mine: Vec<&HistoryEntry> = self
+            .history
+            .iter()
+            .filter(|e| e.procedure_id == p.id)
+            .collect();
+        ui.strong(format!("History ({} entries, times in UTC)", mine.len()));
+        if self.unreadable_history_lines > 0 {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                format!(
+                    "{} line(s) of the history file could not be read",
+                    self.unreadable_history_lines
+                ),
+            );
+        }
+        for e in mine {
+            ui.label(format!(
+                "{}  {}  {}",
+                e.at.format("%Y-%m-%d %H:%M"),
+                e.model,
+                describe(&e.event)
+            ));
+        }
+    }
+}

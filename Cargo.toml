@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.509"
+version = "0.2.510"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -1098,6 +1098,13 @@ bench = false
 name = "ai_skills_gui"
 path = "src/bin/ai_skills_gui.rs"
 required-features = ["skill-forge", "gui-pro"]
+bench = false
+
+# V543: auditor of what procedures learnt. Its CLI is `ai_cli procedures`.
+[[bin]]
+name = "ai_procedures_gui"
+path = "src/bin/ai_procedures_gui.rs"
+required-features = ["advanced-memory", "gui-pro"]
 bench = false
 
 [[bin]]

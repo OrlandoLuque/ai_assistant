@@ -861,6 +861,27 @@ fn test_manager_find_procedures() {
 }
 
 #[test]
+fn the_manager_lookup_revisits_what_was_archived_long_ago() {
+    let mut mgr = AdvancedMemoryManager::new();
+    mgr.add_procedure(make_procedure("p1", "proc1", "when debugging rust", 0.5));
+    let long_ago = chrono::Utc::now() - chrono::Duration::days(40);
+    for _ in 0..7 {
+        mgr.procedural
+            .lock()
+            .record(
+                ProcedureFeedback::new("p1", FeedbackOutcome::Failure)
+                    .with_model("m".to_string())
+                    .with_timestamp(long_ago),
+            )
+            .expect("recorded");
+    }
+    assert!(mgr.procedural.lock().all()[0].is_archived_for(Some("m")));
+    let found = mgr.find_procedures_for("when debugging rust", Some("m"));
+    assert_eq!(found.len(), 1, "archived 40 days ago: back on trial");
+    assert!(found[0].is_on_trial_for(Some("m")));
+}
+
+#[test]
 fn test_manager_find_entity() {
     let mut mgr = AdvancedMemoryManager::new();
     mgr.add_entity(make_entity("e1", "Rust", "language"))

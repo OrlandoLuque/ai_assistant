@@ -9592,7 +9592,7 @@ no outcomes --- so it never came back. Now:
   reaches 0.3 (`OFFER_FLOOR`). One failure leaves it offered; a built-in
   procedure is archived for that model on its tenth failure in a row, a new one
   (0.5) on its seventh. Archived means kept, with the reason and date;
-  `restore_procedure` offers it again.
+  `restore_procedure` offers it again, on trial (V543, below).
 - **Outcomes can be partial** (`FeedbackOutcome::Partial`) and weighted
   (`ProcedureFeedback::with_weight`).
 - **Everything is recorded**: the last 50 entries per procedure in memory
@@ -9629,6 +9629,42 @@ model's, and a procedure silenced by one failure is offered again.
   again.
 - The memory service takes a model too: `find_procedures_for(context, model)` and
   `record_procedure_feedback(feedback)`.
+
+### What is archived is looked at again (V543)
+- **Back on trial after 30 days** (`REVISIT_AFTER_DAYS`,
+  `set_revisit_after_days`; `None` turns it off). A procedure archived for a
+  model is offered to it again whatever its count says, and the next outcomes
+  decide: a failure archives it again while the count still says it fails, and
+  dates the archive anew; a success keeps the trial open until the count clears
+  the floor. Every lookup does this first, so the turn that finds it due can
+  offer it. Nothing goes back on trial while learning is frozen.
+- **By hand**: `restore_procedure` puts it on trial now, `archive_procedure`
+  stops offering it to this conversation's model. Until V543 `restore` only
+  removed the archive note: the failures that had archived the procedure still
+  kept it under the floor, so it was restored and still never offered.
+- **Proposals**: `propose_procedure_steps(id, steps, why, who)` by a person, or
+  `propose_procedure_steps_with(id, &llm)`, which shows a model the recorded
+  failures and keeps its answer. A proposal lives in its procedure and **never
+  applies itself**; an answer with no usable steps proposes nothing.
+- **Versions**: `accept_procedure_proposal(id)` makes the proposal's steps the
+  next version. The old steps stay in `previous_versions` **with the outcomes
+  they earned**, and the new ones start from the initial confidence with no
+  outcomes and no archive: those verdicts were about other steps. A proposal
+  written against steps that have since been replaced cannot be accepted.
+- **Auditing it**: `ai_cli procedures` reads a saved store and the history
+  beside it, and `ai_procedures_gui` shows the same, read-only.
+
+```bash
+ai_cli procedures list --file procedures.json
+ai_cli procedures show deploy --file procedures.json
+ai_cli procedures restore deploy --model "Ollama/qwen3:4b" --file procedures.json
+ai_cli procedures archive deploy --model "Ollama/qwen3:4b" --reason "wrong for this model" --file procedures.json
+ai_cli procedures proposals --file procedures.json
+ai_cli procedures accept deploy.p1 --file procedures.json
+```
+
+What it does not do: nothing asks a model for a proposal by itself when a
+procedure is archived. The host decides when, and with which model.
 
 ### Testing
 10 unit tests covering CRUD, persistence, context formatting, find_relevant filtering.
