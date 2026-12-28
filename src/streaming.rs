@@ -810,11 +810,7 @@ impl DiskSpillBuffer {
                 .clone()
                 .unwrap_or_else(std::env::temp_dir);
             let _ = std::fs::create_dir_all(&dir);
-            let unique_id = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            let path = dir.join(spill_file_name(unique_id));
+            let path = dir.join(spill_file_name(crate::unique_name::now_nanos()));
             let file = std::fs::OpenOptions::new()
                 .create_new(true)
                 .append(true)
@@ -876,11 +872,11 @@ impl Drop for DiskSpillBuffer {
 /// same instant, from two threads, got the same name, and the file was opened
 /// with `create(true)`, so both wrote to it and each stream read back the
 /// other's chunks mixed with its own. It showed as two tests failing together
-/// once in a while. The counter makes the name unique within this process.
+/// once in a while. The counter makes the name unique within this process, and
+/// since V558 it is the crate's one counter ([`crate::unique_name`]), not one of
+/// this file's own.
 fn spill_file_name(nanos: u128) -> String {
-    static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("stream_spill_{}_{}_{}.tmp", std::process::id(), nanos, seq)
+    format!("stream_spill_{}.tmp", crate::unique_name::tag_at(nanos))
 }
 
 #[cfg(test)]

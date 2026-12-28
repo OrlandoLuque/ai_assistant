@@ -1,0 +1,71 @@
+# Nombres temporales unicos dentro del proceso (V558).
+#
+# Son los gemelos del fallo de V545: un nombre de fichero o de directorio
+# temporal hecho solo con el reloj. El reloj no avanza en cada llamada, asi que
+# dos hilos que piden nombre en el mismo tic reciben el mismo. Pasaba en el
+# fichero fuente del sandbox de codigo, en la carpeta compartida temporal y en el
+# fichero temporal de la instantanea de un CRDT. La regla vive ahora en
+# `src/unique_name.rs` y la usan los cuatro sitios, incluido el de V545.
+#
+# Cada mutacion se prueba sobre el NOMBRE, con el instante fijo: en fila, crear
+# el fichero tarda mas que un tic y la colision no se da, asi que una prueba que
+# espere a que choquen dos hilos pasaria casi siempre con el fallo dentro.
+#
+# Lo que NO cubre: que el sandbox abra con `create_new`. Con nombres unicos no
+# hay forma determinista de que dos llamadas pidan el mismo fichero.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/unique_names.toml
+
+features = "full,containers,server-cluster,advanced-streaming"
+filter = "unique_name"
+
+[[mutation]]
+id = "M1"
+file = "src/unique_name.rs"
+filter = "unique_name::tests::two_tags_made_at_the_same_instant_are_different"
+invariant = "dos etiquetas hechas en el mismo instante son distintas"
+before = '''    let seq = SEQ.fetch_add(1, Ordering::Relaxed);'''
+after = '''    let seq = SEQ.load(Ordering::Relaxed);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/streaming.rs"
+filter = "streaming::tests::two_spill_files_named_at_the_same_instant_get_different_names"
+invariant = "dos ficheros de volcado nombrados en el mismo instante tienen nombres distintos"
+before = '''    format!("stream_spill_{}.tmp", crate::unique_name::tag_at(nanos))'''
+after = '''    format!("stream_spill_{}_{}.tmp", std::process::id(), nanos)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/code_sandbox.rs"
+filter = "code_sandbox::tests::two_runs_prepared_at_the_same_instant_get_different_files"
+invariant = "dos ejecuciones preparadas en el mismo instante tienen ficheros fuente distintos"
+before = '''        crate::unique_name::tag_at(nanos),
+        extension'''
+after = '''        nanos,
+        extension'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/shared_folder.rs"
+filter = "shared_folder::tests::two_temp_folders_made_at_the_same_instant_get_different_names"
+invariant = "dos carpetas temporales hechas en el mismo instante son directorios distintos"
+before = '''    format!("ai_shared_{}", crate::unique_name::tag_at(nanos))'''
+after = '''    format!("ai_shared_{}", nanos)'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/cluster/crdt_persistence.rs"
+filter = "crdt_persistence::tests::two_writers_of_one_snapshot_get_different_temporary_files"
+invariant = "dos escritores de la misma instantanea no comparten fichero temporal"
+before = '''        crate::unique_name::tag_at(crate::unique_name::now_nanos())
+    )
+}'''
+after = '''        0
+    )
+}'''
+occurrences = 1

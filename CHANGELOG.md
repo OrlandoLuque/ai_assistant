@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v442 (2026-12-29) - V558: tres sitios mas nombraban un fichero o un directorio temporal solo con el reloj, y dos llamadas en el mismo tic recibian el mismo (0.2.525)
+
+Son los gemelos del fallo de V545. Alli dos buferes que volcaban a disco en el
+mismo instante compartian fichero. Buscando la misma forma en todo `src/` con un
+script --- un nombre temporal a menos de cinco lineas de una lectura del reloj o
+del pid, fuera de los modulos de prueba --- salieron tres sitios de produccion:
+
+| Sitio | Que compartian dos llamadas en el mismo tic | Consecuencia |
+|---|---|---|
+| `CodeSandbox::prepare_code` | el fichero fuente `sandbox_<nanos>.<ext>`, escrito con `fs::write` | la segunda pisaba el codigo de la primera y los dos interpretes ejecutaban lo que hubiera al abrirlo |
+| `SharedFolder::temp` | el directorio `ai_shared_<nanos>`, creado con `create_dir_all` | dos carpetas eran una, cada una veia los ficheros de la otra y la primera en soltarse la borraba |
+| `CrdtPersistence::write_snapshot` | el temporal `<nombre>_<milisegundos>.snap.tmp` | el segundo `rename` fallaba porque el primero ya se lo habia llevado |
+
+La regla vive ahora en un sitio, `src/unique_name.rs`: pid, instante y un
+contador que no se repite dentro del proceso. La usan los tres y tambien el
+volcado de V545, que tenia su propio contador. El sandbox abre con `create_new`
+y la carpeta se crea con `create_dir`, de modo que un nombre que ya existe es un
+error y no un fichero compartido.
+
+**Como se encontro:** con el script, no leyendo. De 155 usos de `temp_dir()` en 56
+ficheros, la mayoria son pruebas; el filtro dejo ocho lineas y tres eran estas.
+
+**Lo que NO es:** no hace los nombres impredecibles ni unicos entre maquinas que
+compartan directorio. Dos instantaneas del mismo CRDT en el mismo milisegundo
+siguen teniendo el mismo nombre final y la segunda sustituye a la primera, que
+es lo que se quiere. Los **identificadores** hechos con el reloj (no ficheros)
+estan sin revisar y apuntados. Y que el sandbox abra con `create_new` no tiene
+mutacion: con nombres unicos no hay forma determinista de provocar el choque.
+
+**Verificacion:** 9 pruebas nuevas (3 del modulo, 2 del sandbox, 2 de la carpeta
+y 2 de la instantanea), las de nombre con el instante fijo, porque en fila crear
+el fichero tarda mas que un tic y una prueba que espere el choque pasaria casi
+siempre con el fallo dentro. 5 mutaciones en `unique_names.toml`, las 5 mueren;
+sustituye a `streaming_spill.toml`, cuya unica mutacion es ahora la M2 de este.
+Bateria de puertas sobre el arbol que lleva tambien V559: 33 de 35 en verde, y las
+dos de cifras, rojas por el fichero fuente nuevo, en verde a mano tras actualizarlas
+(van en V559, igual que el recuento de tests). De las 9 pruebas, 7 entran en
+`FEATURES_STD`; las 2 de la instantanea estan detras de `server-cluster`.
+
 ## [Unreleased] - v441 (2026-12-24) - V557: una tarea A2A cuyo manejador fallaba se guardaba como fallida y el error no decia cual era, asi que no se podia consultar (0.2.524)
 
 En `A2AServer`, cuando el manejador de `tasks/send` devuelve un error, la tarea

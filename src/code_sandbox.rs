@@ -276,6 +276,13 @@ impl CodeSandbox {
     }
 
     /// Prepare code for execution: write to temp file, return path.
+    ///
+    /// The file is new on every call (V558). Its name used to be the clock
+    /// alone, written with `fs::write`: two runs prepared in the same tick got
+    /// one file, the second overwrote the first's code, and both interpreters
+    /// ran whatever was in it when they opened it. The name now carries a
+    /// counter, and the file is opened with `create_new`, so a name that
+    /// already exists is an error instead of a shared file.
     pub fn prepare_code(&self, language: &Language, code: &str) -> std::io::Result<PathBuf> {
         let dir = self
             .config
@@ -284,16 +291,15 @@ impl CodeSandbox {
             .unwrap_or_else(|| std::env::temp_dir().join("ai_sandbox"));
         std::fs::create_dir_all(&dir)?;
 
-        let filename = format!(
-            "sandbox_{}.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            language.extension()
-        );
-        let path = dir.join(filename);
-        std::fs::write(&path, code)?;
+        let path = dir.join(sandbox_file_name(
+            crate::unique_name::now_nanos(),
+            language.extension(),
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::io::Write::write_all(&mut file, code.as_bytes())?;
         Ok(path)
     }
 
@@ -480,6 +486,15 @@ impl Default for CodeSandbox {
     }
 }
 
+/// The name of the source file of a run prepared at `nanos` (V558).
+fn sandbox_file_name(nanos: u128, extension: &str) -> String {
+    format!(
+        "sandbox_{}.{}",
+        crate::unique_name::tag_at(nanos),
+        extension
+    )
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -487,6 +502,58 @@ impl Default for CodeSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_runs_prepared_at_the_same_instant_get_different_files() {
+        // The same instant, on purpose: this is what two threads see.
+        let names: std::collections::HashSet<String> = (0..100)
+            .map(|_| sandbox_file_name(1_700_000_000, "py"))
+            .collect();
+        assert_eq!(names.len(), 100);
+        assert!(names
+            .iter()
+            .all(|n| n.starts_with("sandbox_") && n.ends_with(".py")));
+    }
+
+    #[test]
+    fn every_prepared_file_holds_its_own_code_and_nobody_elses() {
+        let dir = std::env::temp_dir().join(format!(
+            "ai_assistant_sandbox_{}",
+            crate::unique_name::tag_at(crate::unique_name::now_nanos())
+        ));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let gate = gate.clone();
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let sandbox = CodeSandbox::with_config(SandboxConfig {
+                        work_dir: Some(dir),
+                        ..SandboxConfig::default()
+                    });
+                    gate.wait();
+                    (0..25)
+                        .map(|round| {
+                            let code = format!("print({})", t * 1000 + round);
+                            let path = sandbox
+                                .prepare_code(&Language::Python, &code)
+                                .expect("prepared");
+                            (path, code)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut paths = std::collections::HashSet::new();
+        for t in threads {
+            for (path, code) in t.join().expect("thread") {
+                assert_eq!(std::fs::read_to_string(&path).expect("read"), code);
+                assert!(paths.insert(path), "two runs were given one file");
+            }
+        }
+        assert_eq!(paths.len(), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_language_extension() {

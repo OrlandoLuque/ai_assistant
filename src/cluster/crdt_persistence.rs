@@ -48,6 +48,13 @@ impl CrdtPersistence {
     /// Write a snapshot of a named CRDT to disk.
     ///
     /// Uses atomic write (write to temp, then rename) for crash safety.
+    ///
+    /// The temporary file is this call's own (V558). It used to be named after
+    /// the snapshot, whose name is the millisecond: two snapshots of one CRDT
+    /// in the same millisecond wrote the same temporary file, and the second
+    /// `rename` failed because the first had already moved it. Two snapshots in
+    /// one millisecond still have the same final name, and the later one
+    /// replaces the earlier: that is intended, it is the newer state.
     pub fn write_snapshot(&self, name: &str, data: &[u8]) -> Result<PathBuf, String> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -55,7 +62,7 @@ impl CrdtPersistence {
             .as_millis();
         let filename = format!("{}_{}.snap", name, ts);
         let path = self.snapshot_dir.join(&filename);
-        let tmp_path = self.snapshot_dir.join(format!("{}.tmp", filename));
+        let tmp_path = self.snapshot_dir.join(snapshot_tmp_name(&filename));
 
         fs::write(&tmp_path, data).map_err(|e| format!("Failed to write snapshot tmp: {}", e))?;
         fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to rename snapshot: {}", e))?;
@@ -280,6 +287,16 @@ impl<T: Clone> TtlValue<T> {
     }
 }
 
+/// The temporary file a snapshot named `filename` is written to before the
+/// rename (V558). Never the same twice, so two writers never share it.
+fn snapshot_tmp_name(filename: &str) -> String {
+    format!(
+        "{}.{}.tmp",
+        filename,
+        crate::unique_name::tag_at(crate::unique_name::now_nanos())
+    )
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -288,6 +305,33 @@ impl<T: Clone> TtlValue<T> {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn two_writers_of_one_snapshot_get_different_temporary_files() {
+        let names: std::collections::HashSet<String> = (0..100)
+            .map(|_| snapshot_tmp_name("counter_1700000000000.snap"))
+            .collect();
+        assert_eq!(names.len(), 100);
+        // Neither is taken for a snapshot by the loader, which wants `.snap`.
+        assert!(names.iter().all(|n| n.ends_with(".tmp")));
+    }
+
+    #[test]
+    fn a_snapshot_leaves_no_temporary_file_behind() {
+        let tmp = temp_dir();
+        let p = CrdtPersistence::new(tmp.path().to_path_buf());
+        for round in 0..20u8 {
+            p.write_snapshot("counter", &[round]).expect("written");
+        }
+        let left: Vec<String> = fs::read_dir(&p.snapshot_dir)
+            .expect("dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert!(p.load_latest_snapshot("counter").expect("load").is_some());
+    }
 
     /// Returns a unique-per-call temp directory.
     ///

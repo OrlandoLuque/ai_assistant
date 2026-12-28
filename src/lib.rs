@@ -407,6 +407,7 @@ pub mod stuck_detector;
 pub mod templates;
 pub mod tool_safety;
 pub mod topic_matcher;
+pub(crate) mod unique_name;
 #[cfg(feature = "video-io")]
 pub mod video_filter;
 pub mod virtual_model;

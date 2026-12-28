@@ -58,15 +58,16 @@ impl SharedFolder {
     }
 
     /// Create a temporary shared folder that is deleted on drop.
+    ///
+    /// The directory is new on every call (V558). Its name used to be the
+    /// clock alone, created with `create_dir_all`: two folders made in the same
+    /// tick were one directory, each saw the other's files, and the first to be
+    /// dropped removed it under the other.
     pub fn temp() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!(
-            "ai_shared_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir)
+        let dir = std::env::temp_dir().join(temp_folder_name(crate::unique_name::now_nanos()));
+        // `create_dir`, not `create_dir_all`: a directory that already exists
+        // is somebody else's, and this one is removed on drop.
+        std::fs::create_dir(&dir)
             .with_context(|| format!("Failed to create temp shared folder at {:?}", dir))?;
         Ok(Self {
             host_path: dir,
@@ -322,6 +323,11 @@ impl SharedFolder {
     }
 }
 
+/// The directory name of a temporary shared folder made at `nanos` (V558).
+fn temp_folder_name(nanos: u128) -> String {
+    format!("ai_shared_{}", crate::unique_name::tag_at(nanos))
+}
+
 impl Drop for SharedFolder {
     fn drop(&mut self) {
         if self.temporary {
@@ -457,6 +463,43 @@ mod tests {
         assert_eq!(folder.host_path(), dir);
 
         cleanup(&dir);
+    }
+
+    #[test]
+    fn two_temp_folders_made_at_the_same_instant_get_different_names() {
+        // The same instant, on purpose: this is what two threads see.
+        let names: std::collections::HashSet<String> =
+            (0..100).map(|_| temp_folder_name(1_700_000_000)).collect();
+        assert_eq!(names.len(), 100);
+    }
+
+    #[test]
+    fn dropping_one_temp_folder_leaves_the_others_standing() {
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    (0..10)
+                        .map(|_| SharedFolder::temp().expect("temp folder"))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut folders: Vec<SharedFolder> = Vec::new();
+        for t in threads {
+            folders.extend(t.join().expect("thread"));
+        }
+        let paths: std::collections::HashSet<std::path::PathBuf> = folders
+            .iter()
+            .map(|f| f.host_path().to_path_buf())
+            .collect();
+        assert_eq!(paths.len(), 80, "two folders were given one directory");
+        // Drop half; the other half must still be there.
+        let kept = folders.split_off(40);
+        drop(folders);
+        assert!(kept.iter().all(|f| f.host_path().is_dir()));
     }
 
     #[test]
