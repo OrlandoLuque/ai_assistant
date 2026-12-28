@@ -3464,3 +3464,205 @@ fn an_invalid_rubric_is_refused_at_construction() {
         "un peso negativo no es valido"
     );
 }
+
+#[test]
+fn the_guides_signature_example_runs() {
+    let sig = Signature::new("question_answering", "Answer the question from the context")
+        .add_input(SignatureField::new("context", "The retrieved documents"))
+        .add_input(SignatureField::new("question", "The user question"))
+        .add_output(SignatureField::new("answer", "A concise factual answer"))
+        .add_output(
+            SignatureField::new("confidence", "0.0-1.0 confidence score")
+                .with_type(FieldType::Number),
+        );
+
+    let compiled = sig.compile();
+    assert!(compiled.examples.is_empty());
+    let inputs = HashMap::from([
+        (
+            "context".to_string(),
+            "Aegis Dynamics builds the Sabre.".to_string(),
+        ),
+        ("question".to_string(), "Who builds the Sabre?".to_string()),
+    ]);
+    let prompt = compiled.build_full_prompt(&inputs);
+    assert!(prompt.starts_with("Task: Answer the question from the context"));
+    assert!(prompt.contains("question: Who builds the Sabre?"));
+    assert!(!prompt.contains("{question}"), "placeholders are filled in");
+
+    let training_set = [TrainingExample {
+        inputs: inputs.clone(),
+        expected_outputs: HashMap::from([
+            ("answer".to_string(), "Aegis Dynamics".to_string()),
+            ("confidence".to_string(), "0.9".to_string()),
+        ]),
+    }];
+    let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch));
+    let mut budget = EvaluationBudget::new(5, 10);
+    let optimized = optimizer
+        .optimize(&sig, &training_set, &mut budget)
+        .expect("one example is enough");
+    assert_eq!(optimized.trials_run, 5);
+    assert_eq!(optimized.scores_history.len(), 5);
+    assert_eq!(budget.remaining(), 0, "the budget is spent");
+    assert!((0.0..=1.0).contains(&optimized.best_score));
+    assert_eq!(optimized.best_prompt.examples.len(), 1);
+    assert!(optimized
+        .best_prompt
+        .build_full_prompt(&inputs)
+        .contains("answer: Aegis Dynamics"));
+
+    let reflector = SelfReflector::new(5, 0.05);
+    let suggestions = reflector.reflect(&sig, &optimized.best_prompt, &training_set);
+    let conditions: Vec<&str> = suggestions.iter().map(|r| r.condition.as_str()).collect();
+    assert_eq!(conditions, ["few_examples", "no_instructions"]);
+
+    let improved = reflector.apply_rules(&sig, &suggestions);
+    assert_eq!(
+        improved.instructions.as_deref(),
+        Some("Follow the field descriptions carefully.")
+    );
+    // The rule that was applied no longer fires.
+    let again = reflector.reflect(&improved, &improved.compile(), &training_set);
+    assert!(again.iter().all(|r| r.condition != "no_instructions"));
+}
+
+/// The example of `docs/GUIDE.md` section 116, as code that runs. Until it was
+/// rewritten it built the judge from `JudgeCriteria::new`, which does not
+/// exist, used a `CoolingSchedule::CosineAnnealing` that does not exist either,
+/// and filled `ReasoningStep` with fields it does not have.
+#[test]
+fn the_guides_prompt_optimization_v2_example_runs() {
+    // Smaller than the guide's 20 x 50 so the test stays fast; same calls.
+    let config = SimbaConfig::default()
+        .with_population_size(5)
+        .with_generations(3)
+        .with_mutation_rate(0.15)
+        .with_cooling_schedule(CoolingSchedule::Exponential {
+            initial_temp: 1.0,
+            decay_rate: 0.95,
+        });
+    let optimizer = SimbaOptimizer::new(config);
+
+    let signature = Signature::new("sentiment", "Classify the sentiment of a review")
+        .add_input(SignatureField::new("review", "The review text"))
+        .add_output(SignatureField::new(
+            "sentiment",
+            "positive, negative or neutral",
+        ))
+        .with_instructions("Classify the sentiment of the review.");
+    let examples = vec![TrainingExample {
+        inputs: HashMap::from([("review".to_string(), "Absolutely loved it".to_string())]),
+        expected_outputs: HashMap::from([("sentiment".to_string(), "positive".to_string())]),
+    }];
+
+    let best = optimizer.optimize(&signature, &examples, &ExactMatch);
+    assert_eq!(best.trials_run, 15, "generations x population_size");
+    assert_eq!(
+        best.scores_history.len(),
+        4,
+        "the initial best plus one per generation"
+    );
+    assert!(best.scores_history.windows(2).all(|w| w[1] >= w[0]));
+    assert!((0.0..=1.0).contains(&best.best_score));
+    assert!(best
+        .best_prompt
+        .system_prompt
+        .starts_with("Task: Classify the sentiment of a review"));
+
+    let mut trace = ReasoningTrace::new("sentiment".to_string(), "review-42".to_string());
+    trace.add_step(ReasoningStep {
+        thought: "Parse the user question".to_string(),
+        conclusion: Some("User wants sentiment of a movie review".to_string()),
+        evidence: Vec::new(),
+        confidence: 0.95,
+        token_count: 9,
+    });
+    trace.add_step(ReasoningStep {
+        thought: "Identify key phrases".to_string(),
+        conclusion: None,
+        evidence: vec!["absolutely loved".to_string(), "masterpiece".to_string()],
+        confidence: 0.9,
+        token_count: 7,
+    });
+    trace.add_step(ReasoningStep {
+        thought: "Determine sentiment".to_string(),
+        conclusion: Some("Positive".to_string()),
+        evidence: Vec::new(),
+        confidence: 0.98,
+        token_count: 4,
+    });
+    assert_eq!(trace.step_count(), 3);
+    assert!(trace.avg_confidence() > 0.9);
+    assert_eq!(trace.final_conclusion(), Some("Positive"));
+    assert_eq!(trace.total_tokens(), 20);
+
+    let traces = vec![trace];
+    let analyzer = TraceAnalyzer::new();
+    assert_eq!(analyzer.avg_steps(&traces), 3.0);
+    assert_eq!(analyzer.success_rate(&traces, 0.9), 1.0);
+    assert_eq!(analyzer.success_rate(&traces, 0.99), 0.0);
+
+    let mut rubric = JudgeRubric::new("Grade the answer to the user's question".to_string());
+    for (name, description, weight) in [
+        ("accuracy", "Is the answer factually correct?", 0.5),
+        (
+            "helpfulness",
+            "Does the answer address the user's need?",
+            0.3,
+        ),
+        ("conciseness", "Is the answer appropriately concise?", 0.2),
+    ] {
+        rubric.add_criterion(JudgeCriterion {
+            name: name.to_string(),
+            description: description.to_string(),
+            weight,
+            scale: (0.0, 10.0),
+        });
+    }
+    let judge = JudgeMetric::new(
+        JudgeConfig::default().with_rubric(rubric),
+        Box::new(
+            |_input: &str, output: &str, criterion: &JudgeCriterion| -> f64 {
+                match criterion.name.as_str() {
+                    "conciseness" if output.len() < 200 => 9.0,
+                    "conciseness" => 3.0,
+                    _ => 8.0,
+                }
+            },
+        ),
+    )
+    .expect("three criteria with positive weights");
+
+    let result: PromptJudgeResult = judge.evaluate(
+        "What is Rust?",
+        "Rust is a systems programming language focused on safety and performance.",
+    );
+    // (0.8 * 0.5 + 0.8 * 0.3 + 0.9 * 0.2) / 1.0
+    assert!(
+        (result.overall_score - 0.82).abs() < 1e-9,
+        "{}",
+        result.overall_score
+    );
+    assert_eq!(result.per_criterion.len(), 3);
+    assert_eq!(result.per_criterion[2].criterion_name, "conciseness");
+    assert_eq!(result.per_criterion[2].score, 9.0);
+    assert!(result.per_criterion[2].reasoning.is_none());
+    let agreement = result.criterion_agreement.expect("three criteria");
+    assert!((agreement - 0.9).abs() < 1e-9, "{}", agreement);
+
+    // The weights count: a long answer only moves the 0.2 of conciseness.
+    let long = judge.evaluate("What is Rust?", &"x".repeat(300));
+    assert!(
+        (long.overall_score - 0.70).abs() < 1e-9,
+        "{}",
+        long.overall_score
+    );
+
+    // And an empty rubric is refused instead of producing numbers.
+    assert!(JudgeMetric::new(
+        JudgeConfig::default(),
+        Box::new(|_: &str, _: &str, _: &JudgeCriterion| -> f64 { 1.0 }),
+    )
+    .is_err());
+}

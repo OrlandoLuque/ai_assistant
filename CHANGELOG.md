@@ -5,6 +5,78 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v443 (2026-12-29) - V559: trece ejemplos de la guia llamaban a metodos y tipos que el crate no tiene, y la prosa de sus secciones prometia lo que el codigo no hace (0.2.526)
+
+El 24/12 un script encontro en `docs/GUIDE.md` seis llamadas `Tipo::metodo` a
+metodos que no existen en ningun sitio de `src/` y siete tipos que el crate no
+define. Al abrir cada bloque para reescribirlo, ninguno tenia solo ese fallo:
+los trece bloques tocados estaban rotos casi linea a linea (estructuras
+`#[non_exhaustive]` construidas con literal, campos de otro nombre, `async`
+donde nada lo es). Se reescriben enteros contra la API real y cada uno tiene
+una prueba que lo ejecuta, como en V548.
+
+| Seccion | Lo que el ejemplo usaba y no existe |
+|---|---|
+| 54 Grafo de conocimiento | `RagPipeline::with_graph_callback`, `chunk.source_doc` |
+| 76 Pruebas A/B | `Variant`, `Experiment::new`, `assign_variant`, `check_significance`, `enable_early_stopping` |
+| 77 Contador de tokens | `ProviderTokenCounter::for_openai`, `count_tokens`, `BpeTokenCounter::default` |
+| 92 Flujos por eventos | `Event`, `add_edge`, `with_checkpoint_dir`, `WorkflowTool::from_runner` |
+| 93 Firmas de prompt | `CompiledPrompt::from_signature`, `.input()`/`.output()`, `reflector.analyze` |
+| 105 MCP v2 | `McpV2OAuthClient`, el campo `requires_confirmation`, `use_pkce` |
+| 114 Cliente MCP remoto | `RemoteToolRegistry::from_client`, `pool.add_server`, `pool.call_tool` |
+| 116 Optimizacion de prompts | `JudgeCriteria`, `JudgeScore`, `CoolingSchedule::CosineAnnealing`, `add_seed_prompt` |
+| 117 Memoria | `MemoryBus`, `MemoryEvent`, `ExtractedFact`, `DecayStrategy`, `SearchQuery` |
+| 121 Voz y video | `TurnDetector`, `PipelineConfig`, `VideoConfig`, `FrameAnnotation`, `start_listener` |
+| 168 Definicion de agente | `AgentPool::from_definition`, y `forbidden_patterns` por `blocked_patterns` |
+
+**La prosa.** Lo que mas pesa no es que el ejemplo no compilara, sino lo que la
+seccion decia alrededor. Corregido, con la evidencia mirada en el codigo:
+
+- los optimizadores de prompt (`BootstrapFewShot`, `SimbaOptimizer`) puntuan con
+  una simulacion que no llama a ningun modelo: la «prediccion» es la respuesta
+  esperada siempre que el prompt contenga el nombre del campo de salida, y
+  `compile()` lo escribe siempre, asi que no distinguen una variante de otra;
+- `JudgeMetric` no llama a un modelo: puntua con la funcion que se le pasa;
+- `RemoteMcpClient::connect` no falla si el servidor no contesta, cae a una
+  sesion simulada; el registro no llama herramientas y el pool no tiene espacio
+  de nombres comun ni reconexion;
+- `WebRtcTransport` no abre sockets, el camino voz-a-voz no llama a un modelo y
+  `VideoAnalyzer` ni decodifica video ni llama a un modelo de vision;
+- el planificador de memoria no ejecuta nada, dice que toca; `MemorySyncPolicy`
+  no tiene efecto; la busqueda no usa el peso de embeddings;
+- el flujo solo se guarda en memoria, no en disco; `WorkflowTool` describe y no
+  ejecuta;
+- las pruebas A/B comparan las dos primeras variantes y no paran solas;
+- el contador BPE aproxima cl100k con unas 200 fusiones, no «coincide»;
+- de una `AgentDefinition` se aplican el nombre, el prompt, las herramientas, el
+  nivel de autonomia, `max_turns` y `require_approval_for_destructive`. La
+  aprobacion por herramienta, `block_pii` y `blocked_patterns` se validan y no se
+  aplican. El ejemplo lo dice ahora en un comentario.
+
+**Como se encontro:** tres agentes de solo lectura, uno por grupo de secciones,
+con el encargo de devolver el bloque, su prueba y la linea de codigo que sostiene
+cada llamada. Las 14 pruebas pasaron a la primera, que es la comprobacion de que
+las firmas estaban bien leidas; las frases de la prosa las comprobe yo con `grep`
+antes de escribirlas.
+
+**Lo que NO es:** no arregla nada de lo que la prosa prometia: solo deja de
+prometerlo. No es la guia entera: son los bloques que cazo el script, que solo
+miraba llamadas `Tipo::metodo`, y en las mismas secciones quedan ejemplos rotos
+vistos de paso (109, 101, 168 opcion C), apuntados. Una prueba que ejecuta el
+ejemplo no impide que el texto de la guia se separe de ella otra vez: eso es la
+puerta que compila los bloques, que va aparte.
+
+**Verificacion:** 14 pruebas nuevas `the_guides_*_example_runs` (con la de V548
+son 15). Sin mutaciones: no cambia comportamiento, solo documentacion y pruebas.
+Bateria de puertas sobre el arbol que lleva tambien V558: 33 de 35 en verde, y las
+dos de cifras en verde a mano tras actualizarlas. Tests, medidos el 2026-12-29 con
+los dos cambios: 9.376 con `FEATURES_STD` (+21: 7 de V558 y 14 de este; 4
+ignorados), 7.551 con `full` (+13), 8.007 con `FEATURES_NETWORK` (+15) y 5.410 con
+el minimo (+9). 582 ficheros fuente y 580.268 lineas. `full,distributed-network`
+da 7.738, 187 mas que `full`, como antes. La frase fechada de la web se midio
+entera: 10.473 atributos `#[test]` menos 9.376 son 1.097, la primera vez que se
+mueve de 1.095, porque dos pruebas de V558 estan detras de `server-cluster`.
+
 ## [Unreleased] - v442 (2026-12-29) - V558: tres sitios mas nombraban un fichero o un directorio temporal solo con el reloj, y dos llamadas en el mismo tic recibian el mismo (0.2.525)
 
 Son los gemelos del fallo de V545. Alli dos buferes que volcaban a disco en el

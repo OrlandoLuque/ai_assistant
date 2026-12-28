@@ -2218,3 +2218,86 @@ fn test_knowledge_tools_list_sources() {
 
     let _ = std::fs::remove_file(&db_path);
 }
+
+/// The OAuth and tool-annotation examples of `docs/GUIDE.md` section 105, as
+/// code that runs. Until it was rewritten the example built a
+/// `McpV2OAuthClient`, which does not exist, and set a `requires_confirmation`
+/// field that `ToolAnnotations` does not have.
+#[test]
+fn the_guides_mcp_v2_oauth_example_runs() {
+    let transport = StreamableHttpTransport::new("http://localhost:8080/mcp");
+    assert_eq!(transport.mode(), TransportMode::StreamableHTTP);
+    assert_eq!(
+        StreamableHttpTransport::detect_transport("text/event-stream"),
+        TransportMode::SSE
+    );
+    assert_eq!(
+        StreamableHttpTransport::detect_transport("application/json"),
+        TransportMode::StreamableHTTP
+    );
+
+    let mut oauth_config = McpV2OAuthConfig::new("my-mcp-client", "");
+    oauth_config.client_secret = None;
+    oauth_config.authorization_endpoint = "https://auth.example.com/authorize".to_string();
+    oauth_config.token_endpoint = "https://auth.example.com/token".to_string();
+    oauth_config.scopes = vec!["tools.read".to_string(), "tools.execute".to_string()];
+    oauth_config.redirect_uri = "http://localhost:3000/callback".to_string();
+
+    let manager = OAuthTokenManager::new(oauth_config);
+    assert!(manager.is_token_expired(), "no token yet");
+    assert!(manager.config().client_secret.is_none());
+
+    let (auth_url, pkce) = manager.get_authorization_url();
+    assert!(auth_url.starts_with("https://auth.example.com/authorize?response_type=code"));
+    assert!(auth_url.contains("client_id=my-mcp-client"), "{}", auth_url);
+    assert!(
+        auth_url.contains("scope=tools.read%20tools.execute"),
+        "{}",
+        auth_url
+    );
+    assert!(
+        auth_url.contains("code_challenge_method=S256"),
+        "{}",
+        auth_url
+    );
+    assert!(auth_url.contains(&format!("code_challenge={}", pkce.challenge)));
+    assert!(!auth_url.contains("client_secret"));
+    assert_eq!(pkce.method, "S256");
+    // The challenge is the S256 of the verifier that will be sent on exchange.
+    assert_eq!(
+        pkce.challenge,
+        PkceChallenge::from_verifier(&pkce.verifier).challenge
+    );
+
+    let mut registry = ToolAnnotationRegistry::new();
+    registry.register(
+        "file_read",
+        ToolAnnotations {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+    );
+    registry.register(
+        "file_delete",
+        ToolAnnotations {
+            read_only: false,
+            destructive: true,
+            idempotent: true,
+            open_world: false,
+        },
+    );
+    assert!(registry
+        .get("file_delete")
+        .expect("registered")
+        .needs_confirmation());
+    assert!(!registry.needs_approval("file_read"));
+    assert!(registry.needs_approval("file_delete"));
+    assert!(registry.needs_approval("never_registered"));
+
+    let tool = McpTool::new("web_search", "Search the web");
+    let annotated = AnnotatedTool::with_annotations(tool, ToolAnnotations::default());
+    assert_eq!(annotated.tool.name, "web_search");
+    assert!(annotated.annotations.needs_confirmation());
+}

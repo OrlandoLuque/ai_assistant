@@ -2109,6 +2109,109 @@ mod inner {
     mod tests {
         use super::*;
 
+        /// The speech-to-speech and voice-agent example of `docs/GUIDE.md`
+        /// section 121, as code that runs. That example called
+        /// `SpeechToSpeechPipeline::new(PipelineConfig { .. })`,
+        /// `VoiceAgent::new(pipeline, TurnDetector::default())` and
+        /// `start_conversation`, none of which exist.
+        #[test]
+        fn the_guides_voice_agent_example_runs() {
+            let mut pipeline = SpeechToSpeechPipeline::new(
+                S2SConfig::new(
+                    "local-s2s",
+                    AudioFormat::Pcm16,
+                    AudioFormat::Pcm16,
+                    AudioModelCapability::TextOnly,
+                ),
+                S2SFallbackMode::SttLlmTts,
+            );
+            let audio_in = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Pcm16);
+            let audio_out = pipeline.process_audio(&audio_in).unwrap();
+            assert_eq!(pipeline.transcripts().len(), 1);
+            assert!(pipeline.transcripts()[0].used_fallback);
+            assert_eq!(
+                audio_out.bytes,
+                b"[llm response to: [stt: 640 bytes, 16000Hz]]"
+            );
+
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let heard_by_model = std::sync::Arc::clone(&heard);
+
+            let mut agent = VoiceAgent::new(
+                VoiceAgentConfig::default()
+                    .with_voice_id("alloy")
+                    .with_language(Some("en".to_string())),
+            )
+            .unwrap();
+            agent.set_llm_callback(Box::new(move |transcript: &str| {
+                heard_by_model.lock().unwrap().push(transcript.to_string());
+                Ok("It is sunny.".to_string())
+            }));
+
+            // 300 ms of tone, then 1 s of silence: PCM16 mono at 16 kHz.
+            let mut pcm: Vec<u8> = Vec::new();
+            for i in 0..20_800 {
+                let sample: i16 = if i < 4_800 { 8_000 } else { 0 };
+                pcm.extend_from_slice(&sample.to_le_bytes());
+            }
+            let mic = AudioChunk::new(pcm, 16_000, 1, AudioFormat::Pcm16);
+
+            let mut session = agent.start_session().unwrap();
+            let reply = agent
+                .process_audio(&mut session, &mic)
+                .unwrap()
+                .expect("the silence after the tone ends the utterance");
+            // No TTS provider is set, so the reply is the model's text as bytes.
+            assert_eq!(reply.bytes, b"It is sunny.");
+            assert_eq!(session.state(), &VoiceSessionState::Listening);
+
+            let said = heard.lock().unwrap().clone();
+            assert_eq!(said.len(), 1, "one utterance, one model call");
+            assert!(said[0].contains("[user speech:"), "got: {}", said[0]);
+
+            let turns = agent.get_transcript(&session);
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].speaker, TurnSpeaker::User);
+            assert_eq!(turns[1].speaker, TurnSpeaker::Agent);
+            assert_eq!(turns[1].transcript, "It is sunny.");
+
+            agent.end_session(&mut session).unwrap();
+            assert_eq!(session.state(), &VoiceSessionState::Closed);
+            assert_eq!(agent.active_session_count(), 0);
+        }
+
+        /// The WebRTC example of `docs/GUIDE.md` section 121, as code that
+        /// runs. That example built `WebRtcConfig` with `codec`, `channels`
+        /// and `enable_echo_cancellation` and called `start_listener` and
+        /// `accept`, none of which exist.
+        #[cfg(feature = "webrtc")]
+        #[test]
+        fn the_guides_webrtc_example_runs() {
+            let mut transport = WebRtcTransport::new(
+                WebRtcConfig::default()
+                    .with_audio_codec(WebRtcAudioCodec::Opus)
+                    .with_sample_rate(48_000),
+            );
+
+            let offer = transport.create_offer();
+            assert!(offer.sdp.contains("opus/48000"), "got: {}", offer.sdp);
+            transport.set_remote_answer(SdpAnswer {
+                sdp: "v=0\r\n".to_string(),
+                session_id: offer.session_id.clone(),
+            });
+            transport.connect().unwrap();
+            assert!(transport.is_connected());
+
+            let frame = AudioChunk::new(vec![0u8; 1920], 48_000, 1, AudioFormat::Pcm16);
+            transport.send_audio(&frame).unwrap();
+            transport.close().unwrap();
+            assert!(!transport.is_connected());
+            assert!(
+                transport.send_audio(&frame).is_err(),
+                "a closed transport must refuse audio"
+            );
+        }
+
         // ----------------------------------------------------------------
         // AudioFormat tests
         // ----------------------------------------------------------------

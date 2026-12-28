@@ -1490,6 +1490,99 @@ pub use mcts_wiring::{plan_next_actions, AgentPlanningState};
 mod tests {
     use super::*;
 
+    /// The "Option A: From JSON" example of `docs/GUIDE.md` section 168, as
+    /// code that runs. That example called `AgentPool::from_definition`,
+    /// which does not exist, and spelled `blocked_patterns` as
+    /// `forbidden_patterns`, which serde dropped without a word.
+    #[test]
+    fn the_guides_agent_definition_example_runs() {
+        use crate::agent_definition::AgentDefinitionLoader;
+        use crate::unified_tools::{ToolCall, ToolDef, ToolOutput};
+
+        let json = r#"{
+            "agent": {
+                "name": "security-auditor",
+                "role": "Analyst",
+                "model": "local/qwen2.5-coder:7b",
+                "system_prompt": "You are a security auditor. Analyze code for vulnerabilities.",
+                "temperature": 0.2
+            },
+            "tools": [
+                { "name": "read_file", "needs_approval": false },
+                { "name": "grep_codebase", "needs_approval": false },
+                { "name": "write_file", "needs_approval": true }
+            ],
+            "guardrails": {
+                "block_pii": true,
+                "max_turns": 100,
+                "blocked_patterns": ["rm -rf", "DROP TABLE"]
+            }
+        }"#;
+
+        let definition: AgentDefinition = AgentDefinitionLoader::from_json(json).unwrap();
+        assert_eq!(
+            definition.guardrails.as_ref().unwrap().blocked_patterns,
+            vec!["rm -rf", "DROP TABLE"]
+        );
+
+        let mut tools = ToolRegistry::new();
+        tools.register(
+            ToolDef::new("read_file", "Read a file of the project"),
+            Arc::new(|_call: &ToolCall| Ok(ToolOutput::text("fn main() {}"))),
+        );
+        // Of the three tools the definition names, the registry has one.
+        let (kept, missing) = filter_tool_registry(&tools, &definition);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(missing.len(), 2);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_by_model = Arc::clone(&seen);
+        let generator = make_response_generator(move |messages: &[LoopMessage]| {
+            let mut seen = seen_by_model.lock().unwrap();
+            seen.extend(messages.iter().map(|m| m.content.clone()));
+            "No issues found.".to_string()
+        });
+
+        let mut agent = create_agent_from_definition(&definition, generator, &tools)
+            .map_err(|e| e.to_string())
+            .unwrap();
+        assert_eq!(agent.name(), "security-auditor");
+        assert_eq!(
+            agent.config().max_iterations,
+            100,
+            "max_turns of the definition"
+        );
+
+        let result = agent.run("Audit src/auth.rs").unwrap();
+        assert_eq!(result.output, "No issues found.");
+        assert_eq!(result.iterations, 1);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "You are a security auditor. Analyze code for vulnerabilities.",
+                "Audit src/auth.rs",
+            ],
+            "the model sees the definition's system prompt, then the task"
+        );
+
+        let factory = make_response_generator_factory(|model| {
+            let model = model.unwrap_or("default").to_string();
+            make_response_generator(move |_messages| format!("answered by {}", model))
+        });
+        let mut pool = AgentPool::new(2, factory, tools);
+        pool.register_definition(definition);
+        let pooled = pool
+            .execute_task_sync(
+                "security-auditor",
+                &PoolTask::new("audit-1", "Audit src/auth.rs"),
+            )
+            .unwrap();
+        assert_eq!(pooled.output, "answered by local/qwen2.5-coder:7b");
+        assert_eq!(pool.completed_results().len(), 1);
+        assert_eq!(pool.completed_results()[0].agent_id, "security-auditor");
+    }
+
     // ---- E2b: parse_agent_role ----
 
     #[test]

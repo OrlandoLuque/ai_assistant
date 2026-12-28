@@ -3547,3 +3547,101 @@ fn test_entity_count_by_type() {
     assert_eq!(counts.get("person"), Some(&2));
     assert_eq!(counts.get("device"), Some(&1));
 }
+
+/// The example of `docs/GUIDE.md` section 117, as code that runs. Until it was
+/// rewritten it used a `MemoryBus`, a `MemoryEvent`, a `DecayStrategy` and a
+/// `SearchQuery` that do not exist, and built the extractor with
+/// `MemoryExtractor::new`, which has no rules and extracts nothing.
+#[test]
+fn the_guides_memory_os_example_runs() {
+    let text = "Remember that the deployment server is at 10.0.1.50";
+    let extractor = MemoryExtractor::with_defaults();
+    let extracted = extractor.extract(text);
+    assert!(
+        extracted.iter().any(|item| matches!(
+            item,
+            MemoryExtraction::NewFact { fact }
+                if fact.subject == "user"
+                    && fact.predicate == "stated"
+                    && fact.object == "the deployment server is at 10.0.1.50"
+        )),
+        "{:?}",
+        extracted
+    );
+    // What the guide showed before: no rules, so nothing comes out.
+    assert!(MemoryExtractor::new(ExtractionConfig::default())
+        .extract(text)
+        .is_empty());
+
+    let mut scheduler =
+        MemoryScheduler::new(SchedulerConfig::default().with_consolidation_interval_secs(3600));
+    scheduler.add_job(SchedulerTask::Decay { decay_rate: 0.05 }, 6 * 3600);
+    let now = 1_700_000_000_u64;
+    assert_eq!(scheduler.job_count(), 5);
+    assert_eq!(scheduler.due_jobs(now).len(), 5);
+    scheduler.mark_completed(0, now);
+    let due = scheduler.due_jobs(now);
+    assert_eq!(due.len(), 4);
+    assert!(!due
+        .iter()
+        .any(|job| matches!(job.task, SchedulerTask::Consolidate)));
+    // An hour later consolidation is due again; the others never stopped being.
+    assert_eq!(scheduler.due_jobs(now + 3600).len(), 5);
+
+    let mut pool = SharedMemoryPool::new(MemorySyncPolicy::Eager);
+    pool.subscribe("agent-b".to_string());
+    let stamp = chrono::Utc::now();
+    let fact = |id: &str, object: &str, confidence: f64| SemanticFact {
+        id: id.to_string(),
+        subject: "api_key".to_string(),
+        predicate: "location".to_string(),
+        object: object.to_string(),
+        confidence,
+        source_episodes: Vec::new(),
+        created_at: stamp,
+        last_confirmed: stamp,
+    };
+    pool.publish(
+        "agent-a".to_string(),
+        fact("fact-1", "vault://secrets/api", 0.9),
+    );
+    pool.publish("agent-b".to_string(), fact("fact-2", "a guess", 0.4));
+    assert_eq!(pool.subscriber_count(), 1);
+    assert_eq!(pool.fact_count(), 2);
+    let confident = pool.query(&MemoryFilter::with_min_confidence(0.8));
+    assert_eq!(confident.len(), 1);
+    assert_eq!(confident[0].id, "fact-1");
+    assert_eq!(
+        pool.query_by_agent("agent-a")[0].object,
+        "vault://secrets/api"
+    );
+
+    let mut engine = MemorySearchEngine::new(SearchWeights {
+        keyword_weight: 0.5,
+        embedding_weight: 0.0,
+        recency_weight: 0.3,
+        access_frequency_weight: 0.2,
+    });
+    engine.add_memory(
+        "The deployment server is at 10.0.1.50".to_string(),
+        MemorySourceType::Fact,
+        vec!["deployment".to_string(), "server".to_string()],
+    );
+    engine.add_memory(
+        "The compiler is rustc".to_string(),
+        MemorySourceType::Fact,
+        vec!["compiler".to_string()],
+    );
+    let results = engine.search("deployment server address", 5);
+    assert_eq!(
+        results.len(),
+        1,
+        "only the entry sharing a keyword is a candidate"
+    );
+    assert_eq!(results[0].content, "The deployment server is at 10.0.1.50");
+    assert!(results[0].match_reasons.iter().any(|reason| matches!(
+        reason,
+        MatchReason::KeywordMatch { keyword, count: 1 } if keyword == "deployment"
+    )));
+    assert!(engine.search("kubernetes", 5).is_empty());
+}

@@ -3117,27 +3117,32 @@ if let Some(manager) = assistant.distributed_agents_mut() {
 
 ### Building and Indexing
 
-Open or create a database, then index documents with an `LlmEntityExtractor`. The extractor wraps any function that accepts `(system_prompt, user_prompt)` and returns a string response from your LLM.
+Open or create a database, then index documents with an `LlmEntityExtractor`. The extractor wraps any function that accepts `(system_prompt, user_prompt)` and returns `anyhow::Result<String>` with your LLM's reply. Entities are looked up by exact name or alias, case-insensitive: a question about "Aegis" does not find "Aegis Dynamics" unless that is one of its aliases.
 
 ```rust
 use ai_assistant::knowledge_graph::{
-    KnowledgeGraph, KnowledgeGraphConfig, LlmEntityExtractor, EntityType,
+    EntityType, KnowledgeGraph, KnowledgeGraphConfig, LlmEntityExtractor,
 };
 
-let config = KnowledgeGraphConfig {
-    max_traversal_depth: 2,
-    min_relation_confidence: 0.6,
-    ..KnowledgeGraphConfig::default()
-};
+// The config is #[non_exhaustive]: start from the default and use the setters
+let config = KnowledgeGraphConfig::default()
+    .with_max_traversal_depth(2)
+    .with_min_relation_confidence(0.6);
 
 let mut graph = KnowledgeGraph::open("knowledge.db", config)?;
 
-let extractor = LlmEntityExtractor::new(|system, user| {
-    my_llm_call(system, user) // returns Result<String>
+let extractor = LlmEntityExtractor::new(|system: &str, user: &str| {
+    my_llm_call(system, user) // your provider; returns anyhow::Result<String>
 })
 .with_entity_types(vec![EntityType::Organization, EntityType::Product]);
 
-graph.index_document("doc_ships_01", "Aegis Dynamics manufactures the Sabre fighter.", &extractor)?;
+let indexed = graph.index_document(
+    "doc_ships_01",
+    "Aegis Dynamics manufactures the Sabre fighter.",
+    &extractor,
+)?;
+// A chunk the model answered badly does not fail the call: it is listed here
+println!("{} chunk(s), {} failed", indexed.chunks_processed, indexed.errors.len());
 
 let stats = graph.stats()?;
 println!("Entities: {}, Relations: {}", stats.total_entities, stats.total_relations);
@@ -3146,14 +3151,27 @@ println!("Entities: {}, Relations: {}", stats.total_entities, stats.total_relati
 ### Querying and Graph RAG Integration
 
 ```rust
-let result = graph.query("What ships does Aegis make?", &extractor)?;
+use ai_assistant::rag_pipeline::RagPipeline;
+use ai_assistant::rag_tiers::{RagFeatures, RagTierConfig};
+
+let result = graph.query("What ships does Aegis Dynamics make?", &extractor)?;
 for chunk in &result.chunks {
-    println!("[{}] {}", chunk.source_doc, chunk.content);
+    println!("[{}] {}", chunk.source, chunk.content);
 }
 
-// Integrate with RagPipeline
+// Graph RAG: the graph is the last argument of RagPipeline::process, and it is
+// only consulted when the `graph_rag` feature is on (the Graph tier, or custom features).
 let callback = graph.as_graph_callback(&extractor);
-// pass callback to RagPipeline::with_graph_callback(...)
+let features = RagFeatures { graph_rag: true, fts_search: true, ..Default::default() };
+let mut pipeline = RagPipeline::new(RagTierConfig::with_features(features));
+let answer = pipeline.process(
+    "What ships does Aegis Dynamics make?",
+    &my_llm,   // your LlmCallback
+    None,      // no embeddings
+    &my_index, // your RetrievalCallback
+    Some(&callback),
+)?;
+println!("{}", answer.context);
 ```
 
 **Feature flag**: `rag`
@@ -4139,50 +4157,64 @@ let final_results = pipeline.rerank("query", &candidates, 10);
 **How**:
 
 ```rust
-use ai_assistant::ab_testing::{
-    ExperimentManager, Experiment, ExperimentVariant,
-};
+use ai_assistant::ab_testing::{ExperimentManager, ExperimentVariant};
 
-// Create an experiment manager
 let mut manager = ExperimentManager::new();
 
-// Define an experiment with variants
-let experiment = Experiment::new("prompt_style")
-    .add_variant(Variant::new("formal", "You are a formal assistant."))
-    .add_variant(Variant::new("casual", "Hey! I'm your casual helper."));
+// An experiment needs at least two variants: (name, description, traffic weight).
+// It is running as soon as it is created, and the manager assigns its id.
+let id = manager.create_experiment(
+    "prompt_style",
+    vec![
+        ExperimentVariant::new("formal", "You are a formal assistant.", 0.5),
+        ExperimentVariant::new("casual", "Hey! I'm your casual helper.", 0.5),
+    ],
+)?;
 
-manager.add_experiment(experiment);
-manager.start_experiment("prompt_style");
+// Assign a user to a variant (deterministic by user and experiment id, FNV-1a)
+let assignment = manager.assign_user(&id, "user_123")?;
+println!("{} gets '{}'", assignment.user_id, assignment.variant_name);
 
-// Assign a user to a variant (deterministic by user ID via FNV-1a)
-let variant = manager.assign_variant("prompt_style", "user_123");
+// Record a metric against the variant that user was given
+manager.record_metric(&id, assignment.variant_index, 4.5); // e.g., satisfaction score
 
-// Record metrics
-manager.record_metric("prompt_style", "user_123", 4.5); // e.g., satisfaction score
+// Welch's t-test between the first two variants, at 95% confidence
+let result = manager.get_results(&id, 0.95)?;
+// result.is_significant, result.p_value, result.recommended_variant
 
-// Check statistical significance (Welch's t-test for continuous, chi-square for proportions)
-let result = manager.check_significance("prompt_style");
-// result.is_significant, result.p_value, result.winning_variant
-
-// Early stopping: automatically conclude when significance is reached
-manager.enable_early_stopping("prompt_style", 0.05); // alpha=0.05
+// Early stopping is a check you call: Some(winner) once p < 0.05
+if let Some(winner) = manager.check_early_stopping(&id, 0.05)? {
+    println!("'{winner}' wins; stopping");
+    manager.stop_experiment(&id)?;
+}
 ```
 
 **AiAssistant integration**:
 
 ```rust
+use ai_assistant::ab_testing::ExperimentVariant;
+use ai_assistant::AiAssistant;
+
 let mut assistant = AiAssistant::default();
 assistant.init_experiment_manager();
 
-// Access the manager
-let manager = assistant.experiment_manager_mut().unwrap();
-manager.add_experiment(experiment);
+// The assistant holds the manager for you; it does not consult it when sending
+if let Some(manager) = assistant.experiment_manager_mut() {
+    let id = manager.create_experiment(
+        "prompt_style",
+        vec![
+            ExperimentVariant::new("formal", "You are a formal assistant.", 0.5),
+            ExperimentVariant::new("casual", "Hey! I'm your casual helper.", 0.5),
+        ],
+    )?;
+    println!("created {id}");
+}
 ```
 
 **Statistical methods**:
-- **Welch's t-test**: For continuous metrics (e.g., response quality scores). Handles unequal variances and sample sizes.
-- **Chi-square test**: For binary/categorical outcomes (e.g., conversion rates).
-- **Early stopping**: Monitors running experiments and auto-completes when statistical significance is reached at the configured alpha level.
+- **Welch's t-test**: what `get_results` and `check_early_stopping` run, on the first two variants. Handles unequal variances and sample sizes.
+- **Chi-square test**: `SignificanceCalculator::chi_square_test(&[(successes, trials), ..])`, a standalone function for conversion counts. The manager does not call it.
+- **Early stopping**: `check_early_stopping(id, p_threshold)` returns the winner once the t-test passes the threshold. Nothing stops by itself: call `stop_experiment`. `AiAssistant` holds the manager for you and does not consult it when sending.
 
 ---
 
@@ -4192,41 +4224,42 @@ manager.add_experiment(experiment);
 
 ### BPE Token Counter (`token_counter.rs`)
 
-**What**: Accurate token counting using Byte Pair Encoding (BPE), the same algorithm used by GPT tokenizers, implemented entirely in pure Rust with no external dependencies.
+**What**: Token counting in pure Rust with no external dependencies. `BpeTokenCounter` is a byte-level Byte Pair Encoding with a built-in table of about 200 merges: it approximates the cl100k tokenizer, it is not it. Exact counts exist only with the `precise-tokens` feature (`TiktokenCounter`), and only for OpenAI model names.
 
-**Why**: Accurate token counting is essential for cost estimation, context window management, and budget allocation. Approximate word-based counting can be off by 20-40%; BPE counting matches the actual tokenizer used by LLM providers.
+**Why**: Accurate token counting is essential for cost estimation, context window management, and budget allocation. A characters-per-token estimate is the cheapest answer and the BPE table a closer one; when the count decides a bill, use the provider's own tokenizer.
 
 **How**:
 
 ```rust
 use ai_assistant::token_counter::{
-    TokenCounter, BpeTokenCounter, ApproximateCounter,
-    ProviderTokenCounter, TokenBudget, TokenAllocation,
+    ApproximateCounter, BpeTokenCounter, ProviderTokenCounter, TokenBudget, TokenCounter,
 };
 
-// Pure Rust BPE tokenizer (most accurate)
-let bpe = BpeTokenCounter::default();
-let count = bpe.count_tokens("Hello, world!");
+// Byte-level BPE with a built-in table of ~200 merges (approximates cl100k)
+let bpe = BpeTokenCounter::new();
+let count = bpe.count("Hello, world!");
 
-// Fast approximate counter (word-based heuristic)
+// Fast approximate counter (~3.5 characters per token)
 let approx = ApproximateCounter::new();
-let count = approx.count_tokens("Hello, world!");
+let count = approx.count("Hello, world!");
 
-// Provider-specific counter (uses provider's token ratio)
-let provider = ProviderTokenCounter::for_openai();
-let count = provider.count_tokens("Hello, world!");
+// Picks a counter from the model name: BPE for known cloud families,
+// the approximate one for local or unknown models
+let provider = ProviderTokenCounter::new();
+let count = provider.for_model("gpt-4o").count("Hello, world!");
 
-// Token budget management
+// Token budget: shares of the total for system prompt, knowledge and history.
+// What is left is reserved for the response. Panics if the shares exceed 1.0.
 let budget = TokenBudget::new(4096);
-let allocation = budget.allocate("system prompt", "user message", 512);
-// allocation.system_tokens, allocation.user_tokens, allocation.response_tokens
+let allocation = budget.allocate(0.10, 0.40, 0.30);
+// allocation.system_tokens, .knowledge_tokens, .history_tokens, .response_reserve
 ```
 
 | Counter | Speed | Accuracy | Use Case |
 |---------|-------|----------|----------|
-| `BpeTokenCounter` | Medium | High (matches GPT tokenizers) | Cost estimation, billing |
-| `ApproximateCounter` | Fast | Approximate (~75% accuracy) | Quick checks, UI display |
-| `ProviderTokenCounter` | Fast | Provider-specific ratio | Provider-aware estimation |
+| `BpeTokenCounter` | Medium | Approximate BPE (~200 merges) | Estimation for cloud models |
+| `ApproximateCounter` | Fast | ~3.5 characters per token heuristic | Quick checks, UI display |
+| `ProviderTokenCounter` | Fast | Whatever counter the model name selects (exact for OpenAI names with `precise-tokens`) | Model-aware estimation |
 
 ### Cost Integration (`cost_integration.rs`)
 
@@ -5352,31 +5385,66 @@ let config = RaptorConfig {
 
 ## 92. Event-Driven Workflows
 
-**What**: A workflow engine that lets you define directed acyclic graphs of processing nodes, where each node reacts to typed events. Workflows support checkpointing (persist state to disk and resume), time-travel debugging (replay from any checkpoint), and breakpoints (pause execution at a named node for inspection).
+**What**: A workflow engine that lets you define directed acyclic graphs of processing nodes, where each node reacts to typed events. Workflows are checkpointed after every step (in memory by default; implement `Checkpointer` and pass it to `WorkflowRunner::with_checkpointer` to persist elsewhere), can be replayed from any checkpoint with `resume`, and can pause at a named node with a breakpoint. Handlers are synchronous, and nodes are connected by the event types they take and emit, not by explicit edges. `WorkflowTool` describes a workflow as a tool definition; running it when the tool is called is up to you.
 
 **Why**: Complex AI pipelines -- RAG + reranking + validation + formatting -- are hard to debug and recover when they fail mid-way. Event-driven workflows give you reproducibility and observability for free.
 
 ```rust
-use ai_assistant::{SimpleEvent, WorkflowGraph, WorkflowRunner, WorkflowTool};
+use ai_assistant::{
+    SimpleEvent, WorkflowDefinition, WorkflowEvent, WorkflowGraph, WorkflowNode, WorkflowRunner,
+    WorkflowState, WorkflowTool,
+};
+use serde_json::json;
 
-// Define nodes
-let mut graph = WorkflowGraph::new("rag_pipeline");
-graph.add_node("embed", |evt: Event| async move {
-    let text = evt.payload::<String>()?;
-    Ok(Event::new("chunks", embed(text).await?))
+// The graph starts on "query" events. A node handles one event type and returns
+// the events it emits; there are no explicit edges, the types connect the nodes.
+let mut graph = WorkflowGraph::new("query");
+graph.add_node(WorkflowNode {
+    id: "retrieve".to_string(),
+    name: "Retrieve".to_string(),
+    input_type: "query".to_string(),
+    output_types: vec!["docs".to_string()],
+    timeout_ms: None,
+    handler: Box::new(|payload, state| {
+        let query = payload.as_str().unwrap_or_default();
+        state.set("query", json!(query));
+        let docs = vec![format!("doc about {query}")]; // your retriever here
+        Ok(vec![SimpleEvent::new("docs", json!(docs)).to_json()])
+    }),
 });
-graph.add_node("retrieve", |evt: Event| async move {
-    let chunks = evt.payload::<Vec<f32>>()?;
-    Ok(Event::new("docs", search(chunks).await?))
+graph.add_node(WorkflowNode {
+    id: "format".to_string(),
+    name: "Format".to_string(),
+    input_type: "docs".to_string(),
+    output_types: vec![],
+    timeout_ms: None,
+    handler: Box::new(|payload, state| {
+        let count = payload.as_array().map_or(0, |docs| docs.len());
+        state.set("answer", json!(format!("{count} document(s) found")));
+        Ok(vec![]) // nothing emitted: the workflow ends here
+    }),
 });
-graph.add_edge("embed", "retrieve");
+graph.validate()?;
 
-// Execute with checkpointing
-let runner = WorkflowRunner::new(graph).with_checkpoint_dir("/tmp/wf");
-let result = runner.run(Event::new("embed", query)).await?;
+// Describe it as a tool (do this before the runner takes the graph)
+let tool = WorkflowTool::new(
+    "rag_search",
+    "Search with RAG pipeline",
+    WorkflowDefinition::from_graph("rag_pipeline", "RAG pipeline", &graph),
+);
+let definition = tool.to_tool_definition(); // name, description, parameters
 
-// Expose as a tool for agents
-let tool = WorkflowTool::from_runner(runner, "rag_search", "Search with RAG pipeline");
+// Run. A checkpoint is kept (in memory) before the first step and after each one.
+let runner = WorkflowRunner::new(graph);
+let result = runner.run(
+    "run-1",
+    SimpleEvent::new("query", json!("sabre")).to_json(),
+    WorkflowState::new(),
+)?;
+println!("{:?} after {} steps", result.final_state.get("answer"), result.steps_executed);
+
+// Time travel: replay from the checkpoint taken after step 1
+let replayed = runner.resume("run-1", 1)?;
 ```
 
 **Feature flag**: `workflows`
@@ -5385,30 +5453,51 @@ let tool = WorkflowTool::from_runner(runner, "rag_search", "Search with RAG pipe
 
 ## 93. DSPy-Style Prompt Signatures
 
-**What**: Declarative prompt signatures inspired by DSPy. You declare the input and output fields of a prompt, and the system compiles them into the actual prompt text. Optimizers can then search for the best instructions, few-shot examples, or hyper-parameters automatically.
+**What**: Declarative prompt signatures inspired by DSPy. You declare the input and output fields of a prompt, and the system compiles them into the actual prompt text. `BootstrapFewShot` attaches few-shot demonstrations from a training set within a trial budget; its scoring is simulated and calls no model, so treat `best_score` as a placeholder. `SelfReflector` applies fixed rules (too few examples, no instructions, missing coverage) and can fold some of them back into the signature.
 
 **Why**: Hand-tuning prompts is tedious and brittle. Signatures separate *what* you want from *how* to ask for it, and optimizers search the space systematically.
 
 ```rust
-use ai_assistant::{BootstrapFewShot, CompiledPrompt, SelfReflector, Signature};
+use ai_assistant::{
+    BootstrapFewShot, EvaluationBudget, ExactMatch, FieldType, SelfReflector, Signature,
+    SignatureField, TrainingExample,
+};
+use std::collections::HashMap;
 
 // Declare a signature
-let sig = Signature::new("question_answering")
-    .input("context", "The retrieved documents")
-    .input("question", "The user question")
-    .output("answer", "A concise factual answer")
-    .output("confidence", "0.0-1.0 confidence score");
+let sig = Signature::new("question_answering", "Answer the question from the context")
+    .add_input(SignatureField::new("context", "The retrieved documents"))
+    .add_input(SignatureField::new("question", "The user question"))
+    .add_output(SignatureField::new("answer", "A concise factual answer"))
+    .add_output(
+        SignatureField::new("confidence", "0.0-1.0 confidence score").with_type(FieldType::Number),
+    );
 
-// Compile to a prompt
-let compiled = CompiledPrompt::from_signature(&sig);
+// Compile to a prompt, then fill in the inputs
+let compiled = sig.compile();
+let inputs = HashMap::from([
+    ("context".to_string(), "Aegis Dynamics builds the Sabre.".to_string()),
+    ("question".to_string(), "Who builds the Sabre?".to_string()),
+]);
+let prompt = compiled.build_full_prompt(&inputs);
 
-// Optimize with few-shot bootstrap
-let optimizer = BootstrapFewShot::new(training_set, &provider, 10);
-let optimized = optimizer.optimize(&compiled).await?;
+// Attach few-shot demonstrations from a training set
+let training_set = vec![TrainingExample {
+    inputs: inputs.clone(),
+    expected_outputs: HashMap::from([
+        ("answer".to_string(), "Aegis Dynamics".to_string()),
+        ("confidence".to_string(), "0.9".to_string()),
+    ]),
+}];
+let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch)); // up to 3 demonstrations
+let mut budget = EvaluationBudget::new(5, 10); // trials, examples per trial
+let optimized = optimizer.optimize(&sig, &training_set, &mut budget)?;
+// optimized.best_prompt, optimized.best_score, optimized.trials_run
 
-// Self-reflection: analyze failures and suggest improvements
-let reflector = SelfReflector::new(&provider);
-let suggestions = reflector.analyze(&optimized, &eval_results).await?;
+// Self-reflection: rule-based suggestions, some of which can be applied
+let reflector = SelfReflector::new(5, 0.05); // max suggestions, improvement threshold
+let suggestions = reflector.reflect(&sig, &optimized.best_prompt, &training_set);
+let improved = reflector.apply_rules(&sig, &suggestions);
 ```
 
 **Feature flag**: `prompt-signatures`
@@ -5999,7 +6088,7 @@ let penalty = asserted.assertion_penalty("The answer is 42.");
 
 ## 105. MCP v2 Protocol
 
-**What**: Upgrades the existing MCP support (Section 61) with the 2025-03-26 specification additions. Streamable HTTP transport replaces SSE as the default, supporting both JSON and SSE response modes auto-detected via `Content-Type`. OAuth 2.1 with PKCE (`McpV2OAuthConfig`) adds standards-based authentication with dynamic client registration, token caching, and refresh. Tool annotations (`ToolAnnotations`) provide structured metadata -- `read_only`, `destructive`, `idempotent`, `open_world`, `requires_confirmation` -- enabling UIs and guardrails to make informed decisions about tool invocation safety.
+**What**: Upgrades the existing MCP support (Section 61) with the 2025-03-26 specification additions. Streamable HTTP transport replaces SSE as the default, supporting both JSON and SSE response modes auto-detected via `Content-Type`. OAuth 2.1 with PKCE (`McpV2OAuthConfig`) adds PKCE authorization URLs, code exchange, token caching and refresh; dynamic client registration is a placeholder that does not contact the server yet. Tool annotations (`ToolAnnotations`) provide structured metadata -- `read_only`, `destructive`, `idempotent`, `open_world`, from which `needs_confirmation()` is derived -- enabling UIs and guardrails to make informed decisions about tool invocation safety.
 
 **Why**: The MCP v2 specification addresses real-world deployment needs: HTTP replaces stdio for cloud-native deployments, OAuth replaces ad-hoc API keys for enterprise auth, and tool annotations let agent frameworks apply safety policies (e.g., always confirm before running destructive tools).
 
@@ -6023,17 +6112,26 @@ let mode = StreamableHttpTransport::detect_transport("application/json");
 assert_eq!(mode, TransportMode::StreamableHTTP);
 
 // --- OAuth 2.1 with PKCE ---
-let oauth_config = McpV2OAuthConfig {
-    authorization_endpoint: "https://auth.example.com/authorize".to_string(),
-    token_endpoint: "https://auth.example.com/token".to_string(),
-    client_id: "my-mcp-client".to_string(),
-    client_secret: None, // Public client (PKCE only)
-    scopes: vec!["tools.read".to_string(), "tools.execute".to_string()],
-    redirect_uri: "http://localhost:3000/callback".to_string(),
-    use_pkce: true,
-};
-let client = McpV2OAuthClient::new(oauth_config);
-// client.start_authorization_flow()?;
+// `McpV2OAuthConfig` is #[non_exhaustive]: build it with `new`, then set its fields.
+let mut oauth_config = McpV2OAuthConfig::new("my-mcp-client", "");
+oauth_config.client_secret = None; // Public client (PKCE only)
+oauth_config.authorization_endpoint = "https://auth.example.com/authorize".to_string();
+oauth_config.token_endpoint = "https://auth.example.com/token".to_string();
+oauth_config.scopes = vec!["tools.read".to_string(), "tools.execute".to_string()];
+oauth_config.redirect_uri = "http://localhost:3000/callback".to_string();
+
+let manager = OAuthTokenManager::new(oauth_config);
+assert!(manager.is_token_expired()); // no token yet
+
+// PKCE is always on: every authorization URL carries a fresh S256 challenge.
+let (auth_url, pkce) = manager.get_authorization_url();
+assert!(auth_url.starts_with("https://auth.example.com/authorize?response_type=code"));
+assert_eq!(pkce.method, "S256");
+
+// Send the user to `auth_url`. When the redirect comes back with a code
+// (both calls take `&mut self` and POST to `token_endpoint`):
+// let token = manager.exchange_code(&code, &pkce)?;
+// let token = manager.get_valid_token()?; // refreshes it if it has expired
 
 // --- Tool Annotations ---
 let mut registry = ToolAnnotationRegistry::new();
@@ -6042,26 +6140,27 @@ registry.register("file_read", ToolAnnotations {
     destructive: false,
     idempotent: true,
     open_world: false,
-    requires_confirmation: false,
 });
 registry.register("file_delete", ToolAnnotations {
     read_only: false,
     destructive: true,
     idempotent: true,
     open_world: false,
-    requires_confirmation: true,
 });
 
-// Query annotations for safety decisions
+// Whether to ask the user is derived, not stored: destructive || open_world
 if let Some(ann) = registry.get("file_delete") {
-    if ann.destructive && ann.requires_confirmation {
+    if ann.needs_confirmation() {
         println!("This tool requires user confirmation before execution");
     }
 }
+assert!(!registry.needs_approval("file_read"));
+assert!(registry.needs_approval("never_registered")); // unknown tools need approval
 
-// Wrap a tool with its annotations
+// Wrap a tool with its annotations (the default assumes the worst)
 let tool = McpTool::new("web_search", "Search the web");
 let annotated = AnnotatedTool::with_annotations(tool, ToolAnnotations::default());
+assert!(annotated.annotations.needs_confirmation());
 ```
 
 **Key types**: `StreamableHttpTransport`, `TransportMode`, `McpV2OAuthConfig`, `OAuthTokenManager`, `ToolAnnotations`, `ToolAnnotationRegistry`, `AnnotatedTool`
@@ -6614,59 +6713,70 @@ let result = provider.complete(&CompletionRequest {
 
 ## 114. Remote MCP Client
 
-**What**: Connects to external MCP servers over HTTP/SSE, enabling your agent to consume tools hosted by third-party services. `RemoteMcpClient` manages the lifecycle of a single server connection using `McpClientConfig` (url, optional auth token, timeout, retry policy). `RemoteToolRegistry` discovers all tools exposed by a remote server and makes them callable as local `McpTool` instances. `McpClientPool` manages connections to multiple remote servers, providing a unified tool namespace with server-scoped prefixing and automatic reconnection.
+**What**: Connects to external MCP servers over HTTP/SSE, enabling your agent to consume tools hosted by third-party services. `RemoteMcpClient` manages the lifecycle of a single server connection using `McpClientConfig` (url, auth, timeout, retries); it is synchronous, and when the server cannot be reached `connect` does not fail but falls back to a simulated session, which `is_simulated()` reports. `RemoteToolRegistry` connects the servers you add, lists their tools as `RemoteTool` values and tells you which server owns a tool; it does not call tools itself, so calls go through a `RemoteMcpClient`. `McpClientPool` keeps named configurations and connects each one lazily on first use, up to a maximum number of connections; you pick the server by name, and there is no shared tool namespace or automatic reconnection.
 
 **Why**: MCP's value increases with interoperability. While the existing MCP support (Sections 61, 105) focuses on hosting a server, production agents also need to be MCP *clients* -- calling tools on remote servers for web search, database access, or third-party integrations without reimplementing each tool locally.
 
 ```rust
-use ai_assistant::connection_pool::PoolConfig;
+use std::collections::HashMap;
 use ai_assistant::mcp_client::{
-    RemoteMcpClient, McpClientConfig,
-    RemoteToolRegistry,
-    McpClientPool,
+    McpClientAuth, McpClientConfig, McpClientPool,
+    RemoteMcpClient, RemoteToolRegistry, ToolResultContent,
 };
 
 // --- Connect to a single remote MCP server ---
-let config = McpClientConfig {
-    url: "https://tools.example.com/mcp".to_string(),
-    auth: Some("Bearer sk-abc123".to_string()),
-    timeout: std::time::Duration::from_secs(30),
-    ..McpClientConfig::default()
-};
-let client = RemoteMcpClient::new(config);
-// client.connect().await?;
+// `McpClientConfig` is #[non_exhaustive]: start from the default and use the setters.
+let config = McpClientConfig::default()
+    .with_url("https://tools.example.com/mcp".to_string())
+    .with_auth(McpClientAuth::BearerToken("sk-abc123".to_string()))
+    .with_timeout_ms(30_000);
+let mut client = RemoteMcpClient::new(config);
+client.connect()?;
+// If the server cannot be reached, `connect` does NOT fail: it falls back to a
+// simulated session that lists no tools and echoes every tool call. Check it.
+if client.is_simulated() {
+    eprintln!("MCP server unreachable: this session is simulated");
+}
 
-// --- Discover remote tools ---
-let registry = RemoteToolRegistry::from_client(&client);
-// let tools = registry.list_tools().await?;
-// for tool in &tools {
-//     println!("Remote tool: {} - {}", tool.name, tool.description);
-// }
+// --- Discover and call remote tools ---
+for tool in client.list_tools()? {
+    println!("Remote tool: {} - {}", tool.name, tool.description);
+}
+let mut args = HashMap::new();
+args.insert("query".to_string(), serde_json::json!("Rust MCP"));
+let result = client.call_tool("web_search", &args)?;
+for block in &result.content {
+    if let ToolResultContent::Text { text } = block {
+        println!("{}", text);
+    }
+}
 
-// --- Call a remote tool ---
-// let result = registry.call_tool("web_search", json!({"query": "Rust MCP"})).await?;
+// --- Registry: which server owns which tool ---
+let mut registry = RemoteToolRegistry::new();
+registry.add_server("search".to_string(), client);
+let total = registry.discover_all()?; // connects whoever is not connected yet
+if let Some((server, tool)) = registry.find_tool("web_search") {
+    println!("{} is served by {} ({} tools indexed)", tool.name, server, total);
+}
 
-// --- Pool: connect to multiple servers ---
-let pool_config = PoolConfig {
-    max_connections_per_server: 4,
-    health_check_interval: std::time::Duration::from_secs(60),
-    ..PoolConfig::default()
-};
-let mut pool = McpClientPool::new(pool_config);
-pool.add_server("search", McpClientConfig {
-    url: "https://search.example.com/mcp".to_string(),
-    ..McpClientConfig::default()
-});
-pool.add_server("database", McpClientConfig {
-    url: "https://db.example.com/mcp".to_string(),
-    ..McpClientConfig::default()
-});
+// --- Pool: connect lazily to several servers ---
+let mut pool = McpClientPool::new(4); // at most 4 open connections
+pool.register(
+    "search".to_string(),
+    McpClientConfig::default().with_url("https://search.example.com/mcp".to_string()),
+);
+pool.register(
+    "database".to_string(),
+    McpClientConfig::default().with_url("https://db.example.com/mcp".to_string()),
+);
 
-// Tools are namespaced: "search::web_search", "database::query"
-// let result = pool.call_tool("search::web_search", json!({"q": "hello"})).await?;
+// Pick the server by name: the pool connects on first use and reuses the client
+let search = pool.get_or_connect("search")?;
+let hits = search.call_tool("web_search", &args)?;
+println!("{} content blocks", hits.content.len());
 ```
 
-**Key types**: `RemoteMcpClient`, `McpClientConfig`, `RemoteToolRegistry`, `McpClientPool`, `PoolConfig`
+**Key types**: `RemoteMcpClient`, `McpClientConfig`, `McpClientAuth`, `RemoteToolRegistry`, `RemoteTool`, `ToolResultContent`, `McpClientPool`
 
 **Feature flag**: `tools`
 
@@ -6760,70 +6870,116 @@ assert!(matches!(decision, PolicyAction::RequireApproval));
 
 ## 116. Advanced Prompt Optimization v2
 
-**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, cosine annealing) that control exploration vs. exploitation over generations. `ReasoningTrace` captures the step-by-step chain-of-thought produced during prompt execution, enabling post-hoc analysis of reasoning quality, step count, and failure points. `JudgeMetric` uses an LLM-as-Judge pattern to automatically grade prompt outputs on configurable criteria (accuracy, helpfulness, safety) and returns structured scores with justifications.
+**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, adaptive) that control exploration vs. exploitation over generations; it scores each variant with a simulation and calls no model, so today it cannot tell a good instruction from a bad one. `ReasoningTrace` stores reasoning steps you record, or that `TraceExtractor` splits out of a model's text, and `TraceAnalyzer` computes statistics over them. `JudgeMetric` grades an output against a weighted rubric: you supply the function that scores one criterion (typically a model call) and it returns the per-criterion grades, their weighted mean normalised to 0-1, and how much the criteria agree. It does not call a model itself, and per-criterion justifications are not produced (`reasoning` is `None`).
 
 **Why**: Manual prompt engineering does not scale. Evolutionary optimization explores the prompt space systematically, finding high-performing templates that a human might miss. Cooling schedules prevent premature convergence. Reasoning traces make prompt behavior transparent, and LLM-as-Judge provides scalable evaluation without human annotation.
 
 ```rust
+use std::collections::HashMap;
 use ai_assistant::prompt_signature::{
     SimbaOptimizer, SimbaConfig, CoolingSchedule,
-    ReasoningTrace, ReasoningStep,
-    JudgeMetric, JudgeCriterion, CriterionScore, PromptJudgeResult,
+    Signature, SignatureField, TrainingExample, ExactMatch,
+    ReasoningTrace, ReasoningStep, TraceAnalyzer,
+    JudgeMetric, JudgeConfig, JudgeRubric, JudgeCriterion, PromptJudgeResult,
 };
 
 // --- Evolutionary optimization with SimbaOptimizer ---
-let config = SimbaConfig {
-    population_size: 20,
-    generations: 50,
-    mutation_rate: 0.15,
-    cooling_schedule: CoolingSchedule::CosineAnnealing {
-        t_max: 50,
-        eta_min: 0.01,
-    },
-    ..SimbaConfig::default()
-};
+// `SimbaConfig` is #[non_exhaustive]: start from the default and use the setters.
+let config = SimbaConfig::default()
+    .with_population_size(20)
+    .with_generations(50)
+    .with_mutation_rate(0.15)
+    .with_cooling_schedule(CoolingSchedule::Exponential {
+        initial_temp: 1.0,
+        decay_rate: 0.95,
+    });
 let optimizer = SimbaOptimizer::new(config);
 
-// optimizer.add_seed_prompt("Classify the sentiment of: {input}");
-// optimizer.add_seed_prompt("Given the text below, determine if it is positive, negative, or neutral: {input}");
-// let best = optimizer.optimize(&training_examples, &eval_metric).await?;
-// println!("Best prompt: {} (score: {:.3})", best.template, best.score);
+let signature = Signature::new("sentiment", "Classify the sentiment of a review")
+    .add_input(SignatureField::new("review", "The review text"))
+    .add_output(SignatureField::new("sentiment", "positive, negative or neutral"))
+    .with_instructions("Classify the sentiment of the review.");
+let examples = vec![TrainingExample {
+    inputs: HashMap::from([("review".to_string(), "Absolutely loved it".to_string())]),
+    expected_outputs: HashMap::from([("sentiment".to_string(), "positive".to_string())]),
+}];
+
+// The seed is the signature's own instructions; variants are mutations of it.
+// `optimize` does not call a model: it scores each variant with a simulation.
+let best = optimizer.optimize(&signature, &examples, &ExactMatch);
+println!("Best prompt: {} (score: {:.3})", best.best_prompt.system_prompt, best.best_score);
 
 // --- Reasoning traces ---
-let mut trace = ReasoningTrace::new();
+// (signature id, hash of the input that produced the trace)
+let mut trace = ReasoningTrace::new("sentiment".to_string(), "review-42".to_string());
 trace.add_step(ReasoningStep {
-    description: "Parse the user question".to_string(),
-    output: "User wants sentiment of a movie review".to_string(),
+    thought: "Parse the user question".to_string(),
+    conclusion: Some("User wants sentiment of a movie review".to_string()),
+    evidence: Vec::new(),
     confidence: 0.95,
+    token_count: 9,
 });
 trace.add_step(ReasoningStep {
-    description: "Identify key phrases".to_string(),
-    output: "Found: 'absolutely loved', 'masterpiece'".to_string(),
+    thought: "Identify key phrases".to_string(),
+    conclusion: None,
+    evidence: vec!["absolutely loved".to_string(), "masterpiece".to_string()],
     confidence: 0.9,
+    token_count: 7,
 });
 trace.add_step(ReasoningStep {
-    description: "Determine sentiment".to_string(),
-    output: "Positive".to_string(),
+    thought: "Determine sentiment".to_string(),
+    conclusion: Some("Positive".to_string()),
+    evidence: Vec::new(),
     confidence: 0.98,
+    token_count: 4,
 });
 
-assert_eq!(trace.steps().len(), 3);
-assert!(trace.average_confidence() > 0.9);
-// trace.analyze() returns stats: total steps, avg confidence, bottlenecks
+assert_eq!(trace.step_count(), 3);
+assert!(trace.avg_confidence() > 0.9);
+assert_eq!(trace.final_conclusion(), Some("Positive"));
+assert_eq!(trace.total_tokens(), 20);
+
+// Statistics over several traces
+let traces = vec![trace];
+let analyzer = TraceAnalyzer::new();
+assert_eq!(analyzer.avg_steps(&traces), 3.0);
+assert_eq!(analyzer.success_rate(&traces, 0.9), 1.0);
 
 // --- LLM-as-Judge metric ---
-let judge = JudgeMetric::new(vec![
-    JudgeCriteria::new("accuracy", "Is the answer factually correct?", 0.5),
-    JudgeCriteria::new("helpfulness", "Does the answer address the user's need?", 0.3),
-    JudgeCriteria::new("conciseness", "Is the answer appropriately concise?", 0.2),
-]);
+let mut rubric = JudgeRubric::new("Grade the answer to the user's question".to_string());
+for (name, description, weight) in [
+    ("accuracy", "Is the answer factually correct?", 0.5),
+    ("helpfulness", "Does the answer address the user's need?", 0.3),
+    ("conciseness", "Is the answer appropriately concise?", 0.2),
+] {
+    rubric.add_criterion(JudgeCriterion {
+        name: name.to_string(),
+        description: description.to_string(),
+        weight,
+        scale: (0.0, 10.0),
+    });
+}
 
-// let score: JudgeScore = judge.evaluate(
-//     &provider,
-//     "What is Rust?",
-//     "Rust is a systems programming language focused on safety and performance.",
-// ).await?;
-// println!("Overall: {:.2}, Breakdown: {:?}", score.overall, score.criteria_scores);
+// The scorer grades ONE criterion at a time, on that criterion's own scale.
+// This closure is where your model call goes: the crate does not call a
+// provider for you. Here a stand-in so the example runs.
+let judge = JudgeMetric::new(
+    JudgeConfig::default().with_rubric(rubric),
+    Box::new(|_input: &str, output: &str, criterion: &JudgeCriterion| -> f64 {
+        match criterion.name.as_str() {
+            "conciseness" if output.len() < 200 => 9.0,
+            "conciseness" => 3.0,
+            _ => 8.0,
+        }
+    }),
+)?; // Err if the rubric is empty or a weight is not positive
+
+let result: PromptJudgeResult = judge.evaluate(
+    "What is Rust?",
+    "Rust is a systems programming language focused on safety and performance.",
+);
+// Weighted mean of the per-criterion grades, each normalised to 0..=1
+println!("Overall: {:.2}, Breakdown: {:?}", result.overall_score, result.per_criterion);
 ```
 
 **Key types**: `SimbaOptimizer`, `SimbaConfig`, `CoolingSchedule`, `ReasoningTrace`, `ReasoningStep`, `JudgeMetric`, `JudgeCriterion`, `CriterionScore`, `PromptJudgeResult`
@@ -6834,69 +6990,82 @@ let judge = JudgeMetric::new(vec![
 
 ## 117. Memory OS
 
-**What**: A comprehensive memory management layer for agents. `MemoryExtractor` automatically identifies and extracts facts (key-value pairs), entities (people, places, concepts), and procedures (step-by-step instructions) from conversation text using configurable extraction strategies. `MemoryScheduler` runs background tasks for consolidation (merging related memories), decay (reducing relevance of old memories), and garbage collection (pruning low-value entries). `SharedMemoryPool` enables cross-agent memory sharing: a `MemorySyncPolicy` decides what propagates and a `MemoryFilter` decides what each agent takes from the pool. It is a shared store other agents read, not a bus they subscribe to. `MemorySearchEngine` provides hybrid search combining keyword matching, semantic similarity, and recency weighting.
+**What**: A comprehensive memory management layer for agents. `MemoryExtractor` applies built-in or custom rules to conversation text and returns facts, entity updates and preferences; the `NewProcedure` and `Correction` variants exist but no built-in rule produces them yet. `MemoryScheduler` keeps the maintenance jobs (consolidation, decay, compression, garbage collection) and their intervals and tells you which are due; running them is up to the caller. `SharedMemoryPool` enables cross-agent memory sharing: it records a `MemorySyncPolicy` for the caller to honour (nothing in the pool acts on it yet), and a `MemoryFilter` decides what each agent takes from the pool. It is a shared store other agents read, not a bus they subscribe to. `MemorySearchEngine` ranks by keyword match and recency; the embedding and access-frequency weights are accepted but do not contribute yet.
 
 **Why**: Agents need persistent, organized memory that goes beyond raw conversation logs. Automatic extraction turns unstructured dialogue into structured knowledge. Background maintenance prevents unbounded memory growth. Shared memory lets multi-agent systems coordinate without explicit message passing. Hybrid search ensures relevant memories are retrieved regardless of how they were stored.
 
 ```rust
 use ai_assistant::advanced_memory::{
-    ExtractedEntity, ExtractionConfig, MemoryExtraction, MemoryExtractor,
+    MemoryExtraction, MemoryExtractor,
     MemoryScheduler, SchedulerConfig, SchedulerTask,
-    MemoryFilter, MemorySyncPolicy, SharedMemoryPool,
-    MemorySearchEngine, MemorySearchResult, SearchWeights,
+    MemoryFilter, MemorySyncPolicy, SemanticFact, SharedMemoryPool,
+    MemorySearchEngine, MemorySourceType, SearchWeights,
 };
 
 // --- Automatic extraction from conversation text ---
-let extractor = MemoryExtractor::new(ExtractionConfig {
-    extract_facts: true,
-    extract_entities: true,
-    extract_procedures: true,
-    ..ExtractionConfig::default()
-});
+// `with_defaults()` loads the built-in rules; `MemoryExtractor::new(config)`
+// starts with none and extracts nothing until you `add_rule`.
+let extractor = MemoryExtractor::with_defaults();
+let extracted = extractor.extract("Remember that the deployment server is at 10.0.1.50");
+for item in &extracted {
+    if let MemoryExtraction::NewFact { fact } = item {
+        // user stated the deployment server is at 10.0.1.50
+        println!("{} {} {}", fact.subject, fact.predicate, fact.object);
+    }
+}
 
-let text = "The deployment server is at 10.0.1.50. To deploy, first run tests, \
-            then build the Docker image, then push to registry.";
-let extracted = extractor.extract(text);
-// extracted.facts -> [("deployment_server", "10.0.1.50")]
-// extracted.entities -> ["deployment server"]
-// extracted.procedures -> [Procedure { steps: ["run tests", "build Docker image", "push to registry"] }]
+// --- Maintenance scheduler ---
+// The scheduler runs nothing by itself: it tells you which jobs are due,
+// you run them, and you mark them done.
+let mut scheduler = MemoryScheduler::new(
+    SchedulerConfig::default().with_consolidation_interval_secs(3600),
+);
+scheduler.add_job(SchedulerTask::Decay { decay_rate: 0.05 }, 6 * 3600);
 
-// --- Background memory scheduler ---
-let scheduler = MemoryScheduler::new(SchedulerConfig {
-    consolidation_interval: std::time::Duration::from_secs(3600),
-    decay_strategy: DecayStrategy::Exponential { half_life_hours: 168.0 },
-    gc_threshold: 0.1, // Remove memories with relevance below 10%
-    ..SchedulerConfig::default()
-});
-// scheduler.start(&memory_store).await;
+let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0);
+assert_eq!(scheduler.due_jobs(now).len(), 5); // four built in plus ours, none run yet
+scheduler.mark_completed(0, now); // job 0 is Consolidate
+assert_eq!(scheduler.due_jobs(now).len(), 4);
 
 // --- Cross-agent shared memory ---
-let pool = SharedMemoryPool::new();
-let bus = MemoryBus::new();
+let mut pool = SharedMemoryPool::new(MemorySyncPolicy::Eager);
+pool.subscribe("agent-b".to_string());
 
-// Agent A publishes a memory
-// bus.publish(MemoryEvent::NewFact {
-//     agent_id: "agent-a".into(),
-//     fact: ExtractedFact { key: "api_key_location".into(), value: "vault://secrets/api".into() },
-// });
+// Agent A publishes a fact
+let stamp = chrono::Utc::now();
+pool.publish("agent-a".to_string(), SemanticFact {
+    id: "fact-1".to_string(),
+    subject: "api_key".to_string(),
+    predicate: "location".to_string(),
+    object: "vault://secrets/api".to_string(),
+    confidence: 0.9,
+    source_episodes: Vec::new(),
+    created_at: stamp,
+    last_confirmed: stamp,
+});
 
-// Agent B subscribes to facts
-// bus.subscribe("agent-b", |event| {
-//     if let MemoryEvent::NewFact { fact, .. } = event {
-//         println!("Learned: {} = {}", fact.key, fact.value);
-//     }
-// });
+// Agent B reads what it wants from the pool; nothing is pushed to it
+let confident = pool.query(&MemoryFilter::with_min_confidence(0.8));
+assert_eq!(confident.len(), 1);
+assert_eq!(pool.query_by_agent("agent-a")[0].object, "vault://secrets/api");
 
 // --- Hybrid memory search ---
-let engine = MemorySearchEngine::new();
-let query = SearchQuery {
-    text: "deployment server address".to_string(),
-    max_results: 5,
+let mut engine = MemorySearchEngine::new(SearchWeights {
+    keyword_weight: 0.5,
+    embedding_weight: 0.0, // not used by `search` yet
     recency_weight: 0.3,
-    semantic_weight: 0.5,
-    keyword_weight: 0.2,
-};
-// let results: Vec<SearchResult> = engine.search(&memory_store, &query)?;
+    access_frequency_weight: 0.2,
+});
+engine.add_memory(
+    "The deployment server is at 10.0.1.50".to_string(),
+    MemorySourceType::Fact,
+    vec!["deployment".to_string(), "server".to_string()],
+);
+let results = engine.search("deployment server address", 5);
+assert_eq!(results[0].content, "The deployment server is at 10.0.1.50");
 ```
 
 **Key types**: `MemoryExtractor`, `ExtractionConfig`, `MemoryExtraction` (the enum the extractor returns -- `NewFact`, `NewProcedure`, `EntityUpdate`, `Correction`, `Preference`), `ExtractedEntity`, `MemoryScheduler`, `SchedulerConfig`, `SchedulerTask` (whose `Decay { decay_rate }` variant is the decay policy), `SharedMemoryPool`, `MemorySyncPolicy`, `MemoryFilter`, `MemorySearchEngine`, `MemorySearchResult`, `SearchWeights`
@@ -7145,68 +7314,144 @@ let refinement = RefinementLoop::new(RefinementConfig {
 
 ## 121. Voice & Multimodal v2
 
-**What**: Real-time voice and multimodal processing for agents. `WebRtcTransport` provides sub-200ms voice round-trips using WebRTC data channels with Opus codec support, ICE negotiation, and DTLS encryption (feature `webrtc`). `SpeechToSpeechPipeline` chains STT and TTS into a seamless audio-in/audio-out pipeline with optional intermediate text processing, supporting streaming mode where TTS begins before STT finishes for lowest latency. `VideoAnalyzer` extracts frames from video input at configurable intervals, runs vision analysis on each frame, and produces temporal annotations with timestamps (feature `media-generation`). The `voice-agent` feature combines these into a `VoiceAgent` that handles turn detection, barge-in (interrupting the agent mid-speech), and conversation state management.
+**What**: Building blocks for voice and video in agents. `WebRtcTransport` models the signalling side of a WebRTC session -- SDP offer/answer, ICE candidates and connection state behind the `VoiceTransport` trait (feature `webrtc`); it generates the offer itself and does not open sockets, so a real media stack has to sit behind it. `SpeechToSpeechPipeline` decides between direct audio-to-audio and the STT -> LLM -> TTS fallback from the model's declared `AudioModelCapability` and records a transcript per call; both paths are placeholders that call no model. `VoiceAgent` runs voice-activity detection over the chunks you feed it and, when an utterance ends, runs STT -> your LLM callback -> TTS, keeping the turn history; speech providers are plugged with `set_stt_provider` / `set_tts_provider`. `VideoAnalyzer` (feature `media-generation`) chooses the timestamps to sample and turns the per-frame descriptions you supply into a summary, key moments and a timeline; it does not decode video or call a vision model.
 
-**Why**: Text-based interaction is a bottleneck for many use cases: accessibility, hands-free operation, customer service, and real-time collaboration. Sub-200ms voice latency makes conversations feel natural. Speech-to-speech avoids the quality loss of STT-then-TTS. Video analysis enables agents that understand visual context in meetings, surveillance, or content moderation.
+**Why**: Text-based interaction is a bottleneck for many use cases: accessibility, hands-free operation, customer service, and real-time collaboration. These types give the turn-taking, the fallback decision and the timeline their own tested place, so that the audio and video engines you plug in only have to do the decoding and the inference.
 
 ```rust
 // --- WebRTC voice transport (feature: webrtc) ---
+// Signalling state only: the offer is generated locally and `connect` checks
+// that both descriptions are present. No socket is opened.
 #[cfg(feature = "webrtc")]
 {
-    use ai_assistant::{WebRtcAudioCodec, WebRtcConfig, WebRtcTransport};
+    use ai_assistant::voice_agent::{
+        AudioChunk, AudioFormat, SdpAnswer, VoiceTransport, WebRtcAudioCodec, WebRtcConfig,
+        WebRtcTransport,
+    };
 
-    let transport = WebRtcTransport::new(WebRtcConfig {
-        codec: AudioCodec::Opus,
-        sample_rate: 48000,
-        channels: 1,
-        enable_echo_cancellation: true,
-        ..WebRtcConfig::default()
+    let mut transport = WebRtcTransport::new(
+        WebRtcConfig::default()
+            .with_audio_codec(WebRtcAudioCodec::Opus)
+            .with_sample_rate(48_000),
+    );
+
+    let offer = transport.create_offer();
+    // Send `offer.sdp` to the peer over your own signalling channel; the
+    // answer below stands in for what the peer sends back.
+    transport.set_remote_answer(SdpAnswer {
+        sdp: "v=0\r\n".to_string(),
+        session_id: offer.session_id.clone(),
     });
+    transport.connect()?;
 
-    // transport.start_listener("0.0.0.0:9000").await?;
-    // let session = transport.accept().await?;
-    // Bidirectional audio streaming with <200ms latency
+    let frame = AudioChunk::new(vec![0u8; 1920], 48_000, 1, AudioFormat::Pcm16);
+    transport.send_audio(&frame)?;
+    transport.close()?;
 }
 
-// --- Speech-to-speech pipeline (feature: voice-agent) ---
+// --- Speech-to-speech and the voice agent (feature: voice-agent) ---
 #[cfg(feature = "voice-agent")]
 {
     use ai_assistant::voice_agent::{
-        S2SConfig, SpeechToSpeechPipeline, TurnManager, VadDetector, VoiceAgent,
+        AudioChunk, AudioFormat, AudioModelCapability, S2SConfig, S2SFallbackMode,
+        SpeechToSpeechPipeline, VoiceAgent, VoiceAgentConfig,
     };
 
-    let pipeline = SpeechToSpeechPipeline::new(PipelineConfig {
-        stt_provider: "whisper".to_string(),
-        tts_provider: "piper".to_string(),
-        streaming: true, // Start TTS before STT finishes
-        ..PipelineConfig::default()
-    });
+    // Speech-to-speech: direct when the model takes and returns audio,
+    // otherwise the STT -> LLM -> TTS fallback. Both paths are placeholders
+    // in this crate (no model is called); the transcript says which one ran.
+    let mut pipeline = SpeechToSpeechPipeline::new(
+        S2SConfig::new(
+            "local-s2s",
+            AudioFormat::Pcm16,
+            AudioFormat::Pcm16,
+            AudioModelCapability::TextOnly,
+        ),
+        S2SFallbackMode::SttLlmTts,
+    );
+    let audio_in = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Pcm16);
+    let audio_out = pipeline.process_audio(&audio_in)?;
+    println!(
+        "{} bytes out, fallback used: {}",
+        audio_out.bytes.len(),
+        pipeline.transcripts()[0].used_fallback
+    );
 
-    // Process audio: audio_in -> STT -> LLM -> TTS -> audio_out
-    // let audio_out = pipeline.process(audio_input).await?;
+    // Voice agent: VAD finds the end of the utterance, then STT -> LLM -> TTS.
+    // It is separate from the pipeline above and from the transport: you feed
+    // it audio chunks and play what it returns.
+    let mut agent = VoiceAgent::new(
+        VoiceAgentConfig::default()
+            .with_voice_id("alloy")
+            .with_language(Some("en".to_string())),
+    )?;
+    // Your model call. Without `set_stt_provider` / `set_tts_provider` the
+    // transcript and the returned audio are placeholders.
+    agent.set_llm_callback(Box::new(|_transcript: &str| Ok("It is sunny.".to_string())));
 
-    // Full voice agent with turn detection and barge-in
-    let agent = VoiceAgent::new(pipeline, TurnDetector::default());
-    // agent.start_conversation(&transport).await?;
+    // 300 ms of tone, then 1 s of silence: PCM16 mono at 16 kHz.
+    let mut pcm: Vec<u8> = Vec::new();
+    for i in 0..20_800 {
+        let sample: i16 = if i < 4_800 { 8_000 } else { 0 };
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    let mic = AudioChunk::new(pcm, 16_000, 1, AudioFormat::Pcm16);
+
+    let mut session = agent.start_session()?;
+    if let Some(reply) = agent.process_audio(&mut session, &mic)? {
+        println!("{} bytes to play", reply.bytes.len());
+    }
+    for turn in agent.get_transcript(&session) {
+        println!("{}: {}", turn.speaker, turn.transcript);
+    }
+    agent.end_session(&mut session)?;
 }
 
 // --- Video analysis (feature: media-generation) ---
 #[cfg(feature = "media-generation")]
 {
     use ai_assistant::media_generation::{
-        FrameDescription, VideoAnalysisConfig, VideoAnalyzer,
+        FrameDescription, FrameExtractionStrategy, VideoAnalysisConfig, VideoAnalyzer,
     };
 
-    let analyzer = VideoAnalyzer::new(VideoConfig {
-        frame_interval: std::time::Duration::from_secs(2),
-        max_frames: 30,
-        ..VideoConfig::default()
-    });
+    let analyzer = VideoAnalyzer::new(
+        VideoAnalysisConfig::default()
+            .with_extraction_strategy(FrameExtractionStrategy::FixedInterval {
+                interval_ms: 2_000,
+            })
+            .with_max_frames(30),
+    );
 
-    // let annotations: Vec<FrameAnnotation> = analyzer.analyze("meeting.mp4").await?;
-    // for ann in &annotations {
-    //     println!("[{:.1}s] {}", ann.timestamp_secs, ann.description);
-    // }
+    // Where to sample a 10 s clip: [0, 2000, 4000, 6000, 8000, 10000].
+    let timestamps = analyzer.compute_frame_timestamps(10_000);
+
+    // Decoding each frame and describing it is your job: the analyzer has no
+    // video decoder and calls no vision model. This closure stands in for it.
+    let describe = |ts: u64| -> String {
+        if ts < 6_000 {
+            "Slide with the agenda".to_string()
+        } else {
+            "Whiteboard sketch".to_string()
+        }
+    };
+    let frames: Vec<FrameDescription> = timestamps
+        .iter()
+        .enumerate()
+        .map(|(i, &ts)| FrameDescription {
+            frame_index: i,
+            timestamp_ms: ts,
+            description: describe(ts),
+            objects_detected: Vec::new(),
+            confidence: if ts == 6_000 { 0.9 } else { 0.5 },
+        })
+        .collect();
+
+    // Summary, key moments (confidence > 0.7) and a timeline that merges
+    // consecutive frames with the same description.
+    let result = analyzer.analyze_frames(frames, 10_000);
+    for entry in &result.timeline {
+        println!("[{}-{} ms] {}", entry.start_ms, entry.end_ms, entry.description);
+    }
 }
 ```
 
@@ -10251,12 +10496,19 @@ This section shows how all the agent configuration layers work together.
 ### Option A: From JSON (AgentDefinition)
 
 ```rust
-use ai_assistant::AgentDefinition;
+use std::sync::Arc;
+
+use ai_assistant::unified_tools::{ToolCall, ToolDef, ToolOutput, ToolRegistry};
+use ai_assistant::{
+    create_agent_from_definition, make_response_generator, make_response_generator_factory,
+    AgentDefinition, AgentDefinitionLoader, AgentPool, PoolTask,
+};
 
 let json = r#"{
     "agent": {
         "name": "security-auditor",
         "role": "Analyst",
+        "model": "local/qwen2.5-coder:7b",
         "system_prompt": "You are a security auditor. Analyze code for vulnerabilities.",
         "temperature": 0.2
     },
@@ -10268,15 +10520,48 @@ let json = r#"{
     "guardrails": {
         "block_pii": true,
         "max_turns": 100,
-        "forbidden_patterns": ["rm -rf", "DROP TABLE"]
+        "blocked_patterns": ["rm -rf", "DROP TABLE"]
     }
 }"#;
 
-let definition: AgentDefinition = serde_json::from_str(json)?;
+let definition: AgentDefinition = AgentDefinitionLoader::from_json(json)?;
 
-// Convert to runtime agent via AgentPool
-let agent = AgentPool::from_definition(&definition, tool_registry);
+// The tools you are willing to hand out. The agent gets only the ones its
+// definition names; a named tool the registry lacks is dropped with a warning.
+let mut tools = ToolRegistry::new();
+tools.register(
+    ToolDef::new("read_file", "Read a file of the project"),
+    Arc::new(|_call: &ToolCall| Ok(ToolOutput::text("fn main() {}"))),
+);
+
+// Your model call: the conversation so far in, the next message out.
+let generator = make_response_generator(|_messages| "No issues found.".to_string());
+
+// What the runtime takes from the definition today: name, system prompt (or a
+// default for the role), the tool list, autonomy level, `max_turns` and
+// `require_approval_for_destructive`. Sampling parameters, per-tool approval,
+// `block_pii` and `blocked_patterns` are parsed and validated but not enforced.
+let mut agent = create_agent_from_definition(&definition, generator, &tools)
+    .map_err(|e| e.to_string())?;
+let result = agent.run("Audit src/auth.rs")?;
+println!("{} ({} iteration)", result.output, result.iterations);
+
+// Or let a pool build the agent per task. The factory receives the task's
+// model override, or else the definition's `model`.
+let factory = make_response_generator_factory(|model| {
+    let model = model.unwrap_or("default").to_string();
+    make_response_generator(move |_messages| format!("answered by {}", model))
+});
+let mut pool = AgentPool::new(2, factory, tools);
+pool.register_definition(definition);
+let pooled = pool.execute_task_sync(
+    "security-auditor",
+    &PoolTask::new("audit-1", "Audit src/auth.rs"),
+)?;
+println!("{}", pooled.output);
 ```
+
+**Feature flags**: `autonomous` (the wiring) and `tools` (the registry); both are in `full`.
 
 ### Option B: From Profile (ProfileRegistry)
 

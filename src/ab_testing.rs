@@ -801,6 +801,101 @@ fn compute_stats(values: &[f64]) -> (f64, f64, f64, f64) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_guides_ab_testing_example_runs() {
+        let mut manager = ExperimentManager::new();
+        let id = manager
+            .create_experiment(
+                "prompt_style",
+                vec![
+                    ExperimentVariant::new("formal", "You are a formal assistant.", 0.5),
+                    ExperimentVariant::new("casual", "Hey! I'm your casual helper.", 0.5),
+                ],
+            )
+            .expect("two variants are enough");
+
+        let assignment = manager.assign_user(&id, "user_123").expect("it exists");
+        assert_eq!(
+            assignment,
+            manager.assign_user(&id, "user_123").unwrap(),
+            "the same user gets the same variant"
+        );
+        assert_eq!(
+            assignment.variant_name,
+            ["formal", "casual"][assignment.variant_index]
+        );
+
+        // Nothing recorded yet: it says so instead of inventing a verdict.
+        assert_eq!(
+            manager.get_results(&id, 0.95).unwrap_err(),
+            AbTestError::InsufficientData
+        );
+
+        manager.record_metric(&id, assignment.variant_index, 4.5);
+        let result = manager.get_results(&id, 0.95).expect("one metric is data");
+        assert!(!result.is_significant, "one sample proves nothing");
+        assert_eq!(result.recommended_variant, None);
+        assert_eq!(manager.check_early_stopping(&id, 0.05), Ok(None));
+
+        for v in [4.4, 4.6, 4.5, 4.7, 4.5, 4.6] {
+            manager.record_metric(&id, 0, v);
+        }
+        for v in [2.0, 2.1, 1.9, 2.2, 2.0, 2.1] {
+            manager.record_metric(&id, 1, v);
+        }
+
+        let result = manager.get_results(&id, 0.95).unwrap();
+        assert!(result.is_significant, "p = {}", result.p_value);
+        assert!(result.p_value < 0.05, "p = {}", result.p_value);
+        assert_eq!(result.recommended_variant.as_deref(), Some("formal"));
+
+        let winner = manager.check_early_stopping(&id, 0.05).unwrap();
+        assert_eq!(winner.as_deref(), Some("formal"));
+
+        // The check reports; it does not stop anything.
+        assert_eq!(
+            manager.list_experiments()[0].status,
+            ExperimentStatus::Running
+        );
+        manager.stop_experiment(&id).unwrap();
+        assert_eq!(
+            manager.list_experiments()[0].status,
+            ExperimentStatus::Stopped
+        );
+        assert_eq!(
+            manager.stop_experiment(&id),
+            Err(AbTestError::AlreadyStopped)
+        );
+    }
+
+    #[test]
+    fn the_guides_ab_testing_assistant_example_runs() {
+        let mut assistant = crate::AiAssistant::default();
+        assert!(
+            assistant.experiment_manager().is_none(),
+            "not there until asked for"
+        );
+        assistant.init_experiment_manager();
+
+        let id = assistant
+            .experiment_manager_mut()
+            .expect("initialised above")
+            .create_experiment(
+                "prompt_style",
+                vec![
+                    ExperimentVariant::new("formal", "You are a formal assistant.", 0.5),
+                    ExperimentVariant::new("casual", "Hey! I'm your casual helper.", 0.5),
+                ],
+            )
+            .unwrap();
+
+        // A second init keeps what is there.
+        assistant.init_experiment_manager();
+        let manager = assistant.experiment_manager().expect("still there");
+        assert_eq!(manager.list_experiments().len(), 1);
+        assert_eq!(manager.list_experiments()[0].id, id);
+    }
+
     // -- VariantAssigner tests -----------------------------------------------
 
     #[test]

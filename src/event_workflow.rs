@@ -1320,6 +1320,79 @@ mod inner {
     mod tests {
         use super::*;
 
+        #[test]
+        fn the_guides_workflow_example_runs() {
+            use serde_json::json;
+
+            let mut graph = WorkflowGraph::new("query");
+            graph.add_node(WorkflowNode {
+                id: "retrieve".to_string(),
+                name: "Retrieve".to_string(),
+                input_type: "query".to_string(),
+                output_types: vec!["docs".to_string()],
+                timeout_ms: None,
+                handler: Box::new(|payload, state| {
+                    let query = payload.as_str().unwrap_or_default();
+                    state.set("query", json!(query));
+                    let docs = vec![format!("doc about {query}")];
+                    Ok(vec![SimpleEvent::new("docs", json!(docs)).to_json()])
+                }),
+            });
+            graph.add_node(WorkflowNode {
+                id: "format".to_string(),
+                name: "Format".to_string(),
+                input_type: "docs".to_string(),
+                output_types: vec![],
+                timeout_ms: None,
+                handler: Box::new(|payload, state| {
+                    let count = payload.as_array().map_or(0, |docs| docs.len());
+                    state.set("answer", json!(format!("{count} document(s) found")));
+                    Ok(vec![])
+                }),
+            });
+            graph.validate().expect("an entry handler and no cycle");
+
+            let tool = WorkflowTool::new(
+                "rag_search",
+                "Search with RAG pipeline",
+                WorkflowDefinition::from_graph("rag_pipeline", "RAG pipeline", &graph),
+            );
+            let definition = tool.to_tool_definition();
+            assert_eq!(definition.name, "rag_search");
+            assert_eq!(definition.parameters[0].name, "input");
+            assert_eq!(tool.workflow_def.entry_event, "query");
+            assert_eq!(tool.workflow_def.nodes.len(), 2);
+
+            let runner = WorkflowRunner::new(graph);
+            let result = runner
+                .run(
+                    "run-1",
+                    SimpleEvent::new("query", json!("sabre")).to_json(),
+                    WorkflowState::new(),
+                )
+                .expect("run");
+            assert!(result.completed);
+            assert!(result.error_snapshot.is_none());
+            assert_eq!(result.steps_executed, 2);
+            assert_eq!(result.final_state.get("query"), Some(&json!("sabre")));
+            assert_eq!(
+                result.final_state.get("answer"),
+                Some(&json!("1 document(s) found"))
+            );
+
+            // Replaying from the checkpoint after step 1 runs only the second node.
+            let replayed = runner.resume("run-1", 1).expect("checkpoint after step 1");
+            assert!(replayed.completed);
+            assert_eq!(replayed.steps_executed, 2);
+            assert_eq!(
+                replayed.final_state.get("answer"),
+                result.final_state.get("answer")
+            );
+
+            // A step that was never checkpointed is an error, not an empty run.
+            assert!(runner.resume("run-1", 7).is_err());
+        }
+
         // -- SimpleEvent tests -----------------------------------------------
 
         #[test]

@@ -1296,6 +1296,102 @@ impl McpClientPool {
 mod tests {
     use super::*;
 
+    /// The remote-client example of `docs/GUIDE.md` section 114, as code that
+    /// runs. Until it was rewritten the example called
+    /// `RemoteToolRegistry::from_client`, `registry.call_tool`,
+    /// `pool.add_server` and `pool.call_tool`, none of which exist, and built
+    /// the pool from an unrelated `PoolConfig`.
+    #[test]
+    fn the_guides_remote_mcp_client_example_runs() {
+        let server = crate::http_client::MockHttpServer::start();
+        let initialized = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "capabilities": { "tools": {} } }
+        });
+        let tools_list = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2,
+            "result": { "tools": [{
+                "name": "web_search",
+                "description": "Search the web",
+                "inputSchema": { "type": "object" }
+            }] }
+        });
+        let called = serde_json::json!({
+            "jsonrpc": "2.0", "id": 3,
+            "result": { "content": [{ "type": "text", "text": "3 results" }], "isError": false }
+        });
+        server.enqueue_json(200, initialized.clone()); // client.connect
+        server.enqueue_json(200, tools_list); // client.list_tools
+        server.enqueue_json(200, called.clone()); // client.call_tool
+        server.enqueue_json(200, initialized); // pool.get_or_connect
+        server.enqueue_json(200, called); // pooled call_tool
+
+        let config = McpClientConfig::default()
+            .with_url(server.url())
+            .with_auth(McpClientAuth::BearerToken("sk-abc123".to_string()))
+            .with_timeout_ms(30_000);
+        let mut client = RemoteMcpClient::new(config);
+        client.connect().expect("the mock answers initialize");
+        assert!(
+            !client.is_simulated(),
+            "a server that answered must not leave the client in simulated mode"
+        );
+
+        let tools = client.list_tools().expect("tools/list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "web_search");
+
+        let mut args = HashMap::new();
+        args.insert("query".to_string(), serde_json::json!("Rust MCP"));
+        let result = client.call_tool("web_search", &args).expect("tools/call");
+        assert!(!result.is_error);
+        assert!(matches!(
+            &result.content[0],
+            ToolResultContent::Text { text } if text == "3 results"
+        ));
+        let (_method, _path, body) = server.last_request().expect("recorded");
+        assert!(body.contains("\"tools/call\""), "{}", body);
+        assert!(body.contains("Rust MCP"), "{}", body);
+        let head = server.last_request_head().expect("recorded");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer sk-abc123"),
+            "{}",
+            head
+        );
+
+        let mut registry = RemoteToolRegistry::new();
+        registry.add_server("search".to_string(), client);
+        let total = registry
+            .discover_all()
+            .expect("already connected and listed");
+        assert_eq!(total, 1);
+        let (owner, tool) = registry.find_tool("web_search").expect("indexed");
+        assert_eq!(owner, "search");
+        assert_eq!(tool.description, "Search the web");
+        assert!(registry.find_tool("no_such_tool").is_none());
+
+        let mut pool = McpClientPool::new(4);
+        pool.register(
+            "search".to_string(),
+            McpClientConfig::default().with_url(server.url()),
+        );
+        let pooled = pool
+            .get_or_connect("search")
+            .expect("connects on first use");
+        assert!(!pooled.is_simulated());
+        let hits = pooled
+            .call_tool("web_search", &args)
+            .expect("tools/call through the pool");
+        assert_eq!(hits.content.len(), 1);
+        assert_eq!(pool.connected_count(), 1);
+        assert_eq!(
+            server.request_count(),
+            5,
+            "discover_all must reuse the connection and the cached tool list"
+        );
+    }
+
     // -- McpClientConfig default values --
 
     #[test]

@@ -762,6 +762,47 @@ impl TokenBudget {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_guides_token_counter_example_runs() {
+        let text = "Hello, world!";
+
+        let bpe = BpeTokenCounter::new();
+        let bpe_count = bpe.count(text);
+        assert!(bpe_count > 0 && bpe_count <= text.len(), "got {bpe_count}");
+
+        let approx = ApproximateCounter::new();
+        let approx_count = approx.count(text);
+        assert_eq!(approx_count, crate::context::estimate_tokens(text));
+
+        let provider = ProviderTokenCounter::new();
+        assert!(provider.for_model("gpt-4o").count(text) > 0);
+        // The name decides: a known cloud family gets BPE, anything else the estimate.
+        assert_eq!(provider.for_model("claude-3-haiku").count(text), bpe_count);
+        assert_eq!(
+            provider.for_model("my-local-model").count(text),
+            approx_count
+        );
+
+        let budget = TokenBudget::new(4096);
+        let allocation = budget.allocate(0.10, 0.40, 0.30);
+        assert_eq!(
+            allocation,
+            TokenAllocation {
+                system_tokens: 409,
+                knowledge_tokens: 1638,
+                history_tokens: 1228,
+                response_reserve: 821,
+            }
+        );
+        assert_eq!(
+            allocation.system_tokens
+                + allocation.knowledge_tokens
+                + allocation.history_tokens
+                + allocation.response_reserve,
+            4096
+        );
+    }
+
     // 1. ApproximateCounter matches existing estimate_tokens
     #[test]
     fn test_approximate_counter() {

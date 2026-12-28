@@ -2264,6 +2264,62 @@ mod inner {
     mod tests {
         use super::*;
 
+        /// The video-analysis example of `docs/GUIDE.md` section 121, as code
+        /// that runs. That example called `VideoAnalyzer::new(VideoConfig { .. })`
+        /// and `analyze("meeting.mp4")` and used a `FrameAnnotation` type,
+        /// none of which exist.
+        #[test]
+        fn the_guides_video_analysis_example_runs() {
+            let analyzer = VideoAnalyzer::new(
+                VideoAnalysisConfig::default()
+                    .with_extraction_strategy(FrameExtractionStrategy::FixedInterval {
+                        interval_ms: 2_000,
+                    })
+                    .with_max_frames(30),
+            );
+
+            let timestamps = analyzer.compute_frame_timestamps(10_000);
+            assert_eq!(timestamps, vec![0, 2_000, 4_000, 6_000, 8_000, 10_000]);
+
+            let describe = |ts: u64| -> String {
+                if ts < 6_000 {
+                    "Slide with the agenda".to_string()
+                } else {
+                    "Whiteboard sketch".to_string()
+                }
+            };
+            let frames: Vec<FrameDescription> = timestamps
+                .iter()
+                .enumerate()
+                .map(|(i, &ts)| FrameDescription {
+                    frame_index: i,
+                    timestamp_ms: ts,
+                    description: describe(ts),
+                    objects_detected: Vec::new(),
+                    confidence: if ts == 6_000 { 0.9 } else { 0.5 },
+                })
+                .collect();
+
+            let result = analyzer.analyze_frames(frames, 10_000);
+            assert_eq!(result.frames_analyzed, 6);
+            assert_eq!(result.video_duration_ms, 10_000);
+
+            // Consecutive frames with one description are one segment.
+            assert_eq!(result.timeline.len(), 2);
+            assert_eq!(result.timeline[0].start_ms, 0);
+            assert_eq!(result.timeline[0].end_ms, 6_000);
+            assert_eq!(result.timeline[0].description, "Slide with the agenda");
+            assert_eq!(result.timeline[1].start_ms, 6_000);
+            assert_eq!(result.timeline[1].end_ms, 10_000);
+            assert_eq!(result.timeline[1].description, "Whiteboard sketch");
+
+            // Only the frame above 0.7 is a key moment.
+            assert_eq!(result.key_moments.len(), 1);
+            assert_eq!(result.key_moments[0].timestamp_ms, 6_000);
+            assert!(result.summary.starts_with("Slide with the agenda. "));
+            assert!(result.summary.ends_with("Whiteboard sketch"));
+        }
+
         // -- Mock helpers for testing ----------------------------------------
 
         /// A mock image generation provider that returns synthetic images.

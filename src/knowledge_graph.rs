@@ -2755,6 +2755,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_guides_knowledge_graph_example_runs() {
+        use crate::rag_pipeline::{LlmCallback, RagPipeline, RetrievalCallback};
+        use crate::rag_tiers::{RagFeatures, RagTierConfig};
+
+        const DOC: &str = "Aegis Dynamics manufactures the Sabre fighter.";
+        const QUESTION: &str = "What ships does Aegis Dynamics make?";
+
+        // Stands in for the guide's `my_llm_call`. The two prompts are told
+        // apart by their system text. The second relation is below the 0.6
+        // floor the example configures, so it must not be stored.
+        fn my_llm_call(system: &str, _user: &str) -> Result<String> {
+            if system.starts_with("Extract entity names") {
+                Ok(r#"["Aegis Dynamics"]"#.to_string())
+            } else {
+                Ok(concat!(
+                    r#"{"entities":[{"name":"Aegis Dynamics","type":"organization"},"#,
+                    r#"{"name":"Sabre","type":"product"}],"#,
+                    r#""relations":[{"from":"Aegis Dynamics","to":"Sabre","type":"manufactures","confidence":0.9},"#,
+                    r#"{"from":"Sabre","to":"Hornet","type":"related_to","confidence":0.3}]}"#
+                )
+                .to_string())
+            }
+        }
+
+        struct MyLlm;
+        impl LlmCallback for MyLlm {
+            fn generate(
+                &self,
+                _prompt: &str,
+                _max_tokens: usize,
+            ) -> std::result::Result<String, String> {
+                Ok(String::new())
+            }
+            fn model_name(&self) -> &str {
+                "fake"
+            }
+        }
+
+        // A keyword index with nothing in it: whatever reaches the context
+        // came from the graph.
+        struct MyIndex;
+        impl RetrievalCallback for MyIndex {
+            fn keyword_search(
+                &self,
+                _query: &str,
+                _limit: usize,
+            ) -> std::result::Result<Vec<RetrievedChunk>, String> {
+                Ok(Vec::new())
+            }
+            fn semantic_search(
+                &self,
+                _embedding: &[f32],
+                _limit: usize,
+            ) -> std::result::Result<Vec<RetrievedChunk>, String> {
+                Ok(Vec::new())
+            }
+            fn get_chunk(
+                &self,
+                _chunk_id: &str,
+            ) -> std::result::Result<Option<RetrievedChunk>, String> {
+                Ok(None)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let config = KnowledgeGraphConfig::default()
+            .with_max_traversal_depth(2)
+            .with_min_relation_confidence(0.6);
+        let mut graph =
+            KnowledgeGraph::open(dir.path().join("knowledge.db"), config).expect("open");
+
+        let extractor = LlmEntityExtractor::new(my_llm_call)
+            .with_entity_types(vec![EntityType::Organization, EntityType::Product]);
+
+        let indexed = graph
+            .index_document("doc_ships_01", DOC, &extractor)
+            .expect("index");
+        assert_eq!(indexed.chunks_processed, 1);
+        assert!(indexed.errors.is_empty(), "{:?}", indexed.errors);
+        assert_eq!(indexed.entities_extracted, 2);
+        assert_eq!(
+            indexed.relations_extracted, 1,
+            "the 0.3 relation is under the 0.6 floor"
+        );
+
+        let stats = graph.stats().expect("stats");
+        assert_eq!((stats.total_entities, stats.total_relations), (2, 1));
+
+        let result = graph.query(QUESTION, &extractor).expect("query");
+        assert_eq!(result.chunks.len(), 1);
+        assert_eq!(result.chunks[0].source, "doc_ships_01");
+        assert_eq!(result.chunks[0].content, DOC);
+        assert_eq!(result.relations.len(), 1);
+        assert_eq!(result.relations[0].to, "Sabre");
+
+        let callback = graph.as_graph_callback(&extractor);
+        let features = RagFeatures {
+            graph_rag: true,
+            fts_search: true,
+            ..Default::default()
+        };
+        let mut pipeline = RagPipeline::new(RagTierConfig::with_features(features.clone()));
+        let answer = pipeline
+            .process(QUESTION, &MyLlm, None, &MyIndex, Some(&callback))
+            .expect("process");
+        assert!(
+            answer.context.contains(DOC),
+            "context was: {}",
+            answer.context
+        );
+        assert_eq!(answer.sources, vec!["doc_ships_01".to_string()]);
+
+        // The same pipeline without the graph has nothing to offer.
+        let mut blind = RagPipeline::new(RagTierConfig::with_features(features));
+        let nothing = blind
+            .process(QUESTION, &MyLlm, None, &MyIndex, None)
+            .expect("process");
+        assert!(nothing.chunks.is_empty());
+    }
+
+    #[test]
     fn test_entity_type_conversion() {
         assert_eq!(
             EntityType::from_str("organization"),
