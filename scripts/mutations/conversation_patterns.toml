@@ -82,3 +82,56 @@ after = """        if self.responder.is_none() {
             self.responder = Some(std::sync::Arc::new(SimulatedResponder));
         }"""
 occurrences = 1
+
+# --- V561: medidos con un modelo de verdad (Bonsai 27B) ----------------------
+#
+# En NestedChat el jefe no sabia quienes eran sus subagentes: se invento un
+# «arquitecto de backend» y el especialista de rendimiento hablo de seguridad.
+# En Sequential el modelo devolvio su respuesta dentro de la valla
+# ```user_content que el prompt pone alrededor de los datos, y la etapa
+# siguiente recibio una valla dentro de otra.
+
+[[mutation]]
+id = "M8"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::in_a_nested_chat_only_the_delegating_turn_carries_the_team"
+invariant = "al delegar, el jefe recibe la lista de sus subagentes"
+before = '''                &agents[1..],'''
+after = '''                &[],'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::the_lead_is_told_who_its_sub_agents_are"
+invariant = "el prompt de delegar nombra a cada subagente con su papel"
+before = '''            prompt.push_str(&format!("- {}: {}\n", member.name, member.role));'''
+after = '''            prompt.push_str(&format!("- {}\n", member.name));'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::an_answer_handed_back_inside_the_data_fence_reaches_the_next_agent_without_it"
+invariant = "la valla de datos que el modelo copia en su respuesta no pasa al siguiente agente"
+before = '''        let answer = crate::llm_enhance::strip_echoed_wrap(&answer);'''
+after = '''        let answer = answer.trim();'''
+occurrences = 1
+
+[[mutation]]
+id = "M11"
+file = "src/llm_enhance.rs"
+filter = "llm_enhance::tests::an_answer_that_did_not_copy_the_fence_is_only_trimmed"
+invariant = "solo se quita la valla de datos, no un bloque de codigo que el modelo escribio a proposito"
+before = '''    let Some(rest) = trimmed.strip_prefix("```user_content") else {'''
+after = '''    let Some(rest) = trimmed.strip_prefix("```").map(|r| r.trim_start_matches(|c: char| c != '\n')) else {'''
+occurrences = 1
+
+[[mutation]]
+id = "M12"
+file = "src/llm_enhance.rs"
+filter = "llm_enhance::tests::an_answer_that_copied_the_data_fence_loses_it"
+invariant = "la valla se cierra en la ultima linea que es solo una valla, no en la primera"
+before = '''        if line.trim_end() == "```" {'''
+after = '''        if line.trim_end() == "```" && close.is_none() {'''
+occurrences = 1

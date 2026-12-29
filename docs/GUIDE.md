@@ -6305,6 +6305,26 @@ if mgr.detect_circular_handoff("legal", "general") {
 }
 ```
 
+### Measured against a real model (2026-12-29)
+
+Until V561 the patterns had only been run against test doubles. On 2026-12-29 the six were run through `PatternRunner::with_llm` with a local model (Bonsai 27B at Q1_0 on llama.cpp, on a GPU, reasoning off), each agent with a one-line system prompt that asked for three sentences at most. Twice: before and after the two fixes below. 22 model calls and 22 seconds per run.
+
+| Pattern | Set-up | Calls | What came out |
+|---------|--------|-------|---------------|
+| Debate | 2 debaters and a judge, 2 rounds | 5 | Four arguments that answer each other, then a decision that picks a side |
+| Swarm | 2 workers, 3 tasks | 3 | One right answer per task (Paris, 391, Au). `final_output` is the **last** task's answer only; the rest are in `messages` |
+| RoundRobin | planner and critic, 2 rounds | 4 | The second-round plan answers the first-round criticism |
+| Sequential | extract, translate, title | 3 | Facts, then the facts in Spanish, then a title |
+| NestedChat | a lead and 2 specialists | 4 | See below |
+| Broadcast | 3 agents | 3 | Three independent answers. `final_output` is a count ("3 agents responded"), not a synthesis |
+
+All six ran to the end. Two things were wrong, and both were the library's and not the model's:
+
+- **The lead of a NestedChat was not told who it leads.** It delegated to a "backend architect" that did not exist, and the performance specialist, handed a text about security, answered about security. The delegating turn now lists the sub-agents by name and role (`PatternTurn::team`), and a sub-agent is told to do its own part. Measured again, the lead addressed both specialists and the performance one answered about pagination.
+- **A model may hand its answer back inside the fence the prompt puts around data** (`` ```user_content ``). The translating stage did, and the next stage received a fence inside a fence. `LlmPatternResponder` now removes that fence from an answer that starts with it (`llm_enhance::strip_echoed_wrap`). It did not happen in the second run, so this fix rests on the first run and on its test, not on a before-and-after.
+
+What this is not: a benchmark. It is one model, one run per pattern and prompts of one line, read by eye. It says the patterns are wired to a model and that a turn receives what its role needs; it says nothing about how good a debate or a plan is. `TerminationCondition::Consensus` and `Custom` were not exercised. And the `max_tokens` given to `with_llm` only binds if the `LlmEnhancer` honours it: `SelfChatEnhancer`, the one used here, ignores it, so the length of an answer was bounded by the prompt alone.
+
 **Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `PatternResponder`, `PatternTurn`, `TurnKind`, `LlmPatternResponder`, `SimulatedResponder`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
 
 **Feature flag**: `multi-agent`

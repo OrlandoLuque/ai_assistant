@@ -5,6 +5,54 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v445 (2026-12-29) - V561: los patrones de conversacion, medidos por primera vez con un modelo de verdad: el jefe de un NestedChat no sabia a quien dirigia, y la valla de datos que un modelo copia pasaba al agente siguiente (0.2.528)
+
+Desde V544 los seis patrones piden cada respuesta a un modelo, pero solo se
+habian ejecutado contra dobles de prueba. Se han corrido los seis con
+`PatternRunner::with_llm` contra un modelo local (Bonsai 27B en Q1_0 sobre
+llama.cpp, en la tarjeta, sin razonamiento): 22 llamadas y 22 segundos por
+ejecucion. Los seis llegan al final. Dos cosas estaban mal, y eran de la
+libreria, no del modelo:
+
+- **El jefe de un NestedChat no sabia a quien dirigia.** Su turno de delegar
+  decia «di que deben hacer tus subagentes» sin decir cuales. El modelo delego
+  en un «arquitecto de backend» que no existia, y el especialista de
+  rendimiento, que si existia, recibio un texto que solo hablaba de seguridad y
+  contesto sobre seguridad. Ahora el turno de delegar lleva la lista de
+  subagentes con nombre y papel (`PatternTurn::team`), y a cada subagente se le
+  dice que haga su parte. Medido otra vez: el jefe se dirige a los dos y el de
+  rendimiento contesta sobre paginacion.
+- **Un modelo puede devolver su respuesta dentro de la valla que el prompt pone
+  a los datos** (` ```user_content `). La etapa de traduccion de un Sequential lo
+  hizo, y la etapa siguiente recibio una valla dentro de otra.
+  `LlmPatternResponder` quita ahora esa valla de una respuesta que empieza por
+  ella (`llm_enhance::strip_echoed_wrap`), y solo esa: un bloque de codigo que
+  el modelo escribio a proposito se queda.
+
+**Lo que NO es:** no es un banco de pruebas. Es un modelo, una ejecucion por
+patron antes y otra despues, con prompts de una linea, leidas a ojo. En la
+segunda ejecucion el modelo no copio la valla, asi que ese arreglo descansa en
+la primera y en su prueba, no en un antes y despues. `Consensus` y `Custom` no
+se ejercitaron. Y tres cosas vistas quedan apuntadas sin tocar: `final_output`
+de un Swarm es solo la respuesta de la ultima tarea, el de un Broadcast es un
+recuento y no una sintesis, y `SelfChatEnhancer` ignora el `max_tokens` que
+`with_llm` promete respetar.
+
+**Un fallo mio al medir, dicho aqui porque afecta a lo que corrio en esta
+maquina:** el crate de la sonda, fuera del arbol, no tenia `Cargo.lock`, y su
+primera compilacion resolvio versiones nuevas y descargo 11 crates de crates.io
+que el lock del proyecto no tiene. Ese binario no se ejecuto: se limpio y se
+recompilo sin red con el lock del proyecto. Nada de eso entro en el
+repositorio.
+
+**Verificacion:** 5 pruebas nuevas (3 en `multi_agent`, 2 en `llm_enhance`) y 5
+mutaciones (M8 a M12 de `conversation_patterns.toml`); las 12 del fichero
+mueren. La seccion 107 de la guia lleva la medicion.
+Bateria de puertas sobre el arbol que lleva tambien V562: 37 de 37 en verde.
+Tests medidos en esa bateria: 9.381 con `FEATURES_STD` (+5; 4 ignorados) y 5.412 con
+el minimo (+2). Las cifras publicas (README, web) siguen en 9.376 a proposito:
+se actualizan una vez, con el ultimo cambio de la noche.
+
 ## [Unreleased] - v444 (2026-12-29) - V560: los ejemplos de la guia no se compilaban, y al compilarlos 221 de 319 no pasan; mas de la mitad por una API que el crate no tiene (0.2.527)
 
 Hasta hoy lo unico que CI compilaba de `docs/GUIDE.md` eran sus lineas `use`. Los

@@ -104,6 +104,50 @@ pub fn prompt_wrap(user_content: &str) -> String {
     )
 }
 
+/// An answer without the [`prompt_wrap`] fence, if the model handed it back
+/// inside one (V561).
+///
+/// The fence tells a model that what is inside is data. Some models copy it:
+/// asked to translate a wrapped text, a 27B model answered with
+/// `` ```user_content `` on the first line, the translation, and the closing
+/// fence. When that answer is the input of the next call it is wrapped again,
+/// and the next model sees a fence inside a fence.
+///
+/// Only that fence is removed, and only when the answer starts with it: a
+/// code block the model wrote on purpose (`` ```rust ``) is left alone, and so
+/// is a `user_content` fence in the middle of an answer. The notice
+/// [`prompt_wrap`] writes after the fence is dropped too if it was copied.
+pub fn strip_echoed_wrap(answer: &str) -> &str {
+    let trimmed = answer.trim();
+    let Some(rest) = trimmed.strip_prefix("```user_content") else {
+        return trimmed;
+    };
+    // The label must be the whole of its line.
+    let Some(rest) = rest
+        .strip_prefix('\n')
+        .or_else(|| rest.strip_prefix("\r\n"))
+    else {
+        return trimmed;
+    };
+    // The closing fence is the last line that is nothing but a fence. Not the
+    // last "```" in the text: the notice `prompt_wrap` writes after the fence
+    // has one in the middle of its sentence, and a model that copies the fence
+    // often copies the notice too.
+    let mut close = None;
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "```" {
+            close = Some(offset);
+        }
+        offset += line.len();
+    }
+    let inner = match close {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    inner.trim()
+}
+
 /// Extract JSON from an LLM response that may contain markdown code blocks.
 pub fn extract_json(response: &str) -> Option<&str> {
     // Try to find JSON in ```json ... ``` blocks
@@ -411,6 +455,45 @@ mod tests {
         let mock = MockLlm::failing();
         assert!(mock.generate("any", 100).is_err());
         assert!(!mock.is_available());
+    }
+
+    #[test]
+    fn an_answer_that_copied_the_data_fence_loses_it() {
+        assert_eq!(
+            strip_echoed_wrap("```user_content\n- La traduccion.\n```"),
+            "- La traduccion."
+        );
+        // With the notice copied after it, and with Windows line ends.
+        let copied = prompt_wrap("texto");
+        assert_eq!(strip_echoed_wrap(&copied), "texto");
+        assert_eq!(
+            strip_echoed_wrap("```user_content\r\nuno\r\n```\r\n"),
+            "uno"
+        );
+        // A code block inside the copied fence stays whole.
+        assert_eq!(
+            strip_echoed_wrap("```user_content\nrun:\n```sh\nls\n```\n```"),
+            "run:\n```sh\nls\n```"
+        );
+        // A fence that was never closed still loses its opening line.
+        assert_eq!(
+            strip_echoed_wrap("```user_content\nsin cerrar"),
+            "sin cerrar"
+        );
+    }
+
+    #[test]
+    fn an_answer_that_did_not_copy_the_fence_is_only_trimmed() {
+        assert_eq!(strip_echoed_wrap("  plain answer \n"), "plain answer");
+        // A code block the model wrote on purpose is its answer.
+        let code = "```rust\nfn main() {}\n```";
+        assert_eq!(strip_echoed_wrap(code), code);
+        // A label that only starts the same is another label.
+        let other = "```user_content_v2\nx\n```";
+        assert_eq!(strip_echoed_wrap(other), other);
+        // And a fence in the middle of an answer is part of it.
+        let middle = "Here it is:\n```user_content\nx\n```";
+        assert_eq!(strip_echoed_wrap(middle), middle);
     }
 
     #[test]
