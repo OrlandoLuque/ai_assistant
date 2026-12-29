@@ -16,6 +16,12 @@ use crate::advanced_memory::{
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// How long a handle waits for the answer to a by-hand procedure command
+/// (V565). Longer than the 100 ms of a query on purpose: these change the
+/// store and write its history file, and the caller needs to know which way
+/// it went.
+pub const PROCEDURE_ADMIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 // ============================================================================
 // G1a: MemoryCommand with sub-enums
 // ============================================================================
@@ -66,6 +72,58 @@ pub enum EpisodicCmd {
     ProcedureOutcome { id: String, success: bool },
     /// Record a full report: model, partial score, weight, source (V542).
     ProcedureFeedback(crate::advanced_memory::ProcedureFeedback),
+    /// What somebody decides about a procedure by hand (V565).
+    ProcedureAdmin(ProcedureAdminCmd),
+}
+
+/// What the store's own bookkeeping does not decide: archiving and restoring
+/// a procedure by hand, and the proposals of new steps for it (V565).
+///
+/// Until V565 the service offered procedures and took their outcomes, and
+/// that was all a handle could do with them: the review half of V543 ---
+/// archive, restore, propose, accept, reject --- was reachable from a
+/// conversation and from `ai_cli`, and from a handle only by taking the store
+/// out of the service and locking it. Each command answers on its channel.
+#[non_exhaustive]
+pub enum ProcedureAdminCmd {
+    /// Stop offering `id` to `model`. Nothing is deleted.
+    Archive {
+        id: String,
+        model: String,
+        reason: String,
+        reply: mpsc::SyncSender<Result<bool, crate::error::AiError>>,
+    },
+    /// Offer `id` to `model` again, on trial.
+    Restore {
+        id: String,
+        model: String,
+        reason: String,
+        reply: mpsc::SyncSender<Result<bool, crate::error::AiError>>,
+    },
+    /// Propose new steps for `id`. Nothing changes until it is accepted.
+    Propose {
+        id: String,
+        steps: Vec<String>,
+        rationale: String,
+        by: String,
+        reply: mpsc::SyncSender<Result<String, crate::error::AiError>>,
+    },
+    /// Every proposal with the id of its procedure.
+    Proposals {
+        pending_only: bool,
+        reply: mpsc::SyncSender<Vec<(String, crate::advanced_memory::ProcedureProposal)>>,
+    },
+    /// Make a proposal the procedure's steps: a new version.
+    Accept {
+        proposal_id: String,
+        reply: mpsc::SyncSender<Result<u32, crate::error::AiError>>,
+    },
+    /// Turn a proposal down.
+    Reject {
+        proposal_id: String,
+        reason: String,
+        reply: mpsc::SyncSender<Result<(), crate::error::AiError>>,
+    },
 }
 
 /// Commands for the entity store.
@@ -364,6 +422,56 @@ fn process_episodic(cmd: EpisodicCmd, manager: &mut AdvancedMemoryManager) {
             // An id nobody has is a no-op, the same as `update_entity` on a
             // name nobody has: a fire-and-forget command has nobody to tell.
             let _ = manager.procedural.lock().update_outcome(&id, success);
+        }
+        EpisodicCmd::ProcedureAdmin(cmd) => process_procedure_admin(cmd, manager),
+    }
+}
+
+/// The by-hand half of the procedure store (V565). A reply nobody waits for
+/// any more is dropped: the handle gave up, and the store has already changed.
+fn process_procedure_admin(cmd: ProcedureAdminCmd, manager: &mut AdvancedMemoryManager) {
+    let mut store = manager.procedural.lock();
+    match cmd {
+        ProcedureAdminCmd::Archive {
+            id,
+            model,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(store.archive(&id, &model, &reason));
+        }
+        ProcedureAdminCmd::Restore {
+            id,
+            model,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(store.restore(&id, &model, &reason));
+        }
+        ProcedureAdminCmd::Propose {
+            id,
+            steps,
+            rationale,
+            by,
+            reply,
+        } => {
+            let _ = reply.send(store.propose(&id, steps, &rationale, &by));
+        }
+        ProcedureAdminCmd::Proposals {
+            pending_only,
+            reply,
+        } => {
+            let _ = reply.send(store.proposals(pending_only));
+        }
+        ProcedureAdminCmd::Accept { proposal_id, reply } => {
+            let _ = reply.send(store.accept_proposal(&proposal_id));
+        }
+        ProcedureAdminCmd::Reject {
+            proposal_id,
+            reason,
+            reply,
+        } => {
+            let _ = reply.send(store.reject_proposal(&proposal_id, &reason));
         }
     }
 }
@@ -699,6 +807,129 @@ impl MemoryHandle {
             .send(MemoryCommand::Episodic(EpisodicCmd::ProcedureFeedback(
                 feedback,
             )));
+    }
+
+    /// Stop offering procedure `id` to `model` (`provider/model`), by hand
+    /// (V565). Nothing is deleted, and other models still get it. `Ok(false)`
+    /// when it was already archived for that model.
+    ///
+    /// Like the other five by-hand calls below, it waits for the service to
+    /// answer, up to [`PROCEDURE_ADMIN_TIMEOUT`], and is an error if it does
+    /// not: unlike a query, a change that may or may not have happened is not
+    /// something to answer with a default.
+    pub fn archive_procedure(
+        &self,
+        id: &str,
+        model: &str,
+        reason: &str,
+    ) -> Result<bool, crate::error::AiError> {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Archive {
+            id: id.to_string(),
+            model: model.to_string(),
+            reason: reason.to_string(),
+            reply,
+        })?
+    }
+
+    /// Offer procedure `id` to `model` again, on trial (V565). `Ok(false)`
+    /// when it was not archived for that model.
+    pub fn restore_procedure(
+        &self,
+        id: &str,
+        model: &str,
+        reason: &str,
+    ) -> Result<bool, crate::error::AiError> {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Restore {
+            id: id.to_string(),
+            model: model.to_string(),
+            reason: reason.to_string(),
+            reply,
+        })?
+    }
+
+    /// Propose new steps for procedure `id`, signed `by` (V565). Nothing
+    /// changes until [`accept_procedure_proposal`](Self::accept_procedure_proposal).
+    /// Returns the proposal's id.
+    ///
+    /// There is no call here that asks a model for the steps: that would run
+    /// the model on the service's thread and stop every other command behind
+    /// it. Ask the model where you are and propose what it answers.
+    pub fn propose_procedure_steps(
+        &self,
+        id: &str,
+        steps: Vec<String>,
+        rationale: &str,
+        by: &str,
+    ) -> Result<String, crate::error::AiError> {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Propose {
+            id: id.to_string(),
+            steps,
+            rationale: rationale.to_string(),
+            by: by.to_string(),
+            reply,
+        })?
+    }
+
+    /// Every proposal with the id of its procedure; `pending_only` leaves out
+    /// the decided ones (V565). An error if the service does not answer, not
+    /// an empty list: "no proposals" and "nobody answered" are not the same.
+    pub fn procedure_proposals(
+        &self,
+        pending_only: bool,
+    ) -> Result<Vec<(String, crate::advanced_memory::ProcedureProposal)>, crate::error::AiError>
+    {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Proposals {
+            pending_only,
+            reply,
+        })
+    }
+
+    /// Make a proposal the procedure's steps: a new version, with the old one
+    /// and its outcomes kept (V565). Returns the new version number.
+    pub fn accept_procedure_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<u32, crate::error::AiError> {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Accept {
+            proposal_id: proposal_id.to_string(),
+            reply,
+        })?
+    }
+
+    /// Turn a proposal down (V565).
+    pub fn reject_procedure_proposal(
+        &self,
+        proposal_id: &str,
+        reason: &str,
+    ) -> Result<(), crate::error::AiError> {
+        self.procedure_admin(|reply| ProcedureAdminCmd::Reject {
+            proposal_id: proposal_id.to_string(),
+            reason: reason.to_string(),
+            reply,
+        })?
+    }
+
+    /// Send a by-hand procedure command and wait for its answer.
+    fn procedure_admin<T>(
+        &self,
+        command: impl FnOnce(mpsc::SyncSender<T>) -> ProcedureAdminCmd,
+    ) -> Result<T, crate::error::AiError> {
+        let unanswered = |why: &str| {
+            crate::error::AiError::AdvancedMemory(crate::error::AdvancedMemoryError::StoreFailed {
+                memory_type: "procedural".to_string(),
+                reason: why.to_string(),
+            })
+        };
+        // Room for one answer, so the service never blocks on a handle that
+        // stopped waiting.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let cmd = MemoryCommand::Episodic(EpisodicCmd::ProcedureAdmin(command(reply_tx)));
+        if self.sender.send(cmd).is_err() {
+            return Err(unanswered("the memory service is not running"));
+        }
+        reply_rx.recv_timeout(PROCEDURE_ADMIN_TIMEOUT).map_err(|_| {
+            unanswered("the memory service did not answer in time; the change may still be applied")
+        })
     }
 
     /// Add an entity record.
@@ -1071,6 +1302,146 @@ mod tests {
         );
         assert!(procedures > 0, "five identical episodes made no procedure");
         svc.shutdown();
+    }
+
+    /// A service that has learnt one procedure, whose condition is "search".
+    fn a_service_with_one_procedure() -> (MemoryServiceHandle, MemoryHandle, String) {
+        let svc = start_memory_service(MemoryServiceConfig::default());
+        let handle = svc.handle();
+        for i in 0..5 {
+            handle.add_episode(make_episode(
+                &format!("ep{}", i),
+                "repeated search task",
+                &["search"],
+            ));
+        }
+        settle(
+            || handle.recall_by_tags(vec!["search".to_string()], 10),
+            |r| r.len() == 5,
+        );
+        handle.consolidate();
+        let found = settle(
+            || handle.find_procedures("a search for flights"),
+            |p| !p.is_empty(),
+        );
+        let id = found[0].id.clone();
+        (svc, handle, id)
+    }
+
+    #[test]
+    fn a_handle_archives_a_procedure_for_one_model_and_restores_it() {
+        // V565: until then a handle could only ask for procedures and report
+        // how they went.
+        let (_svc, handle, id) = a_service_with_one_procedure();
+        let offered_to = |model: &str| {
+            handle
+                .find_procedures_for("a search for flights", Some(model))
+                .iter()
+                .any(|p| p.id == id)
+        };
+        assert!(offered_to("local/small") && offered_to("local/big"));
+
+        assert!(handle
+            .archive_procedure(&id, "local/small", "it loops on this model")
+            .expect("answered"));
+        assert!(!offered_to("local/small"), "archived for that model");
+        assert!(offered_to("local/big"), "and only for that model");
+        assert!(
+            !handle
+                .archive_procedure(&id, "local/small", "again")
+                .expect("answered"),
+            "it already was"
+        );
+
+        assert!(handle
+            .restore_procedure(&id, "local/small", "the prompt changed")
+            .expect("answered"));
+        assert!(offered_to("local/small"), "back, on trial");
+        assert!(
+            !handle
+                .restore_procedure(&id, "local/small", "again")
+                .expect("answered"),
+            "it was not archived"
+        );
+
+        // What the store refuses, the handle reports: it is not swallowed.
+        assert!(handle
+            .archive_procedure("no-such-procedure", "local/small", "x")
+            .is_err());
+    }
+
+    #[test]
+    fn a_handle_proposes_steps_and_a_decision_makes_or_drops_them() {
+        let (svc, handle, id) = a_service_with_one_procedure();
+        assert!(handle
+            .procedure_proposals(false)
+            .expect("answered")
+            .is_empty());
+
+        let first = handle
+            .propose_procedure_steps(
+                &id,
+                vec!["ask for the dates".to_string(), "search".to_string()],
+                "it searched before knowing the dates",
+                "reviewer",
+            )
+            .expect("proposed");
+        let second = handle
+            .propose_procedure_steps(
+                &id,
+                vec!["search twice".to_string()],
+                "a worse idea",
+                "local/small",
+            )
+            .expect("proposed");
+        let pending = handle.procedure_proposals(true).expect("answered");
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|(procedure, _)| *procedure == id));
+        assert_eq!(pending[0].1.by, "reviewer");
+
+        // Nothing has changed yet.
+        let store = svc.procedural_store();
+        assert_eq!(store.lock().get(&id).expect("kept").version, 1);
+
+        handle
+            .reject_procedure_proposal(&second, "it would double the cost")
+            .expect("rejected");
+        assert_eq!(
+            handle.accept_procedure_proposal(&first).expect("accepted"),
+            2,
+            "a new version"
+        );
+        let now = store.lock().get(&id).cloned().expect("kept");
+        assert_eq!(now.version, 2);
+        assert_eq!(now.steps, vec!["ask for the dates", "search"]);
+        assert!(handle
+            .procedure_proposals(true)
+            .expect("answered")
+            .is_empty());
+        assert_eq!(
+            handle.procedure_proposals(false).expect("answered").len(),
+            2
+        );
+
+        // A decided proposal cannot be decided again, and the handle says so.
+        assert!(handle.accept_procedure_proposal(&second).is_err());
+        assert!(handle
+            .propose_procedure_steps("no-such-procedure", vec!["x".to_string()], "r", "me")
+            .is_err());
+    }
+
+    #[test]
+    fn a_by_hand_command_to_a_service_that_stopped_is_an_error_not_a_default() {
+        let (svc, handle, id) = a_service_with_one_procedure();
+        svc.shutdown();
+        // A query answers with nothing, which is what it always did...
+        assert!(handle.find_procedures("a search for flights").is_empty());
+        // ...and a change says that it did not happen.
+        let err = handle
+            .archive_procedure(&id, "local/small", "x")
+            .expect_err("nobody to do it");
+        assert!(err.to_string().contains("not running"), "{err}");
+        assert!(handle.procedure_proposals(false).is_err());
     }
 
     #[test]

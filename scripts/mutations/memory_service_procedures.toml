@@ -1,0 +1,64 @@
+# Lo que el servicio de memoria deja decidir a mano sobre un procedimiento (V565).
+#
+# El servicio ofrecia procedimientos y recogia sus resultados, y nada mas: la
+# mitad de revision de V543 ---archivar, restaurar, proponer pasos, aceptar,
+# rechazar--- se alcanzaba desde una conversacion y desde `ai_cli`, y desde un
+# `MemoryHandle` solo sacando el almacen del servicio y bloqueandolo. Ahora son
+# seis comandos con respuesta. Cada mutacion cruza dos de ellos o cambia lo que
+# uno entrega.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/memory_service_procedures.toml
+
+features = "full"
+filter = "memory_service"
+
+[[mutation]]
+id = "M1"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_handle_archives_a_procedure_for_one_model_and_restores_it"
+invariant = "archivar desde el servicio archiva, no restaura"
+before = '''            let _ = reply.send(store.archive(&id, &model, &reason));'''
+after = '''            let _ = reply.send(store.restore(&id, &model, &reason));'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_handle_archives_a_procedure_for_one_model_and_restores_it"
+invariant = "restaurar desde el servicio restaura, no archiva"
+before = '''            let _ = reply.send(store.restore(&id, &model, &reason));'''
+after = '''            let _ = reply.send(store.archive(&id, &model, &reason));'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_handle_proposes_steps_and_a_decision_makes_or_drops_them"
+invariant = "pedir solo las propuestas pendientes deja fuera las decididas"
+before = '''            let _ = reply.send(store.proposals(pending_only));'''
+after = '''            let _ = reply.send(store.proposals(false));'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_handle_proposes_steps_and_a_decision_makes_or_drops_them"
+invariant = "una propuesta queda firmada por quien la hizo"
+before = '''            let _ = reply.send(store.propose(&id, steps, &rationale, &by));'''
+after = '''            let _ = reply.send(store.propose(&id, steps, &rationale, &id));'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/memory_service.rs"
+filter = "memory_service::tests::a_by_hand_command_to_a_service_that_stopped_is_an_error_not_a_default"
+invariant = "un cambio pedido a un servicio parado es un error, no un valor por defecto"
+before = '''        if self.sender.send(cmd).is_err() {
+            return Err(unanswered("the memory service is not running"));
+        }
+        reply_rx.recv_timeout(PROCEDURE_ADMIN_TIMEOUT).map_err(|_| {'''
+after = '''        if self.sender.send(cmd).is_err() {
+            return Err(unanswered("the memory service did not answer"));
+        }
+        reply_rx.recv_timeout(PROCEDURE_ADMIN_TIMEOUT).map_err(|_| {'''
+occurrences = 1

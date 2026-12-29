@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v449 (2026-12-29) - V565: el servicio de memoria ofrecia procedimientos y recogia sus resultados, pero no dejaba archivarlos a mano ni revisar sus propuestas (0.2.532)
+
+La mitad de revision de V543 ---archivar, restaurar, proponer pasos, aceptar y
+rechazar--- se alcanzaba desde una conversacion (`AiAssistant`) y desde `ai_cli`.
+Desde un `MemoryHandle`, que es lo que tienen los demas hilos, solo sacando el
+almacen del servicio y bloqueandolo. Ahora el handle tiene las seis llamadas:
+`archive_procedure`, `restore_procedure`, `propose_procedure_steps`,
+`procedure_proposals`, `accept_procedure_proposal` y `reject_procedure_proposal`,
+sobre un comando nuevo, `EpisodicCmd::ProcedureAdmin`.
+
+Dos cosas en las que no se parecen a las consultas del mismo handle, a
+proposito:
+
+- **Devuelven error cuando el servicio no contesta**, donde una consulta
+  devuelve una lista vacia. «No hay propuestas» y «nadie contesto» no son lo
+  mismo, y de un cambio hay que saber si se hizo. Esperan hasta dos segundos
+  (`PROCEDURE_ADMIN_TIMEOUT`), no los 100 ms de una consulta, porque escriben
+  el fichero de historia.
+- **Nombran el modelo** en archivar y restaurar: el servicio no sabe cual
+  contesta, y archivar es por modelo.
+
+**Lo que NO es:** no hay llamada que pida los pasos a un modelo
+(`propose_procedure_steps_with` de la fachada): correria el modelo en el hilo
+del servicio y pararia todos los demas comandos detras. Un error por tiempo
+agotado no deshace nada: el cambio puede aplicarse despues, y el mensaje lo
+dice.
+
+**Verificacion:** 3 pruebas de extremo a extremo por el handle (archivar y
+restaurar por modelo, proponer y decidir, y el servicio parado) y 5 mutaciones
+en `memory_service_procedures.toml`, las 5 mueren.
+Bateria de puertas sobre el arbol que lleva tambien V566: 37 de 37 en verde.
+Tests medidos en esa bateria: 9398 con `FEATURES_STD` (3 de este cambio y 2 de V566).
+Las cifras publicas se actualizan con el ultimo cambio de la noche.
+
 ## [Unreleased] - v448 (2026-12-29) - V564: dos condiciones de parada de los patrones no paraban: `Consensus` pedia el mismo texto exacto y `Custom` no tenia quien la evaluara (0.2.531)
 
 - **`TerminationCondition::Custom(texto)`** se guardaba en la configuracion y

@@ -9985,6 +9985,14 @@ model's, and a procedure silenced by one failure is offered again.
   they earned**, and the new ones start from the initial confidence with no
   outcomes and no archive: those verdicts were about other steps. A proposal
   written against steps that have since been replaced cannot be accepted.
+- **From the memory service** (V565): a `MemoryHandle` has the same by-hand
+  calls --- `archive_procedure(id, model, why)`, `restore_procedure`,
+  `propose_procedure_steps`, `procedure_proposals`, `accept_procedure_proposal`
+  and `reject_procedure_proposal` --- and names the model in each, because the
+  service does not know which one answers. They wait for the service's answer
+  (two seconds at most) and return an error when there is none, where a query
+  returns an empty list. There is no call that asks a model for the steps: it
+  would run the model on the service's thread.
 - **Auditing it**: `ai_cli procedures` reads a saved store and the history
   beside it, and `ai_procedures_gui` shows the same, read-only.
 
