@@ -20,3 +20,82 @@ after = """                Some(dep_task) if dep_task.status != TaskStatus::Comp
                 }
                 _ => {}"""
 occurrences = 1
+
+# --- V563: tres estrategias que eran una ------------------------------------
+#
+# `Sequential`, `Parallel` y `Pipeline` daban cada tarea pendiente al primer
+# agente libre: «secuencial» ponia tres tareas en curso a la vez. Ahora
+# Sequential lleva una, Parallel las que quepan y Pipeline una y en el orden en
+# que se anadieron. Y las tareas de igual prioridad salian en el orden en que
+# iterase el mapa, distinto en cada ejecucion.
+
+[[mutation]]
+id = "M2"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::sequential_has_one_task_in_progress_at_a_time"
+invariant = "con Sequential no se asigna nada mientras haya una tarea en curso"
+before = '''                if !self.any_task_in_progress() {'''
+after = '''                if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::sequential_has_one_task_in_progress_at_a_time"
+invariant = "con Sequential cada llamada asigna una tarea como mucho"
+before = '''                                break 'tasks;'''
+after = '''                                break;'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_pipeline_stops_at_a_stage_that_failed"
+invariant = "una etapa fallida detiene la cadena: las siguientes no empiezan"
+before = '''                    .find(|t| t.status != TaskStatus::Completed)'''
+after = '''                    .find(|t| t.status == TaskStatus::Pending)'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_pipeline_stops_at_a_stage_that_failed"
+invariant = "el texto de error de una etapa fallida no es la entrada de la siguiente"
+before = '''        if before.status != TaskStatus::Completed {
+            return None;
+        }
+        before.result.as_deref()'''
+after = '''        before.result.as_deref()'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::tasks_of_equal_priority_are_assigned_in_the_order_they_were_added"
+invariant = "a igual prioridad, las tareas salen en el orden en que se anadieron, no en el del mapa"
+before = '''        let mut pending_tasks: Vec<_> = self
+            .task_order
+            .iter()
+            .filter_map(|id| self.tasks.get(id).map(|t| (id, t)))'''
+after = '''        let mut pending_tasks: Vec<_> = self
+            .tasks
+            .iter()'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_task_added_again_keeps_its_place_in_the_order"
+invariant = "una tarea anadida dos veces es una tarea, no dos"
+before = '''        if !self.tasks.contains_key(&task.id) {'''
+after = '''        if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_pipeline_goes_in_the_order_the_stages_were_added_whatever_their_priority"
+invariant = "en una cadena la entrada de una etapa es la salida de la anterior, no la suya"
+before = '''            .get(self.task_order.get(position.checked_sub(1)?)?)?;'''
+after = '''            .get(self.task_order.get(position)?)?;'''
+occurrences = 1

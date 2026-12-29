@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v447 (2026-12-29) - V563: tres estrategias de orquestacion eran una, y «secuencial» ponia todas las tareas en curso a la vez (0.2.530)
+
+`OrchestrationStrategy::Sequential`, `Parallel` y `Pipeline` compartian un
+unico codigo: cada tarea pendiente iba al primer agente libre. Con tres
+agentes y tres tareas, «secuencial» dejaba las tres en curso. V555 lo dejo
+escrito en la documentacion; ahora cada nombre hace lo que dice:
+
+| Estrategia | Que asigna cada llamada a `auto_assign_tasks` |
+|---|---|
+| `Sequential` | una tarea como mucho, y ninguna mientras haya una en curso: la de mas prioridad que pueda empezar |
+| `Parallel` | todas las que tengan un agente libre, por prioridad (lo que hacian las tres) |
+| `Pipeline` | una, y **en el orden en que se anadieron**, sea cual sea su prioridad; una etapa que fallo o se cancelo detiene la cadena |
+
+`AgentOrchestrator::piped_input(task_id)` devuelve la salida de la etapa
+anterior, si termino bien: es lo que una cadena pasa de una etapa a otra.
+
+**De paso, un fallo que no estaba apuntado.** Las tareas viven en un mapa, y
+las de igual prioridad se asignaban en el orden en que el mapa iterase, que
+cambia de una ejecucion a otra. El orquestador guarda ahora el orden de
+llegada, y a igual prioridad sale primero la que se anadio primero, en todas
+las estrategias.
+
+**Lo que NO es:** sigue siendo una politica de asignacion y nada mas. El
+orquestador no ejecuta ninguna tarea, ni en paralelo ni en fila, y no entrega
+la entrada de una etapa al agente: eso lo hace quien llama. Cambia el
+comportamiento de `Sequential` y de `Pipeline` para quien llamara a
+`auto_assign_tasks` esperando varias asignaciones de golpe; ninguna prueba del
+repositorio lo esperaba (las 119 del modulo, las 38 de integracion y las 39 de
+`feature_combos` pasaron sin tocarlas). Y aparecio algo que no se toca:
+`assign_task` acepta una tarea que ya esta en curso o terminada.
+
+**Verificacion:** 7 pruebas nuevas y 7 mutaciones (M2 a M8 de
+`multi_agent_bookkeeping.toml`); las 8 del fichero mueren. La M7 sobrevivio a la
+primera: la prueba de «una tarea anadida dos veces es una» no dejaba ningun
+agente libre para recibir el duplicado; con un cuarto agente, muere.
+Bateria de puertas sobre el arbol que lleva tambien V564: 37 de 37 en verde.
+Tests medidos en esa bateria: 9.393 con `FEATURES_STD` (+12: 7 de este y 5 de
+V564; 4 ignorados); el minimo no se mueve, 5.412, porque `multi-agent` no esta
+en el. Las cifras publicas se actualizan con el ultimo cambio de la noche.
+
 ## [Unreleased] - v446 (2026-12-29) - V562: la feature `a2a` arrastraba tokio sin que nada detras de ella lo usara (0.2.529)
 
 `a2a = ["dep:tokio"]`, con el comentario «requires tokio for async server». No

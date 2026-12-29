@@ -8,8 +8,8 @@ use ai_assistant::{Agent, AgentOrchestrator, AgentRole, AgentTask, Orchestration
 
 fn main() {
     // Create an orchestrator. The strategy only decides how tasks are paired
-    // with idle agents: nothing is executed, and `Parallel` assigns exactly
-    // like `Sequential`.
+    // with idle agents: nothing is executed. `Parallel` hands out every task
+    // there is an idle agent for; `Sequential` would hand out one at a time.
     let mut orchestrator = AgentOrchestrator::new(OrchestrationStrategy::Parallel);
 
     // Register agents with different roles (using builder pattern)

@@ -185,20 +185,35 @@ impl AgentTask {
 /// How [`AgentOrchestrator::auto_assign_tasks`] pairs tasks with idle agents.
 ///
 /// It is an **assignment** policy and nothing else: the orchestrator runs no
-/// task under any of them, it only records who has which. And only two of the
-/// five differ today: `BestFit` picks an agent with the task's required role,
-/// `RoundRobin` pairs the i-th task with the i-th idle agent, and
-/// `Sequential`, `Parallel` and `Pipeline` all take the first idle agent.
-/// The three names are kept for callers that already use them.
+/// task under any of them, it only records who has which. Under every one a
+/// task waits for its dependencies, and among tasks of the same priority the
+/// one added first goes first.
+///
+/// Until V563 `Sequential`, `Parallel` and `Pipeline` were one behaviour under
+/// three names: each handed every pending task to the first idle agent, so
+/// "sequential" put three tasks in progress at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OrchestrationStrategy {
+    /// One task at a time: nothing is assigned while a task is in progress,
+    /// and then the pending task of highest priority that can start gets the
+    /// first idle agent.
     Sequential,
-    /// Assigns like `Sequential`. Nothing runs in parallel.
+    /// As many at once as there are idle agents: every pending task that can
+    /// start gets the first idle agent, highest priority first. Nothing here
+    /// runs them, in parallel or otherwise; it is the caller that does.
     Parallel,
-    /// Assigns like `Sequential`. No output is piped between tasks.
+    /// One task at a time, **in the order the tasks were added**, whatever
+    /// their priority: a stage is not assigned until the one before it is
+    /// completed, and a stage that failed or was cancelled stops the line.
+    /// The output of the stage before is
+    /// [`AgentOrchestrator::piped_input`]; handing it to the agent is the
+    /// caller's part, like running the task.
     Pipeline,
+    /// The i-th pending task goes to the i-th idle agent.
     RoundRobin,
+    /// Each pending task goes to the idle agent whose capabilities appear
+    /// most in its description.
     BestFit,
 }
 
@@ -207,6 +222,10 @@ pub enum OrchestrationStrategy {
 pub struct AgentOrchestrator {
     agents: HashMap<String, Agent>,
     tasks: HashMap<String, AgentTask>,
+    /// Task ids in the order they were added (V563). The map has no order of
+    /// its own, so until then tasks of equal priority were assigned in
+    /// whatever order it iterated, which changed from run to run.
+    task_order: Vec<String>,
     messages: Vec<AgentMessage>,
     strategy: OrchestrationStrategy,
     coordinator_id: Option<String>,
@@ -217,6 +236,7 @@ impl AgentOrchestrator {
         Self {
             agents: HashMap::new(),
             tasks: HashMap::new(),
+            task_order: Vec::new(),
             messages: Vec::new(),
             strategy,
             coordinator_id: None,
@@ -237,8 +257,32 @@ impl AgentOrchestrator {
         }
     }
 
+    /// Adds a task. A task added again under an id that is already there
+    /// replaces it and keeps its place in the order.
     pub fn add_task(&mut self, task: AgentTask) {
+        if !self.tasks.contains_key(&task.id) {
+            self.task_order.push(task.id.clone());
+        }
         self.tasks.insert(task.id.clone(), task);
+    }
+
+    /// What the stage before `task_id` produced: the result of the task added
+    /// just before it, if that one is completed (V563).
+    ///
+    /// `None` for the first task, for an unknown id, and while the stage
+    /// before has not finished. It follows the order tasks were added, which
+    /// is the order [`OrchestrationStrategy::Pipeline`] assigns them in; under
+    /// another strategy it answers the same question, and whether that is the
+    /// task's input is for the caller to say.
+    pub fn piped_input(&self, task_id: &str) -> Option<&str> {
+        let position = self.task_order.iter().position(|id| id == task_id)?;
+        let before = self
+            .tasks
+            .get(self.task_order.get(position.checked_sub(1)?)?)?;
+        if before.status != TaskStatus::Completed {
+            return None;
+        }
+        before.result.as_deref()
     }
 
     pub fn assign_task(&mut self, task_id: &str, agent_id: &str) -> Result<(), OrchestrationError> {
@@ -342,10 +386,12 @@ impl AgentOrchestrator {
     pub fn auto_assign_tasks(&mut self) -> Vec<(String, String)> {
         let mut assignments = Vec::new();
 
-        // Get pending tasks sorted by priority
+        // Pending tasks by priority, and in the order they were added among
+        // equals: the sort is stable and starts from that order.
         let mut pending_tasks: Vec<_> = self
-            .tasks
+            .task_order
             .iter()
+            .filter_map(|id| self.tasks.get(id).map(|t| (id, t)))
             .filter(|(_, t)| t.status == TaskStatus::Pending && t.assigned_to.is_none())
             .map(|(id, t)| (id.clone(), t.priority))
             .collect();
@@ -409,9 +455,40 @@ impl AgentOrchestrator {
                     }
                 }
             }
-            _ => {
-                // Default sequential assignment
+            OrchestrationStrategy::Parallel => {
                 for (task_id, _) in pending_tasks {
+                    for agent_id in &idle_agents {
+                        if self.assign_task(&task_id, agent_id).is_ok() {
+                            assignments.push((task_id.clone(), agent_id.clone()));
+                            break;
+                        }
+                    }
+                }
+            }
+            OrchestrationStrategy::Sequential => {
+                // One at a time: the best pending task that can start.
+                if !self.any_task_in_progress() {
+                    'tasks: for (task_id, _) in pending_tasks {
+                        for agent_id in &idle_agents {
+                            if self.assign_task(&task_id, agent_id).is_ok() {
+                                assignments.push((task_id.clone(), agent_id.clone()));
+                                break 'tasks;
+                            }
+                        }
+                    }
+                }
+            }
+            OrchestrationStrategy::Pipeline => {
+                // One at a time and in order: only the first stage that is
+                // not completed may start, and only if it is still pending.
+                let next = self
+                    .task_order
+                    .iter()
+                    .filter_map(|id| self.tasks.get(id))
+                    .find(|t| t.status != TaskStatus::Completed)
+                    .filter(|t| t.status == TaskStatus::Pending && t.assigned_to.is_none())
+                    .map(|t| t.id.clone());
+                if let Some(task_id) = next {
                     for agent_id in &idle_agents {
                         if self.assign_task(&task_id, agent_id).is_ok() {
                             assignments.push((task_id.clone(), agent_id.clone()));
@@ -423,6 +500,12 @@ impl AgentOrchestrator {
         }
 
         assignments
+    }
+
+    fn any_task_in_progress(&self) -> bool {
+        self.tasks
+            .values()
+            .any(|t| t.status == TaskStatus::InProgress)
     }
 
     pub fn get_status(&self) -> OrchestrationStatus {
@@ -3239,6 +3322,149 @@ mod tests {
         // Now task3 can be assigned
         let result = orchestrator.assign_task("task3", "agent1");
         assert!(result.is_ok());
+    }
+
+    /// Three agents and three tasks: `low` (1), `high` (9), `mid` (5), added
+    /// in that order.
+    fn three_workers_three_tasks(strategy: OrchestrationStrategy) -> AgentOrchestrator {
+        let mut orchestrator = AgentOrchestrator::new(strategy);
+        for id in ["w1", "w2", "w3"] {
+            orchestrator.register_agent(Agent::new(id, "Worker", AgentRole::Executor));
+        }
+        orchestrator.add_task(AgentTask::new("low", "first added").with_priority(1));
+        orchestrator.add_task(AgentTask::new("high", "second added").with_priority(9));
+        orchestrator.add_task(AgentTask::new("mid", "third added").with_priority(5));
+        orchestrator
+    }
+
+    fn task_ids(assignments: &[(String, String)]) -> Vec<&str> {
+        assignments.iter().map(|a| a.0.as_str()).collect()
+    }
+
+    #[test]
+    fn parallel_hands_out_every_task_there_is_an_agent_for_by_priority() {
+        let mut orchestrator = three_workers_three_tasks(OrchestrationStrategy::Parallel);
+        let assigned = orchestrator.auto_assign_tasks();
+        assert_eq!(task_ids(&assigned), vec!["high", "mid", "low"]);
+        assert_eq!(orchestrator.get_status().in_progress_tasks, 3);
+    }
+
+    #[test]
+    fn sequential_has_one_task_in_progress_at_a_time() {
+        let mut orchestrator = three_workers_three_tasks(OrchestrationStrategy::Sequential);
+        let first = orchestrator.auto_assign_tasks();
+        assert_eq!(task_ids(&first), vec!["high"], "the best one, alone");
+        // Two agents are idle and two tasks wait, and still nothing more.
+        assert!(orchestrator.auto_assign_tasks().is_empty());
+        assert_eq!(orchestrator.get_status().in_progress_tasks, 1);
+
+        orchestrator.complete_task("high", "done").unwrap();
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["mid"]);
+        orchestrator.complete_task("mid", "done").unwrap();
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["low"]);
+    }
+
+    #[test]
+    fn sequential_skips_a_task_that_cannot_start_yet() {
+        let mut orchestrator = AgentOrchestrator::new(OrchestrationStrategy::Sequential);
+        orchestrator.register_agent(Agent::new("w1", "Worker", AgentRole::Executor));
+        orchestrator.add_task(
+            AgentTask::new("blocked", "needs the other")
+                .with_priority(9)
+                .depends_on("free"),
+        );
+        orchestrator.add_task(AgentTask::new("free", "can start").with_priority(1));
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["free"]);
+    }
+
+    #[test]
+    fn a_pipeline_goes_in_the_order_the_stages_were_added_whatever_their_priority() {
+        let mut orchestrator = three_workers_three_tasks(OrchestrationStrategy::Pipeline);
+        assert_eq!(
+            orchestrator.piped_input("low"),
+            None,
+            "the first stage has none"
+        );
+
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["low"]);
+        assert!(
+            orchestrator.auto_assign_tasks().is_empty(),
+            "the next stage waits for this one"
+        );
+        assert_eq!(
+            orchestrator.piped_input("high"),
+            None,
+            "nothing to pipe while the stage before is running"
+        );
+
+        orchestrator.complete_task("low", "output of low").unwrap();
+        assert_eq!(orchestrator.piped_input("high"), Some("output of low"));
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["high"]);
+
+        orchestrator
+            .complete_task("high", "output of high")
+            .unwrap();
+        assert_eq!(orchestrator.piped_input("mid"), Some("output of high"));
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["mid"]);
+        assert_eq!(orchestrator.piped_input("no such task"), None);
+    }
+
+    #[test]
+    fn a_pipeline_stops_at_a_stage_that_failed() {
+        let mut orchestrator = three_workers_three_tasks(OrchestrationStrategy::Pipeline);
+        orchestrator.auto_assign_tasks();
+        orchestrator.fail_task("low", "broke").unwrap();
+        assert!(
+            orchestrator.auto_assign_tasks().is_empty(),
+            "the stages after a failed one do not start"
+        );
+        assert_eq!(
+            orchestrator.piped_input("high"),
+            None,
+            "a failed stage's error text is not the next stage's input"
+        );
+        // The same tasks under Sequential go on without it.
+        let mut sequential = three_workers_three_tasks(OrchestrationStrategy::Sequential);
+        sequential.auto_assign_tasks();
+        sequential.fail_task("high", "broke").unwrap();
+        assert_eq!(task_ids(&sequential.auto_assign_tasks()), vec!["mid"]);
+    }
+
+    #[test]
+    fn tasks_of_equal_priority_are_assigned_in_the_order_they_were_added() {
+        // The tasks live in a map, whose order changes from run to run: forty
+        // of them added in a known order must come out in that order.
+        let mut orchestrator = AgentOrchestrator::new(OrchestrationStrategy::Parallel);
+        let ids: Vec<String> = (0..40).map(|i| format!("task-{i:02}")).collect();
+        for i in 0..40 {
+            orchestrator.register_agent(Agent::new(
+                &format!("w{i:02}"),
+                "Worker",
+                AgentRole::Executor,
+            ));
+        }
+        // Added in reverse, so the order is not the alphabetical one either.
+        for id in ids.iter().rev() {
+            orchestrator.add_task(AgentTask::new(id, "same priority"));
+        }
+        let assigned = orchestrator.auto_assign_tasks();
+        let expected: Vec<&str> = ids.iter().rev().map(String::as_str).collect();
+        assert_eq!(task_ids(&assigned), expected);
+    }
+
+    #[test]
+    fn a_task_added_again_keeps_its_place_in_the_order() {
+        let mut orchestrator = three_workers_three_tasks(OrchestrationStrategy::Pipeline);
+        orchestrator.add_task(AgentTask::new("low", "replaced").with_priority(3));
+        assert_eq!(task_ids(&orchestrator.auto_assign_tasks()), vec!["low"]);
+
+        // And it is one task, not two: listed twice it would be handed to
+        // two agents at once. A fourth agent, so that there is one to spare.
+        let mut parallel = three_workers_three_tasks(OrchestrationStrategy::Parallel);
+        parallel.register_agent(Agent::new("w4", "Worker", AgentRole::Executor));
+        parallel.add_task(AgentTask::new("low", "replaced").with_priority(3));
+        let assigned = parallel.auto_assign_tasks();
+        assert_eq!(task_ids(&assigned), vec!["high", "mid", "low"]);
     }
 
     #[test]
