@@ -21,7 +21,7 @@ pub const NO_APPROVAL_HANDLER: &str = "Approval required and there is no approva
 pub enum AutonomyLevel {
     /// Every action requires user approval.
     Paranoid,
-    /// Normal operation — approve risky actions only.
+    /// Normal operation — approve risky actions only (medium risk and up).
     Normal,
     /// Full autonomy — only approve Critical-risk actions.
     Autonomous,
@@ -80,6 +80,18 @@ pub struct ActionDescriptor {
     pub parameters: HashMap<String, String>,
 }
 
+impl AutonomyLevel {
+    /// The risk from which this level asks for approval, unless the policy
+    /// names another (V569): everything, medium, or only critical.
+    pub fn approval_threshold(self) -> RiskLevel {
+        match self {
+            Self::Paranoid => RiskLevel::Safe,
+            Self::Normal => RiskLevel::Medium,
+            Self::Autonomous => RiskLevel::Critical,
+        }
+    }
+}
+
 impl ActionDescriptor {
     pub fn new(action_type: ActionType, target: impl Into<String>) -> Self {
         Self {
@@ -93,7 +105,27 @@ impl ActionDescriptor {
         self.parameters.insert(key.into(), value.into());
         self
     }
+
+    /// Say which tool is asking for this action (V569). A tool call that
+    /// declares its effect reaches the policy as that effect --- a file
+    /// write, a command --- and this is how the policy still knows the tool:
+    /// to deny it by name and to ask approval for it.
+    pub fn by_tool(self, tool: impl Into<String>) -> Self {
+        self.with_param(TOOL_PARAM, tool)
+    }
+
+    /// The tool behind this action: the target of a plain tool call, or the
+    /// tool named with [`by_tool`](Self::by_tool).
+    pub fn tool(&self) -> Option<&str> {
+        match self.action_type {
+            ActionType::ToolCall => Some(self.target.as_str()),
+            _ => self.parameters.get(TOOL_PARAM).map(String::as_str),
+        }
+    }
 }
+
+/// The parameter of an [`ActionDescriptor`] that names the tool behind it.
+const TOOL_PARAM: &str = "tool";
 
 // ============================================================================
 // ApprovalHandler trait
@@ -195,6 +227,8 @@ pub struct AgentPolicy {
     pub require_approval_above: RiskLevel,
     /// Per-tool allow/deny overrides.
     pub tool_permissions: HashMap<String, bool>,
+    /// Tools whose every call needs approval, whatever its risk (V569).
+    pub approval_required_tools: std::collections::HashSet<String>,
     /// Environment variables available to the agent.
     pub env_vars: HashMap<String, String>,
     /// Working directory for the agent.
@@ -217,6 +251,7 @@ impl Default for AgentPolicy {
             max_runtime_secs: 600,
             require_approval_above: RiskLevel::Medium,
             tool_permissions: HashMap::new(),
+            approval_required_tools: std::collections::HashSet::new(),
             env_vars: HashMap::new(),
             working_directory: None,
         }
@@ -340,6 +375,7 @@ impl AgentPolicy {
             max_runtime_secs: 120,
             require_approval_above: RiskLevel::Safe,
             tool_permissions: HashMap::new(),
+            approval_required_tools: std::collections::HashSet::new(),
             env_vars: HashMap::new(),
             working_directory: None,
         }
@@ -360,6 +396,7 @@ impl AgentPolicy {
             max_runtime_secs: 3600,
             require_approval_above: RiskLevel::Critical,
             tool_permissions: HashMap::new(),
+            approval_required_tools: std::collections::HashSet::new(),
             env_vars: HashMap::new(),
             working_directory: None,
         }
@@ -531,6 +568,14 @@ impl AgentPolicy {
         if self.autonomy == AutonomyLevel::Paranoid {
             return true;
         }
+        // A tool marked as needing approval needs it on every call (V569),
+        // whether the call arrives by name or as the effect it declares.
+        if action
+            .tool()
+            .is_some_and(|tool| self.approval_required_tools.contains(tool))
+        {
+            return true;
+        }
         let risk = self.assess_risk(action);
         risk >= self.require_approval_above
     }
@@ -551,6 +596,15 @@ impl AgentPolicy {
         action: &ActionDescriptor,
         approval_handler: Option<&Arc<dyn ApprovalHandler>>,
     ) -> Result<(), String> {
+        // A denied tool is denied whatever effect it declares (V569). For a
+        // plain tool call the same check is the `ToolCall` arm below.
+        if action.action_type != ActionType::ToolCall {
+            if let Some(tool) = action.tool() {
+                if !self.can_use_tool(tool) {
+                    return Err(format!("Tool not allowed: {}", tool));
+                }
+            }
+        }
         // Check per-type restrictions
         match action.action_type {
             ActionType::FileRead | ActionType::FileWrite | ActionType::FileDelete => {
@@ -616,17 +670,39 @@ impl AgentPolicy {
 /// Builder for constructing AgentPolicy with fluent API.
 pub struct AgentPolicyBuilder {
     policy: AgentPolicy,
+    /// Whether the caller chose the approval threshold, so that choosing an
+    /// autonomy level afterwards does not overwrite it.
+    threshold_chosen: bool,
 }
 
 impl AgentPolicyBuilder {
     pub fn new() -> Self {
         Self {
             policy: AgentPolicy::default(),
+            threshold_chosen: false,
         }
     }
 
+    /// Set the autonomy level, and with it the risk from which approval is
+    /// asked ([`AutonomyLevel::approval_threshold`]) unless
+    /// [`require_approval_above`](Self::require_approval_above) chose one,
+    /// before or after (V569).
+    ///
+    /// Until V569 this set the level and left the threshold at medium, so
+    /// `Autonomous` --- "only approve Critical-risk actions" --- asked about
+    /// every file write like `Normal` did. Only the
+    /// [`AgentPolicy::autonomous`] preset meant what the name says.
     pub fn autonomy(mut self, level: AutonomyLevel) -> Self {
         self.policy.autonomy = level;
+        if !self.threshold_chosen {
+            self.policy.require_approval_above = level.approval_threshold();
+        }
+        self
+    }
+
+    /// Ask approval for every call of `name`, whatever its risk (V569).
+    pub fn require_approval_for_tool(mut self, name: impl Into<String>) -> Self {
+        self.policy.approval_required_tools.insert(name.into());
         self
     }
 
@@ -677,6 +753,7 @@ impl AgentPolicyBuilder {
 
     pub fn require_approval_above(mut self, risk: RiskLevel) -> Self {
         self.policy.require_approval_above = risk;
+        self.threshold_chosen = true;
         self
     }
 
@@ -1097,6 +1174,50 @@ mod tests {
         assert!(!auto.needs_approval(&ActionDescriptor::new(ActionType::FileWrite, "f")));
         assert!(!auto.needs_approval(&ActionDescriptor::new(ActionType::FileDelete, "f")));
         assert!(auto.needs_approval(&ActionDescriptor::new(ActionType::ShellExec, "rm -rf /")));
+    }
+
+    #[test]
+    fn choosing_an_autonomy_level_brings_its_threshold_unless_one_was_chosen() {
+        let threshold = |b: AgentPolicyBuilder| b.build().require_approval_above;
+        assert_eq!(
+            threshold(AgentPolicyBuilder::new().autonomy(AutonomyLevel::Paranoid)),
+            RiskLevel::Safe
+        );
+        assert_eq!(
+            threshold(AgentPolicyBuilder::new().autonomy(AutonomyLevel::Normal)),
+            RiskLevel::Medium
+        );
+        // Until V569 this stayed at medium: "autonomous" asked like "normal".
+        assert_eq!(
+            threshold(AgentPolicyBuilder::new().autonomy(AutonomyLevel::Autonomous)),
+            RiskLevel::Critical
+        );
+        // A threshold the caller chose survives the level, in either order.
+        assert_eq!(
+            threshold(
+                AgentPolicyBuilder::new()
+                    .require_approval_above(RiskLevel::Low)
+                    .autonomy(AutonomyLevel::Autonomous)
+            ),
+            RiskLevel::Low
+        );
+        assert_eq!(
+            threshold(
+                AgentPolicyBuilder::new()
+                    .autonomy(AutonomyLevel::Autonomous)
+                    .require_approval_above(RiskLevel::Low)
+            ),
+            RiskLevel::Low
+        );
+        // The builder and the presets agree.
+        assert_eq!(
+            threshold(AgentPolicyBuilder::new().autonomy(AutonomyLevel::Autonomous)),
+            AgentPolicy::autonomous().require_approval_above
+        );
+        assert_eq!(
+            threshold(AgentPolicyBuilder::new().autonomy(AutonomyLevel::Paranoid)),
+            AgentPolicy::paranoid().require_approval_above
+        );
     }
 
     #[test]

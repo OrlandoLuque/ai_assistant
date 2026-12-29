@@ -1,0 +1,69 @@
+# Lo que el sandbox de un agente sabe de una llamada a herramienta (V569).
+#
+# Hasta V569 el bucle del agente presentaba cada llamada a herramienta como lo
+# mismo, una llamada por nombre de riesgo bajo: la politica podia permitir o
+# negar una herramienta, pero no pesar lo que la llamada iba a hacer, asi que la
+# aprobacion por riesgo no se disparaba nunca en el bucle. Ahora una herramienta
+# puede declarar su efecto, el nivel de autonomia trae su umbral, y una
+# respuesta pasa por los inspectores antes de devolverse.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/tool_effects.toml
+
+features = "full"
+filter = "agent_"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::tests::a_tool_that_declares_a_write_is_checked_as_a_write_to_that_path"
+invariant = "una herramienta que declara su efecto se comprueba como ese efecto, no por su nombre"
+before = '''            .and_then(|def| def.effect.as_ref())'''
+after = '''            .and_then(|_def| None::<&crate::unified_tools::ToolEffect>)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_policy.rs"
+filter = "autonomous_loop::tests::a_tool_that_declares_nothing_is_a_call_by_name_and_can_be_made_to_ask"
+invariant = "una herramienta marcada como necesitada de aprobacion la pide en cada llamada"
+before = '''            .is_some_and(|tool| self.approval_required_tools.contains(tool))'''
+after = '''            .is_some_and(|_tool| false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_policy.rs"
+filter = "autonomous_loop::tests::a_denied_tool_stays_denied_whatever_effect_it_declares"
+invariant = "una herramienta negada sigue negada aunque declare un efecto permitido"
+before = '''        if action.action_type != ActionType::ToolCall {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_policy.rs"
+filter = "agent_policy::tests::choosing_an_autonomy_level_brings_its_threshold_unless_one_was_chosen"
+invariant = "elegir un nivel de autonomia trae su umbral de aprobacion"
+before = '''            self.policy.require_approval_above = level.approval_threshold();'''
+after = '''            let _ = level.approval_threshold();'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/agent_policy.rs"
+filter = "agent_policy::tests::choosing_an_autonomy_level_brings_its_threshold_unless_one_was_chosen"
+invariant = "un umbral elegido por quien llama no lo pisa el nivel de autonomia"
+before = '''        self.policy.require_approval_above = risk;
+        self.threshold_chosen = true;'''
+after = '''        self.policy.require_approval_above = risk;
+        self.threshold_chosen = false;'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::tests::an_answer_an_inspector_blocks_is_not_returned"
+invariant = "una respuesta que un inspector bloquea no se devuelve"
+before = '''                match ins.inspect_output(&response) {'''
+after = '''                match ins.inspect_output("") {'''
+occurrences = 1

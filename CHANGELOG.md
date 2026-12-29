@@ -5,6 +5,60 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v453 (2026-12-30) - V569: el sandbox de un agente veia todas las llamadas a herramienta como la misma cosa, y «autonomo» pedia aprobacion igual que «normal» (0.2.536)
+
+El bucle del agente presentaba cada llamada a herramienta a su sandbox como
+`ToolCall` con el nombre de la herramienta, de riesgo bajo. La politica podia
+permitirla o negarla, pero no pesar lo que iba a hacer: sus rutas, sus comandos
+y su umbral de riesgo no se consultaban, y la aprobacion por riesgo no se
+disparaba nunca a ese nivel. Solo las herramientas del sistema y del navegador,
+que se comprueban a si mismas, pasaban por la politica.
+
+- **Una herramienta puede declarar su efecto.** `ToolBuilder::effect(tipo,
+  argumento)` (o `ToolDef::with_effect`) dice que hace ---leer, escribir o
+  borrar un fichero, ejecutar un comando, una peticion HTTP, una llamada MCP,
+  manejar el navegador--- y en que argumento va la ruta, el comando o la URL.
+  El bucle la presenta entonces como ese efecto sobre ese objetivo: se le
+  aplican las rutas, los comandos y el modo de internet de la politica, y su
+  riesgo decide si se pregunta. Si falta el argumento, el objetivo es vacio y
+  ninguna lista lo permite.
+- **Una herramienta que no declara nada** sigue siendo una llamada por nombre.
+  Lo nuevo es que se le puede exigir aprobacion en cada llamada:
+  `AgentPolicyBuilder::require_approval_for_tool`. Y una herramienta negada
+  sigue negada aunque declare un efecto permitido.
+- **El nivel de autonomia trae su umbral.** `AgentPolicyBuilder::autonomy`
+  ponia el nivel y dejaba el umbral en riesgo medio, asi que `Autonomous`
+  ---«solo pide aprobacion para lo critico»--- preguntaba por cada escritura
+  igual que `Normal`. Solo el preset `AgentPolicy::autonomous()` hacia lo que
+  dice el nombre. Ahora el constructor pone el umbral del nivel
+  (`AutonomyLevel::approval_threshold`: todo, medio, critico) salvo que se
+  elija otro con `require_approval_above`, antes o despues.
+- **Los inspectores ven tambien la respuesta final.** `Inspector::inspect_output`
+  (por defecto permite): un `Block` termina la ejecucion con el motivo y la
+  respuesta no se devuelve.
+- **Dos estados que no ocurrian, fuera.** `IterationOutcome::NeedsApproval` no
+  se construia en ningun sitio y `AgentState::WaitingApproval` era por tanto
+  inalcanzable: la pregunta se hace dentro de la validacion, no en un estado.
+
+**Cambios de comportamiento y de API, declarados:** `.autonomy(Autonomous)` deja
+de preguntar por lo que no es critico (con V568 habia pasado a rechazarlo sin
+manejador); `ToolDef` tiene un campo nuevo, `effect`; `AgentPolicy`, otro,
+`approval_required_tools`; desaparecen las dos variantes citadas.
+
+**Lo que NO es:** las herramientas de `register_os_tools` y del navegador no
+declaran efecto a proposito: comprueban sus rutas, comandos y URL contra el
+sandbox con el que se registraron, y declararlo ademas preguntaria dos veces.
+Una herramienta propia que no declare nada sigue sin que nadie mire sus
+argumentos. Los otros limites de la auditoria (el navegador solo valida al
+navegar, `max_cost_usd`, `mcp_servers`) siguen apuntados.
+
+**Verificacion:** 6 pruebas nuevas (5 en el bucle y 1 en la politica) y 6
+mutaciones en `tool_effects.toml`, mueren las 6.
+Bateria de puertas sobre el arbol que lleva tambien V570: 37 de 37 en verde.
+Tests medidos en esa bateria: 9.416 con `FEATURES_STD` (+11: 6 de este cambio y 5
+de V570; 4 ignorados). Las cifras publicas se actualizan con el ultimo cambio de
+la noche.
+
 ## [Unreleased] - v452 (2026-12-30) - V568: una accion que necesitaba aprobacion se ejecutaba cuando no habia a quien preguntar; ahora se rechaza, y el agente pregunta a la persona que tiene detras (0.2.535)
 
 **Cambio de comportamiento, decidido por el autor el 29/12.** Hasta ahora

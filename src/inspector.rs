@@ -52,6 +52,15 @@ pub trait Inspector: Send + Sync {
 
     /// Examine the tool call and return a verdict.
     fn inspect(&self, call: &ParsedToolCall) -> InspectorVerdict;
+
+    /// Examine the agent's final answer before it is returned (V569).
+    /// `Block` ends the run with the reason and the answer is not returned;
+    /// `Warn` is logged, since there is no next turn to show it to. The
+    /// default allows everything: an inspector of tool calls says nothing
+    /// about answers unless it chooses to.
+    fn inspect_output(&self, _answer: &str) -> InspectorVerdict {
+        InspectorVerdict::Allow
+    }
 }
 
 // ── AdversaryInspector ─────────────────────────────────────────────────────

@@ -233,6 +233,42 @@ impl ParamSchema {
 // Tool Definition
 // ============================================================================
 
+/// What calling a tool does outside the program (V569).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolEffectKind {
+    /// Reads a file or a directory.
+    ReadFile,
+    /// Creates or changes a file.
+    WriteFile,
+    /// Deletes a file or a directory.
+    DeleteFile,
+    /// Runs a command.
+    RunCommand,
+    /// Makes an HTTP request.
+    HttpRequest,
+    /// Calls an MCP server.
+    McpCall,
+    /// Drives a browser.
+    Browser,
+}
+
+/// The effect a tool declares, and the argument that says on what (V569).
+///
+/// A tool is a closure: nothing can tell from outside whether calling it
+/// reads a file or deletes one. Until V569 an agent's sandbox was shown every
+/// tool call as the same thing, a call by name, so it could allow or deny a
+/// tool but not weigh what the call would do. A tool that declares its effect
+/// is checked as that effect: its `target_param` argument is the path, the
+/// command, the URL or the server the policy is asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolEffect {
+    pub kind: ToolEffectKind,
+    /// Name of the argument that carries the path, command, URL or server.
+    pub target_param: String,
+}
+
 /// A tool the AI model can call.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDef {
@@ -248,6 +284,10 @@ pub struct ToolDef {
     /// Whether this tool is currently enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// What the tool does outside the program, if it says (V569). `None`: an
+    /// agent's sandbox can only allow or deny it by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<ToolEffect>,
 }
 
 fn default_true() -> bool {
@@ -263,7 +303,17 @@ impl ToolDef {
             parameters: Vec::new(),
             category: None,
             enabled: true,
+            effect: None,
         }
+    }
+
+    /// Declare what the tool does and which argument says on what (V569).
+    pub fn with_effect(mut self, kind: ToolEffectKind, target_param: impl Into<String>) -> Self {
+        self.effect = Some(ToolEffect {
+            kind,
+            target_param: target_param.into(),
+        });
+        self
     }
 
     /// Add a parameter.
@@ -350,6 +400,7 @@ pub struct ToolBuilder {
     description: String,
     parameters: Vec<ParamSchema>,
     category: Option<String>,
+    effect: Option<ToolEffect>,
 }
 
 impl ToolBuilder {
@@ -360,7 +411,18 @@ impl ToolBuilder {
             description: description.into(),
             parameters: Vec::new(),
             category: None,
+            effect: None,
         }
+    }
+
+    /// Declare what the tool does and which argument says on what (V569):
+    /// see [`ToolEffect`].
+    pub fn effect(mut self, kind: ToolEffectKind, target_param: impl Into<String>) -> Self {
+        self.effect = Some(ToolEffect {
+            kind,
+            target_param: target_param.into(),
+        });
+        self
     }
 
     /// Add a custom parameter schema.
@@ -433,6 +495,7 @@ impl ToolBuilder {
             parameters: self.parameters,
             category: self.category,
             enabled: true,
+            effect: self.effect,
         }
     }
 }

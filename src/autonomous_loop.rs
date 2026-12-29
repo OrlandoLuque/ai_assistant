@@ -62,8 +62,6 @@ pub enum AgentState {
     Idle,
     /// Actively executing iterations.
     Running,
-    /// Waiting for user to approve an action.
-    WaitingApproval(String),
     /// Waiting for user to answer a question.
     WaitingForUser(String),
     /// Paused by external command.
@@ -88,8 +86,6 @@ pub enum IterationOutcome {
     Done(String),
     /// Agent needs to ask the user a question.
     AskUser(String),
-    /// Agent needs approval for an action.
-    NeedsApproval(String),
     /// An error occurred.
     Error(String),
 }
@@ -645,10 +641,6 @@ impl AutonomousAgent {
                         return Err("No interaction manager for ask_user".into());
                     }
                 }
-                IterationOutcome::NeedsApproval(desc) => {
-                    self.state = AgentState::WaitingApproval(desc.clone());
-                    return Err(format!("Needs approval: {}", desc));
-                }
                 IterationOutcome::Error(e) => {
                     self.state = AgentState::Failed(e.clone());
                     return Err(e);
@@ -763,8 +755,25 @@ impl AutonomousAgent {
             }
         }
 
-        // 4. If no tool calls, treat response as final answer
+        // 4. If no tool calls, treat response as final answer --- after the
+        // inspectors have seen it (V569): an answer one of them blocks is
+        // not returned, and the run ends with why.
         if parsed.is_empty() {
+            for ins in &self.inspectors {
+                match ins.inspect_output(&response) {
+                    crate::inspector::InspectorVerdict::Allow => {}
+                    crate::inspector::InspectorVerdict::Warn(reason) => {
+                        log::warn!("inspector `{}` on the answer: {}", ins.name(), reason);
+                    }
+                    crate::inspector::InspectorVerdict::Block(reason) => {
+                        return IterationOutcome::Error(format!(
+                            "Inspector `{}` blocked the answer: {}",
+                            ins.name(),
+                            reason
+                        ));
+                    }
+                }
+            }
             return IterationOutcome::Done(response);
         }
 
@@ -849,7 +858,7 @@ impl AutonomousAgent {
         if parallel_eligible {
             // 5a. Validate all calls in the sandbox first (fail-fast).
             for tc in &parsed {
-                let action = ActionDescriptor::new(ActionType::ToolCall, &tc.name);
+                let action = self.action_for(tc);
                 let mut sandbox = match self.sandbox.write() {
                     Ok(s) => s,
                     Err(_) => {
@@ -947,7 +956,7 @@ impl AutonomousAgent {
             // Sequential path — preserves the V120 behaviour exactly.
             for tc in &parsed {
                 // Validate with sandbox
-                let action = ActionDescriptor::new(ActionType::ToolCall, &tc.name);
+                let action = self.action_for(tc);
                 {
                     let mut sandbox = match self.sandbox.write() {
                         Ok(s) => s,
@@ -1186,6 +1195,54 @@ impl AutonomousAgent {
     /// Get the agent's operation mode.
     pub fn mode(&self) -> OperationMode {
         self.mode
+    }
+
+    /// What a tool call is, for the sandbox (V569).
+    ///
+    /// A tool that declares its effect
+    /// ([`ToolEffect`](crate::unified_tools::ToolEffect)) is put to the
+    /// policy as that effect on the target its argument names: a write to
+    /// that path, that command, that URL. So the policy's paths, commands and
+    /// internet mode apply to it, and its risk decides whether somebody is
+    /// asked. A declared target argument that is missing gives an empty
+    /// target, which no path or command list allows.
+    ///
+    /// A tool that declares nothing is a call by name, of low risk: the
+    /// policy can allow it, deny it or require approval for it, and that is
+    /// all it can know. The tools `register_os_tools` and the browser tools
+    /// provide are of this kind on purpose: they check their own paths,
+    /// commands and URLs against the sandbox they were registered with, and
+    /// declaring the effect as well would ask twice.
+    fn action_for(&self, call: &ParsedToolCall) -> ActionDescriptor {
+        use crate::unified_tools::ToolEffectKind;
+        let Some(effect) = self
+            .tool_registry
+            .get(&call.name)
+            .and_then(|def| def.effect.as_ref())
+        else {
+            return ActionDescriptor::new(ActionType::ToolCall, &call.name);
+        };
+        let target = call
+            .arguments
+            .get(&effect.target_param)
+            .cloned()
+            .unwrap_or_default();
+        let action_type = match effect.kind {
+            ToolEffectKind::ReadFile => ActionType::FileRead,
+            ToolEffectKind::WriteFile => ActionType::FileWrite,
+            ToolEffectKind::DeleteFile => ActionType::FileDelete,
+            ToolEffectKind::RunCommand => ActionType::ShellExec,
+            ToolEffectKind::HttpRequest => ActionType::HttpRequest,
+            ToolEffectKind::McpCall => ActionType::McpCall,
+            ToolEffectKind::Browser => ActionType::BrowserAction,
+        };
+        let mut action =
+            ActionDescriptor::new(action_type.clone(), target.clone()).by_tool(&call.name);
+        if action_type == ActionType::BrowserAction {
+            // Where the policy looks for a browser action's address.
+            action = action.with_param("url", target);
+        }
+        action
     }
 
     /// Get the conversation history.
@@ -2045,7 +2102,7 @@ mod tests {
     // point is to exercise the policy/sandbox paths without a human in the loop.
     #![allow(deprecated)]
     use super::*;
-    use crate::agent_policy::{AgentPolicy, AgentPolicyBuilder, AutoApproveAll};
+    use crate::agent_policy::{AgentPolicy, AgentPolicyBuilder, AutoApproveAll, AutonomyLevel};
     use crate::agent_sandbox::SandboxValidator;
     use crate::task_board::TaskBoard;
     use crate::task_planning::StepPriority;
@@ -2461,6 +2518,247 @@ Let me process the results."#;
         let result = agent.run("Use the forbidden tool");
         assert!(result.is_err());
         assert!(matches!(*agent.state(), AgentState::Failed(_)));
+    }
+
+    /// Three tools that count their calls: `save` declares that it writes
+    /// the file named by `path`, `wipe` that it deletes it, and `plain`
+    /// declares nothing.
+    fn counting_tools() -> (ToolRegistry, Arc<std::sync::Mutex<Vec<String>>>) {
+        use crate::unified_tools::ToolEffectKind;
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut registry = ToolRegistry::new();
+        for (name, effect) in [
+            ("save", Some(ToolEffectKind::WriteFile)),
+            ("wipe", Some(ToolEffectKind::DeleteFile)),
+            ("plain", None),
+        ] {
+            let mut builder = ToolBuilder::new(name, "counts its calls");
+            if let Some(kind) = effect {
+                builder = builder.effect(kind, "path");
+            }
+            let log = Arc::clone(&ran);
+            registry.register(
+                builder.build(),
+                Arc::new(move |_| {
+                    log.lock().expect("log").push(name.to_string());
+                    Ok(ToolOutput::text("ok"))
+                }),
+            );
+        }
+        (registry, ran)
+    }
+
+    /// A model that makes `call` once and answers "done" when told how it went.
+    fn a_model_calling(
+        call: serde_json::Value,
+    ) -> Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> {
+        let call = serde_json::json!([call]).to_string();
+        Arc::new(move |messages: &[LoopMessage]| {
+            if messages.iter().any(|m| m.role == LoopRole::Tool) {
+                "done".to_string()
+            } else {
+                call.clone()
+            }
+        })
+    }
+
+    /// Runs `call` under `policy`, asking `answer` when somebody is there.
+    /// Returns the run's result, what ran and what was asked.
+    fn run_one_call(
+        policy: AgentPolicy,
+        call: serde_json::Value,
+        answer: Option<bool>,
+    ) -> (Result<AgentResult, String>, Vec<String>, Vec<String>) {
+        let (tools, ran) = counting_tools();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let validator = match answer {
+            Some(answer) => {
+                let log = Arc::clone(&asked);
+                SandboxValidator::with_approval(
+                    policy.clone(),
+                    Arc::new(crate::agent_policy::ClosureApprovalHandler::new(
+                        move |action, _risk| {
+                            log.lock().expect("log").push(action.to_string());
+                            answer
+                        },
+                    )),
+                )
+            }
+            None => SandboxValidator::new(policy.clone()),
+        };
+        let mut agent = AutonomousAgent::builder("worker", a_model_calling(call))
+            .policy(policy)
+            .sandbox(Arc::new(RwLock::new(validator)))
+            .tool_registry(tools)
+            .max_iterations(5)
+            .build();
+        let result = agent.run("do it");
+        let ran = ran.lock().expect("log").clone();
+        let asked = asked.lock().expect("log").clone();
+        (result, ran, asked)
+    }
+
+    #[test]
+    fn a_tool_that_declares_a_write_is_checked_as_a_write_to_that_path() {
+        // V569. Until then every tool call reached the sandbox as a low-risk
+        // call by name: the path was never looked at and nobody was asked.
+        let dir = std::env::temp_dir().join("ai_assistant_effect_test");
+        let inside = dir.join("out.txt").to_string_lossy().into_owned();
+        let policy = || AgentPolicyBuilder::new().allow_path(&dir).build();
+        let save = |path: &str| serde_json::json!({"name": "save", "arguments": {"path": path}});
+
+        // A write needs approval at the normal level, and nobody is there.
+        let (result, ran, _) = run_one_call(policy(), save(&inside), None);
+        let err = result.expect_err("nobody to ask");
+        assert!(
+            err.contains(crate::agent_policy::NO_APPROVAL_HANDLER),
+            "{err}"
+        );
+        assert!(ran.is_empty(), "the tool ran: {ran:?}");
+
+        // Somebody is asked about the write and its path, and says yes.
+        let (result, ran, asked) = run_one_call(policy(), save(&inside), Some(true));
+        assert_eq!(result.expect("approved").output, "done");
+        assert_eq!(ran, vec!["save"]);
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("FileWrite: "), "{}", asked[0]);
+        assert!(asked[0].contains("out.txt"), "{}", asked[0]);
+
+        // ...or no.
+        let (result, ran, _) = run_one_call(policy(), save(&inside), Some(false));
+        assert!(result.expect_err("refused").contains("denied by user"));
+        assert!(ran.is_empty());
+
+        // A path the policy does not allow is refused without asking anybody.
+        let (result, ran, asked) = run_one_call(policy(), save("/etc/passwd"), Some(true));
+        let err = result.expect_err("outside the allowed paths");
+        assert!(err.contains("Path not allowed"), "{err}");
+        assert!(ran.is_empty() && asked.is_empty());
+
+        // A call that leaves out the argument the effect is about is refused too.
+        let no_path = serde_json::json!({"name": "save", "arguments": {}});
+        let (result, ran, _) = run_one_call(policy(), no_path, Some(true));
+        assert!(result.is_err());
+        assert!(ran.is_empty());
+    }
+
+    #[test]
+    fn a_tool_that_declares_nothing_is_a_call_by_name_and_can_be_made_to_ask() {
+        let call = || serde_json::json!({"name": "plain", "arguments": {"path": "/etc/passwd"}});
+
+        // By name it is low risk: it runs unasked, whatever its arguments say.
+        let (result, ran, asked) = run_one_call(AgentPolicy::default(), call(), None);
+        assert_eq!(result.expect("low risk").output, "done");
+        assert_eq!(ran, vec!["plain"]);
+        assert!(asked.is_empty());
+
+        // Marked as needing approval, it asks on every call...
+        let marked = || {
+            AgentPolicyBuilder::new()
+                .require_approval_for_tool("plain")
+                .build()
+        };
+        let (result, ran, asked) = run_one_call(marked(), call(), Some(true));
+        assert!(result.is_ok());
+        assert_eq!(ran, vec!["plain"]);
+        assert_eq!(asked, vec!["ToolCall: plain"]);
+
+        // ...and with nobody to ask it does not run.
+        let (result, ran, _) = run_one_call(marked(), call(), None);
+        assert!(result
+            .expect_err("nobody to ask")
+            .contains(crate::agent_policy::NO_APPROVAL_HANDLER));
+        assert!(ran.is_empty());
+    }
+
+    #[test]
+    fn a_denied_tool_stays_denied_whatever_effect_it_declares() {
+        let dir = std::env::temp_dir().join("ai_assistant_effect_test");
+        let policy = AgentPolicyBuilder::new()
+            .allow_path(&dir)
+            .deny_tool("save")
+            .build();
+        let call = serde_json::json!({
+            "name": "save",
+            "arguments": {"path": dir.join("out.txt").to_string_lossy()}
+        });
+        let (result, ran, asked) = run_one_call(policy, call, Some(true));
+        assert!(result
+            .expect_err("denied")
+            .contains("Tool not allowed: save"));
+        assert!(ran.is_empty() && asked.is_empty());
+    }
+
+    #[test]
+    fn the_autonomy_level_decides_from_which_risk_somebody_is_asked() {
+        let dir = std::env::temp_dir().join("ai_assistant_effect_test");
+        let path = dir.join("out.txt").to_string_lossy().into_owned();
+        let at = |level| {
+            AgentPolicyBuilder::new()
+                .allow_path(&dir)
+                .autonomy(level)
+                .build()
+        };
+        let call = |tool: &str| serde_json::json!({"name": tool, "arguments": {"path": path}});
+
+        // Autonomous: a write and even a deletion run unasked.
+        for tool in ["save", "wipe"] {
+            let (result, ran, asked) =
+                run_one_call(at(AutonomyLevel::Autonomous), call(tool), Some(false));
+            assert!(result.is_ok(), "{tool}: {result:?}");
+            assert_eq!(ran, vec![tool]);
+            assert!(asked.is_empty(), "{tool} asked: {asked:?}");
+        }
+        // Normal: both ask.
+        for tool in ["save", "wipe"] {
+            let (_, ran, asked) = run_one_call(at(AutonomyLevel::Normal), call(tool), Some(true));
+            assert_eq!(ran, vec![tool]);
+            assert_eq!(asked.len(), 1, "{tool}");
+        }
+        // Paranoid: so does a tool that declares nothing.
+        let (_, _, asked) = run_one_call(at(AutonomyLevel::Paranoid), call("plain"), Some(true));
+        assert_eq!(asked, vec!["ToolCall: plain"]);
+    }
+
+    #[test]
+    fn an_answer_an_inspector_blocks_is_not_returned() {
+        struct NoSecrets;
+        impl crate::inspector::Inspector for NoSecrets {
+            fn name(&self) -> &str {
+                "no-secrets"
+            }
+            fn inspect(&self, _call: &ParsedToolCall) -> crate::inspector::InspectorVerdict {
+                crate::inspector::InspectorVerdict::Allow
+            }
+            fn inspect_output(&self, answer: &str) -> crate::inspector::InspectorVerdict {
+                if answer.contains("hunter2") {
+                    crate::inspector::InspectorVerdict::Block("it has the password".to_string())
+                } else {
+                    crate::inspector::InspectorVerdict::Allow
+                }
+            }
+        }
+        let run = |answer: &'static str| {
+            let model: Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> =
+                Arc::new(move |_| answer.to_string());
+            AutonomousAgent::builder("talker", model)
+                .inspector(Arc::new(NoSecrets))
+                .build()
+                .run("say it")
+        };
+        assert_eq!(
+            run("nothing to see").expect("clean").output,
+            "nothing to see"
+        );
+        let err = run("the password is hunter2").expect_err("blocked");
+        assert!(
+            err.contains("no-secrets") && err.contains("blocked the answer"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("hunter2"),
+            "the reason repeats the secret: {err}"
+        );
     }
 
     #[test]
