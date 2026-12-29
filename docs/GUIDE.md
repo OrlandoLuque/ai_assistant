@@ -10497,7 +10497,7 @@ Allow / Deny / AskUser
 Two things that picture does not show:
 
 - **"Ask" needs somebody to ask, and nobody is a no.** Since V568 a `SandboxValidator` with no approval handler **refuses** an action that needs approval, at every autonomy level, and its audit trail records `DeniedUnasked`. Until then only `Paranoid` refused and the others ran it. Who gets asked: an agent built with `.interaction(manager)`, or created by `AiAssistant::create_agent` on an assistant that has an interaction handler, asks that person through `InteractionApproval` (a yes/no question, logged; only a plain yes approves). `create_agent_headless` approves for itself and says so: its approvals are answers in the log of its auto-approving manager. For anything else, build the sandbox with `SandboxValidator::with_approval` and the handler you mean.
-- **The loop itself checks the tool's name, not what it does.** Every tool call reaches the validator as a low-risk `ToolCall`. Paths, commands and URLs are checked inside the tools that `register_os_tools` and the browser tools provide, with the sandbox they were registered with; a tool of your own is checked for nothing but its name.
+- **The loop knows what a tool does only if the tool says so.** A tool whose definition declares its effect (`ToolBuilder::effect(ToolEffectKind::WriteFile, "path")`) reaches the validator as that effect on that target: the policy's paths, commands and internet mode apply to it and its risk decides whether somebody is asked (V569). A tool that declares nothing is a call by name, of low risk: the policy can allow it, deny it or require approval for it (`require_approval_for_tool`), and no more. The tools of `register_os_tools` and the browser tools are of that second kind on purpose: they check their own paths, commands and URLs against the sandbox they were registered with.
 
 ### Integration
 
@@ -10601,11 +10601,15 @@ tools.register(
 // Your model call: the conversation so far in, the next message out.
 let generator = make_response_generator(|_messages| "No issues found.".to_string());
 
-// What the runtime takes from the definition today: name, system prompt (or a
-// default for the role), the tool list, autonomy level and `max_turns`.
-// Sampling parameters, per-tool approval, `block_pii`, `blocked_patterns` and
-// `require_approval_for_destructive` are parsed and validated but not enforced.
-// An autonomy level it does not know is an error, not a default.
+// What the runtime applies from the definition: name, system prompt (or a
+// default for the role), the tool list, the autonomy level and its approval
+// threshold, `max_turns`, and the guardrails: a tool marked `needs_approval`
+// asks on every call, `block_pii` and `blocked_patterns` stop a tool call or
+// an answer that matches, and `require_approval_for_destructive` makes
+// deletions and risky commands ask at any level. Nobody to ask is a no: pass
+// who approves in `AgentCreateOptions::approval_handler`. Sampling
+// parameters, `timeout_ms` and `max_tokens_per_response` are parsed and
+// validated but not enforced. An unknown autonomy level is an error.
 let mut agent = create_agent_from_definition(&definition, generator, &tools)
     .map_err(|e| e.to_string())?;
 let result = agent.run("Audit src/auth.rs")?;

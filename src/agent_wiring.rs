@@ -9,15 +9,13 @@
 //! - BestFit scoring for task assignment
 
 use crate::agent_definition::{AgentDefinition, AgentSpec, GuardrailSpec, WarningSeverity};
-// AutoApproveAll is deprecated for external callers; the wiring still maps
-// AutonomyLevel::Autonomous onto it deliberately (see approval_handler below).
-#[allow(deprecated)]
-use crate::agent_policy::{AgentPolicy, AgentPolicyBuilder, AutoApproveAll};
+use crate::agent_policy::{AgentPolicy, AgentPolicyBuilder};
 use crate::agent_sandbox::SandboxValidator;
 use crate::agentic_loop::LoopMessage;
 use crate::autonomous_loop::{
     AgentResult, AgentState, AutonomousAgent, AutonomousAgentBuilder, CostConfig, IterationOutcome,
 };
+use crate::inspector::InspectorVerdict;
 use crate::mode_manager::OperationMode;
 use crate::multi_agent::{Agent, AgentRole};
 use crate::unified_tools::ToolRegistry;
@@ -267,18 +265,149 @@ fn build_policy(spec: &AgentSpec, guardrails: Option<&GuardrailSpec>) -> AgentPo
         .map(parse_autonomy_level)
         .unwrap_or(crate::agent_policy::AutonomyLevel::Normal);
 
+    // The level brings its own approval threshold (V569): everything for
+    // paranoid, medium risk for normal, only critical for autonomous.
     let mut builder = AgentPolicyBuilder::new().autonomy(autonomy);
 
     if let Some(gs) = guardrails {
         if let Some(max_turns) = gs.max_turns {
             builder = builder.max_iterations(max_turns);
         }
+        // "Destructive needs approval" can only tighten the threshold: a
+        // deletion or a risky command is high risk, so it asks from there
+        // even at a level that would only ask about critical actions. Until
+        // V569 it SET the threshold to high, which for a normal agent was a
+        // step down from medium: the flag loosened what it names.
         if gs.require_approval_for_destructive {
-            builder = builder.require_approval_above(crate::agent_policy::RiskLevel::High);
+            let threshold = autonomy
+                .approval_threshold()
+                .min(crate::agent_policy::RiskLevel::High);
+            builder = builder.require_approval_above(threshold);
         }
     }
 
     builder.build()
+}
+
+/// The definition's own tool list, as the policy sees it (V569): a tool
+/// marked `needs_approval` asks on every call, whatever its risk.
+fn with_tool_approvals(mut policy: AgentPolicy, def: &AgentDefinition) -> AgentPolicy {
+    for tool in &def.tools {
+        if tool.needs_approval {
+            policy.approval_required_tools.insert(tool.name.clone());
+        }
+    }
+    policy
+}
+
+/// What a definition's guardrails forbid in what the agent says and in what
+/// it hands to its tools (V569): `blocked_patterns` and `block_pii`.
+///
+/// Until V569 both were read, validated and applied to nothing. They are
+/// checked in two places: the arguments of every tool call, before the tool
+/// runs, and the final answer, before it is returned. A match blocks: the
+/// tool does not run, or the answer is not returned, and the run ends with
+/// the reason. The reason names the pattern or the kind of personal data,
+/// never the text that matched.
+///
+/// `block_pii` looks for e-mail addresses, phone numbers, social security
+/// numbers, card numbers and IP addresses with the crate's detector. It does
+/// not look for names or postal addresses: that detection goes by context
+/// and blocks ordinary sentences.
+pub struct GuardrailInspector {
+    patterns: Vec<(String, regex::Regex)>,
+    #[cfg(feature = "security")]
+    pii: Option<crate::pii_detection::PiiDetector>,
+}
+
+impl GuardrailInspector {
+    /// The inspector for `guardrails`, or `None` if they forbid nothing.
+    /// An error names the pattern that is not a regular expression, or says
+    /// that `block_pii` was asked of a build that cannot detect it.
+    pub fn from_guardrails(guardrails: &GuardrailSpec) -> Result<Option<Self>, String> {
+        let mut patterns = Vec::new();
+        for pattern in &guardrails.blocked_patterns {
+            let compiled = regex::Regex::new(pattern).map_err(|e| {
+                format!("guardrails.blocked_patterns: `{pattern}` is not a regular expression: {e}")
+            })?;
+            patterns.push((pattern.clone(), compiled));
+        }
+        #[cfg(not(feature = "security"))]
+        if guardrails.block_pii {
+            return Err(
+                "guardrails.block_pii needs the `security` feature, which this build does not have"
+                    .to_string(),
+            );
+        }
+        #[cfg(feature = "security")]
+        let pii = guardrails.block_pii.then(|| {
+            use crate::pii_detection::{PiiConfig, PiiDetector, PiiType};
+            let mut config = PiiConfig::default();
+            config.detect_types = vec![
+                PiiType::Email,
+                PiiType::Phone,
+                PiiType::Ssn,
+                PiiType::CreditCard,
+                PiiType::IpAddress,
+            ];
+            config.log_detections = false;
+            PiiDetector::new(config)
+        });
+        #[cfg(feature = "security")]
+        if patterns.is_empty() && pii.is_none() {
+            return Ok(None);
+        }
+        #[cfg(not(feature = "security"))]
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            patterns,
+            #[cfg(feature = "security")]
+            pii,
+        }))
+    }
+
+    /// Why `text` is forbidden, if it is.
+    fn forbidden(&self, text: &str) -> Option<String> {
+        if let Some((pattern, _)) = self.patterns.iter().find(|(_, re)| re.is_match(text)) {
+            return Some(format!("it matches the blocked pattern `{pattern}`"));
+        }
+        #[cfg(feature = "security")]
+        if let Some(detector) = &self.pii {
+            let found = detector.detect(text);
+            if let Some(first) = found.detections.first() {
+                return Some(format!("it contains personal data ({:?})", first.pii_type));
+            }
+        }
+        None
+    }
+}
+
+impl crate::inspector::Inspector for GuardrailInspector {
+    fn name(&self) -> &str {
+        "guardrails"
+    }
+
+    fn inspect(&self, call: &crate::autonomous_loop::ParsedToolCall) -> InspectorVerdict {
+        // Argument by argument, in a stable order, so the reason is the same
+        // from run to run.
+        let mut names: Vec<&String> = call.arguments.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(why) = self.forbidden(&call.arguments[name]) {
+                return InspectorVerdict::Block(format!("argument `{name}`: {why}"));
+            }
+        }
+        InspectorVerdict::Allow
+    }
+
+    fn inspect_output(&self, answer: &str) -> InspectorVerdict {
+        match self.forbidden(answer) {
+            Some(why) => InspectorVerdict::Block(why),
+            None => InspectorVerdict::Allow,
+        }
+    }
 }
 
 /// Error type for agent creation from definitions.
@@ -314,6 +443,12 @@ pub struct AgentCreateOptions {
     /// secret-shaped patterns in tool-call arguments before they reach
     /// the sandbox.
     pub adversary_inspector: bool,
+    /// Who approves what the definition says needs approval (V569): a tool
+    /// marked `needs_approval`, a destructive action, a critical one. `None`:
+    /// nobody, and those are refused. An agent on an assistant with a person
+    /// behind it passes a
+    /// [`InteractionApproval`](crate::user_interaction::InteractionApproval).
+    pub approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
 }
 
 /// Create an AutonomousAgent from an AgentDefinition.
@@ -377,7 +512,7 @@ pub fn create_agent_from_definition_with_options(
         .unwrap_or_else(|| role_system_prompt(&role));
 
     // Build policy
-    let policy = build_policy(&def.agent, def.guardrails.as_ref());
+    let policy = with_tool_approvals(build_policy(&def.agent, def.guardrails.as_ref()), def);
 
     // Filter tool registry
     let (filtered_tools, tool_warnings) = filter_tool_registry(available_tools, def);
@@ -385,26 +520,28 @@ pub fn create_agent_from_definition_with_options(
         eprintln!("[agent_wiring] WARNING: {}", warning);
     }
 
-    // Build the sandbox — approval handler derived from the agent's autonomy level.
-    // Only fully autonomous agents auto-approve; others require explicit approval.
-    let approval_handler: Arc<dyn crate::agent_policy::ApprovalHandler> = {
-        use crate::agent_policy::AutonomyLevel;
-        let autonomy = def
-            .agent
-            .autonomy_level
-            .as_deref()
-            .map(parse_autonomy_level)
-            .unwrap_or(AutonomyLevel::Normal);
-        match autonomy {
-            #[allow(deprecated)]
-            AutonomyLevel::Autonomous => Arc::new(AutoApproveAll),
-            _ => Arc::new(crate::agent_policy::AutoDenyAll),
-        }
+    // The sandbox asks whoever the caller named, and nobody otherwise (V569).
+    // Until then an autonomous definition got a handler that approved
+    // everything, a `needs_approval` tool and a critical command included,
+    // and any other level one that refused everything "by the user". Now the
+    // autonomy level decides what needs approval at all, and what does is
+    // refused unless somebody real is there to say yes.
+    let validator = match options.approval_handler.clone() {
+        Some(handler) => SandboxValidator::with_approval(policy.clone(), handler),
+        None => SandboxValidator::new(policy.clone()),
     };
-    let sandbox = Arc::new(RwLock::new(SandboxValidator::with_approval(
-        policy.clone(),
-        approval_handler,
-    )));
+    let sandbox = Arc::new(RwLock::new(validator));
+
+    // What the guardrails forbid in tool arguments and in the answer.
+    let guardrail_inspector = match def.guardrails.as_ref() {
+        Some(guardrails) => GuardrailInspector::from_guardrails(guardrails).map_err(|reason| {
+            AgentCreationError {
+                message: "Agent definition has guardrails that cannot be applied".to_string(),
+                validation_errors: vec![reason],
+            }
+        })?,
+        None => None,
+    };
 
     // Build max_iterations from guardrails
     let max_iterations = def
@@ -426,6 +563,9 @@ pub fn create_agent_from_definition_with_options(
         .with_cost_config(cost_config)
         .mode(OperationMode::Autonomous);
 
+    if let Some(inspector) = guardrail_inspector {
+        builder = builder.inspector(Arc::new(inspector));
+    }
     if let Some(token) = options.cancellation_token {
         builder = builder.cancellation_token(token);
     }
@@ -1032,6 +1172,7 @@ impl AgentPool {
                     mailbox: Some(mailbox_rx),
                     no_egress: false,
                     adversary_inspector: false,
+                    approval_handler: None,
                 };
                 match create_agent_from_definition_with_options(&def, gen, &tools, options) {
                     Ok(mut agent) => agent.run(&prompt),
@@ -1773,6 +1914,247 @@ mod tests {
         let result = result.unwrap();
         assert!(result.output.contains("42"));
         assert_eq!(result.iterations, 1);
+    }
+
+    /// A definition at `autonomy` with `guardrails` and two tools, `deploy`
+    /// (marked as needing approval when `deploy_asks`) and `read`.
+    fn a_definition(
+        autonomy: &str,
+        guardrails: GuardrailSpec,
+        deploy_asks: bool,
+    ) -> AgentDefinition {
+        use crate::agent_definition::ToolRef;
+        let mut def = make_test_definition();
+        def.agent.autonomy_level = Some(autonomy.to_string());
+        def.guardrails = Some(guardrails);
+        def.tools = ["deploy", "read"]
+            .iter()
+            .map(|name| ToolRef {
+                name: name.to_string(),
+                needs_approval: *name == "deploy" && deploy_asks,
+                description: None,
+                timeout_ms: None,
+            })
+            .collect();
+        def
+    }
+
+    fn guardrails_that_forbid_nothing() -> GuardrailSpec {
+        GuardrailSpec {
+            max_tokens_per_response: None,
+            block_pii: false,
+            max_turns: Some(5),
+            blocked_patterns: Vec::new(),
+            require_approval_for_destructive: false,
+        }
+    }
+
+    /// Runs one call of `tool` with `argument` on an agent made from `def`,
+    /// then lets the model answer `answer`. Returns the result, the tools
+    /// that ran and what the approver was asked.
+    fn run_definition(
+        def: &AgentDefinition,
+        tool: Option<(&str, &str)>,
+        answer: &'static str,
+        approver: Option<bool>,
+    ) -> (Result<AgentResult, String>, Vec<String>, Vec<String>) {
+        use crate::unified_tools::{ToolDef, ToolOutput};
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mut registry = ToolRegistry::new();
+        for name in ["deploy", "read"] {
+            let log = Arc::clone(&ran);
+            registry.register(
+                ToolDef::new(name, "counts its calls"),
+                Arc::new(move |_| {
+                    log.lock().expect("log").push(name.to_string());
+                    Ok(ToolOutput::text("ok"))
+                }),
+            );
+        }
+        let call = tool.map(|(name, argument)| {
+            serde_json::json!([{"name": name, "arguments": {"text": argument}}]).to_string()
+        });
+        let gen = make_response_generator(move |messages: &[LoopMessage]| {
+            let told = messages
+                .iter()
+                .any(|m| m.role == crate::agentic_loop::LoopRole::Tool);
+            match (&call, told) {
+                (Some(call), false) => call.clone(),
+                _ => answer.to_string(),
+            }
+        });
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let approval_handler = approver.map(|says| {
+            let log = Arc::clone(&asked);
+            Arc::new(crate::agent_policy::ClosureApprovalHandler::new(
+                move |action, _risk| {
+                    log.lock().expect("log").push(action.to_string());
+                    says
+                },
+            )) as Arc<dyn crate::agent_policy::ApprovalHandler>
+        });
+        let options = AgentCreateOptions {
+            approval_handler,
+            ..Default::default()
+        };
+        let result = match create_agent_from_definition_with_options(def, gen, &registry, options) {
+            Ok(mut agent) => agent.run("go"),
+            Err(e) => Err(e.to_string()),
+        };
+        let ran = ran.lock().expect("log").clone();
+        let asked = asked.lock().expect("log").clone();
+        (result, ran, asked)
+    }
+
+    #[test]
+    fn a_tool_the_definition_marks_as_needing_approval_asks_on_every_call() {
+        // V569. Until then `needs_approval` was read and applied to nothing,
+        // and an autonomous definition had a handler that approved everything.
+        for autonomy in ["balanced", "autonomous"] {
+            let def = a_definition(autonomy, guardrails_that_forbid_nothing(), true);
+
+            let (result, ran, asked) =
+                run_definition(&def, Some(("deploy", "v2")), "done", Some(true));
+            assert_eq!(result.expect("approved").output, "done", "{autonomy}");
+            assert_eq!(ran, vec!["deploy"]);
+            assert_eq!(asked, vec!["ToolCall: deploy"], "{autonomy}");
+
+            let (result, ran, _) =
+                run_definition(&def, Some(("deploy", "v2")), "done", Some(false));
+            assert!(result.is_err(), "{autonomy}");
+            assert!(ran.is_empty(), "{autonomy}: refused and it ran");
+
+            // Nobody to ask is a no, at the autonomous level too.
+            let (result, ran, _) = run_definition(&def, Some(("deploy", "v2")), "done", None);
+            let err = result.expect_err("nobody to ask");
+            assert!(
+                err.contains(crate::agent_policy::NO_APPROVAL_HANDLER),
+                "{err}"
+            );
+            assert!(ran.is_empty());
+
+            // The tool that is not marked runs unasked.
+            let (result, ran, asked) = run_definition(&def, Some(("read", "x")), "done", None);
+            assert!(result.is_ok(), "{autonomy}: {result:?}");
+            assert_eq!(ran, vec!["read"]);
+            assert!(asked.is_empty());
+        }
+        // And unmarked, `deploy` is a tool like the other.
+        let def = a_definition("balanced", guardrails_that_forbid_nothing(), false);
+        let (result, ran, _) = run_definition(&def, Some(("deploy", "v2")), "done", None);
+        assert!(result.is_ok());
+        assert_eq!(ran, vec!["deploy"]);
+    }
+
+    #[test]
+    fn a_blocked_pattern_stops_a_tool_call_and_an_answer() {
+        let guardrails = GuardrailSpec {
+            blocked_patterns: vec!["DROP\\s+TABLE".to_string(), "rm -rf".to_string()],
+            ..guardrails_that_forbid_nothing()
+        };
+        let def = a_definition("autonomous", guardrails, false);
+
+        // In what the agent hands to a tool: the tool does not run.
+        let (result, ran, _) =
+            run_definition(&def, Some(("read", "DROP  TABLE users")), "done", None);
+        let err = result.expect_err("blocked");
+        assert!(err.contains("guardrails"), "{err}");
+        assert!(err.contains("argument `text`"), "{err}");
+        assert!(err.contains("DROP\\s+TABLE"), "names the pattern: {err}");
+        assert!(!err.contains("users"), "repeats what matched: {err}");
+        assert!(ran.is_empty(), "the tool ran: {ran:?}");
+
+        // In what the agent answers: the answer is not returned.
+        let (result, _, _) = run_definition(&def, None, "just run rm -rf / and retry", None);
+        let err = result.expect_err("blocked");
+        assert!(
+            err.contains("blocked the answer") && err.contains("rm -rf"),
+            "{err}"
+        );
+
+        // What matches nothing goes through.
+        let (result, ran, _) = run_definition(&def, Some(("read", "SELECT 1")), "all good", None);
+        assert_eq!(result.expect("clean").output, "all good");
+        assert_eq!(ran, vec!["read"]);
+    }
+
+    #[test]
+    fn a_blocked_pattern_that_is_not_a_regular_expression_refuses_the_definition() {
+        let guardrails = GuardrailSpec {
+            blocked_patterns: vec!["(unclosed".to_string()],
+            ..guardrails_that_forbid_nothing()
+        };
+        let def = a_definition("balanced", guardrails, false);
+        let (result, _, _) = run_definition(&def, None, "x", None);
+        let err = result.expect_err("cannot be applied");
+        assert!(err.contains("(unclosed"), "{err}");
+        assert!(err.contains("not a regular expression"), "{err}");
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn block_pii_stops_personal_data_in_a_tool_call_and_in_an_answer() {
+        let guardrails = GuardrailSpec {
+            block_pii: true,
+            ..guardrails_that_forbid_nothing()
+        };
+        let def = a_definition("autonomous", guardrails, false);
+
+        let (result, ran, _) = run_definition(
+            &def,
+            Some(("read", "mail jane.doe@example.com now")),
+            "done",
+            None,
+        );
+        let err = result.expect_err("blocked");
+        assert!(err.contains("personal data (Email)"), "{err}");
+        assert!(!err.contains("jane.doe"), "repeats the address: {err}");
+        assert!(ran.is_empty());
+
+        let (result, _, _) = run_definition(&def, None, "her card is 4111 1111 1111 1111", None);
+        let err = result.expect_err("blocked");
+        assert!(
+            err.contains("blocked the answer") && err.contains("personal data"),
+            "{err}"
+        );
+
+        let (result, ran, _) =
+            run_definition(&def, Some(("read", "the release notes")), "done", None);
+        assert_eq!(result.expect("clean").output, "done");
+        assert_eq!(ran, vec!["read"]);
+
+        // Without the flag the same text goes through.
+        let def = a_definition("autonomous", guardrails_that_forbid_nothing(), false);
+        let (result, ran, _) = run_definition(
+            &def,
+            Some(("read", "mail jane.doe@example.com now")),
+            "done",
+            None,
+        );
+        assert!(result.is_ok());
+        assert_eq!(ran, vec!["read"]);
+    }
+
+    #[test]
+    fn requiring_approval_for_destructive_actions_only_ever_tightens_the_threshold() {
+        use crate::agent_policy::RiskLevel;
+        let threshold = |autonomy: &str, destructive: bool| {
+            let guardrails = GuardrailSpec {
+                require_approval_for_destructive: destructive,
+                ..guardrails_that_forbid_nothing()
+            };
+            let def = a_definition(autonomy, guardrails, false);
+            build_policy(&def.agent, def.guardrails.as_ref()).require_approval_above
+        };
+        // Autonomous asks only about critical actions; with the flag, about
+        // destructive ones too.
+        assert_eq!(threshold("autonomous", false), RiskLevel::Critical);
+        assert_eq!(threshold("autonomous", true), RiskLevel::High);
+        // Normal already asks from medium. Until V569 the flag moved it UP to
+        // high, so asking for more approval got less.
+        assert_eq!(threshold("balanced", false), RiskLevel::Medium);
+        assert_eq!(threshold("balanced", true), RiskLevel::Medium);
+        assert_eq!(threshold("paranoid", true), RiskLevel::Safe);
     }
 
     #[test]
@@ -2651,6 +3033,7 @@ mod tests {
             mailbox: Some(rx),
             no_egress: false,
             adversary_inspector: false,
+            approval_handler: None,
         };
 
         let result = create_agent_from_definition_with_options(&def, gen, &registry, options);

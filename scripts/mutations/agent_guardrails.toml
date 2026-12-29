@@ -1,0 +1,68 @@
+# Las barreras de una definicion de agente (V570).
+#
+# De una definicion se leian y no se aplicaban `tools[].needs_approval`,
+# `block_pii`, `blocked_patterns` y `require_approval_for_destructive`, que
+# ademas relajaba el umbral que nombra. Y una definicion autonoma recibia un
+# manejador que lo aprobaba todo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_guardrails.toml
+
+features = "full"
+filter = "agent_"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::a_tool_the_definition_marks_as_needing_approval_asks_on_every_call"
+invariant = "needs_approval de una definicion llega a la politica"
+before = '''        if tool.needs_approval {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::a_tool_the_definition_marks_as_needing_approval_asks_on_every_call"
+invariant = "sin nadie a quien preguntar, una definicion autonoma no se aprueba a si misma"
+before = '''        None => SandboxValidator::new(policy.clone()),'''
+after = '''        None => SandboxValidator::with_approval(
+            policy.clone(),
+            Arc::new(crate::agent_policy::ClosureApprovalHandler::new(|_, _| true)),
+        ),'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::a_blocked_pattern_stops_a_tool_call_and_an_answer"
+invariant = "un patron bloqueado en los argumentos impide que la herramienta se ejecute"
+before = '''                return InspectorVerdict::Block(format!("argument `{name}`: {why}"));'''
+after = '''                let _ = why;'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::a_blocked_pattern_stops_a_tool_call_and_an_answer"
+invariant = "un patron bloqueado en la respuesta impide que se devuelva"
+before = '''            Some(why) => InspectorVerdict::Block(why),'''
+after = '''            Some(_why) => InspectorVerdict::Allow,'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::block_pii_stops_personal_data_in_a_tool_call_and_in_an_answer"
+invariant = "block_pii bloquea los datos personales que detecta"
+before = '''            if let Some(first) = found.detections.first() {'''
+after = '''            if let Some(first) = found.detections.first().filter(|_| false) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::requiring_approval_for_destructive_actions_only_ever_tightens_the_threshold"
+invariant = "pedir aprobacion para lo destructivo solo puede endurecer el umbral"
+before = '''                .min(crate::agent_policy::RiskLevel::High);'''
+after = '''                .max(crate::agent_policy::RiskLevel::High);'''
+occurrences = 1

@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v454 (2026-12-30) - V570: las barreras de una definicion de agente se leian y no se aplicaban; ahora bloquean, y una definicion autonoma deja de aprobarse a si misma (0.2.537)
+
+Decidido por el autor el 29/12. Una `AgentDefinition` admitia cuatro campos de
+seguridad, los validaba, y `create_agent_from_definition` no usaba ninguno:
+
+| Campo | Que hace ahora |
+|---|---|
+| `tools[].needs_approval` | la herramienta pide aprobacion en cada llamada, sea cual sea su riesgo y el nivel de autonomia |
+| `guardrails.blocked_patterns` | una llamada a herramienta con un argumento que encaje no se ejecuta, y una respuesta que encaje no se devuelve |
+| `guardrails.block_pii` | lo mismo para correos, telefonos, numeros de la seguridad social, tarjetas y direcciones IP |
+| `guardrails.require_approval_for_destructive` | borrados y comandos de riesgo piden aprobacion en cualquier nivel |
+
+Tres cosas que estaban peor que «no aplicado»:
+
+- **`require_approval_for_destructive` relajaba lo que nombra.** Ponia el umbral
+  en riesgo alto; para un agente normal, que pregunta desde riesgo medio, era
+  bajar la exigencia. Ahora solo puede endurecer.
+- **Una definicion autonoma se aprobaba a si misma.** Recibia un manejador que
+  decia que si a todo, una herramienta marcada `needs_approval` incluida; y
+  cualquier otro nivel, uno que decia que no «en nombre del usuario». Ahora
+  pregunta a quien se le pase en `AgentCreateOptions::approval_handler`, y si
+  no hay nadie, lo que necesita aprobacion se rechaza diciendo por que.
+- **Un patron que no es una expresion regular** se aceptaba. Ahora la
+  definicion se rechaza nombrandolo. `block_pii` en una compilacion sin la
+  feature `security` se rechaza tambien, en vez de no hacer nada.
+
+El motivo de un bloqueo nombra el patron o el tipo de dato, nunca el texto que
+encajo.
+
+**Lo que NO es:** `block_pii` no busca nombres ni direcciones postales: esa
+deteccion va por contexto y bloquea frases corrientes. Los patrones y los datos
+personales se miran en los argumentos de las herramientas y en la respuesta
+final, no en lo que una herramienta devuelve ni en los mensajes intermedios.
+Siguen sin aplicarse `tools[].timeout_ms`, `max_tokens_per_response`, `memory` y
+los parametros de muestreo, que son el cambio siguiente.
+
+**Verificacion:** 5 pruebas nuevas, una por barrera mas la del patron invalido,
+y 6 mutaciones en `agent_guardrails.toml`, mueren las 6. La guia (el ejemplo de
+la seccion 168 y el parrafo del sandbox) dice lo que se aplica.
+Bateria de puertas: 37 de 37 en verde, la misma que V569. 9.416 tests con
+`FEATURES_STD`, de los que 5 son de este cambio.
+
 ## [Unreleased] - v453 (2026-12-30) - V569: el sandbox de un agente veia todas las llamadas a herramienta como la misma cosa, y «autonomo» pedia aprobacion igual que «normal» (0.2.536)
 
 El bucle del agente presentaba cada llamada a herramienta a su sandbox como
