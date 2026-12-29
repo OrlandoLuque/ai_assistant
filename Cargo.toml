@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.528"
+version = "0.2.529"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -290,7 +290,13 @@ butler = ["autonomous"]
 # Browser automation: Chrome DevTools Protocol
 browser = ["autonomous"]
 
-# Distributed agents: run agents across distributed nodes (DHT, CRDTs, MapReduce)
+# Distributed agents: the ledger of who runs which agent task on which node.
+# V562, measured: `distributed_agents.rs` itself only needs `distributed` (for
+# `NodeId`). `autonomous` and `distributed-network` are turned on with it on
+# purpose and stay: the flag stands for "agents across nodes" and brings the
+# agents and the transport, `http_client.rs` refuses the flag without them, and
+# `FEATURES_STD` gets `distributed-network` through this edge and no other, so
+# narrowing it would take 187 tests out of the set CI runs.
 distributed-agents = ["autonomous", "distributed-network"]
 
 # AWS Bedrock provider: SigV4 authentication for Bedrock runtime API
@@ -358,8 +364,12 @@ sub-agents = ["multi-agent", "analytics"]
 stall-detection-llm = ["stall-detection"]
 
 # Agent-to-Agent protocol (Google A2A): agent cards, task lifecycle, JSON-RPC 2.0
-# Not in 'full' by default — requires tokio for async server. Opt-in: --features a2a
-a2a = ["dep:tokio"]
+# Not in 'full' by default. Opt-in: --features a2a
+# V562: this was `["dep:tokio"]`, "requires tokio for async server". Nothing behind
+# the flag is async: `a2a_protocol.rs` and the `a2a_demo` example do not name tokio,
+# and the client sends through the synchronous `HttpClient` port. The edge made
+# `--features a2a` on a reduced build pull in tokio for nothing.
+a2a = []
 
 # Advanced memory: episodic, procedural, entity memory with consolidation
 advanced-memory = []

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v446 (2026-12-29) - V562: la feature `a2a` arrastraba tokio sin que nada detras de ella lo usara (0.2.529)
+
+`a2a = ["dep:tokio"]`, con el comentario «requires tokio for async server». No
+hay servidor asincrono: `a2a_protocol.rs` no nombra tokio, el ejemplo
+`a2a_demo` tampoco, y desde V546 el cliente envia por el puerto sincrono
+`HttpClient`. Medido con `cargo tree --no-default-features --features a2a`:
+tokio aparecia una vez y ahora ninguna. La feature queda en `a2a = []`.
+
+La otra que estaba apuntada, `distributed-agents = ["autonomous",
+"distributed-network"]`, **se queda como esta**, y el manifiesto dice ahora por
+que. Medido: el modulo solo necesita `distributed` (por `NodeId`). Pero
+estrecharla no es gratis: `FEATURES_STD` recibe `distributed-network` por esa
+arista y por ninguna otra, asi que quitarla sacaria 187 pruebas del conjunto que
+corre CI, y `http_client.rs` rechaza la feature sin las otras dos a proposito.
+
+**Lo que NO es:** no cambia nada para quien compila con `full` ni con
+`FEATURES_STD`, que traen tokio por otras features. Y aparecio algo que no se
+toca: `autonomous` sola no compila (15 errores, usa modulos de `tools`). Esta
+por debajo del minimo documentado de ocho features, que si trae `tools`, y
+sobre ese minimo CI la compila; queda apuntado.
+
+**Verificacion:** `--no-default-features --features a2a` compila la libreria y
+el ejemplo; las 129 pruebas de `a2a_protocol` pasan sobre el minimo; y
+`check_feature_dep_drift.py` en verde. Sin pruebas nuevas.
+Bateria de puertas: 37 de 37 en verde, la misma que V561. Recuentos sin cambios.
+
 ## [Unreleased] - v445 (2026-12-29) - V561: los patrones de conversacion, medidos por primera vez con un modelo de verdad: el jefe de un NestedChat no sabia a quien dirigia, y la valla de datos que un modelo copia pasaba al agente siguiente (0.2.528)
 
 Desde V544 los seis patrones piden cada respuesta a un modelo, pero solo se
