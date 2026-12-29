@@ -10,7 +10,7 @@ A comprehensive Rust library for LLM integration — local and cloud. 19 provide
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
 ![Tests](https://img.shields.io/badge/tests-9376-brightgreen)
 ![LOC](https://img.shields.io/badge/LOC-580K-blue)
-![Gates](https://img.shields.io/badge/CI%20gates-16-blue)
+![Gates](https://img.shields.io/badge/CI%20gates-17-blue)
 
 > **Status: not production-validated. Single author. Use at your own risk.**
 >
@@ -19,10 +19,11 @@ A comprehensive Rust library for LLM integration — local and cloud. 19 provide
 > the honest answer to "is this any good?" is a measurement and not an adjective:
 >
 > - **9,376 tests** (`cargo test --features "$FEATURES_STD" --lib` — the set
->   [`ci.yml`](.github/workflows/ci.yml) defines and runs), and **16 automated gates** in CI —
+>   [`ci.yml`](.github/workflows/ci.yml) defines and runs), and **17 automated gates** in CI —
 >   not just compile-and-test. They enforce that the documentation does not lie: every
 >   `ai_cli` command shown in the docs is accepted by the binary, every `use` in a Markdown
->   code fence resolves, every intra-doc link points at a symbol that exists, the binary
+>   code fence resolves, every Rust block of the guide that can stand alone compiles (and the
+>   ones that cannot are listed by name, a list that may only shrink), every intra-doc link points at a symbol that exists, the binary
 >   inventory matches `Cargo.toml`, the front-page numbers above match the tree, and the list
 >   of gates itself is checked against the gates that run.
 > - **Mutation testing** (`scripts/mutate.py`), because a green suite proves the tests pass,

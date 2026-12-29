@@ -134,6 +134,15 @@ Documentation drifts silently, so some of it is enforced:
   go red with no code change, the day a deadline passes; that is the mechanism, and an
   entry within three weeks of its deadline warns instead of failing.
 
+- `scripts/check_guide_examples.py` — compiles every ```rust block of [`GUIDE.md`](GUIDE.md)
+  against the crate, each as the body of a function in a generated crate under `target/`.
+  The blocks that cannot compile alone are exempt **by name** in
+  `scripts/guide_examples_exempt.txt`, one line each with rustc's first error: a new block
+  that does not compile is refused, and a listed one that starts to compile must leave the
+  list. The first run found 222 of 319 that do not, and for more than half of them the first
+  error is not a missing placeholder but an API the crate does not have. It proves nothing
+  about an exempt block, and nothing about whether a compiled example does what the prose
+  says.
 - `scripts/check_config_constructible.py` — a `#[non_exhaustive]` struct that a public
   function takes as an argument must be configurable from another crate **in one
   expression**. Measured 2026-10-26: **174 of 316** such structs were not. The attribute
@@ -148,7 +157,7 @@ Documentation drifts silently, so some of it is enforced:
   which is the half that stops the next one: V247 already did this sweep once and closed
   over 58 of ~290 types.
 
-All sixteen run in CI **here**, with one caveat stated rather than left to be inferred:
+All seventeen run in CI **here**, with one caveat stated rather than left to be inferred:
 `check_website_numbers.py` runs here only as `--self-test`, because the comparison it performs
 needs the website checked out beside this tree; that comparison still runs in the website
 repository's CI. "A job here runs it" and "the website is checked from here" are two different

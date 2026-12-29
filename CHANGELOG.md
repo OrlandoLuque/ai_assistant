@@ -5,6 +5,67 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v444 (2026-12-29) - V560: los ejemplos de la guia no se compilaban, y al compilarlos 221 de 319 no pasan; mas de la mitad por una API que el crate no tiene (0.2.527)
+
+Hasta hoy lo unico que CI compilaba de `docs/GUIDE.md` eran sus lineas `use`. Los
+ejemplos de alrededor se fueron separando del codigo: V548, V552 y V559
+reescribieron los que se encontraron leyendolos, y cada seccion abierta enseno mas. Esta
+puerta deja de leer y compila.
+
+`scripts/check_guide_examples.py` convierte cada bloque ```rust de la guia en el
+cuerpo de una funcion de un crate generado en `target/guide_examples/`, que
+depende de este por ruta con `FEATURES_STD`, y le pasa `cargo check`. Cada error
+se atribuye por linea a su bloque; esos bloques se quitan y se vuelve a
+comprobar, porque rustc se para en la resolucion de nombres mientras quede uno
+sin resolver y los errores de tipos de los demas solo salen despues. Cuatro
+pasadas, diez segundos con el crate ya comprobado.
+
+**Lo que midio**, por el primer error que da rustc en cada bloque:
+
+| Primer error | Bloques | Que es |
+|---|---|---|
+| E0425, no encuentra un valor | 79 | fragmento: usa un `assistant` o un `provider` que el lector ya tiene |
+| E0639, literal de una estructura `#[non_exhaustive]` | 39 | no compila fuera del crate; hay que usar el constructor y los setters |
+| E0599, el metodo no existe | 26 | API que el crate no tiene |
+| E0061, numero de argumentos | 16 | la firma es otra |
+| E0432, E0433 y E0422, ruta, import o tipo sin resolver | 25 | el tipo no esta ahi, o no con esas features |
+| E0308, E0277, E0560, E0609 y otros de tipos | 23 | campos y tipos que no coinciden |
+| sintaxis, macros, `await` fuera de `async` | 13 | fragmentos y pseudocodigo |
+
+Compilan 98. De los 221 que no, solo en 79 el primer error es que falta una
+variable que el ejemplo da por supuesta. Es cota inferior de lo roto en los
+otros 142 y tambien en esos 79: rustc da los primeros problemas y la lista
+guarda uno.
+
+**La lista de exentos**, `scripts/guide_examples_exempt.txt`: los 221, uno por
+linea, por nombre (`<encabezado> #<n>`) y con su primer error. No es un umbral.
+Falla la puerta un bloque que no compila y no esta en la lista, un bloque de la
+lista que ya compila (hay que quitarlo: la lista solo encoge) y una linea que no
+nombra ningun bloque. Con un recuento, un ejemplo roto hoy se esconderia detras
+de otro arreglado el mismo dia.
+
+**Dos fallos del propio instrumento, cazados antes de empujar.** El primero: no
+atribuia nada, porque rustc nombra el fichero generado como `lib.rs` y yo
+esperaba la ruta larga; la puerta salio con codigo 2 en vez de dar un verde
+falso. El segundo si daba un resultado plausible: culpaba a «1. Providers #1»
+de un error de la seccion 76, porque seguia tambien las sugerencias de rustc, y
+la de «anade este `use`» apunta al principio del fichero. Ahora solo cuenta el
+punto primario del error. Los dos tienen su caso en la autoprueba (37 casos).
+Y un control negativo a mano: cambiar `BpeTokenCounter::new()` por `::default()`
+en la guia pone la puerta en rojo nombrando el bloque 77 #1.
+
+**Lo que NO es:** no dice que un bloque exento este bien, ni que uno que compila
+haga lo que dice la prosa: para eso hace falta una prueba que lo ejecute. No
+mira features fuera de `FEATURES_STD`. Y no arregla ninguno de los 221: los
+nombra. Trabajo nuevo en CI, `guide-examples`; las puertas pasan de 16 a 17.
+
+**Verificacion:** autoprueba de 37 casos, la puerta en verde sobre el arbol
+(98 y 221), el control negativo, y `check_checkers_documented.py`, que exige que
+la puerta nueva este en CI y en `docs/README.md`.
+Bateria de puertas: 37 de 37 en verde, que son las 35 de antes y las dos lineas de
+la puerta nueva (autoprueba y ejecucion). No anade pruebas de Rust: 9.376 con
+`FEATURES_STD`, sin cambios.
+
 ## [Unreleased] - v443 (2026-12-29) - V559: trece ejemplos de la guia llamaban a metodos y tipos que el crate no tiene, y la prosa de sus secciones prometia lo que el codigo no hace (0.2.526)
 
 El 24/12 un script encontro en `docs/GUIDE.md` seis llamadas `Tipo::metodo` a

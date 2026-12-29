@@ -365,6 +365,38 @@ jobs:
       - name: Run documented-CLI checker
         run: python3 scripts/check_documented_cli.py $(ls docs/*.md | grep -v IMPROVEMENTS_V)
 
+  guide-examples:
+    name: Guide examples compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # V560: every ```rust block of docs/GUIDE.md is compiled against the crate.
+    # Until this job the only thing CI compiled out of the guide was its `use`
+    # lines, and the examples around them drifted: thirteen blocks calling
+    # methods and types that do not exist were rewritten in V559, found by a
+    # script that only looked at `Type::method` paths. Compiling them all found
+    # the real size of it: 222 of 319 blocks do not compile alone, and for more
+    # than half of those the first error is not a missing placeholder but a
+    # method that is not there, a wrong number of arguments or a
+    # `#[non_exhaustive]` struct built with a literal.
+    #
+    # Those 222 are exempt BY NAME in scripts/guide_examples_exempt.txt, one line
+    # each with rustc's first error. It is a list and not a threshold on purpose:
+    # a block that stops compiling fails this job even if another was fixed the
+    # same day, and a listed block that starts to compile must be taken off, so
+    # the list only shrinks.
+    #
+    # It compiles under FEATURES_STD (the script reads it from this file) and
+    # proves nothing about a block that is exempt, nor that a compiled example
+    # does what the prose says: that takes a test that runs it.
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Self-test the gate
+        run: python3 scripts/check_guide_examples.py --self-test
+      - name: Compile the guide's rust blocks
+        run: python3 scripts/check_guide_examples.py
+
   binaries-documented:
     name: Binary inventory
     runs-on: ubuntu-latest
