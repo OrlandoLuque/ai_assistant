@@ -1775,6 +1775,31 @@ mod tests {
         assert_eq!(result.iterations, 1);
     }
 
+    #[test]
+    fn a_definition_with_an_autonomy_level_nobody_knows_is_refused() {
+        // Until V567 "paranoid-mode" (a typo for "paranoid") became Normal
+        // and the warning that said so was dropped: the agent ran with less
+        // supervision than its definition asked for.
+        let mut def = make_test_definition();
+        def.agent.autonomy_level = Some("paranoid-mode".to_string());
+        let gen = make_response_generator(|_| "x".to_string());
+        let err = match create_agent_from_definition(&def, gen.clone(), &ToolRegistry::new()) {
+            Ok(_) => panic!("an agent was made out of an unknown autonomy level"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("paranoid-mode")
+                || err
+                    .validation_errors
+                    .iter()
+                    .any(|e| e.contains("paranoid-mode")),
+            "{err}"
+        );
+        // The level spelt right is accepted.
+        def.agent.autonomy_level = Some("paranoid".to_string());
+        assert!(create_agent_from_definition(&def, gen, &ToolRegistry::new()).is_ok());
+    }
+
     // ---- E4b: agent_from_definition ----
 
     #[test]

@@ -185,7 +185,9 @@ pub struct AgentPolicy {
     pub max_cost_usd: f64,
     /// Maximum runtime in seconds.
     pub max_runtime_secs: u64,
-    /// Actions at this risk level or above require approval.
+    /// Actions at this risk level or above require approval. What "require"
+    /// comes to without an approval handler is in
+    /// [`validate_action`](Self::validate_action): they are allowed.
     pub require_approval_above: RiskLevel,
     /// Per-tool allow/deny overrides.
     pub tool_permissions: HashMap<String, bool>,
@@ -531,6 +533,13 @@ impl AgentPolicy {
 
     /// Validate an action against the full policy. Returns Ok(()) if allowed,
     /// Err(reason) if denied.
+    ///
+    /// **Without an approval handler an action that needs approval is
+    /// allowed**, unless the autonomy level is `Paranoid`: there is nobody to
+    /// ask and only `Paranoid` treats that as a no. A caller that wants
+    /// "needs approval" to mean "does not run unasked" has to pass a handler
+    /// (one that refuses, if nothing else). The sandbox's audit log records
+    /// these as [`AllowedUnasked`](crate::agent_sandbox::AuditDecision::AllowedUnasked).
     pub fn validate_action(
         &self,
         action: &ActionDescriptor,

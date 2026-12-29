@@ -1,0 +1,33 @@
+# Lo que el sandbox de un agente apunta y lo que una definicion pide (V567).
+#
+# Una accion que la politica marca como «necesita aprobacion» se ejecuta cuando
+# no hay a quien preguntar, salvo en `Paranoid`. Eso sigue asi: cerrarlo cambia
+# el comportamiento de todo agente sin manejador y es decision del autor. Lo que
+# se arreglo es lo que lo tapaba: el registro de auditoria lo anotaba como
+# aprobado por el usuario, y un nivel de autonomia mal escrito en una definicion
+# se convertia en `Normal` sin decir nada.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_approval_audit.toml
+
+features = "full"
+filter = "agent_"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_sandbox.rs"
+filter = "agent_sandbox::tests::an_action_nobody_was_asked_about_is_not_logged_as_approved_by_the_user"
+invariant = "lo que nadie aprobo no se anota como aprobado por el usuario"
+before = '''                } else if self.approval_handler.is_some() {'''
+after = '''                } else if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_definition.rs"
+filter = "agent_wiring::tests::a_definition_with_an_autonomy_level_nobody_knows_is_refused"
+invariant = "una definicion con un nivel de autonomia desconocido no crea un agente"
+before = '''                    // less supervision than it asked for and nobody was told.
+                    severity: WarningSeverity::Error,'''
+after = '''                    // less supervision than it asked for and nobody was told.
+                    severity: WarningSeverity::Warning,'''
+occurrences = 1

@@ -122,7 +122,8 @@ pub struct AgentResult {
     pub cost: f64,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
-    /// Quality score from quality gates (0.0-1.0), if evaluated.
+    /// Quality score from quality gates (0.0-1.0), if evaluated. **Always
+    /// `None` today**: nothing in the loop runs a quality gate.
     pub quality_score: Option<f64>,
 }
 

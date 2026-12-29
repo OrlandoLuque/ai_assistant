@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v451 (2026-12-29) - V567: el registro de auditoria de un agente anotaba como «aprobado por el usuario» lo que nadie habia aprobado, y un nivel de autonomia mal escrito se convertia en `Normal` (0.2.534)
+
+Salio de auditar `agent_policy.rs`, `agent_wiring.rs` y `autonomous_loop.rs`
+buscando lo que prometen y no hacen. De trece hallazgos se arreglan aqui los dos
+que tapaban al mas serio, y se deja escrito el mas serio, que es una decision.
+
+- **El registro mentia.** Una accion que la politica marca como «necesita
+  aprobacion» se ejecuta cuando el sandbox no tiene a quien preguntar, salvo en
+  `Paranoid`. `SandboxValidator::validate` la anotaba como `ApprovedByUser`. Hay
+  una decision nueva, `AuditDecision::AllowedUnasked`, y `ApprovedByUser` queda
+  para cuando hubo un manejador que dijo que si.
+- **Un nivel de autonomia desconocido era `Normal`.** `"autonomy_level":
+  "paranoid-mode"` producia un aviso que `create_agent_from_definition`
+  descartaba, y el agente corria con menos supervision de la que su definicion
+  pedia. Ahora es un error de validacion y el agente no se crea.
+
+**Lo que NO arregla, y es lo importante.** Que esa accion se ejecute sin
+preguntar sigue igual, y es el camino normal: `AiAssistant::create_agent`,
+`create_agent_headless` y el constructor por defecto crean el sandbox sin
+manejador de aprobacion. Cerrarlo es una linea en `validate_action`, pero cambia
+el comportamiento de todo agente que hoy funciona sin manejador, asi que queda
+como decision del autor. Tampoco se toca que el bucle valide cada herramienta
+como una llamada de riesgo bajo sin mirar sus argumentos, que es por lo que
+`require_approval_for_destructive` no tiene efecto. Las dos cosas estan dichas
+ahora en la documentacion de `validate_action` y en la guia, que antes dibujaba
+«si el riesgo supera el umbral, pregunta» sin decir que hace falta alguien a
+quien preguntar. Y la guia decia desde V559 ---lo escribi yo esa misma noche,
+fiandome de un informe--- que `require_approval_for_destructive` se aplicaba:
+corregido.
+
+De paso, `AgentResult::quality_score` dice que hoy es siempre `None`.
+
+**Como se encontro:** un agente de solo lectura siguio cada cosa que declara una
+politica hasta donde se aplica. Lo que sostiene estos dos arreglos y los dos
+parrafos de la guia lo comprobe en el codigo antes de escribirlo; los otros diez
+hallazgos estan apuntados con su linea y sin comprobar por mi.
+
+**Verificacion:** 2 pruebas nuevas y 1 actualizada, y 2 mutaciones en
+`agent_approval_audit.toml`, mueren las dos.
+Bateria de puertas: 37 de 37 en verde. Tests, medidos el 2026-12-29 con todo lo de
+la noche: 9.400 con `FEATURES_STD` (+24 desde V559; 4 ignorados), 7.575 con `full`,
+8.031 con `FEATURES_NETWORK` y 5.412 con el minimo. `full,distributed-network` da
+7.762, 187 mas que `full`, como antes. 10.497 atributos `#[test]`: la diferencia
+con el conjunto de CI sigue en 1.097. 582 ficheros fuente y 581.526 lineas. Este
+commit lleva las cifras publicas de V561 a V567.
+
 ## [Unreleased] - v450 (2026-12-29) - V566: la ventana del auditor de procedimientos, mirada por primera vez: decia «como mucho 107 %», «0.0 outcomes» y «1 entries», y su punto de color era una caja vacia (0.2.533)
 
 `ai_procedures_gui` entro en V543 compilado y con clippy limpio, sin que nadie

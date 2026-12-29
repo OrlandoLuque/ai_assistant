@@ -23,6 +23,12 @@ pub enum AuditDecision {
     ApprovedByUser,
     /// Required approval and user denied.
     DeniedByUser,
+    /// Required approval, **nobody was there to ask**, and it went ahead
+    /// (V567). A validator without an approval handler lets such an action
+    /// through unless the policy is `Paranoid`, and until V567 this log wrote
+    /// it down as `ApprovedByUser`: an audit trail naming an approval that
+    /// never happened.
+    AllowedUnasked,
 }
 
 /// A single entry in the audit log.
@@ -126,10 +132,12 @@ impl SandboxValidator {
         {
             Ok(()) => {
                 // Determine if approval was needed
-                let decision = if self.policy.needs_approval(action) {
+                let decision = if !self.policy.needs_approval(action) {
+                    AuditDecision::Approved
+                } else if self.approval_handler.is_some() {
                     AuditDecision::ApprovedByUser
                 } else {
-                    AuditDecision::Approved
+                    AuditDecision::AllowedUnasked
                 };
                 self.log_entry(action, decision, risk, None);
                 Ok(())
@@ -318,6 +326,31 @@ mod tests {
         assert!(sandbox.validate_file_read("/etc/passwd").is_err());
         assert_eq!(sandbox.audit_count(), 1);
         assert_eq!(sandbox.audit_log()[0].decision, AuditDecision::Denied);
+    }
+
+    #[test]
+    fn an_action_nobody_was_asked_about_is_not_logged_as_approved_by_the_user() {
+        // A command needs approval under the default threshold. With no
+        // handler it goes ahead, and until V567 the log said a user approved.
+        let policy = AgentPolicyBuilder::new().allow_command("cargo").build();
+        let mut unasked = SandboxValidator::new(policy.clone());
+        assert!(unasked.validate_command("cargo build").is_ok());
+        assert_eq!(
+            unasked.audit_log()[0].decision,
+            AuditDecision::AllowedUnasked
+        );
+
+        // With somebody to ask who says yes, it is their approval.
+        let handler: Arc<dyn ApprovalHandler> = Arc::new(AutoApproveAll);
+        let mut asked = SandboxValidator::with_approval(policy.clone(), handler);
+        assert!(asked.validate_command("cargo build").is_ok());
+        assert_eq!(asked.audit_log()[0].decision, AuditDecision::ApprovedByUser);
+
+        // And what needs no approval is neither.
+        let mut reading =
+            SandboxValidator::new(AgentPolicyBuilder::new().allow_path("/workspace").build());
+        assert!(reading.validate_file_read("/workspace/a.txt").is_ok());
+        assert_eq!(reading.audit_log()[0].decision, AuditDecision::Approved);
     }
 
     #[test]

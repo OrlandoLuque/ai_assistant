@@ -10494,6 +10494,11 @@ SandboxValidator.validate(action)
 Allow / Deny / AskUser
 ```
 
+Two limits of that picture, both in the code today:
+
+- **"Ask" needs somebody to ask.** A `SandboxValidator` built without an approval handler --- which is what `AiAssistant::create_agent` and the agent builder do by default --- allows an action that needs approval, unless the policy is `Paranoid`. The audit trail records it as `AllowedUnasked` (until V567 it said `ApprovedByUser`). Pass a handler with `SandboxValidator::with_approval` if "needs approval" must mean "does not run unasked".
+- **The loop itself checks the tool's name, not what it does.** Every tool call reaches the validator as a low-risk `ToolCall`. Paths, commands and URLs are checked inside the tools that `register_os_tools` and the browser tools provide, with the sandbox they were registered with; a tool of your own is checked for nothing but its name.
+
 ### Integration
 
 The `SandboxValidator` is created automatically from an `AgentPolicy` when building an `AutonomousAgent`:
@@ -10597,9 +10602,10 @@ tools.register(
 let generator = make_response_generator(|_messages| "No issues found.".to_string());
 
 // What the runtime takes from the definition today: name, system prompt (or a
-// default for the role), the tool list, autonomy level, `max_turns` and
-// `require_approval_for_destructive`. Sampling parameters, per-tool approval,
-// `block_pii` and `blocked_patterns` are parsed and validated but not enforced.
+// default for the role), the tool list, autonomy level and `max_turns`.
+// Sampling parameters, per-tool approval, `block_pii`, `blocked_patterns` and
+// `require_approval_for_destructive` are parsed and validated but not enforced.
+// An autonomy level it does not know is an error, not a default.
 let mut agent = create_agent_from_definition(&definition, generator, &tools)
     .map_err(|e| e.to_string())?;
 let result = agent.run("Audit src/auth.rs")?;

@@ -6,18 +6,18 @@ The project has two testing layers:
 
 | Layer | Tests | Run Command |
 |-------|-------|-------------|
-| Unit tests, the set CI runs (`FEATURES_STD`) | 9,376 | `cargo test --features "$FEATURES_STD" --lib` (the list is in `.github/workflows/ci.yml`) |
-| Unit tests, `full` alone | 7,551 | `cargo test --features full --lib` |
-| Unit tests, the other CI set (`FEATURES_NETWORK`) | 8,007 | `cargo test --features "full,distributed-network,p2p,gpu-sharing,server-axum,server-cluster" --lib` |
-| Unit tests, the eight-feature minimum | 5,410 | `cargo test --no-default-features --features "$FEATURES_MIN" --lib` |
+| Unit tests, the set CI runs (`FEATURES_STD`) | 9,400 | `cargo test --features "$FEATURES_STD" --lib` (the list is in `.github/workflows/ci.yml`) |
+| Unit tests, `full` alone | 7,575 | `cargo test --features full --lib` |
+| Unit tests, the other CI set (`FEATURES_NETWORK`) | 8,031 | `cargo test --features "full,distributed-network,p2p,gpu-sharing,server-axum,server-cluster" --lib` |
+| Unit tests, the eight-feature minimum | 5,412 | `cargo test --no-default-features --features "$FEATURES_MIN" --lib` |
 | Integration tests | 171 | `cargo test --features full --test '*'` (nine files; `tests/integration_tests.rs` alone is 38) |
 | Test harness (CLI, regression gate) | 694 in 135 categories | `cargo run --bin ai_test_harness --features "full,browser" -- --all` |
-| Distributed networking | 187 beyond `full` | `cargo test --features "full,distributed-network" --lib` (7,738 in all) |
+| Distributed networking | 187 beyond `full` | `cargo test --features "full,distributed-network" --lib` (7,762 in all) |
 | P2P tests | 37 | `cargo test --features "full,p2p" --lib -- p2p::` |
 | Benchmarks | 44 | `cargo bench --bench core_benchmarks --features full` (`bench_function` calls in that file) |
 
 Measured on 2026-12-24 at 0.2.523, each row with the command beside it; the four unit-test rows and the
-distributed one again on 2026-12-29 at 0.2.526 (its difference of 187 did not move: 7,738 minus 7,551). The sets overlap ---
+distributed one again on 2026-12-29 at 0.2.534 (its difference of 187 did not move: 7,762 minus 7,575). The sets overlap ---
 `FEATURES_STD` and `FEATURES_NETWORK` both contain `full` --- so the rows are **not additive** and
 no total is given. `autonomous` has no row of its own: `full` already brings it, through `butler`.
 

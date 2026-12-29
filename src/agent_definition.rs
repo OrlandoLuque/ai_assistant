@@ -334,7 +334,11 @@ impl AgentDefinitionLoader {
                         level,
                         KNOWN_AUTONOMY_LEVELS.join(", ")
                     ),
-                    severity: WarningSeverity::Warning,
+                    // An error, not a warning (V567): the wiring turned an
+                    // unknown level into `Normal` and dropped the warning, so
+                    // a definition that asked for "paranoid-mode" ran with
+                    // less supervision than it asked for and nobody was told.
+                    severity: WarningSeverity::Error,
                 });
             }
         }
@@ -883,7 +887,7 @@ mod tests {
             .any(|w| w.field == "agent.role" && w.severity == WarningSeverity::Warning));
     }
 
-    // ── 8. Validate unknown autonomy level (warning) ────────────────────
+    // ── 8. Validate unknown autonomy level (an error since V567) ────────
 
     #[test]
     fn test_validate_unknown_autonomy_level() {
@@ -892,7 +896,7 @@ mod tests {
         let warnings = AgentDefinitionLoader::validate(&def).expect("validate unknown autonomy");
         assert!(warnings
             .iter()
-            .any(|w| w.field == "agent.autonomy_level" && w.severity == WarningSeverity::Warning));
+            .any(|w| w.field == "agent.autonomy_level" && w.severity == WarningSeverity::Error));
     }
 
     /// Every string that `agent_wiring::parse_autonomy_level` accepts must
