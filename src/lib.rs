@@ -877,7 +877,7 @@ pub use multi_agent::{
     OrchestrationError, OrchestrationStatus, OrchestrationStrategy, PatternAgent, PatternConfig,
     PatternMessage, PatternResponder, PatternResult, PatternRunner, PatternTurn, SharedContext,
     SimulatedResponder, SynthesisSource, TaskDispatcher, TaskStatus, TerminationCondition,
-    TurnKind,
+    TurnKind, CONSENSUS_WORD_OVERLAP,
 };
 
 #[cfg(feature = "multi-agent")]

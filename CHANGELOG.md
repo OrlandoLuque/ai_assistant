@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v448 (2026-12-29) - V564: dos condiciones de parada de los patrones no paraban: `Consensus` pedia el mismo texto exacto y `Custom` no tenia quien la evaluara (0.2.531)
+
+- **`TerminationCondition::Custom(texto)`** se guardaba en la configuracion y
+  nada la leia: la ejecucion llegaba siempre a `max_rounds`. Ahora
+  `PatternRunner::with_custom_termination` recibe la funcion que la decide: le
+  llegan el texto de la condicion, lo dicho hasta ahora y las rondas hechas,
+  despues de cada ronda. Sin esa funcion sigue sin parar nada, y la
+  documentacion lo dice.
+- **`TerminationCondition::Consensus`** comparaba el texto exacto de las ultimas
+  respuestas, que dos modelos casi nunca producen. Ahora, por defecto, hay
+  consenso cuando las ultimas respuestas comparten al menos el 80 % de sus
+  palabras (`CONSENSUS_WORD_OVERLAP`), sin contar mayusculas, puntuacion ni
+  orden. Y `with_consensus_check` deja poner una comparacion propia, que es
+  donde va un modelo o un embedding.
+
+**Lo que NO es:** el consenso por defecto compara palabras, no significado.
+«Si, publicalo» y «de acuerdo, hay que sacarlo» no lo son, y dos respuestas que
+solo se diferencian en un «no» si. Esta dicho en la documentacion del tipo y en
+la guia; quien necesite lo otro tiene el gancho. No se ha ejercitado con un
+modelo de verdad: las pruebas usan dobles.
+
+**Verificacion:** 5 pruebas nuevas y 5 mutaciones (M13 a M17 de
+`conversation_patterns.toml`); las 17 del fichero mueren. La guia tiene una
+seccion nueva, «Stopping a run», con un ejemplo que la puerta de V560 compila
+(99 bloques compilan, 221 exentos).
+Bateria de puertas: 37 de 37 en verde, la misma que V563. 9.393 tests con
+`FEATURES_STD`, de los que 5 son de este cambio.
+
 ## [Unreleased] - v447 (2026-12-29) - V563: tres estrategias de orquestacion eran una, y «secuencial» ponia todas las tareas en curso a la vez (0.2.530)
 
 `OrchestrationStrategy::Sequential`, `Parallel` y `Pipeline` compartian un

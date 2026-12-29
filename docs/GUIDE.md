@@ -6305,6 +6305,37 @@ if mgr.detect_circular_handoff("legal", "general") {
 }
 ```
 
+### Stopping a run
+
+`max_rounds` always bounds a run. A `TerminationCondition` can end it sooner, checked after every round:
+
+- `MaxRounds(n)` and `JudgeDecision` (the judge has spoken) need nothing else.
+- `Consensus` holds when the last answers of the agents share at least 80% of their words (`CONSENSUS_WORD_OVERLAP`), whatever the case, the punctuation and the order. That is words, not meaning: "yes, ship it" and "I agree, we should release" are not a consensus for it, and two answers one "not" apart are. Give the runner your own comparison with `with_consensus_check` (a model, an embedding) when that matters.
+- `Custom(text)` is yours: `with_custom_termination` takes the function that decides it, and without one the condition never stops anything.
+
+```rust
+use ai_assistant::multi_agent::{
+    ConversationPattern, PatternAgent, PatternConfig, PatternMessage, PatternRunner,
+    SimulatedResponder, TerminationCondition,
+};
+use std::sync::Arc;
+
+let config = PatternConfig::new()
+    .with_max_rounds(10) // the bound, whatever the condition says
+    .with_termination(TerminationCondition::Custom("an agent wrote DONE".to_string()));
+
+let mut runner = PatternRunner::new(ConversationPattern::RoundRobin, config)
+    .with_responder(Arc::new(SimulatedResponder)) // your model goes here: `with_llm`
+    .with_custom_termination(|_condition: &str, said: &[PatternMessage], _rounds| {
+        said.iter().any(|m| m.content.contains("DONE"))
+    });
+runner.add_agent(PatternAgent::new("a", "Alice", "writer", "Write the draft."));
+runner.add_agent(PatternAgent::new("b", "Bob", "critic", "Say DONE when it is good."));
+
+let result = runner.run("the release notes")?;
+println!("{} rounds, stopped by {}", result.rounds_completed, result.terminated_by);
+```
+
 ### Measured against a real model (2026-12-29)
 
 Until V561 the patterns had only been run against test doubles. On 2026-12-29 the six were run through `PatternRunner::with_llm` with a local model (Bonsai 27B at Q1_0 on llama.cpp, on a GPU, reasoning off), each agent with a one-line system prompt that asked for three sentences at most. Twice: before and after the two fixes below. 22 model calls and 22 seconds per run.
@@ -6323,7 +6354,7 @@ All six ran to the end. Two things were wrong, and both were the library's and n
 - **The lead of a NestedChat was not told who it leads.** It delegated to a "backend architect" that did not exist, and the performance specialist, handed a text about security, answered about security. The delegating turn now lists the sub-agents by name and role (`PatternTurn::team`), and a sub-agent is told to do its own part. Measured again, the lead addressed both specialists and the performance one answered about pagination.
 - **A model may hand its answer back inside the fence the prompt puts around data** (`` ```user_content ``). The translating stage did, and the next stage received a fence inside a fence. `LlmPatternResponder` now removes that fence from an answer that starts with it (`llm_enhance::strip_echoed_wrap`). It did not happen in the second run, so this fix rests on the first run and on its test, not on a before-and-after.
 
-What this is not: a benchmark. It is one model, one run per pattern and prompts of one line, read by eye. It says the patterns are wired to a model and that a turn receives what its role needs; it says nothing about how good a debate or a plan is. `TerminationCondition::Consensus` and `Custom` were not exercised. And the `max_tokens` given to `with_llm` only binds if the `LlmEnhancer` honours it: `SelfChatEnhancer`, the one used here, ignores it, so the length of an answer was bounded by the prompt alone.
+What this is not: a benchmark. It is one model, one run per pattern and prompts of one line, read by eye. It says the patterns are wired to a model and that a turn receives what its role needs; it says nothing about how good a debate or a plan is. `TerminationCondition::Consensus` and `Custom` were not exercised against the model (their tests use doubles). And the `max_tokens` given to `with_llm` only binds if the `LlmEnhancer` honours it: `SelfChatEnhancer`, the one used here, ignores it, so the length of an answer was bounded by the prompt alone.
 
 **Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `PatternResponder`, `PatternTurn`, `TurnKind`, `LlmPatternResponder`, `SimulatedResponder`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
 

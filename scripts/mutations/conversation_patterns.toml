@@ -135,3 +135,54 @@ invariant = "la valla se cierra en la ultima linea que es solo una valla, no en 
 before = '''        if line.trim_end() == "```" {'''
 after = '''        if line.trim_end() == "```" && close.is_none() {'''
 occurrences = 1
+
+# --- V564: las dos condiciones de parada que no paraban ----------------------
+#
+# `Consensus` pedia el mismo texto exacto, que dos modelos casi nunca producen,
+# y `Custom` no tenia quien la evaluara. Ahora Consensus compara palabras (o lo
+# que el llamante le de) y Custom llama a una funcion del llamante.
+
+[[mutation]]
+id = "M13"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::agents_that_agree_in_other_words_order_and_case_have_reached_consensus"
+invariant = "el umbral de palabras comunes se alcanza estando justo en el"
+before = '''        shared as f64 / union as f64 >= CONSENSUS_WORD_OVERLAP'''
+after = '''        shared as f64 / union as f64 > CONSENSUS_WORD_OVERLAP'''
+occurrences = 1
+
+[[mutation]]
+id = "M14"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::agents_that_agree_in_other_words_order_and_case_have_reached_consensus"
+invariant = "todas las respuestas se comparan con la primera, no basta con que una coincida"
+before = '''    rest.iter().all(|answer| {'''
+after = '''    rest.iter().any(|answer| {'''
+occurrences = 1
+
+[[mutation]]
+id = "M15"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_consensus_check_of_the_callers_replaces_the_lexical_one"
+invariant = "la comprobacion de consenso del llamante sustituye a la lexica"
+before = '''                    Some(check) => check(&last_messages),'''
+after = '''                    Some(_) => answers_agree_in_words(&last_messages),'''
+occurrences = 1
+
+[[mutation]]
+id = "M16"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_custom_condition_stops_the_run_when_the_callers_function_says_so"
+invariant = "una condicion Custom para la ejecucion cuando la funcion del llamante lo dice"
+before = '''                Some(stop) => stop(condition, &self.transcript, current_round),'''
+after = '''                Some(_) => false,'''
+occurrences = 1
+
+[[mutation]]
+id = "M17"
+file = "src/multi_agent.rs"
+filter = "multi_agent::tests::a_run_stops_when_the_agents_say_the_same_in_different_words"
+invariant = "el consenso no distingue mayusculas"
+before = '''            .map(str::to_lowercase)'''
+after = '''            .map(str::to_string)'''
+occurrences = 1
