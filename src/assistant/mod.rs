@@ -942,6 +942,134 @@ fn create_simple_summary(messages: &[ChatMessage], previous_summary: Option<&str
 mod tests {
     use super::*;
 
+    /// An assistant with one agent profile, "writer", whose policy lets it
+    /// write under `dir` --- and, being a write, only with approval.
+    #[cfg(feature = "autonomous")]
+    fn an_assistant_with_a_writer(dir: &std::path::Path) -> AiAssistant {
+        let mut ai = AiAssistant::new();
+        ai.profiles_mut()
+            .register_agent_profile(crate::agent_profiles::AgentProfile {
+                name: "writer".to_string(),
+                description: String::new(),
+                policy: crate::agent_policy::AgentPolicyBuilder::new()
+                    .allow_path(dir)
+                    .build(),
+                model: None,
+                system_prompt: None,
+                tools: Vec::new(),
+                mcp_servers: Vec::new(),
+                mode: crate::mode_manager::OperationMode::Autonomous,
+                tags: Vec::new(),
+            });
+        ai
+    }
+
+    /// A model that asks once to write "hello" to `file`, and answers "done"
+    /// once it has been told how that went.
+    #[cfg(feature = "autonomous")]
+    fn a_model_that_writes(
+        file: &std::path::Path,
+    ) -> std::sync::Arc<dyn Fn(&[crate::agentic_loop::LoopMessage]) -> String + Send + Sync> {
+        let call = serde_json::json!([{
+            "name": "write_file",
+            "arguments": { "path": file.to_string_lossy(), "content": "hello" }
+        }])
+        .to_string();
+        std::sync::Arc::new(move |messages| {
+            if messages
+                .iter()
+                .any(|m| m.role == crate::agentic_loop::LoopRole::Tool)
+            {
+                "done".to_string()
+            } else {
+                call.clone()
+            }
+        })
+    }
+
+    #[cfg(feature = "autonomous")]
+    fn everything_said(agent: &AutonomousAgent) -> String {
+        agent
+            .conversation()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn an_agent_with_nobody_to_ask_does_not_write_the_file() {
+        // V568. Until then this agent wrote it: the policy said a write needs
+        // approval, there was nobody to ask, and that counted as a yes.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("out.txt");
+        let ai = an_assistant_with_a_writer(dir.path());
+        let mut agent = ai
+            .create_agent("writer", a_model_that_writes(&file))
+            .expect("profile exists");
+        let _ = agent.run("write the file");
+        assert!(!file.exists(), "it was written with nobody asked");
+        let said = everything_said(&agent);
+        assert!(
+            said.contains(crate::agent_policy::NO_APPROVAL_HANDLER),
+            "the model is told why: {said}"
+        );
+    }
+
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn an_agent_asks_the_person_behind_the_assistant_and_does_what_they_say() {
+        use crate::user_interaction::{CallbackInteractionHandler, UserQuery, UserResponse};
+        for (answer, written) in [(true, true), (false, false)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("out.txt");
+            let mut ai = an_assistant_with_a_writer(dir.path());
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let log = std::sync::Arc::clone(&asked);
+            ai.set_interaction_handler(std::sync::Arc::new(CallbackInteractionHandler::new(
+                move |agent: &str, query: UserQuery| {
+                    log.lock()
+                        .expect("log")
+                        .push(format!("{agent}: {}", query.question_text()));
+                    UserResponse::Confirmed(answer)
+                },
+                |_, _, _| {},
+                |_, _, _| {},
+            )));
+            let mut agent = ai
+                .create_agent("writer", a_model_that_writes(&file))
+                .expect("profile exists");
+            let _ = agent.run("write the file");
+
+            assert_eq!(file.exists(), written, "the person said {answer}");
+            let asked = asked.lock().expect("log");
+            assert_eq!(asked.len(), 1, "asked once: {asked:?}");
+            assert!(asked[0].starts_with("writer: "), "{}", asked[0]);
+            assert!(asked[0].contains("FileWrite"), "{}", asked[0]);
+            if !written {
+                assert!(everything_said(&agent).contains("denied by user"));
+            }
+        }
+    }
+
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn a_headless_agent_approves_for_itself_and_leaves_it_written_down() {
+        // "Headless" says so: the write happens with no person, and the
+        // approval is a logged answer of its auto-approving manager, not the
+        // absence of a question.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("out.txt");
+        let ai = an_assistant_with_a_writer(dir.path());
+        let mut agent = ai
+            .create_agent_headless("writer", a_model_that_writes(&file))
+            .expect("profile exists");
+        let result = agent.run("write the file").expect("ran");
+        assert_eq!(result.output, "done");
+        assert_eq!(std::fs::read_to_string(&file).expect("written"), "hello");
+    }
+
     #[test]
     fn test_fallback_configure() {
         let mut ai = AiAssistant::new();

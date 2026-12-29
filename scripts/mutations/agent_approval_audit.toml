@@ -1,11 +1,15 @@
-# Lo que el sandbox de un agente apunta y lo que una definicion pide (V567).
+# Lo que el sandbox de un agente decide cuando no hay a quien preguntar, lo que
+# apunta, y lo que una definicion pide (V567, V568).
 #
-# Una accion que la politica marca como «necesita aprobacion» se ejecuta cuando
-# no hay a quien preguntar, salvo en `Paranoid`. Eso sigue asi: cerrarlo cambia
-# el comportamiento de todo agente sin manejador y es decision del autor. Lo que
-# se arreglo es lo que lo tapaba: el registro de auditoria lo anotaba como
-# aprobado por el usuario, y un nivel de autonomia mal escrito en una definicion
-# se convertia en `Normal` sin decir nada.
+# Hasta V568 una accion que la politica marcaba como «necesita aprobacion» se
+# ejecutaba cuando el sandbox no tenia manejador, salvo en `Paranoid`, y hasta
+# V567 el registro de auditoria la anotaba como aprobada por el usuario. Ahora
+# se rechaza en todos los niveles, y quien quiera que corra sin persona tiene que
+# decirlo. Para que «preguntar» tenga a quien, el sandbox de un agente pregunta
+# al gestor de interaccion del agente (`InteractionApproval`).
+#
+# De V567 queda la M2: un nivel de autonomia mal escrito en una definicion se
+# convertia en `Normal` sin decir nada.
 #
 # Run: python scripts/mutate.py --spec scripts/mutations/agent_approval_audit.toml
 
@@ -14,11 +18,15 @@ filter = "agent_"
 
 [[mutation]]
 id = "M1"
-file = "src/agent_sandbox.rs"
-filter = "agent_sandbox::tests::an_action_nobody_was_asked_about_is_not_logged_as_approved_by_the_user"
-invariant = "lo que nadie aprobo no se anota como aprobado por el usuario"
-before = '''                } else if self.approval_handler.is_some() {'''
-after = '''                } else if true {'''
+file = "src/agent_policy.rs"
+filter = "assistant::tests::an_agent_with_nobody_to_ask_does_not_write_the_file"
+invariant = "sin manejador de aprobacion, lo que necesita aprobacion no se ejecuta, en ningun nivel"
+before = '''            } else {
+                // Nobody to ask is a no (V568). Until then only `Paranoid`
+                // refused here, and every other level ran the action.
+                return Err(NO_APPROVAL_HANDLER.to_string());'''
+after = '''            } else if self.autonomy == AutonomyLevel::Paranoid {
+                return Err(NO_APPROVAL_HANDLER.to_string());'''
 occurrences = 1
 
 [[mutation]]
@@ -30,4 +38,61 @@ before = '''                    // less supervision than it asked for and nobody
                     severity: WarningSeverity::Error,'''
 after = '''                    // less supervision than it asked for and nobody was told.
                     severity: WarningSeverity::Warning,'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_sandbox.rs"
+filter = "agent_sandbox::tests::an_action_that_needs_approval_is_refused_when_there_is_nobody_to_ask"
+invariant = "el rechazo por no haber a quien preguntar se anota como tal, no como una denegacion cualquiera"
+before = '''                } else if reason == crate::agent_policy::NO_APPROVAL_HANDLER {'''
+after = '''                } else if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/user_interaction.rs"
+filter = "user_interaction::tests::only_a_plain_yes_from_the_person_approves_an_action"
+invariant = "solo un si de la persona aprueba; un no, una cancelacion o un tiempo agotado no"
+before = '''            UserResponse::Confirmed(true)
+        )
+    }
+}'''
+after = '''            UserResponse::Confirmed(_)
+        )
+    }
+}'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/assistant/integrations.rs"
+filter = "assistant::tests::an_agent_asks_the_person_behind_the_assistant_and_does_what_they_say"
+invariant = "un agente creado desde el asistente pregunta a la persona del asistente"
+before = '''        let validator = match &self.interaction_manager {'''
+after = '''        let validator = match &None::<Arc<InteractionManager>> {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::tests::a_paranoid_agent_asks_its_interaction_manager_before_a_tool_and_is_refused_without_one"
+invariant = "el sandbox propio de un agente pregunta a su gestor de interaccion"
+before = '''            let validator = match &self.interaction {'''
+after = '''            let validator = match &None::<Arc<InteractionManager>> {'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/assistant/integrations.rs"
+filter = "assistant::tests::a_headless_agent_approves_for_itself_and_leaves_it_written_down"
+invariant = "un agente sin persona aprueba por si mismo porque lo dice, no porque nadie pregunte"
+before = '''        let sandbox = Arc::new(RwLock::new(SandboxValidator::with_approval(
+            policy,
+            Arc::new(crate::user_interaction::InteractionApproval::new(
+                Arc::clone(&im),
+                profile.name.clone(),
+            )),
+        )));'''
+after = '''        let sandbox = Arc::new(RwLock::new(SandboxValidator::new(policy)));'''
 occurrences = 1

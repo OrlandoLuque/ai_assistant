@@ -440,6 +440,45 @@ pub struct InteractionLogEntry {
     pub timestamp: u64,
 }
 
+/// Asks the person behind an [`InteractionManager`] whether an action may run
+/// (V568): the bridge between the two ways this crate has of asking.
+///
+/// A sandbox asks an [`ApprovalHandler`](crate::agent_policy::ApprovalHandler)
+/// and an agent talks to its user through an `InteractionManager`, and until
+/// V568 nothing joined them: an agent could have a person to talk to and a
+/// sandbox with nobody to ask. Since a sandbox with nobody to ask now refuses
+/// what needs approval, this is what gives it somebody.
+///
+/// The question is a yes/no confirmation that names the action and its risk,
+/// and it goes through [`InteractionManager::ask`], so it is in the
+/// interaction log with its answer. **Only a plain yes approves**: a
+/// cancellation, a timeout or any other kind of answer is a no.
+pub struct InteractionApproval {
+    manager: Arc<InteractionManager>,
+    agent_name: String,
+}
+
+impl InteractionApproval {
+    /// Ask through `manager`, in the name of `agent_name`.
+    pub fn new(manager: Arc<InteractionManager>, agent_name: impl Into<String>) -> Self {
+        Self {
+            manager,
+            agent_name: agent_name.into(),
+        }
+    }
+}
+
+impl crate::agent_policy::ApprovalHandler for InteractionApproval {
+    fn request_approval(&self, action: &str, risk: crate::agent_policy::RiskLevel) -> bool {
+        let question = format!("Allow this action? {action} (risk: {risk:?})");
+        matches!(
+            self.manager
+                .ask(&self.agent_name, UserQuery::confirmation(question)),
+            UserResponse::Confirmed(true)
+        )
+    }
+}
+
 impl InteractionManager {
     pub fn new(handler: Arc<dyn UserInteractionHandler>, timeout_secs: u64) -> Self {
         Self {
@@ -584,6 +623,50 @@ fn now_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An interaction manager whose person answers every question with
+    /// `answer`, and the questions it was asked.
+    fn a_person_who_says(answer: UserResponse) -> Arc<InteractionManager> {
+        let handler = CallbackInteractionHandler::new(
+            move |_agent, _query| answer.clone(),
+            |_, _, _| {},
+            |_, _, _| {},
+        );
+        Arc::new(InteractionManager::new(Arc::new(handler), 5))
+    }
+
+    #[test]
+    fn only_a_plain_yes_from_the_person_approves_an_action() {
+        use crate::agent_policy::{ApprovalHandler, RiskLevel};
+
+        let yes = a_person_who_says(UserResponse::Confirmed(true));
+        let approval = InteractionApproval::new(Arc::clone(&yes), "coder");
+        assert!(approval.request_approval("ShellExec: cargo build", RiskLevel::Medium));
+        // It was asked through the manager, so it is in the log with its answer.
+        let log = yes.interaction_log();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].agent_name, "coder");
+        let question = log[0].query.question_text();
+        assert!(question.contains("ShellExec: cargo build"), "{question}");
+        assert!(question.contains("Medium"), "{question}");
+        assert!(matches!(log[0].query, UserQuery::Confirmation { .. }));
+
+        // Anything that is not a yes is a no.
+        for not_a_yes in [
+            UserResponse::Confirmed(false),
+            UserResponse::Cancelled,
+            UserResponse::Timeout,
+            UserResponse::Text("yes".to_string()),
+            UserResponse::Choices(vec![0]),
+        ] {
+            let manager = a_person_who_says(not_a_yes.clone());
+            let approval = InteractionApproval::new(manager, "coder");
+            assert!(
+                !approval.request_approval("FileDelete: /tmp/x", RiskLevel::High),
+                "{not_a_yes:?} approved"
+            );
+        }
+    }
 
     #[test]
     fn test_auto_approve_free_text() {

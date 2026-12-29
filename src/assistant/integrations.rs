@@ -95,9 +95,22 @@ impl AiAssistant {
             builder = builder.max_iterations(*max_iter);
         }
 
-        // Register OS tools into the agent's tool registry
+        // Register OS tools into the agent's tool registry. Their sandbox
+        // asks the person behind the assistant's interaction manager, if one
+        // was configured (V568); with none, what the profile's policy marks
+        // as needing approval is refused.
         let policy = profile.policy.clone();
-        let sandbox = Arc::new(RwLock::new(SandboxValidator::new(policy)));
+        let validator = match &self.interaction_manager {
+            Some(manager) => SandboxValidator::with_approval(
+                policy,
+                Arc::new(crate::user_interaction::InteractionApproval::new(
+                    Arc::clone(manager),
+                    profile.name.clone(),
+                )),
+            ),
+            None => SandboxValidator::new(policy),
+        };
+        let sandbox = Arc::new(RwLock::new(validator));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
         builder = builder.tool_registry(registry).sandbox(sandbox);
@@ -126,8 +139,19 @@ impl AiAssistant {
             .get_agent_profile(profile_name)
             .ok_or_else(|| anyhow::anyhow!("Agent profile '{}' not found", profile_name))?;
 
+        // "Headless" is a decision to approve without a person, and it is
+        // said here and nowhere else: the sandbox asks the auto-approving
+        // interaction manager built above, so every approval it gives is in
+        // that manager's log (V568). Until then the sandbox had nobody to ask
+        // and ran those actions anyway, with nothing written down.
         let policy = profile.policy.clone();
-        let sandbox = Arc::new(RwLock::new(SandboxValidator::new(policy)));
+        let sandbox = Arc::new(RwLock::new(SandboxValidator::with_approval(
+            policy,
+            Arc::new(crate::user_interaction::InteractionApproval::new(
+                Arc::clone(&im),
+                profile.name.clone(),
+            )),
+        )));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
 

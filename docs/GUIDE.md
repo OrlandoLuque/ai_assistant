@@ -10494,9 +10494,9 @@ SandboxValidator.validate(action)
 Allow / Deny / AskUser
 ```
 
-Two limits of that picture, both in the code today:
+Two things that picture does not show:
 
-- **"Ask" needs somebody to ask.** A `SandboxValidator` built without an approval handler --- which is what `AiAssistant::create_agent` and the agent builder do by default --- allows an action that needs approval, unless the policy is `Paranoid`. The audit trail records it as `AllowedUnasked` (until V567 it said `ApprovedByUser`). Pass a handler with `SandboxValidator::with_approval` if "needs approval" must mean "does not run unasked".
+- **"Ask" needs somebody to ask, and nobody is a no.** Since V568 a `SandboxValidator` with no approval handler **refuses** an action that needs approval, at every autonomy level, and its audit trail records `DeniedUnasked`. Until then only `Paranoid` refused and the others ran it. Who gets asked: an agent built with `.interaction(manager)`, or created by `AiAssistant::create_agent` on an assistant that has an interaction handler, asks that person through `InteractionApproval` (a yes/no question, logged; only a plain yes approves). `create_agent_headless` approves for itself and says so: its approvals are answers in the log of its auto-approving manager. For anything else, build the sandbox with `SandboxValidator::with_approval` and the handler you mean.
 - **The loop itself checks the tool's name, not what it does.** Every tool call reaches the validator as a low-risk `ToolCall`. Paths, commands and URLs are checked inside the tools that `register_os_tools` and the browser tools provide, with the sandbox they were registered with; a tool of your own is checked for nothing but its name.
 
 ### Integration

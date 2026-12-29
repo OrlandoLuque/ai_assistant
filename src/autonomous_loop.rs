@@ -1941,9 +1941,23 @@ impl AutonomousAgentBuilder {
     }
 
     pub fn build(self) -> AutonomousAgent {
-        let sandbox = self
-            .sandbox
-            .unwrap_or_else(|| Arc::new(RwLock::new(SandboxValidator::new(self.policy.clone()))));
+        // A sandbox of the builder's own asks the agent's interaction manager,
+        // if it has one (V568). With none, what needs approval is refused: a
+        // caller that wants it to run unasked passes its own sandbox with a
+        // handler that says so.
+        let sandbox = self.sandbox.unwrap_or_else(|| {
+            let validator = match &self.interaction {
+                Some(manager) => SandboxValidator::with_approval(
+                    self.policy.clone(),
+                    Arc::new(crate::user_interaction::InteractionApproval::new(
+                        Arc::clone(manager),
+                        self.name.clone(),
+                    )),
+                ),
+                None => SandboxValidator::new(self.policy.clone()),
+            };
+            Arc::new(RwLock::new(validator))
+        });
 
         AutonomousAgent {
             config: AutonomousAgentConfig {
@@ -2447,6 +2461,73 @@ Let me process the results."#;
         let result = agent.run("Use the forbidden tool");
         assert!(result.is_err());
         assert!(matches!(*agent.state(), AgentState::Failed(_)));
+    }
+
+    #[test]
+    fn a_paranoid_agent_asks_its_interaction_manager_before_a_tool_and_is_refused_without_one() {
+        use crate::user_interaction::{CallbackInteractionHandler, UserQuery, UserResponse};
+
+        // A model that calls `noop` once and then answers.
+        let model = || -> Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> {
+            Arc::new(|messages: &[LoopMessage]| {
+                if messages.iter().any(|m| m.role == LoopRole::Tool) {
+                    "done".to_string()
+                } else {
+                    r#"[{"name": "noop", "arguments": {}}]"#.to_string()
+                }
+            })
+        };
+        let tools = || {
+            let mut registry = ToolRegistry::new();
+            registry.register(
+                ToolBuilder::new("noop", "Do nothing").build(),
+                Arc::new(|_| Ok(ToolOutput::text("ok"))),
+            );
+            registry
+        };
+        // Under Paranoid every action needs approval, a tool call included.
+        let policy = || AgentPolicy::paranoid();
+
+        // With a person behind the agent, the builder's own sandbox asks them.
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&asked);
+        let manager = Arc::new(InteractionManager::new(
+            Arc::new(CallbackInteractionHandler::new(
+                move |agent: &str, query: UserQuery| {
+                    log.lock()
+                        .expect("log")
+                        .push(format!("{agent}: {}", query.question_text()));
+                    UserResponse::Confirmed(true)
+                },
+                |_, _, _| {},
+                |_, _, _| {},
+            )),
+            5,
+        ));
+        let mut agent = AutonomousAgent::builder("careful", model())
+            .policy(policy())
+            .tool_registry(tools())
+            .interaction(manager)
+            .max_iterations(5)
+            .build();
+        let result = agent.run("do it").expect("the person said yes");
+        assert_eq!(result.output, "done");
+        let asked = asked.lock().expect("log");
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(asked[0].starts_with("careful: "), "{}", asked[0]);
+        assert!(asked[0].contains("noop"), "{}", asked[0]);
+
+        // With nobody, the tool does not run.
+        let mut alone = AutonomousAgent::builder("careful", model())
+            .policy(policy())
+            .tool_registry(tools())
+            .max_iterations(5)
+            .build();
+        let err = alone.run("do it").expect_err("nobody to ask");
+        assert!(
+            err.contains(crate::agent_policy::NO_APPROVAL_HANDLER),
+            "{err}"
+        );
     }
 
     // -----------------------------------------------------------------------

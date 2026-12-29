@@ -5,6 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v452 (2026-12-30) - V568: una accion que necesitaba aprobacion se ejecutaba cuando no habia a quien preguntar; ahora se rechaza, y el agente pregunta a la persona que tiene detras (0.2.535)
+
+**Cambio de comportamiento, decidido por el autor el 29/12.** Hasta ahora
+`AgentPolicy::validate_action`, con una accion que la politica marca como
+«necesita aprobacion» y sin manejador de aprobacion, solo la rechazaba en
+`Paranoid`. En `Normal` y `Autonomous` la dejaba pasar. Y sin manejador era lo
+habitual: `AiAssistant::create_agent`, `create_agent_headless` y el constructor
+por defecto del agente creaban asi el sandbox. Con la politica por defecto, un
+agente escribia y borraba ficheros y ejecutaba comandos sin que nadie dijera
+que si.
+
+Ahora **no haber a quien preguntar es un no**, en todos los niveles. El motivo
+es `agent_policy::NO_APPROVAL_HANDLER` y el registro de auditoria lo anota como
+`AuditDecision::DeniedUnasked` (sustituye a `AllowedUnasked`, de V567, que ya no
+puede darse).
+
+Para que «preguntar» tenga a quien, se une lo que estaba separado: un sandbox
+preguntaba a un `ApprovalHandler` y un agente hablaba con su usuario por un
+`InteractionManager`, y nada los conectaba. `user_interaction::InteractionApproval`
+hace la pregunta por el gestor de interaccion: una confirmacion de si o no que
+nombra la accion y su riesgo, queda en el registro de interaccion con su
+respuesta, y **solo un si aprueba** (una cancelacion o un tiempo agotado, no).
+Lo usan los tres caminos:
+
+| Camino | A quien pregunta ahora |
+|---|---|
+| `AiAssistant::create_agent` | a la persona del asistente, si tiene manejador de interaccion; si no, a nadie y se rechaza |
+| `AiAssistant::create_agent_headless` | a su gestor de aprobacion automatica: aprueba por si mismo **porque lo dice**, y cada aprobacion queda en el registro |
+| `AutonomousAgentBuilder::build` sin sandbox propio | al gestor de `.interaction(..)`, si lo hay |
+
+**Lo que se rompio, medido antes de arreglar nada: ninguna prueba.** 9.400 y
+8.031 pruebas de libreria, 214 de integracion y los 694 de la bateria de
+extremo a extremo pasaron con el cierre puesto. No porque no afectara a nada,
+sino porque ninguna ejercitaba a un agente que escribiera o ejecutara algo sin
+manejador: las del bucle ya pasaban uno, y `create_agent` y
+`create_agent_headless` no tenian ni una prueba ni un solo uso en el
+repositorio. Ahora tienen tres.
+
+**A quien afecta fuera:** a quien construya un `SandboxValidator::new(politica)`
+y espere que sus herramientas escriban o ejecuten. Tiene que pasar un manejador
+(`with_approval`). `ai_portable_kit` no usa nada de esto (medido con `grep`).
+
+**Lo que NO es:** el bucle sigue validando cada herramienta por su nombre, como
+una llamada de riesgo bajo; las rutas, comandos y URL se comprueban dentro de
+las herramientas del sistema y del navegador. Y `AutonomyLevel::Autonomous`
+sigue sin mover el umbral por si solo, aunque su documentacion diga que solo
+pide aprobacion para lo critico. Las dos cosas son el siguiente cambio.
+
+**Verificacion:** 6 pruebas nuevas (el puente, el rechazo en los tres niveles,
+los tres caminos del asistente y el sandbox propio del agente) y 7 mutaciones
+en `agent_approval_audit.toml`, mueren las 7.
+Bateria de puertas: 37 de 37 en verde. Tests: 9.405 con `FEATURES_STD` (+5; 4
+ignorados); el minimo no se mueve, 5.412. Las cifras publicas se actualizan con
+el ultimo cambio de la noche.
+
 ## [Unreleased] - v451 (2026-12-29) - V567: el registro de auditoria de un agente anotaba como «aprobado por el usuario» lo que nadie habia aprobado, y un nivel de autonomia mal escrito se convertia en `Normal` (0.2.534)
 
 Salio de auditar `agent_policy.rs`, `agent_wiring.rs` y `autonomous_loop.rs`

@@ -23,12 +23,12 @@ pub enum AuditDecision {
     ApprovedByUser,
     /// Required approval and user denied.
     DeniedByUser,
-    /// Required approval, **nobody was there to ask**, and it went ahead
-    /// (V567). A validator without an approval handler lets such an action
-    /// through unless the policy is `Paranoid`, and until V567 this log wrote
-    /// it down as `ApprovedByUser`: an audit trail naming an approval that
-    /// never happened.
-    AllowedUnasked,
+    /// Required approval, **nobody was there to ask**, and it was refused
+    /// (V568). Until V568 a validator without an approval handler let such an
+    /// action through unless the policy was `Paranoid`, and until V567 this
+    /// log wrote it down as `ApprovedByUser`: an audit trail naming an
+    /// approval that never happened.
+    DeniedUnasked,
 }
 
 /// A single entry in the audit log.
@@ -132,12 +132,12 @@ impl SandboxValidator {
         {
             Ok(()) => {
                 // Determine if approval was needed
-                let decision = if !self.policy.needs_approval(action) {
-                    AuditDecision::Approved
-                } else if self.approval_handler.is_some() {
+                // An action that needed approval only gets here when a
+                // handler said yes: without one it is refused below.
+                let decision = if self.policy.needs_approval(action) {
                     AuditDecision::ApprovedByUser
                 } else {
-                    AuditDecision::AllowedUnasked
+                    AuditDecision::Approved
                 };
                 self.log_entry(action, decision, risk, None);
                 Ok(())
@@ -145,6 +145,8 @@ impl SandboxValidator {
             Err(reason) => {
                 let decision = if reason.contains("denied by user") {
                     AuditDecision::DeniedByUser
+                } else if reason == crate::agent_policy::NO_APPROVAL_HANDLER {
+                    AuditDecision::DeniedUnasked
                 } else {
                     AuditDecision::Denied
                 };
@@ -300,7 +302,9 @@ mod tests {
     // point is to exercise the policy/sandbox paths without a human in the loop.
     #![allow(deprecated)]
     use super::*;
-    use crate::agent_policy::{AgentPolicyBuilder, AutoApproveAll, AutoDenyAll, InternetMode};
+    use crate::agent_policy::{
+        AgentPolicyBuilder, AutoApproveAll, AutoDenyAll, AutonomyLevel, InternetMode,
+    };
 
     #[test]
     fn test_validate_file_read_allowed() {
@@ -329,16 +333,38 @@ mod tests {
     }
 
     #[test]
-    fn an_action_nobody_was_asked_about_is_not_logged_as_approved_by_the_user() {
-        // A command needs approval under the default threshold. With no
-        // handler it goes ahead, and until V567 the log said a user approved.
+    fn an_action_that_needs_approval_is_refused_when_there_is_nobody_to_ask() {
+        // A command needs approval under the default threshold. Until V568 a
+        // sandbox with no handler ran it at every level but Paranoid, and
+        // until V567 its log said a user had approved.
         let policy = AgentPolicyBuilder::new().allow_command("cargo").build();
-        let mut unasked = SandboxValidator::new(policy.clone());
-        assert!(unasked.validate_command("cargo build").is_ok());
-        assert_eq!(
-            unasked.audit_log()[0].decision,
-            AuditDecision::AllowedUnasked
-        );
+        for autonomy in [
+            AutonomyLevel::Paranoid,
+            AutonomyLevel::Normal,
+            AutonomyLevel::Autonomous,
+        ] {
+            let policy = AgentPolicyBuilder::new()
+                .allow_command("cargo")
+                .autonomy(autonomy)
+                .build();
+            // Autonomous only asks about critical actions; this one is not.
+            let needs =
+                policy.needs_approval(&ActionDescriptor::new(ActionType::ShellExec, "cargo build"));
+            let mut unasked = SandboxValidator::new(policy);
+            let outcome = unasked.validate_command("cargo build");
+            if needs {
+                let err = outcome.expect_err("nobody to ask is a no");
+                assert_eq!(err.message, crate::agent_policy::NO_APPROVAL_HANDLER);
+                assert_eq!(
+                    unasked.audit_log()[0].decision,
+                    AuditDecision::DeniedUnasked,
+                    "{autonomy:?}"
+                );
+            } else {
+                assert!(outcome.is_ok(), "{autonomy:?}");
+                assert_eq!(unasked.audit_log()[0].decision, AuditDecision::Approved);
+            }
+        }
 
         // With somebody to ask who says yes, it is their approval.
         let handler: Arc<dyn ApprovalHandler> = Arc::new(AutoApproveAll);
