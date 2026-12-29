@@ -55,6 +55,10 @@ use crate::error::{AdvancedMemoryError, AiError};
 /// service, which does not know.
 pub const UNKNOWN_MODEL: &str = "unknown";
 
+/// What a history entry carries as its model when the event is about the
+/// procedure and not about one model: a proposal accepted or rejected.
+pub const ALL_MODELS: &str = "*";
+
 /// How many uses the initial confidence counts as.
 pub const PRIOR_WEIGHT: f64 = 2.0;
 
@@ -278,10 +282,29 @@ pub struct ProcedureProposal {
 pub struct Standing {
     /// Expected success rate.
     pub mean: f64,
-    /// The optimistic side: mean + [`DOUBT_Z`] standard deviations.
+    /// The optimistic side: mean + [`DOUBT_Z`] standard deviations, and never
+    /// more than 1. It is a success rate: with few outcomes the normal
+    /// approximation runs past the top, and until V566 the auditor printed
+    /// "at most 107 %".
     pub upper: f64,
     /// Observations of this model's own (or of all, for the aggregate).
     pub observations: f64,
+}
+
+impl Standing {
+    /// The observations as a reader counts them: "14 outcomes", "1 outcome",
+    /// and "2.5 outcomes" only when a weighted report left a fraction (V566).
+    /// They are stored as a float because a report can weigh less than one;
+    /// printed as one, every count read "14.0".
+    pub fn observations_text(&self) -> String {
+        let n = self.observations;
+        if (n - n.round()).abs() < 1e-9 {
+            let whole = n.round() as i64;
+            format!("{whole} outcome{}", if whole == 1 { "" } else { "s" })
+        } else {
+            format!("{n:.1} outcomes")
+        }
+    }
 }
 
 /// The rule itself. `prior` is the initial confidence, `own` the model's
@@ -299,7 +322,7 @@ pub(crate) fn standing(prior: f64, own: ModelTally, pooled: ModelTally) -> Stand
     let variance = alpha * beta / (n * n * (n + 1.0));
     Standing {
         mean,
-        upper: mean + DOUBT_Z * variance.sqrt(),
+        upper: (mean + DOUBT_Z * variance.sqrt()).min(1.0),
         observations: own.total(),
     }
 }
@@ -967,7 +990,7 @@ impl ProceduralStore {
         self.log(HistoryEntry {
             at: now,
             procedure_id: id,
-            model: "*".to_string(),
+            model: ALL_MODELS.to_string(),
             event: HistoryEvent::ProposalAccepted {
                 proposal_id: proposal_id.to_string(),
                 version: version + 1,
@@ -997,7 +1020,7 @@ impl ProceduralStore {
         self.log(HistoryEntry {
             at: now,
             procedure_id: id,
-            model: "*".to_string(),
+            model: ALL_MODELS.to_string(),
             event: HistoryEvent::ProposalRejected {
                 proposal_id: proposal_id.to_string(),
                 reason: reason.to_string(),
@@ -1448,6 +1471,50 @@ fn append_line(path: &std::path::Path, entry: &HistoryEntry) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_optimistic_side_of_a_success_rate_is_never_above_one() {
+        // Fourteen successes and no failure: the mean is 0.94 and the normal
+        // approximation puts mean + 1.645 sd at 1.03. The auditor printed
+        // "at most 103 %".
+        let own = ModelTally {
+            successes: 14.0,
+            failures: 0.0,
+        };
+        let st = standing(0.5, own, ModelTally::default());
+        assert!(st.mean > 0.93 && st.mean < 0.95, "{}", st.mean);
+        assert_eq!(st.upper, 1.0);
+        // Nothing observed, a high prior: the same.
+        assert_eq!(
+            standing(0.8, ModelTally::default(), ModelTally::default()).upper,
+            1.0
+        );
+        // Where it does not reach the top it is left as it was.
+        let mixed = ModelTally {
+            successes: 3.0,
+            failures: 2.0,
+        };
+        let st = standing(0.5, mixed, ModelTally::default());
+        assert!(st.upper > st.mean && st.upper < 1.0, "{}", st.upper);
+    }
+
+    #[test]
+    fn observations_read_as_a_count_and_keep_a_fraction_only_if_there_is_one() {
+        let text = |n: f64| {
+            Standing {
+                mean: 0.5,
+                upper: 0.5,
+                observations: n,
+            }
+            .observations_text()
+        };
+        assert_eq!(text(14.0), "14 outcomes");
+        assert_eq!(text(1.0), "1 outcome");
+        assert_eq!(text(0.0), "0 outcomes");
+        assert_eq!(text(2.5), "2.5 outcomes");
+        // A sum of weights that lands on a whole number is a whole number.
+        assert_eq!(text(0.1 + 0.2 + 0.7), "1 outcome");
+    }
 
     fn store_with(id: &str, initial: f64) -> ProceduralStore {
         let mut s = ProceduralStore::new(10);

@@ -315,3 +315,27 @@ before = """    text.split(|c: char| !c.is_alphanumeric())"""
 after = """    text.split(char::is_whitespace)"""
 occurrences = 1
 
+
+# --- V566: lo que se vio al mirar el auditor ---------------------------------
+#
+# Con pocos resultados la aproximacion normal se pasa del techo: el auditor
+# decia «at most 103 %» y «at most 107 %». Y cada recuento salia con un decimal
+# que casi nunca tenia: «14.0 outcomes», «0.0 outcomes».
+
+[[mutation]]
+id = "M24"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "procedure_learning::tests::the_optimistic_side_of_a_success_rate_is_never_above_one"
+invariant = "el lado optimista de una tasa de exito no pasa de 1"
+before = '''        upper: (mean + DOUBT_Z * variance.sqrt()).min(1.0),'''
+after = '''        upper: mean + DOUBT_Z * variance.sqrt(),'''
+occurrences = 1
+
+[[mutation]]
+id = "M25"
+file = "src/advanced_memory/procedure_learning.rs"
+filter = "procedure_learning::tests::observations_read_as_a_count_and_keep_a_fraction_only_if_there_is_one"
+invariant = "un resultado es «1 outcome», no «1 outcomes»"
+before = '''            format!("{whole} outcome{}", if whole == 1 { "" } else { "s" })'''
+after = '''            format!("{whole} outcome{}", if whole == 0 { "" } else { "s" })'''
+occurrences = 1

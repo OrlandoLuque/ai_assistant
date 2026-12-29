@@ -15,7 +15,7 @@
 //! `feedback_auditable_subsystems`.
 
 use ai_assistant::advanced_memory::{
-    HistoryEntry, HistoryEvent, ProceduralStore, Procedure, ProposalStatus,
+    HistoryEntry, HistoryEvent, ProceduralStore, Procedure, ProposalStatus, ALL_MODELS,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -57,10 +57,15 @@ impl Default for ProceduresAuditApp {
             history: Vec::new(),
             unreadable_history_lines: 0,
             selected: None,
-            status: "Press 'Reload' to read the store.".into(),
+            status: String::new(),
         };
         if PathBuf::from(&app.file_input).is_file() {
             app.reload();
+        } else {
+            // Say what is wrong with the path, not "press Reload": pressing
+            // it would only say this (V566). Short, because the path is in
+            // the field beside it and a second copy runs off the window.
+            app.status = "There is no file at that path.".to_string();
         }
         app
     }
@@ -77,6 +82,32 @@ fn state_of(p: &Procedure, model: &str) -> (&'static str, egui::Color32) {
         ("offered", egui::Color32::from_rgb(90, 190, 110))
     } else {
         ("not offered", egui::Color32::from_rgb(220, 90, 90))
+    }
+}
+
+/// "1 entry", "2 entries": a count with the noun that goes with it. The window
+/// said "1 entries" until somebody looked at it (V566).
+fn counted(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A filled dot of the state's colour, drawn and not typed: the default font
+/// has no "●", so the glyph came out as an empty box (V566). The word beside
+/// it carries the meaning; this only helps the eye find it.
+fn state_dot(ui: &mut egui::Ui, colour: egui::Color32) {
+    let side = ui.text_style_height(&egui::TextStyle::Body);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side * 0.8, side), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), side * 0.28, colour);
+}
+
+/// Who a history entry is about, for a reader: the model, or "all models"
+/// where the entry carries the marker for an event about the procedure.
+fn about(model: &str) -> &str {
+    if model == ALL_MODELS {
+        "(all models)"
+    } else {
+        model
     }
 }
 
@@ -143,8 +174,14 @@ impl eframe::App for ProceduresAuditApp {
                 let stats = store.statistics();
                 ui.heading(format!("Procedures ({})", store.len()));
                 ui.label(format!(
-                    "{} archived, {} on trial, {} pending proposal(s)",
-                    stats.archived_pairs, stats.on_trial_pairs, stats.pending_proposals
+                    "{} archived, {} on trial, {}",
+                    stats.archived_pairs,
+                    stats.on_trial_pairs,
+                    counted(
+                        stats.pending_proposals,
+                        "pending proposal",
+                        "pending proposals"
+                    )
                 ));
                 ui.separator();
                 let mut clicked = None;
@@ -163,7 +200,10 @@ impl eframe::App for ProceduresAuditApp {
                             label.push_str(&format!("  [{} on trial]", p.on_trial_for.len()));
                         }
                         if pending > 0 {
-                            label.push_str(&format!("  [{pending} proposal(s)]"));
+                            label.push_str(&format!(
+                                "  [{}]",
+                                counted(pending, "proposal", "proposals")
+                            ));
                         }
                         let selected = self.selected.as_deref() == Some(p.id.as_str());
                         if ui.selectable_label(selected, label).clicked() {
@@ -204,22 +244,29 @@ impl ProceduresAuditApp {
                         self.history = entries;
                         self.unreadable_history_lines = unreadable;
                         self.status = format!(
-                            "{} procedure(s), {} history entries",
-                            store.len(),
-                            self.history.len()
+                            "{}, {}",
+                            counted(store.len(), "procedure", "procedures"),
+                            counted(self.history.len(), "history entry", "history entries")
                         );
                     }
                     Err(_) => {
                         self.history.clear();
                         self.unreadable_history_lines = 0;
-                        self.status =
-                            format!("{} procedure(s), no history file beside it", store.len());
+                        self.status = format!(
+                            "{}, no history file beside it",
+                            counted(store.len(), "procedure", "procedures")
+                        );
                     }
                 }
                 if let Some(sel) = &self.selected {
                     if store.get(sel).is_none() {
                         self.selected = None;
                     }
+                }
+                // Something to read as soon as the store is open: the first
+                // procedure, unless one was already chosen (V566).
+                if self.selected.is_none() {
+                    self.selected = store.all().first().map(|p| p.id.clone());
                 }
                 self.store = Some(store);
             }
@@ -255,12 +302,12 @@ impl ProceduresAuditApp {
             let (state, colour) = state_of(p, m);
             let st = p.standing(Some(m));
             ui.horizontal(|ui| {
-                ui.colored_label(colour, "●");
+                state_dot(ui, colour);
                 ui.label(format!(
-                    "{m}: {state} — expects {:.0} %, at most {:.0} %, {:.1} outcomes",
+                    "{m}: {state} — expects {:.0} %, at most {:.0} %, {}",
                     st.mean * 100.0,
                     st.upper * 100.0,
-                    st.observations
+                    st.observations_text()
                 ));
             });
             if let Some(note) = p.archived_for.get(m) {
@@ -305,6 +352,10 @@ impl ProceduresAuditApp {
                     "    ai_cli procedures accept {} --file \"{}\"",
                     x.id, self.file_input
                 ));
+                ui.monospace(format!(
+                    "    ai_cli procedures reject {} --reason \"...\" --file \"{}\"",
+                    x.id, self.file_input
+                ));
             }
         }
 
@@ -332,7 +383,10 @@ impl ProceduresAuditApp {
             .iter()
             .filter(|e| e.procedure_id == p.id)
             .collect();
-        ui.strong(format!("History ({} entries, times in UTC)", mine.len()));
+        ui.strong(format!(
+            "History ({}, times in UTC)",
+            counted(mine.len(), "entry", "entries")
+        ));
         if self.unreadable_history_lines > 0 {
             ui.colored_label(
                 egui::Color32::YELLOW,
@@ -346,7 +400,7 @@ impl ProceduresAuditApp {
             ui.label(format!(
                 "{}  {}  {}",
                 e.at.format("%Y-%m-%d %H:%M"),
-                e.model,
+                about(&e.model),
                 describe(&e.event)
             ));
         }

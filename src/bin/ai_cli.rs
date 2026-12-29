@@ -6053,10 +6053,10 @@ fn procedures_state(p: &ai_assistant::advanced_memory::Procedure, model: &str) -
         "not offered"
     };
     format!(
-        "{state} (expects {:.0} %, at most {:.0} %, {:.1} outcomes)",
+        "{state} (expects {:.0} %, at most {:.0} %, {})",
         st.mean * 100.0,
         st.upper * 100.0,
-        st.observations
+        st.observations_text()
     )
 }
 
@@ -6222,11 +6222,14 @@ fn procedures_show(
                     }
                     _ => "(an event this version does not know)".to_string(),
                 };
-                println!(
-                    "  {}  {:<24} {what}",
-                    e.at.format("%Y-%m-%d %H:%M"),
-                    e.model
-                );
+                // The marker of an event about the procedure itself reads as
+                // what it means (V566).
+                let about = if e.model == ai_assistant::advanced_memory::ALL_MODELS {
+                    "(all models)"
+                } else {
+                    e.model.as_str()
+                };
+                println!("  {}  {:<24} {what}", e.at.format("%Y-%m-%d %H:%M"), about);
             }
             if unreadable > 0 {
                 println!("  ({unreadable} line(s) of the file could not be read)");

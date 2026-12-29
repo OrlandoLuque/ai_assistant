@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v450 (2026-12-29) - V566: la ventana del auditor de procedimientos, mirada por primera vez: decia «como mucho 107 %», «0.0 outcomes» y «1 entries», y su punto de color era una caja vacia (0.2.533)
+
+`ai_procedures_gui` entro en V543 compilado y con clippy limpio, sin que nadie
+lo hubiera abierto. Abierto sobre un almacen de prueba de seis procedimientos y
+mirado en captura, salieron ocho cosas que ninguna prueba veia, porque cada una
+era un texto correcto en el sitio equivocado o un numero con un formato que no
+le tocaba:
+
+| Lo que se veia | Lo que era | Ahora |
+|---|---|---|
+| «expects 94 %, at most 103 %» | el lado optimista de la tasa de exito, media mas 1,645 desviaciones, sin techo | `Standing::upper` no pasa de 1 |
+| «14.0 outcomes», «0.0 outcomes» | los resultados son un `f64` porque un informe puede pesar menos de uno | «14 outcomes», «1 outcome», y el decimal solo si lo hay |
+| una caja hueca antes de cada modelo | el «●» de color no esta en la fuente por defecto | el punto se dibuja, no se escribe |
+| «History (1 entries…)», «1 proposal(s)» | plurales fijos | «1 entry», «1 proposal» |
+| un «\*» en la columna del modelo | la marca de un evento que es del procedimiento y no de un modelo | «(all models)», y la marca es la constante `ALL_MODELS` |
+| «Select a procedure…» al abrir | nada seleccionado | se abre con el primero |
+| «Press 'Reload' to read the store» con una ruta que no existe | el estado inicial no miraba el fichero | «There is no file at that path.» |
+| solo la orden para aceptar una propuesta | faltaba la otra decision | tambien la de rechazarla |
+
+Las tres primeras filas se veian igual en `ai_cli procedures`, que usa el mismo
+`Standing`; el arreglo esta en la libreria y lo heredan los dos.
+
+**Como se miro.** `PrintWindow`, que sirvio para la ventana del kit, devuelve
+aqui un rectangulo blanco: egui pinta por la tarjeta grafica. Lo que funciono
+fue un parche temporal, que no se comitea, con el que la app pide su propia
+captura a egui (`ViewportCommand::Screenshot`), la escribe y se cierra, abierta
+con `with_active(false)` para no tomar el foco. Seis estados en claro y en
+oscuro, antes y despues.
+
+**Un fallo mio al mirar:** el primer lanzamiento abrio una consola (el binario
+de depuracion es de consola) y esa consola se puso delante de la terminal del
+autor unos diez segundos. Los siguientes fueron sin consola (`CreateNoWindow`),
+y en todos se midio que el primer plano no cambiaba.
+
+**Lo que NO es:** no es una revision de accesibilidad ni de contraste medido; es
+haberla mirado. La ventana sigue siendo de solo lectura. No se probo el
+redimensionado, ni un almacen de cientos de procedimientos, ni la pantalla con
+escalado distinto de 100 %.
+
+**Verificacion:** 2 pruebas en la libreria (el techo y el recuento) y 2
+mutaciones (M24 y M25 de `procedure_learning.toml`), mueren las dos. Lo de la
+ventana se comprobo mirando las capturas de despues, que es como se encontro.
+Bateria de puertas: 37 de 37 en verde, la misma que V565. 9398 tests con
+`FEATURES_STD`.
+
 ## [Unreleased] - v449 (2026-12-29) - V565: el servicio de memoria ofrecia procedimientos y recogia sus resultados, pero no dejaba archivarlos a mano ni revisar sus propuestas (0.2.532)
 
 La mitad de revision de V543 ---archivar, restaurar, proponer pasos, aceptar y
