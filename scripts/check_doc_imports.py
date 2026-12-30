@@ -177,6 +177,11 @@ def module_of(path: str) -> str:
     return "" if m == "lib" else m.replace("/", "::")
 
 
+# A macro marked `#[macro_export]` is importable from the crate root, whatever
+# module it is written in. An ordinary `macro_rules!` is not importable at all.
+EXPORTED_MACRO = re.compile(r"#\[macro_export[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*macro_rules!\s*(\w+)")
+
+
 class Crate:
     """Which names each module offers, following `pub use` chains."""
 
@@ -197,6 +202,7 @@ class Crate:
                 mod = module_of(p)
                 text = open(p, encoding="utf-8", errors="replace").read()
                 self.declared.setdefault(mod, set()).update(DECL.findall(text))
+                self.declared.setdefault("", set()).update(EXPORTED_MACRO.findall(text))
                 named = self.named.setdefault(mod, set())
                 globs = self.globs.setdefault(mod, set())
                 for body in REEXPORT.findall(text):

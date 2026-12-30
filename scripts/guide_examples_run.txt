@@ -8,39 +8,169 @@
 # shared with a test running in parallel. Blocks that only build a config say
 # little, but they cost nothing and they do run.
 
+2. Streaming #1
+2. Streaming #2
+3. Synchronous Generation #1
+4. Sessions #1
+5. Context Window #1
+6. Preference Extraction #1
+7. RAG (Retrieval-Augmented Generation) #2
+7. RAG (Retrieval-Augmented Generation) #3
+7. RAG (Retrieval-Augmented Generation) #4
+7. RAG (Retrieval-Augmented Generation) #7
+7. RAG (Retrieval-Augmented Generation) #8
+7. RAG (Retrieval-Augmented Generation) #9
+7. RAG (Retrieval-Augmented Generation) #10
+7. RAG (Retrieval-Augmented Generation) #11
+7. RAG (Retrieval-Augmented Generation) #12
+8. Multi-User Support #1
+9. Notes System #1
+10. Analysis Tools #1
+10. Analysis Tools #2
+10. Analysis Tools #4
+11. Security Features #1
+13. Decision Trees #1
+13. Decision Trees #2
+13. Decision Trees #3
+13. Decision Trees #4
+14. Tool Use / Tool Registry #1
+15. Function Calling (OpenAI-compatible) #1
 16. Agent Framework #1
+18. Persistence & Export #1
+19. Vision & Multimodal #1
+20. Structured Output #1
+20. Structured Output #2
+21. Model Profiles #1
+22. Prompt Templates #1
+23. Model Routing #1
 25. Response Caching #1
 27. Embedding Cache #1
 28. Streaming Metrics #1
+29. Retry & Circuit Breaker #1
 39. Adaptive Thinking #2
+39. Adaptive Thinking #3
 39. Adaptive Thinking #4
+39. Adaptive Thinking #5
+39. Adaptive Thinking #7
+41. Retry with Backoff #1
 42. Conversation Compaction #1
 43. API Key Rotation #1
+45. Journal Sessions (JSONL) #1
+46. Encrypted Sessions #1
+47. Binary Storage #1
+48. Log Redaction #1
+49. HTTP Client Port #2
+49. HTTP Client Port #3
+49. HTTP Client Port #4
+49. HTTP Client Port #5
+50. Vector Database Backends #1
+50. Vector Database Backends #2
+50. Vector Database Backends #5
 50. Vector Database Backends #6
+51. Distributed Computing #1
 51. Distributed Computing #2
 51. Distributed Computing #3
 51. Distributed Computing #4
+52. Distributed Networking #3
+52. Distributed Networking #4
+53. Autonomous Agents #2
+53. Autonomous Agents #4
+53. Autonomous Agents #5
+53. Autonomous Agents #9
+54. Knowledge Graphs #1
+54. Knowledge Graphs #2
+57. Feed Monitor #1
 58. Content Versioning #1
+58. Content Versioning #2
+62. HTTP API Server #2
+66. Request Signing #1
+67. Request Queue #2
 69. Model Ensemble #1
+70. Prompt Optimizer #1
+73. OpenAPI Export #2
+74. Model Capability Registry #1
 76. REPL/CLI, Neural Reranking & A/B Testing #1
 76. REPL/CLI, Neural Reranking & A/B Testing #2
+77. Cost Tracking & Multi-Modal RAG #2
+77. Cost Tracking & Multi-Modal RAG #3
 77. Cost Tracking & Multi-Modal RAG #4
+78. UI Framework Hooks #2
+78. UI Framework Hooks #3
+79. Agent Graph Visualization #2
+79. Agent Graph Visualization #3
+79. Agent Graph Visualization #4
+80. Embedding Providers: Unified Embedding API #3
 83. LLM-as-Judge Evaluation #1
+83. LLM-as-Judge Evaluation #2
+83. LLM-as-Judge Evaluation #3
+83. LLM-as-Judge Evaluation #4
+83. LLM-as-Judge Evaluation #5
+84. Guardrail Pipeline #2
+85. Unified Tool Calling #2
 91. RAPTOR -- Hierarchical Retrieval #1
+95. Advanced Memory #1
+96. Online Evaluation #1
+97. Context Composition #1
 97b. Adaptive Context Budget Configuration (V74) #1
+98. Provider Registry #1
+99. Multi-Layer Knowledge Graph Improvements #1
+100. P2P Network Hardening #1
 104. Advanced Prompt Optimization (v5) #1
 106. OTel GenAI Semantic Conventions #1
 108. Durable Execution #1
+109. Declarative Agent Definitions #1
+110. Constrained Decoding #1
 112. Streaming Guardrails #1
+113. MCP Spec Completeness (Elicitation, Audio, Batching, Completions) #1
+115. Human-in-the-Loop (HITL) #1
 118. Advanced RAG v2 #1
+119. Agent Evaluation & Red Teaming #1
+120. MCTS Planning & Reasoning #1
+124. Response Compression #1
 125. Rate Limiting #1
+127. Audit Logging #1
 128. API Versioning #1
+129. Structured Error Responses #1
+130. Compressed Memory Snapshots #1
 132. TLS / HTTPS (Native) #1
+136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #1
 136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #4
+136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #5
+136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #7
+137. Routing Enhancements: Composite Rewards, Preferences, and Context #2
+137. Routing Enhancements: Composite Rewards, Preferences, and Context #3
+137. Routing Enhancements: Composite Rewards, Preferences, and Context #4
+137. Routing Enhancements: Composite Rewards, Preferences, and Context #5
 139. Eval Suite — Benchmark Suites #1
+139. Eval Suite — Benchmark Suites #2
 142. Enrichment Config — Full Pipeline Configuration #1
+147. Diagnostic Logging #1
+154. Load Shedding #1
+158. V44 — Procedural Memory Integration #1
+158. V44 — Procedural Memory Integration #2
 160. V47 — Distributed Log Correlation #1
+163. Distributed MapReduce (V50) #1
 163. Distributed MapReduce (V50) #2
+164. Agent Methodology (V62) #2
+164. Agent Methodology (V62) #4
+165. Browser Policy — Controlling Browser Automation Safety #2
+165. Browser Policy — Controlling Browser Automation Safety #3
+166. Tool Safety Profiles & Snapshot Rollback #2
+167. Sandbox Validator — Action-Level Security #1
+167. Sandbox Validator — Action-Level Security #2
+168. Complete Agent Configuration Guide #3
+168. Complete Agent Configuration Guide #4
 169. Rate Limit Strategy (V62) #1
+169. Rate Limit Strategy (V62) #2
+170. Cancellation Propagation (V62) #2
+170. Cancellation Propagation (V62) #3
+179. Audio Effect Chain #1
+180. Speaker Diarization (Auto-detect Speakers) #1
 185. LLM Enhancement — Optional Module Improvement #1
+189. Audio Effects — Creative + Industrial Noise #1
+189. Audio Effects — Creative + Industrial Noise #2
 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #1
+191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #2
+191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #3
+191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #4
+192. Configuring a `#[non_exhaustive]` Config: `with_*` Setters (V446) #2

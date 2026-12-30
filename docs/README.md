@@ -147,7 +147,8 @@ Documentation drifts silently, so some of it is enforced:
   the reader sees it, and fails when that file is not what the guide generates today, so an
   `assert!` in the guide is an assertion CI runs. It also checks itself: a `cargo check` that
   answers without having compiled the file the gate had just written is exit 2, not a green
-  (that happened once, and the gate said 320 of 320 compiled while 166 did not).
+  (that happened once, and the gate said 320 of 320 compiled while 166 did not). A block
+  fenced ```` ```rust,compile_fail ```` is checked the other way round: it must not compile.
 - `scripts/check_config_constructible.py` — a `#[non_exhaustive]` struct that a public
   function takes as an argument must be configurable from another crate **in one
   expression**. Measured 2026-10-26: **174 of 316** such structs were not. The attribute

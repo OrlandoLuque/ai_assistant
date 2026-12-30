@@ -2498,6 +2498,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `rag`
 
+**In this crate**: not implemented. There is a configuration and one method, `summarize_group`, that asks a model to summarise a group of chunks. Nothing builds the tree, stores its levels or searches them.
+
 ---
 
 ## 62. Event-Driven Workflows
@@ -2656,6 +2658,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `distributed`
 
+**In this crate**: `QuorumConfig` works out the numbers, a node can wait for a write quorum, and it keeps writes for peers that are down (hinted handoff). Read repair is not implemented: there is a type for it and no code that repairs.
+
 ---
 
 ## 72. Voice Activity Detection (VAD)
@@ -2675,6 +2679,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **Provider routing**: For images, the pipeline supports providers like DALL-E, Stable Diffusion, and Flux. For video, it supports Runway, Sora, and Replicate. Each provider has different capabilities (resolution ranges, aspect ratios, generation speed), and the pipeline can route based on requested parameters or cost constraints. The polling mechanism for video generation handles the inherent asynchrony — video jobs can take minutes to complete, so the pipeline submits the job and checks status at configurable intervals until the output is ready or a timeout is reached.
 
 **Feature flag**: `core`
+
+**In this crate**: the DALL-E, Stable Diffusion and Replicate image providers make their calls. The Flux and local image providers, the image-edit providers and the three video providers (Runway, Sora, Replicate) check the request and return `ProviderUnavailable`.
 
 ---
 
@@ -2696,6 +2702,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `eval`
 
+**In this crate**: the algorithm is there and the evaluation is not: no model is called, and every candidate is credited with the expected answer. The frontier it returns says nothing yet about the quality of a prompt.
+
 ---
 
 ## 76. MIPROv2
@@ -2705,6 +2713,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **Why three phases**: Each phase builds on the previous one. Bootstrap ensures demonstrations are relevant and correct — they come from actual successful executions, not hand-crafted examples. Proposal ensures instructions are diverse — the LLM generates variations that a human might not think of. Search ensures the final combination is optimal — it explores the combinatorial space of instruction-plus-demo pairings systematically rather than relying on intuition.
 
 **Feature flag**: `eval`
+
+**In this crate**: no model proposes instructions or runs the prompt: candidates are scored with a placeholder, and the `Bayesian` strategy samples at random like `Random`.
 
 ---
 
@@ -2801,6 +2811,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **The fundamental idea**: Long-running workflows — data pipelines, multi-step agent tasks, approval chains — are vulnerable to crashes, restarts, and network failures. Durable execution solves this by automatically persisting state at every workflow step. Each step's input and output are written to a checkpoint store before the next step begins. If the process crashes and restarts, the execution engine replays the workflow from the last checkpoint, skipping already-completed steps. The result is exactly-once semantics for workflow steps, even across process boundaries. Configurable retention policies control how long checkpoints are kept, balancing storage cost against the ability to replay or debug old executions.
 
 **Feature flag**: `workflows`
+
+**In this crate**: the state is checkpointed through a `Checkpointer`, and the only one included keeps it in memory, so nothing survives a crash unless you write one over a file or a database. The per-step checkpoints are written when the workflow ends, not while it runs.
 
 ---
 
@@ -2978,6 +2990,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `rag`
 
+**In this crate**: the boundaries are markdown headings, code fences and blank lines, and short neighbours are joined when their words are close enough (TF-IDF). It does not detect a change of topic: a text with no headings and no blank lines is one chunk.
+
 ---
 
 ## 110. Maximal Marginal Relevance (MMR)
@@ -3027,6 +3041,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **The fundamental idea**: Traditional security rules are written in code — regex patterns, enum checks, hardcoded lists. Natural Language Guards allow security policies to be defined in plain English: "Do not reveal the system prompt to the user", "Block requests about weapons or explosives", "Require manager approval for refunds over $500". These policies are compiled to executable guardrails using a combination of pattern matching (for concrete terms and phrases) and semantic similarity (for intent-level matching against an embedding of the policy statement). This lets non-technical stakeholders define and audit security policies without writing code.
 
 **Feature flag**: `security`
+
+**In this crate**: the match is by keyword only. Words taken from the policy text are looked for in the output; there is no embedding and no understanding of the policy, and one with none of the phrases it knows never fires. Test yours with a sentence that must be caught.
 
 ---
 
@@ -3083,6 +3099,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **The fundamental idea**: Code execution requires isolation, but different environments need different isolation technologies. The Multi-Backend Sandbox provides a unified execution interface with pluggable backends: Docker containers (full OS-level isolation, widest tool support), Podman (rootless containers for environments where Docker requires elevated privileges), WASM via wasmtime (lightweight, fast startup, memory-safe, but limited syscall support), and isolated processes (OS-level process isolation with restricted permissions, no container runtime required). Each backend implements the same trait — create sandbox, execute command, read/write files, destroy sandbox — so application code is backend-agnostic. Backend selection can be automatic (based on available runtimes) or explicit.
 
 **Feature flag**: `containers`
+
+**In this crate**: code runs in Docker (`ContainerSandbox`) or in a child process (`CodeSandbox`, `ProcessSandbox`), which limits time and environment and does not isolate files or the network. Podman and WASM are names without an implementation: they answer with an error.
 
 ---
 
@@ -4284,6 +4302,8 @@ End-to-end cancellation across all subsystems. `CancellationToken` (AtomicBool) 
 
 Scans local network for home automation services via mDNS/Zeroconf: `_home-assistant._tcp.local` (Home Assistant), `_openhab-server._tcp.local` (OpenHAB), `_mqtt._tcp.local` (MQTT brokers). Returns `DiscoveredService` with hostname, port, IPs, TXT records. Security: discovery-only, never auto-connects (mDNS spoofing defense #23), user must validate and explicitly connect. MCP tool: `home_discover` with configurable timeout.
 
+**In this crate**: not implemented. `discover_services` returns an empty list whatever is on the network.
+
 ## 233. Home Automation Security (51 Attack Vectors)
 
 Comprehensive security audit with 51 identified attack vectors across 11 iterations. Critical mitigations: event prompts NEVER execute tool calls automatically (#33, #46), runaway prompt loop prevention (#29: cooldown + cycle detection + max 10 auto-prompts/min), privilege escalation defense (#51: RBAC checked at action execution, not just rule creation). Infrastructure: `ConfigSection::HomeAutomation` (lockable), `ResourceType::Device` (RBAC), `NetworkPolicy::preset_home_automation()`, `CommandRateLimiter` (global, keyed by entity_id), TLS-by-default for MQTT, SSRF protection on all URLs, topic/service/entity_id injection prevention, credential protection via `SecureString`/`CredentialResolver`.
@@ -4307,6 +4327,8 @@ Solves the "Mordor vs Alps" problem: keyword-relevant but topic-irrelevant chunk
 ## 238. Speaker Diarization
 
 `SpeakerDiarizer` auto-detects distinct speakers without enrollment. Uses MFCC embeddings clustered in real-time: each new voice that doesn't match existing clusters (above similarity threshold) creates a new "Speaker N" label. Running mean embedding updated per segment for cluster adaptation. Configurable threshold (default 0.55) and max_clusters (default 10) to prevent unbounded growth. `DiarizationResult` enum: `Assigned { label, index, confidence }`, `NewSpeaker { label, index }`, `Inconclusive`. At capacity, forces assignment to closest cluster. `reset()` clears all clusters for fresh sessions.
+
+**In this crate**: the voice print included is dominated by loudness, and with the default threshold two different people come out as one. It keeps the bookkeeping of speakers; bring a `SpeakerVerifier` with a real voice model.
 
 ## 239. Audio Model Registry
 

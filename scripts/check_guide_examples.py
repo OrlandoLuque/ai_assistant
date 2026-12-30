@@ -47,7 +47,10 @@ What this gate does NOT prove:
     one of them.
   * that a compiled block does what the prose says. For that the example has
     to RUN, which is the second half of this gate (V576, below).
-  * anything about features outside `FEATURES_STD`.
+  * anything about features outside `FEATURES_STD` and `EXTRA_FEATURES`.
+
+A block fenced ```rust,compile_fail is one the guide shows because it does NOT
+compile. The gate checks that too: it fails when such a block starts to compile.
 
 V576 -- the guide's examples are run.
 
@@ -106,7 +109,12 @@ TESTS = ROOT / "tests" / "guide_examples.rs"
 
 # Crates an example may name besides this one. The spec of each is copied from
 # this crate's own manifest, so there is one place where a version is written.
-EXTRA_DEPS = ["serde_json", "serde", "chrono", "anyhow", "tokio", "futures", "uuid", "log"]
+# Features the guide documents and `FEATURES_STD` does not have. Without them the
+# examples of those sections could only be exempt. The two left out
+# (`whisper-local`, `vector-lancedb`) build native code that a machine may not
+# be able to build, so their blocks stay on the exempt list.
+EXTRA_FEATURES = ["p2p", "wasm", "home-automation", "egui-widgets"]
+EXTRA_DEPS = ["serde_json", "serde", "chrono", "anyhow", "tokio", "futures", "uuid", "log", "egui"]
 
 MAX_PASSES = 40
 
@@ -116,10 +124,11 @@ MAX_PASSES = 40
 # --------------------------------------------------------------------------
 
 class Block:
-    def __init__(self, name: str, line: int, body: list[str]):
+    def __init__(self, name: str, line: int, body: list[str], must_fail: bool = False):
         self.name = name      # "<heading> #<n>"
         self.line = line      # 1-based line of the opening fence in the guide
         self.body = body
+        self.must_fail = must_fail    # fenced ```rust,compile_fail
 
 
 def extract_blocks(text: str) -> list[Block]:
@@ -134,14 +143,14 @@ def extract_blocks(text: str) -> list[Block]:
             if line.startswith("## "):
                 heading = line[3:].strip()
             elif line.startswith("```"):
-                info = line[3:].strip().split(",")[0].strip()
-                inside = (info == "rust", number, [])
+                info = [word.strip() for word in line[3:].split(",")]
+                inside = (info[0] == "rust", number, [], "compile_fail" in info[1:])
         else:
             if line.startswith("```"):
-                is_rust, start, body = inside
+                is_rust, start, body, must_fail = inside
                 if is_rust:
                     counts[heading] = counts.get(heading, 0) + 1
-                    blocks.append(Block(f"{heading} #{counts[heading]}", start, body))
+                    blocks.append(Block(f"{heading} #{counts[heading]}", start, body, must_fail))
                 inside = None
             else:
                 inside[2].append(line)
@@ -283,6 +292,11 @@ def format_exempt(failing: dict[str, str], order: list[str]) -> str:
     return "\n".join(head + body) + "\n"
 
 
+def compile_fail_that_compile(blocks: list[Block], failing: dict[str, str]) -> list[str]:
+    """The blocks shown because they do not compile, and that do."""
+    return [b.name for b in blocks if b.must_fail and b.name not in failing]
+
+
 def compare(all_names: list[str], failing: dict[str, str], exempt: dict[str, str]):
     """The three kinds of drift. Each is a list of lines to print."""
     known = set(all_names)
@@ -387,7 +401,8 @@ def cargo_check() -> tuple[int, list[dict], str, bool | None]:
 def failing_blocks(blocks: list[Block], verbose: bool) -> dict[str, str]:
     """Check, take out what fails, check again, until what is left compiles."""
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "Cargo.toml").write_text(manifest(features_std()), encoding="utf-8", newline="\n")
+    features = ",".join([features_std()] + EXTRA_FEATURES)
+    (OUT / "Cargo.toml").write_text(manifest(features), encoding="utf-8", newline="\n")
     lock = ROOT / "Cargo.lock"
     if lock.exists():
         # The same versions as the crate itself. cargo prunes this copy; the
@@ -638,6 +653,13 @@ def self_test() -> int:
     case("an optional dependency is not optional there", "optional" not in text and "tokio = {" in text)
     case("FEATURES_STD is read from ci.yml", "full" in features_std().split(","))
 
+    shown = extract_blocks("## A\n```rust,compile_fail\nlet x: u8 = 1.0;\n```\n```rust,ignore\nlet y = 1;\n```\n")
+    case("a compile_fail fence is read as such, and another word is not",
+         [b.must_fail for b in shown] == [True, False])
+    case("a compile_fail block that compiles is drift", compile_fail_that_compile(shown, {}) == ["A #1"])
+    case("one that does not compile is what is expected",
+         compile_fail_that_compile(shown, {"A #1": "E0308"}) == [])
+
     def artifact(name, fresh):
         return json.dumps({"reason": "compiler-artifact", "target": {"name": name}, "fresh": fresh})
 
@@ -742,8 +764,11 @@ def main() -> int:
     except RuntimeError as error:
         print(f"INSTRUMENT FAILURE: {error}", file=sys.stderr)
         return 2
-    compiled = len(blocks) - len(failing)
-    print(f"{compiled} compile, {len(failing)} do not")
+    tame = compile_fail_that_compile(blocks, failing)
+    expected = [b.name for b in blocks if b.must_fail]
+    failing = {n: why for n, why in failing.items() if n not in expected}
+    compiled = len(blocks) - len(failing) - len(expected)
+    print(f"{compiled} compile, {len(failing)} do not, {len(expected)} must not")
 
     if args.update:
         io.open(EXEMPT, "w", encoding="utf-8", newline="\n").write(format_exempt(failing, names))
@@ -751,6 +776,8 @@ def main() -> int:
         return 0
 
     exempt = parse_exempt(EXEMPT.read_text(encoding="utf-8")) if EXEMPT.exists() else {}
+    for name in tame:
+        print(f"DRIFT (is fenced `compile_fail` and compiles): {name}")
     broken, healed, stale = compare(names, failing, exempt)
     for title, items in [
         ("does not compile and is not on the exempt list", broken),
@@ -763,7 +790,7 @@ def main() -> int:
     stale_tests = run_problems(blocks, run, failing, written, features_std()) if run or written else []
     for item in stale_tests:
         print(f"DRIFT (the examples that are run): {item}")
-    count = len(broken) + len(healed) + len(stale) + len(stale_tests)
+    count = len(tame) + len(broken) + len(healed) + len(stale) + len(stale_tests)
     if count:
         print(f"\n{count} problem(s). See the header of this script.")
         return 1

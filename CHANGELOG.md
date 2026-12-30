@@ -5,6 +5,80 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v467 (2026-12-31) - V583: la guia entera compila, y 166 de sus ejemplos se ejecutan en CI (0.2.550)
+
+Segunda y ultima tanda de la decision del autor del 29/12. De los 320 bloques de
+`docs/GUIDE.md`:
+
+| | antes de V575 | tras V575 | ahora |
+|---|---|---|---|
+| compilan solos | 99 | 154 | 317 |
+| exentos por nombre | 221 | 166 | 2 |
+| se ejecutan como prueba | 0 | 36 | 166 |
+
+El que falta para 320 es un ejemplo de lo que **no** debe compilar, y la puerta
+comprueba justo eso.
+
+Los dos exentos necesitan compilar codigo nativo de terceros (`vector-lancedb`
+pide `protoc`; `whisper-local`, un compilador de C++). Estan escritos contra la API
+real; lo que no hay es quien los compile aqui.
+
+### La puerta
+
+- Compila con cuatro features mas que `FEATURES_STD` (`p2p`, `wasm`,
+  `home-automation`, `egui-widgets`): la guia las documenta y sus ejemplos solo
+  podian estar exentos.
+- Un bloque marcado `rust,compile_fail` tiene que NO compilar. Si un dia compila,
+  es rojo. La guia lo usaba para ensenar que no se puede hacer, marcado `ignore`,
+  y nadie lo comprobaba.
+
+### Los fragmentos
+
+Los 79 fragmentos que usaban un `assistant`, un `pipeline` o un `my_llm` que el
+lector tenia que imaginar estan **completos a la vista**. Donde hace falta un modelo
+hay un sustituto visible con un comentario que lo dice. Los resultados que antes
+iban en un comentario son `assert`.
+
+### Prosa corregida
+
+Mas de sesenta frases que prometian lo que el codigo no hace, cada una comprobada
+en `src/` antes de tocarla. Las que mas cambian lo que un lector haria:
+
+- **Red distribuida**: el testigo de entrada al cluster no se usa al conectar; un
+  nodo contesta vacio a las busquedas y a las tareas de MapReduce si la aplicacion
+  no las atiende; no hay *read repair*.
+- **Domotica**: el crate construye y comprueba los mensajes MQTT; no tiene cliente
+  que los envie. El descubrimiento por mDNS no esta implementado.
+- **Diarizacion**: con lo que viene de serie no distingue voces.
+- **Privacidad**: los paquetes cifrados con `with_app_key()` se ofuscan, no se
+  protegen; una compilacion de depuracion escribe una copia legible de lo que
+  guarda; los eventos de auditoria no se escriben solos.
+- **Metodologia de agente, puertas de calidad, `BrowserPolicy`**: se declaran y el
+  bucle no las lee.
+- **Errores HTTP**: el servidor embebido no usa `StructuredError`.
+- **MCP**: elicitacion, lotes y completado son tipos sueltos; ni el servidor ni el
+  cliente del crate los usan.
+
+### Los demas documentos
+
+- `docs/CONCEPTS.md` explica conceptos y se leia como un inventario. Once secciones
+  dicen ahora que hay de eso **en este crate** (RAPTOR, ejecucion durable, GEPA,
+  MIPROv2, quorum, medios, troceado por discurso, guardias en lenguaje natural,
+  sandbox, mDNS, diarizacion). La web lleva el mismo texto.
+- `README.md`: RAPTOR sale de la lista de lo que hay y pasa a «in progress»; la
+  generacion de video no se anuncia, porque ningun proveedor hace la llamada.
+- `check_doc_imports.py` daba por rotos los `use` de una macro con
+  `#[macro_export]`, que se importa desde la raiz del crate. Ya no.
+
+### Lo que NO es
+
+No se arregla aqui ningun defecto de los que han salido (mas de cien, con fichero y
+linea, apuntados para ir por orden; los mas graves son V577 a V581). Y un ejemplo
+que pasa dice que ese ejemplo funciona, no que el modulo este bien.
+
+**Verificacion:** la puerta en verde; autoprueba de 61 casos a 64; `cargo test
+--test guide_examples`: 166 pasan en 1 segundo. Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v466 (2026-12-31) - V582: tres errores del crate no eran `std::error::Error`, y el operador `?` no servia con ellos (0.2.549)
 
 `SandboxError`, `AgentCreationError` y `McpError` no implementaban

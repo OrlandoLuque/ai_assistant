@@ -129,7 +129,7 @@ The table below is a selection, not the inventory.
 - **Adaptive thinking**: Automatic reasoning depth adjustment (5 levels: Trivial to Expert)
 
 ### RAG & Knowledge (`rag` feature)
-- **5-tier RAG**: Self-RAG, CRAG, Graph RAG, RAPTOR, auto-selection (28 configurable features)
+- **5-tier RAG**: Self-RAG, CRAG, Graph RAG, auto-selection, 28 configurable features (RAPTOR in progress)
 - **FreshContext mode**: Alternative context composition — maximizes token budget for knowledge retrieval (~54% more tokens)
 - **MCP knowledge tools**: 4 MCP tools for knowledge access (search_knowledge, query_graph, list_sources, get_entity)
 - **7 vector DB backends**: InMemory, Qdrant, LanceDB, Pinecone, Chroma, Milvus, pgvector
@@ -229,7 +229,7 @@ The table below is a selection, not the inventory.
 
 ### More Features
 - **Voice agent**: STT/TTS with cloud and local providers
-- **Media generation**: Image/audio/video generation pipelines
+- **Media generation**: image generation through DALL-E, Stable Diffusion and Replicate; provider traits for image editing and video, whose calls are not written yet
 - **Event workflows**: DAG-based event-driven workflows with conditions
 - **Prompt signatures**: DSPy-style optimizable prompt templates
 - **Constrained decoding**: Grammar-guided generation (JSON, regex, CFG)
