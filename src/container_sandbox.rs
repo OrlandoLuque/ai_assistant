@@ -118,11 +118,15 @@ impl fmt::Debug for ContainerSandbox {
 impl ContainerSandbox {
     /// Create a new ContainerSandbox.
     pub fn new(config: ContainerSandboxConfig) -> Result<Self, ContainerError> {
-        let executor = ContainerExecutor::new(ContainerConfig::default())?;
+        let mut executor = ContainerExecutor::new(ContainerConfig::default())?;
         let shared_folder = config
             .shared_folder_path
             .as_ref()
             .and_then(|p| SharedFolder::new(p).ok());
+        if let Some(ref folder) = shared_folder {
+            // The caller named this folder to share it; nothing else is mounted.
+            executor.allow_bind_mount(folder.host_path());
+        }
         Ok(Self {
             executor,
             config,

@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v463 (2026-12-31) - V579: una lista vacia de rutas permitidas dejaba montar cualquiera en un contenedor, y la herramienta que llama un modelo no miraba ninguna (0.2.546)
+
+`ContainerConfig::allowed_bind_mount_prefixes` esta documentado como «Empty = deny
+all bind mounts». El codigo aplicaba la lista solo **si no estaba vacia**, y vacia
+es el valor por defecto: se podia montar todo menos ocho rutas.
+
+Al arreglarlo aparecio lo peor. `container_create`, la herramienta que un **modelo**
+llama (`src/container_tools.rs`), tiene otro ejecutor, y ese pasaba lo que viniera
+en `mounts` a `docker create -v` tal cual, `/:/host` incluido. El validador de
+ordenes solo veia `docker create <imagen>`, sin los montajes.
+
+- Una sola comprobacion para los dos (`container_backend::check_bind_mount`): la
+  ruta tiene que ser absoluta, sin `..`, y estar bajo una de las permitidas. Lista
+  vacia, ninguna. Un nombre de volumen no es una ruta y no pasa.
+- Los enlaces se resuelven **hasta donde la ruta existe**. Antes, si la ruta no
+  existia todavia, se comparaba el texto: un enlace dentro de una carpeta
+  permitida, o un `..`, salia de ella y Docker creaba la carpeta al otro lado.
+- La herramienta rechaza una imagen que empiece por `-` (Docker la leeria como
+  una opcion) y un `mounts` que no sea una lista; antes un `mounts` mal escrito
+  era «sin montajes».
+- `ContainerExecutor::allow_bind_mount` y, en el de las herramientas,
+  `with_allowed_bind_mount_prefixes`, son la forma de permitir. `DocumentPipeline`
+  y `ContainerSandbox` permiten la carpeta compartida que su dueno les dio, y nada
+  mas: el ejemplo de documentos de la guia sigue valiendo.
+
+### Cambios que nota quien lo use
+
+Quien montara rutas con la configuracion por defecto recibe un
+`PolicyViolation` que nombra la ruta y el campo. Tiene que nombrarlas.
+
+### Verificacion
+
+- Pruebas nuevas: 6 (una solo corre en Unix, la del enlace). Mutaciones M5, M6 y
+  M7: mueren.
+- **No se ha probado contra Docker**: no esta en esta maquina. Las pruebas
+  comprueban el rechazo, que ocurre antes de llamarlo; las de integracion con
+  Docker se han ajustado y las salta quien no lo tiene.
+- Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v462 (2026-12-31) - V578: los servidores contaban a todos los clientes como uno, o dejaban que el cliente eligiera quien era, y servian en claro a quien pedia TLS (0.2.545)
 
 ### El limite de peticiones

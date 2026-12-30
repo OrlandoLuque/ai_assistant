@@ -153,6 +153,9 @@ pub struct ContainerConfig {
     /// Default CPU quota in microseconds per 100ms period (default: 100_000 = 1 core).
     pub default_cpu_quota: i64,
     /// Allowed host path prefixes for bind mounts. Empty = deny all bind mounts.
+    ///
+    /// Until V579 the code did the opposite of that sentence: an empty list, the
+    /// default, skipped the check and allowed every path but eight.
     pub allowed_bind_mount_prefixes: Vec<std::path::PathBuf>,
     /// Default network mode for new containers (default: None = isolated).
     pub default_network_mode: NetworkMode,
@@ -476,6 +479,19 @@ impl ContainerExecutor {
         &self.config
     }
 
+    /// Allow containers of this executor to mount `path` and what is under it.
+    ///
+    /// For code that owns the folder it is about to share, like
+    /// [`crate::document_pipeline::DocumentPipeline`]. A path that comes from
+    /// outside --- a request, a model --- must not be passed here: this IS the
+    /// permission.
+    pub fn allow_bind_mount(&mut self, path: impl Into<std::path::PathBuf>) {
+        let path = path.into();
+        if !self.config.allowed_bind_mount_prefixes.contains(&path) {
+            self.config.allowed_bind_mount_prefixes.push(path);
+        }
+    }
+
     // =========================================================================
     // Container Lifecycle
     // =========================================================================
@@ -557,47 +573,13 @@ impl ContainerExecutor {
         }
 
         // === Validate bind mounts (H8) ===
-        // Reject dangerous host paths and enforce prefix whitelist
-        const DANGEROUS_MOUNTS: &[&str] = &[
-            "/", "/etc", "/var", "/home", "/root", "/proc", "/sys", "/dev",
-        ];
+        // Nothing is mounted that the configuration does not allow by name
         for (host_path, _) in &opts.bind_mounts {
-            let normalized = host_path.replace('\\', "/");
-            let trimmed = normalized.trim_end_matches('/');
-            if DANGEROUS_MOUNTS.contains(&trimmed) {
-                return Err(ContainerError::PolicyViolation(format!(
-                    "Bind mount to dangerous host path '{}' is not allowed",
-                    host_path
-                )));
-            }
-            if !self.config.allowed_bind_mount_prefixes.is_empty() {
-                let hp = std::path::Path::new(host_path);
-                let hp_canon = std::fs::canonicalize(hp).unwrap_or_else(|_| hp.to_path_buf());
-                let allowed = self
-                    .config
-                    .allowed_bind_mount_prefixes
-                    .iter()
-                    .any(|prefix| {
-                        // An empty prefix makes starts_with() match EVERY path,
-                        // silently allowlisting all host mounts (fail-open).
-                        // Skip empty prefixes so they never grant access.
-                        if prefix.as_os_str().is_empty() {
-                            return false;
-                        }
-                        let prefix_canon =
-                            std::fs::canonicalize(prefix).unwrap_or_else(|_| prefix.clone());
-                        if prefix_canon.as_os_str().is_empty() {
-                            return false;
-                        }
-                        hp_canon.starts_with(&prefix_canon)
-                    });
-                if !allowed {
-                    return Err(ContainerError::PolicyViolation(format!(
-                        "Bind mount host path '{}' is not in allowed prefixes",
-                        host_path
-                    )));
-                }
-            }
+            crate::container_backend::check_bind_mount(
+                host_path,
+                &self.config.allowed_bind_mount_prefixes,
+            )
+            .map_err(ContainerError::PolicyViolation)?;
         }
         let binds: Vec<String> = opts
             .bind_mounts

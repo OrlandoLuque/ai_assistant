@@ -99,6 +99,22 @@ pub struct ContainerRecord {
     pub status: String,
 }
 
+/// The host half of a `host:container[:options]` mount.
+///
+/// The colon of a Windows drive (`C:\\data:/data`) is part of the path.
+fn mount_host_path(mount: &str) -> &str {
+    let bytes = mount.as_bytes();
+    let drive = bytes.len() > 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let from = if drive { 2 } else { 0 };
+    match mount[from..].find(':') {
+        Some(i) => &mount[..from + i],
+        None => mount,
+    }
+}
+
 /// Executor for Docker container operations.
 ///
 /// Wraps the Docker CLI to create, start, stop, remove, and exec into
@@ -106,6 +122,8 @@ pub struct ContainerRecord {
 pub struct ContainerExecutor {
     /// Maximum time to wait for any single docker command.
     pub default_timeout: Duration,
+    /// Host paths containers may mount, with what is under them. Empty = none.
+    allowed_bind_mount_prefixes: Vec<std::path::PathBuf>,
 }
 
 impl ContainerExecutor {
@@ -113,7 +131,31 @@ impl ContainerExecutor {
     pub fn new() -> Self {
         Self {
             default_timeout: Duration::from_secs(60),
+            allowed_bind_mount_prefixes: Vec::new(),
         }
+    }
+
+    /// Allow containers to mount these host paths and what is under them.
+    ///
+    /// Without this call no bind mount is allowed. `container_create` is a tool
+    /// a model calls, and until V579 whatever it wrote in `mounts` went to
+    /// `docker create -v` as it was, the disk's root included.
+    #[must_use]
+    pub fn with_allowed_bind_mount_prefixes(mut self, prefixes: Vec<std::path::PathBuf>) -> Self {
+        self.allowed_bind_mount_prefixes = prefixes;
+        self
+    }
+
+    /// Refuse a mount the executor was not told to allow.
+    fn check_mounts(&self, mounts: &[String]) -> Result<(), ContainerError> {
+        for mount in mounts {
+            crate::container_backend::check_bind_mount(
+                mount_host_path(mount),
+                &self.allowed_bind_mount_prefixes,
+            )
+            .map_err(ContainerError::PolicyViolation)?;
+        }
+        Ok(())
     }
 
     /// Check whether Docker is available on this system.
@@ -134,6 +176,13 @@ impl ContainerExecutor {
         name: Option<&str>,
         options: &CreateOptions,
     ) -> Result<String, ContainerError> {
+        self.check_mounts(&options.bind_mounts)?;
+        if image.starts_with('-') {
+            // Docker would read it as an option, `-v` among them.
+            return Err(ContainerError::PolicyViolation(format!(
+                "'{image}' is not an image name"
+            )));
+        }
         let mut args = vec!["create".to_string()];
 
         if let Some(n) = name {
@@ -569,10 +618,15 @@ fn register_container_create(
             .unwrap_or_default();
 
         // Parse optional mounts from JSON array string
-        let bind_mounts: Vec<String> = call
-            .get_string("mounts")
-            .map(|s| serde_json::from_str(s).unwrap_or_default())
-            .unwrap_or_default();
+        let bind_mounts: Vec<String> = match call.get_string("mounts") {
+            Some(s) if !s.trim().is_empty() => {
+                serde_json::from_str(s).map_err(|e| ToolError::InvalidParameter {
+                    name: "mounts".into(),
+                    message: format!("not a JSON array of \"host:container\": {e}"),
+                })?
+            }
+            _ => Vec::new(),
+        };
 
         let options = CreateOptions {
             env_vars,
@@ -985,6 +1039,49 @@ mod tests {
         let mut registry = ToolRegistry::new();
         register_container_tools(&mut registry, executor, sandbox);
         registry
+    }
+
+    /// V579: `mounts` is written by a model, and it went to `docker create -v`
+    /// as it was. The refusal comes before Docker is asked, so this test needs
+    /// no Docker and would not create anything where there is one.
+    #[test]
+    fn a_model_cannot_mount_a_host_path_nobody_allowed() {
+        // `test_registry` approves every command: what refuses is the mount.
+        let create = |mounts: String| {
+            let args = HashMap::from([
+                ("image".to_string(), serde_json::json!("alpine")),
+                ("mounts".to_string(), serde_json::json!(mounts)),
+            ]);
+            test_registry()
+                .execute(&ToolCall::new("container_create", args))
+                .expect_err("nothing may be created")
+                .to_string()
+        };
+        for mount in ["/:/host", "/tmp/x:/x", r"C:\Users:/u", "db_volume:/data"] {
+            let err = create(serde_json::json!([mount]).to_string());
+            assert!(err.contains("Policy violation"), "{mount}: {err}");
+        }
+        // What is not a list of mounts is an error, not "no mounts".
+        let err = create("/tmp/x:/x".to_string());
+        assert!(err.contains("mounts"), "{err}");
+    }
+
+    #[test]
+    fn only_the_allowed_host_paths_pass_and_an_image_is_not_an_option() {
+        let dir = std::env::temp_dir();
+        let exec = ContainerExecutor::new().with_allowed_bind_mount_prefixes(vec![dir.clone()]);
+        let inside = format!("{}:/data:ro", dir.join("ai_mount").display());
+        assert!(
+            exec.check_mounts(std::slice::from_ref(&inside)).is_ok(),
+            "{inside}"
+        );
+        assert!(exec.check_mounts(&["/etc:/data".to_string()]).is_err());
+        assert_eq!(mount_host_path(r"C:\data:/data"), r"C:\data");
+        assert_eq!(mount_host_path("/srv/a:/b:ro"), "/srv/a");
+        let err = exec
+            .create("-v/:/host", None, &CreateOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, ContainerError::PolicyViolation(_)), "{err}");
     }
 
     // ---- Tool count ----

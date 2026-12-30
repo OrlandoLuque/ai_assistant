@@ -1,0 +1,96 @@
+# Lo que dice proteger, protege (V577 a V580).
+#
+# Cuatro sitios que contestaban «bien» sin haber hecho nada o que se abrian con
+# la configuracion por defecto: los sandbox de mentira, el limite de peticiones
+# que contaba a todos como uno, los montajes con la lista vacia y el TLS que se
+# pedia y se servia en claro.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/server_limits_and_mounts.toml
+
+features = "full,autonomous,containers"
+filter = "server::"
+
+[[mutation]]
+id = "M1"
+file = "src/container_sandbox.rs"
+filter = "container_sandbox::tests::a_selector_that_promises_no_network_refuses_a_backend_that_has_it"
+invariant = "sin red prometida, un backend que tiene red no ejecuta nada"
+before = '''!self.config.network_enabled && !backend.isolates_network()'''
+after = '''!self.config.network_enabled && backend.isolates_network()'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+filter = "server::tests::a_client_over_its_share_does_not_spend_the_total"
+invariant = "lo que se rechaza a un cliente no cuenta contra el total de todos"
+before = '''self.within_client_share(ip) && self.check_rate_limit()'''
+after = '''self.check_rate_limit() && self.within_client_share(ip)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/server.rs"
+filter = "server::tests::each_connection_address_has_its_own_share_of_the_limit"
+invariant = "sin proxy de confianza, cada direccion de conexion es un cliente"
+before = '''peer.map_or_else(|| "unknown".to_string(), |ip| ip.to_string())'''
+after = '''peer.map_or_else(|| "unknown".to_string(), |_| "unknown".to_string())'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/server.rs"
+filter = "server::tests::each_connection_address_has_its_own_share_of_the_limit"
+invariant = "una cabecera del cliente no le da un cupo nuevo"
+before = '''    if trust_proxy {
+        // X-Forwarded-For'''
+after = '''    if trust_proxy || peer.is_some() {
+        // X-Forwarded-For'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/container_backend.rs"
+filter = "container_backend::tests::an_empty_allow_list_mounts_nothing"
+invariant = "una lista de rutas permitidas vacia no permite ninguna"
+before = '''    let ok = allowed.iter().any(|prefix| {'''
+after = '''    let ok = allowed.is_empty() || allowed.iter().any(|prefix| {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/container_backend.rs"
+filter = "container_backend::tests::a_mount_stays_under_its_prefix"
+invariant = "una ruta con .. no pasa, exista o no lo que hay antes"
+before = '''.any(|part| part == "..")'''
+after = '''.any(|part| part == "...")'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/container_tools.rs"
+filter = "container_tools::tests::a_model_cannot_mount_a_host_path_nobody_allowed"
+invariant = "la herramienta que llama un modelo comprueba los montajes antes de llamar a Docker"
+before = '''        self.check_mounts(&options.bind_mounts)?;'''
+after = '''        let _ = self.check_mounts(&options.bind_mounts);'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/server.rs"
+filter = "server::tests::a_server_asked_for_tls_it_cannot_serve_does_not_start"
+invariant = "con TLS pedido y sin poder servirlo, el servidor no arranca"
+before = '''    pub fn start_background(self) -> std::io::Result<ServerHandle> {
+        self.refuse_without_tls()?;'''
+after = '''    pub fn start_background(self) -> std::io::Result<ServerHandle> {
+        let _ = self.refuse_without_tls();'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/code_sandbox.rs"
+filter = "code_sandbox::tests::more_output_than_a_pipe_holds_is_not_a_timeout"
+invariant = "la salida se corta en el tope y se dice"
+before = '''                kept.1 |= n > room;'''
+after = '''                kept.1 |= n > cap;'''
+occurrences = 1

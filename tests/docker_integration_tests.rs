@@ -59,6 +59,8 @@ impl TestExecutor {
         let mut config = ContainerConfig::default();
         // Increase max_total for tests that create multiple containers.
         config.cleanup_policy.max_total = 50;
+        // `SharedFolder::temp()` lives here; without it no mount is allowed.
+        config.allowed_bind_mount_prefixes = vec![std::env::temp_dir()];
         Ok(Self {
             executor: ContainerExecutor::new(config)?,
             tracked_ids: Vec::new(),

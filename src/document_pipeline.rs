@@ -573,6 +573,8 @@ impl DocumentPipeline {
             .executor
             .write()
             .map_err(|_| DocumentError::ConversionFailed("executor lock poisoned".into()))?;
+        // The caller gave this folder to the pipeline to exchange files through.
+        exec.allow_bind_mount(self.shared_folder.host_path());
         let id = exec
             .create(&self.config.image, &name, opts)
             .map_err(DocumentError::ContainerError)?;
