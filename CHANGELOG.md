@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v464 (2026-12-31) - V580: el constructor de reglas de gramatica escribia en memoria liberada desde codigo seguro (0.2.547)
+
+`RuleBuilder` (`src/constrained_decoding.rs`) guardaba un puntero crudo a la
+memoria de su `GrammarBuilder`, hecho de una referencia compartida, y lo usaba
+para escribir dentro de `alt()` y `done()`, que no son `unsafe`. Nada ataba uno a
+otro: guardar el constructor de la regla y soltar el de la gramatica compilaba y
+escribia donde ya no habia nada.
+
+Ahora cada constructor es dueno de lo que construye. Se van los dos `unsafe`, el
+puntero, la lista que mantenia vivas las cajas y el `allow` de clippy que la
+justificaba. La forma de usarlo es la misma:
+
+    builder.rule("answer").alt().literal("yes").done().done()
+
+**Cambio de API**: `AltBuilder` pierde su parametro de vida. Quien lo nombrara
+como `AltBuilder<'static>` tiene que quitarlo; dentro del crate no lo hace nadie.
+
+Lo encontro un agente de lectura al comprobar un ejemplo de la guia; lo confirme
+leyendo el codigo. La prueba nueva es el caso de arriba.
+
+Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v463 (2026-12-31) - V579: una lista vacia de rutas permitidas dejaba montar cualquiera en un contenedor, y la herramienta que llama un modelo no miraba ninguna (0.2.546)
 
 `ContainerConfig::allowed_bind_mount_prefixes` esta documentado como «Empty = deny

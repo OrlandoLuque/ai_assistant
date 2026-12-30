@@ -701,12 +701,12 @@ mod inner {
     // ========================================================================
 
     /// Builder for constructing a single alternative in a rule.
-    pub struct AltBuilder<'a> {
+    pub struct AltBuilder {
         elements: Vec<GrammarElement>,
-        rule_builder: &'a mut RuleBuilderInner,
+        rule: RuleBuilder,
     }
 
-    impl<'a> AltBuilder<'a> {
+    impl AltBuilder {
         /// Add a literal string element.
         pub fn literal(mut self, s: &str) -> Self {
             self.elements.push(GrammarElement::Literal(s.to_string()));
@@ -760,56 +760,46 @@ mod inner {
 
         /// Finish this alternative and return to the rule builder.
         pub fn done(self) -> RuleBuilder {
-            self.rule_builder.alternatives.push(GrammarAlternative {
+            let mut rule = self.rule;
+            rule.alternatives.push(GrammarAlternative {
                 elements: self.elements,
             });
-            RuleBuilder {
-                inner: self.rule_builder as *mut RuleBuilderInner,
-            }
+            rule
         }
     }
 
-    /// Internal storage for a rule being built.
-    struct RuleBuilderInner {
+    /// Builder for a single grammar rule.
+    ///
+    /// It owns what it builds. Until V580 it held a raw pointer into its
+    /// [`GrammarBuilder`] with no lifetime tying the two, so safe code that kept
+    /// a rule builder after dropping the grammar builder wrote to freed memory.
+    pub struct RuleBuilder {
         name: String,
         alternatives: Vec<GrammarAlternative>,
     }
 
-    /// Builder for a single grammar rule.
-    pub struct RuleBuilder {
-        inner: *mut RuleBuilderInner,
-    }
-
     impl RuleBuilder {
         /// Start building a new alternative for this rule.
-        pub fn alt(self) -> AltBuilder<'static> {
-            // Safety: The inner pointer is valid for the lifetime of the GrammarBuilder
-            // that created it. We use 'static as a simplification; the builder API is
-            // designed to be used in a single fluent chain.
-            let inner = unsafe { &mut *self.inner };
+        pub fn alt(self) -> AltBuilder {
             AltBuilder {
                 elements: Vec::new(),
-                rule_builder: inner,
+                rule: self,
             }
         }
 
         /// Finish this rule and return to the grammar builder.
         pub fn done(self) -> GrammarRule {
-            let inner = unsafe { &mut *self.inner };
             GrammarRule {
-                name: inner.name.clone(),
-                alternatives: std::mem::take(&mut inner.alternatives),
+                name: self.name,
+                alternatives: self.alternatives,
             }
         }
     }
 
     /// Fluent API builder for constructing grammars programmatically.
-    #[allow(clippy::vec_box)] // Box needed: raw pointers require stable heap addresses
     pub struct GrammarBuilder {
         root_name: String,
         rules: Vec<GrammarRule>,
-        // Keep alive for rule builders to reference
-        _rule_builders: Vec<Box<RuleBuilderInner>>,
     }
 
     impl GrammarBuilder {
@@ -818,19 +808,15 @@ mod inner {
             Self {
                 root_name: root_name.to_string(),
                 rules: Vec::new(),
-                _rule_builders: Vec::new(),
             }
         }
 
         /// Start building a new rule with the given name.
         pub fn rule(&mut self, name: &str) -> RuleBuilder {
-            let rb = Box::new(RuleBuilderInner {
+            RuleBuilder {
                 name: name.to_string(),
                 alternatives: Vec::new(),
-            });
-            let ptr = &*rb as *const RuleBuilderInner as *mut RuleBuilderInner;
-            self._rule_builders.push(rb);
-            RuleBuilder { inner: ptr }
+            }
         }
 
         /// Add a previously built rule to the grammar.
@@ -2138,6 +2124,20 @@ mod inner {
         // ----------------------------------------------------------------
         // GrammarBuilder tests
         // ----------------------------------------------------------------
+
+        #[test]
+        fn a_rule_builder_outlives_the_grammar_builder_it_came_from() {
+            // V580: the rule builder pointed into the grammar builder's memory. This
+            // compiled, and wrote where the builder had been.
+            let rule = {
+                let mut builder = GrammarBuilder::new("root");
+                builder.rule("answer")
+            };
+            let rule = rule.alt().literal("yes").done().alt().literal("no").done();
+            let rule = rule.done();
+            assert_eq!(rule.name, "answer");
+            assert_eq!(rule.alternatives.len(), 2);
+        }
 
         #[test]
         fn test_grammar_builder_simple() {
