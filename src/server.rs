@@ -223,9 +223,21 @@ fn sanitize_header_value(value: &str) -> String {
     value.replace('\r', "").replace('\n', "")
 }
 
-/// Extract client IP from request headers (respecting X-Forwarded-For if trusted)
-/// or fall back to a default.
-fn extract_client_ip(headers: &[(String, String)], trust_proxy: bool) -> String {
+/// The address a request is counted under.
+///
+/// Behind a proxy the operator trusts, the one the proxy wrote in the headers.
+/// Otherwise the address of the connection, whatever the headers say: a client
+/// writes its own headers. `"unknown"` only when the socket has no address left
+/// to give.
+///
+/// Until V578 the connection's address was thrown away at `accept()` and every
+/// request without a trusted proxy was `"unknown"`, so all the clients of the
+/// server shared one client's share of the limit.
+fn extract_client_ip(
+    headers: &[(String, String)],
+    trust_proxy: bool,
+    peer: Option<std::net::IpAddr>,
+) -> String {
     if trust_proxy {
         // X-Forwarded-For: client, proxy1, proxy2 — first entry is the real client
         if let Some((_, xff)) = headers.iter().find(|(k, _)| k == "x-forwarded-for") {
@@ -244,13 +256,17 @@ fn extract_client_ip(headers: &[(String, String)], trust_proxy: bool) -> String 
             }
         }
     }
-    "unknown".to_string()
+    peer.map_or_else(|| "unknown".to_string(), |ip| ip.to_string())
 }
 
 /// TLS configuration for HTTPS support.
 ///
 /// When provided in `ServerConfig`, the server will use HTTPS.
-/// When `None` (the default), the server falls back to plain HTTP.
+/// When `None` (the default), the server speaks plain HTTP.
+///
+/// Asking for TLS is never answered with plain HTTP (V578): without the
+/// `server-tls` feature, or with a certificate that does not load, starting the
+/// server is an error.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TlsConfig {
@@ -1403,12 +1419,17 @@ impl ServerRateLimiter {
     ///
     /// The per-IP limit is set to `requests_per_minute / 4` (minimum 10) to prevent
     /// a single IP from exhausting the global budget.
+    ///
+    /// The client's own share is checked first, and a request it refuses does
+    /// not count against the total. The other way round (until V578) a client
+    /// over its share went on spending everybody's: 60 requests from one
+    /// address closed a 60-per-minute server for the rest.
     pub fn check_rate_limit_for_ip(&self, ip: &str) -> bool {
-        // Also check global limit
-        if !self.check_rate_limit() {
-            return false;
-        }
+        self.within_client_share(ip) && self.check_rate_limit()
+    }
 
+    /// Count a request against `ip`'s share and say whether it fits.
+    fn within_client_share(&self, ip: &str) -> bool {
         let per_ip_limit = std::cmp::max(self.requests_per_minute / 4, 10);
         let mut map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1429,6 +1450,26 @@ impl ServerRateLimiter {
 
         entry.0 += 1;
         entry.0 <= per_ip_limit
+    }
+
+    /// Seconds until a request from `ip` can fit again: the later of its own
+    /// window and, when the total is spent, the global one.
+    pub fn retry_after_secs_for_ip(&self, ip: &str) -> u64 {
+        let per_ip_limit = std::cmp::max(self.requests_per_minute / 4, 10);
+        let own = {
+            let map = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(ip)
+                .filter(|(count, _)| *count >= per_ip_limit)
+                .map_or(0, |(_, start)| {
+                    60u64.saturating_sub(start.elapsed().as_secs())
+                })
+        };
+        let global = if self.request_count.load(Ordering::Relaxed) >= self.requests_per_minute {
+            self.retry_after_secs()
+        } else {
+            0
+        };
+        own.max(global)
     }
 
     /// Return the number of seconds remaining in the current window.
@@ -1819,39 +1860,45 @@ pub struct AiServer {
     /// AND `ServerConfig::tls` was set).
     #[cfg(feature = "server-tls")]
     tls_server_config: Option<Arc<rustls::ServerConfig>>,
+    /// Why the TLS the configuration asks for cannot be served.
+    tls_error: Option<String>,
+}
+
+/// Why a server that was asked for TLS cannot start, when this build has none.
+#[cfg(not(feature = "server-tls"))]
+fn tls_unavailable(config: &ServerConfig) -> Option<String> {
+    config.tls.as_ref().map(|_| {
+        "`ServerConfig::tls` is set and this build has no TLS: compile with the `server-tls` \
+         feature, or remove `tls` to serve plain HTTP on purpose"
+            .to_string()
+    })
 }
 
 impl AiServer {
     /// Create a new server with the given configuration.
     ///
     /// Initializes an `AiAssistant` with default `AiConfig`.
-    /// When the `server-tls` feature is enabled and `config.tls` is set,
-    /// the TLS certificates are loaded eagerly so errors surface early.
+    /// When `config.tls` is set the certificates are loaded here, and a server
+    /// that cannot serve TLS says so in [`AiServer::tls_error`] and refuses to
+    /// start.
     pub fn new(config: ServerConfig) -> Self {
-        let config = Self::init_enrichment(config);
-        #[cfg(feature = "server-tls")]
-        let tls_server_config = config
-            .tls
-            .as_ref()
-            .map(|tls| load_tls_config(tls).expect("Failed to load TLS configuration"));
-        Self {
-            config,
-            assistant: Arc::new(Mutex::new(AiAssistant::new())),
-            shutdown_flag: Arc::new(AtomicBool::new(false)),
-            metrics: Arc::new(ServerMetrics::new()),
-            #[cfg(feature = "server-tls")]
-            tls_server_config,
-        }
+        Self::with_assistant(config, AiAssistant::new())
     }
 
     /// Create a server with a pre-configured assistant.
     pub fn with_assistant(config: ServerConfig, assistant: AiAssistant) -> Self {
         let config = Self::init_enrichment(config);
         #[cfg(feature = "server-tls")]
-        let tls_server_config = config
-            .tls
-            .as_ref()
-            .map(|tls| load_tls_config(tls).expect("Failed to load TLS configuration"));
+        let (tls_server_config, tls_error) = match config.tls.as_ref().map(load_tls_config) {
+            Some(Ok(loaded)) => (Some(loaded), None),
+            Some(Err(e)) => (None, Some(format!("Failed to load TLS configuration: {e}"))),
+            None => (None, None),
+        };
+        #[cfg(not(feature = "server-tls"))]
+        let tls_error = tls_unavailable(&config);
+        if let Some(ref e) = tls_error {
+            log::error!("The server will not start: {e}");
+        }
         Self {
             config,
             assistant: Arc::new(Mutex::new(assistant)),
@@ -1859,6 +1906,25 @@ impl AiServer {
             metrics: Arc::new(ServerMetrics::new()),
             #[cfg(feature = "server-tls")]
             tls_server_config,
+            tls_error,
+        }
+    }
+
+    /// Why this server cannot serve the TLS its configuration asks for, if it
+    /// cannot. [`AiServer::run_blocking`] and [`AiServer::start_background`]
+    /// return it as an error, before binding the port.
+    pub fn tls_error(&self) -> Option<&str> {
+        self.tls_error.as_deref()
+    }
+
+    /// An error when the configuration asks for TLS and it cannot be served.
+    fn refuse_without_tls(&self) -> std::io::Result<()> {
+        match self.tls_error {
+            Some(ref e) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.clone(),
+            )),
+            None => Ok(()),
         }
     }
 
@@ -1957,12 +2023,21 @@ impl AiServer {
         &self.config
     }
 
+    fn scheme(&self) -> &'static str {
+        if self.config.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        }
+    }
+
     /// Run the server, blocking the current thread.
     ///
     /// Listens for HTTP connections and dispatches requests to handlers.
     /// Each connection is handled in its own thread. The server checks
     /// the internal shutdown flag and exits cleanly when it is set.
     pub fn run_blocking(&self) -> std::io::Result<()> {
+        self.refuse_without_tls()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
         // Non-blocking accept so we can poll the shutdown flag
@@ -1971,11 +2046,7 @@ impl AiServer {
         let metrics = self.metrics.clone();
         #[cfg(feature = "server-tls")]
         let tls_cfg = self.tls_server_config.clone();
-        let scheme = if cfg!(feature = "server-tls") && self.config.tls.is_some() {
-            "https"
-        } else {
-            "http"
-        };
+        let scheme = self.scheme();
         log::info!("AI Assistant server listening on {}://{}", scheme, addr);
         // Security warning: auth disabled (M2)
         if !self.config.auth.enabled {
@@ -2049,6 +2120,7 @@ impl AiServer {
     /// The returned `ServerHandle` can be used to get the actual bound address
     /// (useful when binding to port 0 for automatic allocation).
     pub fn start_background(self) -> std::io::Result<ServerHandle> {
+        self.refuse_without_tls()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
         listener.set_nonblocking(true)?;
@@ -2059,11 +2131,7 @@ impl AiServer {
         let metrics = self.metrics.clone();
         #[cfg(feature = "server-tls")]
         let tls_cfg = self.tls_server_config.clone();
-        let scheme = if cfg!(feature = "server-tls") && self.config.tls.is_some() {
-            "https"
-        } else {
-            "http"
-        };
+        let scheme = self.scheme();
 
         let handle = std::thread::spawn(move || {
             log::info!(
@@ -2125,6 +2193,7 @@ impl AiServer {
 
         Ok(ServerHandle {
             address: local_addr,
+            scheme,
             _thread: handle,
             shutdown_flag: self.shutdown_flag.clone(),
         })
@@ -2135,6 +2204,7 @@ impl AiServer {
 pub struct ServerHandle {
     /// The actual bound address.
     pub address: std::net::SocketAddr,
+    scheme: &'static str,
     _thread: std::thread::JoinHandle<()>,
     shutdown_flag: Arc<AtomicBool>,
 }
@@ -2142,7 +2212,7 @@ pub struct ServerHandle {
 impl ServerHandle {
     /// Get the server URL.
     pub fn url(&self) -> String {
-        format!("http://{}", self.address)
+        format!("{}://{}", self.scheme, self.address)
     }
 
     /// Request a graceful shutdown of the background server.
@@ -2286,7 +2356,8 @@ fn handle_tcp_connection(
     stream.set_write_timeout(Some(std::time::Duration::from_secs(
         config.read_timeout_secs,
     )))?;
-    handle_connection(&mut stream, assistant, config, metrics)
+    let peer = stream.peer_addr().ok().map(|a| a.ip());
+    handle_connection(&mut stream, peer, assistant, config, metrics)
 }
 
 #[cfg(feature = "server-tls")]
@@ -2303,12 +2374,14 @@ fn handle_tls_connection(
     stream.set_write_timeout(Some(std::time::Duration::from_secs(
         config.read_timeout_secs,
     )))?;
+    let peer = stream.peer_addr().ok().map(|a| a.ip());
     let mut tls_stream = tls_accept(stream, tls_config)?;
-    handle_connection(&mut tls_stream, assistant, config, metrics)
+    handle_connection(&mut tls_stream, peer, assistant, config, metrics)
 }
 
 fn handle_connection(
     stream: &mut dyn ReadWrite,
+    peer: Option<std::net::IpAddr>,
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
     metrics: &Arc<ServerMetrics>,
@@ -2352,12 +2425,12 @@ fn handle_connection(
     ));
 
     // Extract client IP for per-IP rate limiting (H2, H3)
-    let client_ip = extract_client_ip(&request.headers, config.trust_proxy);
+    let client_ip = extract_client_ip(&request.headers, config.trust_proxy, peer);
 
     // Rate limiting check — before auth so we don't waste cycles (per-IP: H2)
     if let Some(ref rl) = config.rate_limiter {
         if !rl.check_rate_limit_for_ip(&client_ip) {
-            let retry_after = rl.retry_after_secs();
+            let retry_after = rl.retry_after_secs_for_ip(&client_ip);
             let body = serde_json::to_string(&ErrorResponse {
                 error: "Too Many Requests".to_string(),
             })
@@ -6291,6 +6364,135 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             config.rate_limiter.as_ref().unwrap().requests_per_minute,
             60
         );
+    }
+
+    /// A connection in memory: the request on one side, the answer on the other.
+    struct FakeStream {
+        input: std::io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for FakeStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.input.read(buf)
+        }
+    }
+
+    impl Write for FakeStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The status of `GET /health` from `peer`, with one extra header line.
+    fn status_from(server: &AiServer, peer: &str, header: &str) -> u16 {
+        let mut stream = FakeStream {
+            input: std::io::Cursor::new(
+                format!("GET /health HTTP/1.1\r\nHost: x\r\n{header}\r\n").into_bytes(),
+            ),
+            output: Vec::new(),
+        };
+        handle_connection(
+            &mut stream,
+            peer.parse().ok(),
+            &server.assistant,
+            &server.config,
+            &server.metrics,
+        )
+        .expect("answered");
+        let text = String::from_utf8_lossy(&stream.output).into_owned();
+        text.split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("a status line")
+    }
+
+    fn limited_server(rpm: u32, trust_proxy: bool) -> AiServer {
+        AiServer::new(
+            ServerConfig::default()
+                .with_rate_limiter(Some(Arc::new(ServerRateLimiter::new(rpm))))
+                .with_trust_proxy(trust_proxy),
+        )
+    }
+
+    #[test]
+    fn each_connection_address_has_its_own_share_of_the_limit() {
+        let server = limited_server(60, false);
+        // A share is a quarter of the total: 15.
+        for i in 0..15 {
+            assert_eq!(status_from(&server, "10.0.0.1", ""), 200, "request {i}");
+        }
+        assert_eq!(status_from(&server, "10.0.0.1", ""), 429);
+        // A header is the client's word and does not buy a new share.
+        assert_eq!(
+            status_from(&server, "10.0.0.1", "X-Forwarded-For: 9.9.9.9\r\n"),
+            429
+        );
+        // Until V578 this was a 429 too: everybody was "unknown".
+        assert_eq!(status_from(&server, "10.0.0.2", ""), 200);
+    }
+
+    #[test]
+    fn a_client_over_its_share_does_not_spend_the_total() {
+        let server = limited_server(60, false);
+        for _ in 0..200 {
+            status_from(&server, "10.0.0.1", "");
+        }
+        assert_eq!(status_from(&server, "10.0.0.2", ""), 200);
+    }
+
+    #[test]
+    fn behind_a_trusted_proxy_the_forwarded_address_is_the_client() {
+        let server = limited_server(60, true);
+        for _ in 0..15 {
+            status_from(&server, "10.0.0.1", "X-Forwarded-For: 9.9.9.9\r\n");
+        }
+        assert_eq!(
+            status_from(&server, "10.0.0.1", "X-Forwarded-For: 9.9.9.9\r\n"),
+            429
+        );
+        assert_eq!(
+            status_from(&server, "10.0.0.1", "X-Forwarded-For: 8.8.8.8\r\n"),
+            200
+        );
+    }
+
+    #[test]
+    fn retry_after_is_the_wait_of_the_limit_that_refused() {
+        let rl = ServerRateLimiter::new(60);
+        assert_eq!(rl.retry_after_secs_for_ip("10.0.0.1"), 0);
+        for _ in 0..16 {
+            rl.check_rate_limit_for_ip("10.0.0.1");
+        }
+        assert!((55..=60).contains(&rl.retry_after_secs_for_ip("10.0.0.1")));
+        assert_eq!(rl.retry_after_secs_for_ip("10.0.0.2"), 0);
+    }
+
+    #[test]
+    fn a_server_asked_for_tls_it_cannot_serve_does_not_start() {
+        // Neither a panic nor plain HTTP, with the feature or without it.
+        let server = || {
+            AiServer::new(
+                ServerConfig::default()
+                    .with_port(0)
+                    .with_tls(Some(TlsConfig::new("no_such_cert.pem", "no_such_key.pem"))),
+            )
+        };
+        assert!(server().tls_error().is_some());
+        let refusals = [
+            server().run_blocking(),
+            server().start_background().map(|_handle| ()),
+        ];
+        for result in refusals {
+            let err = result.expect_err("it must not serve");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("TLS"), "{err}");
+        }
+        assert!(AiServer::new(ServerConfig::default()).tls_error().is_none());
     }
 
     #[test]

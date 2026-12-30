@@ -5,6 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v462 (2026-12-31) - V578: los servidores contaban a todos los clientes como uno, o dejaban que el cliente eligiera quien era, y servian en claro a quien pedia TLS (0.2.545)
+
+### El limite de peticiones
+
+El servidor embebido (`server.rs`) tiraba la direccion de la conexion en
+`accept()`. Sin proxy de confianza todas las peticiones eran del cliente
+«unknown», y cada cliente tiene un cuarto del total: `ServerRateLimiter::new(60)`
+contestaba 429 a la peticion 16 de un minuto, de todos juntos.
+
+El de axum (`server_axum.rs`) fallaba al reves. Se creia `X-Forwarded-For`
+siempre, sin mirar `trust_proxy`, asi que un cliente estrenaba cupo escribiendo
+otra direccion en la cabecera; y sin cabecera todos eran `127.0.0.1`.
+
+- En los dos, el cliente es la **direccion de la conexion**. Las cabeceras solo
+  cuentan con `trust_proxy`.
+- Lo que se rechaza a un cliente por su cupo ya no gasta el total. Antes se
+  contaba primero en el total: un solo cliente insistente cerraba el servidor a
+  los demas, que es justo lo que el cupo por cliente existe para impedir.
+- `Retry-After` dice la espera del limite que rechazo
+  (`retry_after_secs_for_ip`), no siempre la del total.
+
+### TLS
+
+Con `ServerConfig::tls` puesto y sin la feature de TLS, los dos servidores
+servian **HTTP en claro** sin decir nada. `AxumServer::run` lo hacia incluso con
+la feature. Y en el embebido, un certificado que no cargaba era un panico en
+`AiServer::new`.
+
+- Arrancar es un error, antes de abrir el puerto, y dice que falta.
+  `AiServer::tls_error()` lo adelanta; `new` ya no entra en panico.
+- `AxumServer::run` sirve HTTPS si la feature esta.
+- `ServerHandle::url()` dice `https://` cuando lo es.
+
+### Cambios que nota quien lo use
+
+- **Detras de un proxy inverso, con el servidor de axum, hay que poner
+  `trust_proxy: true`.** Antes la cabecera se leia siempre; ahora, sin eso, todos
+  los clientes son la direccion del proxy y comparten cupo.
+- Una configuracion con `tls` que «funcionaba» sin la feature deja de arrancar.
+  Estaba sirviendo en claro.
+
+### Lo que NO es
+
+- Con `trust_proxy` se toma la **primera** direccion de `X-Forwarded-For`. Un
+  proxy que anade a la cabecera en vez de reescribirla deja ahi lo que mando el
+  cliente. Apuntado, no arreglado.
+- `ai_proxy` tiene el mismo problema con la cabecera y con `x-session-id`. Solo
+  escucha en `127.0.0.1`. Apuntado.
+
+### Verificacion
+
+- Pruebas nuevas: 7, con una conexion en memoria que pasa por
+  `handle_connection` entero. Mutaciones M2, M3, M4 y M8: mueren.
+- Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v461 (2026-12-31) - V577: tres sandbox devolvian exito sin haber ejecutado nada, y el que si ejecuta no podia con bash en Windows ni con una salida larga (0.2.544)
 
 `PodmanBackend`, `WasmSandbox` y `ProcessSandbox` (`src/container_sandbox.rs`)

@@ -586,8 +586,8 @@ async fn rate_limit_middleware(
     next: Next,
 ) -> Response {
     if let Some(ref limiter) = state.rate_limiter {
-        // Extract client IP from ConnectInfo or X-Forwarded-For
-        let ip = extract_client_ip(&req);
+        let trust_proxy = state.server_config.read().await.trust_proxy;
+        let ip = extract_client_ip(&req, trust_proxy);
 
         if !limiter.check(ip) {
             let retry_after = limiter.retry_after(ip);
@@ -664,30 +664,32 @@ async fn metrics_middleware(
     response
 }
 
-/// Extract client IP from the request (X-Forwarded-For, X-Real-IP, or remote addr).
-fn extract_client_ip(req: &axum::http::Request<Body>) -> IpAddr {
-    // Try X-Forwarded-For header
-    if let Some(xff) = req.headers().get("x-forwarded-for") {
-        if let Ok(s) = xff.to_str() {
-            if let Some(first) = s.split(',').next() {
-                if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                    return ip;
-                }
-            }
+/// The address a request is counted under.
+///
+/// The headers count only behind a proxy the operator trusts
+/// (`ServerConfig::trust_proxy`). Until V578 they always counted, so any client
+/// got a fresh limit by writing another `X-Forwarded-For`; and with no header
+/// every client was the loopback address, because the server did not ask axum
+/// for the address of the connection.
+fn extract_client_ip(req: &axum::http::Request<Body>, trust_proxy: bool) -> IpAddr {
+    if trust_proxy {
+        let header = |name: &str| {
+            req.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .and_then(|first| first.trim().parse::<IpAddr>().ok())
+        };
+        if let Some(ip) = header("x-forwarded-for").or_else(|| header("x-real-ip")) {
+            return ip;
         }
     }
-
-    // Try X-Real-IP header
-    if let Some(xri) = req.headers().get("x-real-ip") {
-        if let Ok(s) = xri.to_str() {
-            if let Ok(ip) = s.trim().parse::<IpAddr>() {
-                return ip;
-            }
-        }
-    }
-
-    // Fallback to loopback
-    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        // Loopback only when the router runs without a socket, as in a test.
+        .map_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), |info| {
+            info.0.ip()
+        })
 }
 
 // ============================================================================
@@ -2501,7 +2503,22 @@ impl AxumServer {
     ///
     /// This method blocks until a shutdown signal (SIGINT/SIGTERM or Ctrl+C) is received.
     /// On Windows, only Ctrl+C is supported.
+    ///
+    /// With [`ServerConfig::tls`] set it serves HTTPS, and without the
+    /// `server-axum-tls` feature that is an error. Until V578 the setting was
+    /// ignored and the server spoke plain HTTP.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(tls) = self.config.tls.clone() {
+            #[cfg(feature = "server-axum-tls")]
+            return self.run_tls(&tls.cert_path, &tls.key_path).await;
+            #[cfg(not(feature = "server-axum-tls"))]
+            return Err(format!(
+                "`ServerConfig::tls` is set ('{}') and this build has no TLS: compile with the \
+                 `server-axum-tls` feature, or remove `tls` to serve plain HTTP on purpose",
+                tls.cert_path
+            )
+            .into());
+        }
         let addr = self.config.bind_address();
         let app = build_router(self.state.clone(), &self.config);
 
@@ -2520,9 +2537,12 @@ impl AxumServer {
         log::info!("AI Assistant axum server listening on http://{}", addr);
 
         let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(listener, app.into_make_service())
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
 
         log::info!("Server shut down gracefully");
         Ok(())
@@ -2558,7 +2578,7 @@ impl AxumServer {
 
         let addr: std::net::SocketAddr = addr.parse()?;
         axum_server::bind_rustls(addr, tls_config)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
 
         Ok(())
@@ -3642,8 +3662,33 @@ mod tests {
             .uri("/test")
             .body(Body::empty())
             .unwrap();
-        let ip = extract_client_ip(&req);
+        let ip = extract_client_ip(&req, true);
         assert_eq!(ip, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn a_connection_is_counted_under_its_own_address() {
+        let mut req = axum::http::Request::builder()
+            .uri("/test")
+            .header("x-forwarded-for", "9.9.9.9")
+            .body(Body::empty())
+            .unwrap();
+        let peer: std::net::SocketAddr = "10.0.0.7:5000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        assert_eq!(extract_client_ip(&req, false), peer.ip());
+    }
+
+    #[tokio::test]
+    async fn a_server_asked_for_tls_it_cannot_serve_refuses_to_run() {
+        let config = ServerConfig::default()
+            .with_port(0)
+            .with_tls(Some(crate::server::TlsConfig::new("no_c.pem", "no_k.pem")));
+        // Without the feature it says so; with it, the certificate is missing.
+        // What it must not do is listen.
+        let run = AxumServer::new(config).run();
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await;
+        assert!(result.expect("it is listening in plain HTTP").is_err());
     }
 
     #[test]
@@ -3653,8 +3698,15 @@ mod tests {
             .header("x-forwarded-for", "192.168.1.100, 10.0.0.1")
             .body(Body::empty())
             .unwrap();
-        let ip = extract_client_ip(&req);
-        assert_eq!(ip, "192.168.1.100".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip(&req, true),
+            "192.168.1.100".parse::<IpAddr>().unwrap()
+        );
+        // Without a trusted proxy the header is the client's word.
+        assert_eq!(
+            extract_client_ip(&req, false),
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        );
     }
 
     #[test]
@@ -3664,8 +3716,10 @@ mod tests {
             .header("x-real-ip", "10.0.0.50")
             .body(Body::empty())
             .unwrap();
-        let ip = extract_client_ip(&req);
-        assert_eq!(ip, "10.0.0.50".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            extract_client_ip(&req, true),
+            "10.0.0.50".parse::<IpAddr>().unwrap()
+        );
     }
 
     #[test]
