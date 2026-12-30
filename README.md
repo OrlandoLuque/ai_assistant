@@ -55,10 +55,10 @@ Download the latest release from [**GitHub Releases**](https://github.com/Orland
 ai_assistant_cli.exe
 ```
 
-### Option B: Install from crates.io
+### Option B: Install with cargo, from the repository
 
 ```bash
-cargo install ai_assistant_core --bin ai_assistant_cli --features "full,butler"
+cargo install --git https://github.com/OrlandoLuque/ai_assistant --bin ai_assistant_cli --features "full,butler"
 ```
 
 ### Option C: Clone & Build
@@ -286,15 +286,15 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-# From crates.io (stable release):
-ai_assistant_core = { version = "0.1", features = ["full"] }
-
-# From git (latest development version):
-ai_assistant_core = { git = "https://github.com/OrlandoLuque/ai_assistant", features = ["full"] }
+# From git:
+ai_assistant = { git = "https://github.com/OrlandoLuque/ai_assistant", features = ["full"] }
 
 # With autonomous agents:
-ai_assistant_core = { version = "0.1", features = ["full", "autonomous", "scheduler", "butler", "browser"] }
+ai_assistant = { git = "https://github.com/OrlandoLuque/ai_assistant", features = ["full", "autonomous", "scheduler", "butler", "browser"] }
 ```
+
+A basic, providers-only package, `ai_assistant_core`, is published separately on crates.io.
+It is a different crate with its own documentation; nothing on this page describes it.
 
 ### Feature Flags
 

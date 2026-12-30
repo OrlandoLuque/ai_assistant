@@ -5,6 +5,43 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v457 (2026-12-30) - V573: el README y la guia de inicio decian que esta libreria se instala con el nombre de otro crate, con ordenes que no pueden funcionar (0.2.540)
+
+Solo documentacion. Decidido por el autor el 29/12: esta documentacion es de
+`ai_assistant`; el otro crate, `ai_assistant_core`, se menciona y nada mas.
+
+El README y `docs/GETTING_STARTED.md` daban como «Install from crates.io»
+ordenes como
+
+    cargo install ai_assistant_core --bin ai_assistant_cli --features "full,butler"
+
+y lineas de `Cargo.toml` que pedian `ai_assistant_core` con las features `full`,
+`autonomous` o `butler`. `ai_assistant_core` es otro crate, pequeno, solo con
+los proveedores: no tiene esos binarios ni esas features (comprobado en su
+manifiesto: dos features, `serve` y `nat`, y un binario, `ai_serve`). Una de las
+lineas apuntaba ademas a este repositorio pidiendo un paquete que aqui no se
+llama asi. Quien copiara cualquiera recibia un error.
+
+Ahora:
+
+- instalar un binario es `cargo install --git <este repositorio> --bin .. --features ..`,
+  con los mismos binarios y features con que los construye CI;
+- depender de la libreria es `ai_assistant = { git = .. }`;
+- `ai_assistant_core` queda mencionado en una frase: existe, esta en crates.io,
+  es otro crate y aqui no se describe.
+
+**Lo que NO es:** ninguna de las ordenes nuevas se ha ejecutado: `cargo install
+--git` descarga, y eso no estaba autorizado. Lo comprobado es que el paquete se
+llama `ai_assistant`, y que cada binario y cada conjunto de features son los que
+CI compila en su trabajo de binarios. No se afirma nada sobre versiones de
+`ai_assistant` en crates.io.
+
+**Verificacion:** `check_documented_cli.py`, `check_doc_imports.py` y
+`check_readme_numbers.py` en verde. La web lleva el mismo arreglo en su propio
+commit.
+
+Las cifras de tests no se mueven: no cambia una linea de codigo.
+
 ## [Unreleased] - v456 (2026-12-30) - V572: la temperatura, el top-p y el limite de tokens de una definicion de agente no tenian por donde llegar al modelo; el generador del agente los recibe ahora (0.2.539)
 
 **Rotura de API, decidida por el autor el 29/12.** El modelo de un agente
