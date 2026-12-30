@@ -444,6 +444,9 @@ impl AiAssistant {
     #[cfg(feature = "rag")]
     /// Set the current user ID for RAG operations
     pub fn set_user_id(&mut self, user_id: &str) {
+        if self.knowledge.user_id != user_id {
+            self.forget_stored_message_ids();
+        }
         self.knowledge.user_id = user_id.to_string();
     }
 

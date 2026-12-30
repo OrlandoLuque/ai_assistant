@@ -72,7 +72,12 @@ impl ChatSession {
     pub fn new(name: &str) -> Self {
         let now = chrono::Utc::now();
         Self {
-            id: format!("session_{}", now.timestamp_millis()),
+            // Not the instant alone: until V581 two sessions made in the same
+            // millisecond shared an id, and saving the second replaced the first.
+            id: format!(
+                "session_{}",
+                crate::unique_name::tag_at(now.timestamp_millis().unsigned_abs().into())
+            ),
             name: name.to_string(),
             messages: Vec::new(),
             preferences: UserPreferences::default(),

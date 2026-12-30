@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v465 (2026-12-31) - V581: dos conversaciones creadas en el mismo milisegundo compartian identificador, y guardar la segunda borraba la primera (0.2.548)
+
+El identificador de una sesion era `session_<milisegundos>` (`src/session.rs`).
+`ChatSessionStore::save_session` sustituye la que tenga el mismo identificador, asi
+que crear dos seguidas y guardarlas dejaba una. Una prueba lo tenia delante:
+guardaba dos sesiones, media cuantas habian quedado y comprobaba que al cargar
+salia **ese** numero. Con una de dos tambien pasaba.
+
+- El identificador lleva ahora el proceso y un contador que no se repite
+  (`unique_name`, de V558). Empieza igual; las guardadas antes siguen valiendo.
+- La prueba exige dos. Y una nueva crea cincuenta sin esperar.
+
+Dos defectos vecinos, encontrados a la vez:
+
+- `new_session` no decia al almacen cual es la sesion actual: guardar y cargar
+  justo despues devolvia a la conversacion anterior.
+- Los identificadores de los mensajes guardados en la base de RAG pasaban de una
+  sesion a la siguiente, y de un usuario a otro. `archive_messages_to_rag` pedia
+  archivar en la sesion nueva los mensajes de la vieja, no encontraba ninguno y
+  contestaba `Ok`. Se olvidan al cambiar.
+
+Es la misma clase que V545 y V558 (nombres hechos con el reloj), en el sitio donde
+mas cuesta. Lo encontro un agente al reescribir el ejemplo de sesiones de la guia,
+que necesitaba una pausa para funcionar; la pausa ya no esta.
+
+**Verificacion:** 3 pruebas nuevas y 1 corregida. Mutaciones de
+`scripts/mutations/sessions.toml`: 2 de 2 mueren. Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v464 (2026-12-31) - V580: el constructor de reglas de gramatica escribia en memoria liberada desde codigo seguro (0.2.547)
 
 `RuleBuilder` (`src/constrained_decoding.rs`) guardaba un puntero crudo a la

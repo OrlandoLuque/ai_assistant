@@ -60,12 +60,22 @@ impl AiAssistant {
 
         let session = ChatSession::new("New Chat");
         let session_id = session.id.clone();
+        self.session_store.current_session_id = Some(session_id.clone());
         self.current_session = Some(session);
+        self.forget_stored_message_ids();
         self.conversation.clear();
         self.current_response.clear();
         log::info!("Session created: session_id={}", session_id);
         self.event_bus
             .emit(crate::events::AiEvent::SessionCreated { session_id });
+    }
+
+    /// The stored-message ids belong to one session and one user. Kept across a
+    /// change (until V581), archiving asked the database for rows of the new
+    /// session by the ids of the old one, matched none and answered `Ok`.
+    pub(crate) fn forget_stored_message_ids(&mut self) {
+        #[cfg(feature = "rag")]
+        self.knowledge.message_ids.clear();
     }
 
     /// Save the current conversation to session
@@ -114,6 +124,7 @@ impl AiAssistant {
             self.preferences = session.preferences.clone();
             self.session_store.current_session_id = Some(session.id.clone());
             self.current_session = Some(session);
+            self.forget_stored_message_ids();
             log::info!("Session loaded: session_id={}", session_id);
             self.event_bus.emit(crate::events::AiEvent::SessionLoaded {
                 session_id: session_id.to_string(),

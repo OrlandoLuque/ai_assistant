@@ -2242,6 +2242,57 @@ mod tests {
     }
 
     #[test]
+    fn two_conversations_made_at_once_are_both_kept() {
+        // V581: the id was the millisecond, so these shared one and the second
+        // `save` replaced the first conversation with the second.
+        let mut ai = AiAssistant::new();
+        for n in 0..50 {
+            ai.new_session();
+            ai.conversation
+                .push(ChatMessage::user(format!("message {n}")));
+            ai.save_current_session();
+        }
+        let sessions = ai.get_sessions();
+        assert_eq!(sessions.len(), 50);
+        let mut kept: Vec<&str> = sessions
+            .iter()
+            .map(|s| s.messages[0].content.as_str())
+            .collect();
+        kept.sort_unstable();
+        kept.dedup();
+        assert_eq!(kept.len(), 50);
+    }
+
+    #[test]
+    fn the_session_just_started_is_the_current_one_of_the_store() {
+        let mut ai = AiAssistant::new();
+        ai.conversation.push(ChatMessage::user("the old one"));
+        ai.new_session();
+        let current = ai.current_session.as_ref().map(|s| s.id.clone());
+        assert!(current.is_some());
+        assert_eq!(ai.session_store.current_session_id, current);
+    }
+
+    #[cfg(feature = "rag")]
+    #[test]
+    fn archiving_after_a_change_of_session_archives_the_new_ones_messages() {
+        let mut ai = AiAssistant::new();
+        ai.init_rag(std::path::Path::new(":memory:")).unwrap();
+        assert!(ai.set_conversation_rag_enabled(true));
+        for name in ["first", "second"] {
+            ai.new_session();
+            for n in 0..4 {
+                let msg = ChatMessage::user(format!("{name} {n}"));
+                ai.store_message_in_rag(&msg, true).unwrap();
+            }
+        }
+        ai.archive_messages_to_rag(4).unwrap();
+        // Until V581 the four ids were the first session's, and this was (4, 0).
+        let (total, archived, _) = ai.get_conversation_rag_stats().unwrap();
+        assert_eq!((total, archived), (4, 4));
+    }
+
+    #[test]
     fn test_save_sessions_multiple_sessions() {
         let mut ai = AiAssistant::new();
         ai.new_session();
@@ -2254,7 +2305,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("test_sessions_multi_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sessions.bin");
-        let expected_count = ai.session_store.sessions.len();
+        // Not "as many as were saved", which passed with one session of the two.
+        let expected_count = 2;
         ai.save_sessions_to_file(&path).unwrap();
 
         let mut ai2 = AiAssistant::new();

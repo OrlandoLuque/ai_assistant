@@ -1,0 +1,28 @@
+# Las conversaciones guardadas (V581).
+#
+# El identificador de una sesion era el milisegundo: dos creadas en el mismo se
+# pisaban al guardar. Y los identificadores de mensajes guardados pasaban de una
+# sesion a otra, con lo que archivar no archivaba nada y contestaba que si.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/sessions.toml
+
+features = "full"
+filter = "assistant::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/session.rs"
+filter = "assistant::tests::two_conversations_made_at_once_are_both_kept"
+invariant = "dos sesiones creadas en el mismo instante tienen identificadores distintos"
+before = '''                crate::unique_name::tag_at(now.timestamp_millis().unsigned_abs().into())'''
+after = '''                now.timestamp_millis() / 60_000'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/conversation.rs"
+filter = "assistant::tests::archiving_after_a_change_of_session_archives_the_new_ones_messages"
+invariant = "los identificadores de mensajes guardados no pasan de una sesion a otra"
+before = '''        self.knowledge.message_ids.clear();'''
+after = '''        let _ = &self.knowledge.message_ids;'''
+occurrences = 1
