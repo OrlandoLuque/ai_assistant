@@ -410,7 +410,21 @@ pub trait SandboxBackend: Send + Sync {
     fn is_available(&self) -> bool;
 
     /// Execute code in the given language and return the result.
+    ///
+    /// `Ok` means the code was handed to something that ran it (or refused it
+    /// and said so in `stderr`, with a non-zero `exit_code`). A backend that
+    /// cannot run code must answer `Err`: an invented success is the one answer
+    /// a caller cannot tell from the real thing.
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String>;
+
+    /// Whether code run by this backend is kept off the network.
+    ///
+    /// `false` by default, so a backend that says nothing is not trusted with
+    /// a promise it did not make: [`SandboxSelector::execute`] refuses it while
+    /// [`SandboxSelectorConfig::network_enabled`] is `false`.
+    fn isolates_network(&self) -> bool {
+        false
+    }
 
     /// Release any resources held by this backend.
     fn cleanup(&self) -> Result<(), String>;
@@ -466,17 +480,19 @@ impl Default for SandboxSelectorConfig {
     }
 }
 
-/// Podman container backend.
+/// Podman container backend. **Not implemented**: [`SandboxBackend::execute`]
+/// is always an error. The type is here so that code can name the backend in a
+/// preference list; it reports itself unavailable, so a selector skips it.
+///
+/// Until V577 `execute` answered `exit_code: 0` and a made-up line of output
+/// without running anything.
 #[derive(Debug)]
 pub struct PodmanBackend {
     available: bool,
 }
 
 impl PodmanBackend {
-    /// Create a new PodmanBackend.
-    ///
-    /// In production this would probe `PATH` for the `podman` binary;
-    /// in tests it defaults to unavailable.
+    /// Create a new PodmanBackend, which is never available.
     pub fn new() -> Self {
         Self { available: false }
     }
@@ -497,15 +513,7 @@ impl SandboxBackend for PodmanBackend {
     }
 
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
-        if !self.available {
-            return Err("Podman is not available".to_string());
-        }
-        Ok(SandboxExecutionResult {
-            stdout: format!("[podman] executed {} code ({} bytes)", language, code.len()),
-            stderr: String::new(),
-            exit_code: 0,
-            duration_ms: 50,
-        })
+        Err(not_implemented("podman", code, language))
     }
 
     fn cleanup(&self) -> Result<(), String> {
@@ -513,7 +521,19 @@ impl SandboxBackend for PodmanBackend {
     }
 }
 
-/// WASM-based sandbox backend.
+/// The error of a backend that has no implementation behind its name.
+fn not_implemented(backend: &str, code: &str, language: &str) -> String {
+    format!(
+        "The {backend} sandbox backend is not implemented: the {language} code ({} bytes) was NOT run",
+        code.len()
+    )
+}
+
+/// WASM-based sandbox backend. **Not implemented**: [`SandboxBackend::execute`]
+/// is always an error, and the backend reports itself unavailable.
+///
+/// Until V577 it reported itself available and `execute` answered
+/// `exit_code: 0` without running anything.
 #[derive(Debug)]
 pub struct WasmSandbox {
     available: bool,
@@ -524,7 +544,7 @@ impl WasmSandbox {
     /// Create a new WasmSandbox with the given memory limit.
     pub fn new(max_memory_bytes: u64) -> Self {
         Self {
-            available: true,
+            available: false,
             max_memory_bytes,
         }
     }
@@ -553,20 +573,7 @@ impl SandboxBackend for WasmSandbox {
     }
 
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
-        if !self.available {
-            return Err("WASM sandbox is not available".to_string());
-        }
-        Ok(SandboxExecutionResult {
-            stdout: format!(
-                "[wasm] executed {} code ({} bytes, mem_limit={})",
-                language,
-                code.len(),
-                self.max_memory_bytes
-            ),
-            stderr: String::new(),
-            exit_code: 0,
-            duration_ms: 10,
-        })
+        Err(not_implemented("wasm", code, language))
     }
 
     fn cleanup(&self) -> Result<(), String> {
@@ -574,7 +581,15 @@ impl SandboxBackend for WasmSandbox {
     }
 }
 
-/// Process-level sandbox backend (no container isolation).
+/// Process-level backend: runs the code in a child process of this machine,
+/// through [`CodeSandbox`].
+///
+/// **This is not isolation.** The child has a clean environment, a time limit
+/// and a check for dangerous commands, and it runs with this user's files and
+/// network. [`SandboxSelector::execute`] only uses it when the caller has set
+/// [`SandboxSelectorConfig::network_enabled`].
+///
+/// Until V577 it ran nothing and answered `exit_code: 0`.
 #[derive(Debug)]
 pub struct ProcessSandbox {
     timeout_secs: u64,
@@ -602,16 +617,16 @@ impl SandboxBackend for ProcessSandbox {
     }
 
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
+        let parsed = Language::from_extension(language)
+            .ok_or_else(|| format!("The process sandbox does not run {language:?}"))?;
+        let mut config = SandboxConfig::default();
+        config.timeout = Duration::from_secs(self.timeout_secs);
+        let result = CodeSandbox::with_config(config).execute(&parsed, code);
         Ok(SandboxExecutionResult {
-            stdout: format!(
-                "[process] executed {} code ({} bytes, timeout={}s)",
-                language,
-                code.len(),
-                self.timeout_secs
-            ),
-            stderr: String::new(),
-            exit_code: 0,
-            duration_ms: 5,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            exit_code: result.exit_code,
+            duration_ms: u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX),
         })
     }
 
@@ -687,8 +702,21 @@ impl SandboxSelector {
     }
 
     /// Select the best available backend and execute code on it.
+    ///
+    /// With [`SandboxSelectorConfig::network_enabled`] at `false` (the default)
+    /// a backend that does not isolate the network is refused instead of used:
+    /// the configuration promises no network, and running anyway would break
+    /// that promise in silence.
     pub fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
         match self.select_best() {
+            Some(backend) if !self.config.network_enabled && !backend.isolates_network() => {
+                Err(format!(
+                    "The {:?} backend does not isolate the network and `network_enabled` is \
+                     false: the code was NOT run. Set `with_network_enabled(true)` to accept \
+                     that, or register a backend that isolates it",
+                    backend.name()
+                ))
+            }
             Some(backend) => backend.execute(code, language),
             None => Err("No available sandbox backend".to_string()),
         }
@@ -999,7 +1027,7 @@ mod tests {
     #[test]
     fn test_wasm_sandbox_new() {
         let sandbox = WasmSandbox::new(1024 * 1024);
-        assert!(sandbox.is_available());
+        assert!(!sandbox.is_available(), "there is nothing behind it");
         assert_eq!(sandbox.max_memory_bytes(), 1024 * 1024);
     }
 
@@ -1008,9 +1036,23 @@ mod tests {
         let sandbox = WasmSandbox::with_availability(true, 2048);
         assert_eq!(sandbox.name(), "wasm");
         assert!(sandbox.is_available());
-        let result = sandbox.execute("print(1)", "python").unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert!(result.stdout.contains("[wasm]"));
+    }
+
+    #[test]
+    fn a_backend_with_nothing_behind_it_says_the_code_was_not_run() {
+        // Forced available on purpose: V577's defect was a success invented
+        // exactly there.
+        let backends: [Box<dyn SandboxBackend>; 2] = [
+            Box::new(PodmanBackend::with_availability(true)),
+            Box::new(WasmSandbox::with_availability(true, 2048)),
+        ];
+        for backend in backends {
+            let err = backend
+                .execute("print(1)", "python")
+                .expect_err("nothing ran, so nothing succeeded");
+            assert!(err.contains("NOT run"), "{err}");
+            assert!(err.contains(backend.name()), "{err}");
+        }
     }
 
     #[test]
@@ -1021,12 +1063,15 @@ mod tests {
     }
 
     #[test]
-    fn test_process_sandbox_execute_returns_result() {
+    fn the_process_backend_really_runs_the_code() {
         let sandbox = ProcessSandbox::new(30);
-        let result = sandbox.execute("echo hi", "bash").unwrap();
-        assert_eq!(result.exit_code, 0);
-        assert!(result.stdout.contains("[process]"));
-        assert!(result.stdout.contains("bash"));
+        // The exit code and the arithmetic can only come from a shell that ran.
+        let result = sandbox.execute("echo $((6 * 7))\nexit 3", "bash").unwrap();
+        assert_eq!(result.stdout.trim(), "42", "stderr: {}", result.stderr);
+        assert_eq!(result.exit_code, 3);
+        // What it cannot run it refuses, by name.
+        let err = sandbox.execute("BEGIN END", "cobol").unwrap_err();
+        assert!(err.contains("cobol"), "{err}");
     }
 
     #[test]
@@ -1069,20 +1114,23 @@ mod tests {
         let mut selector = SandboxSelector::new(SandboxSelectorConfig::default());
         selector.add_backend(Box::new(PodmanBackend::new())); // unavailable
         selector.add_backend(Box::new(ProcessSandbox::new(30))); // available
-        selector.add_backend(Box::new(WasmSandbox::new(1024))); // available
-        let available = selector.available_backends();
-        assert_eq!(available.len(), 2);
-        assert!(available.contains(&"process"));
-        assert!(available.contains(&"wasm"));
+        selector.add_backend(Box::new(WasmSandbox::new(1024))); // unavailable
+        assert_eq!(selector.available_backends(), vec!["process"]);
     }
 
     #[test]
-    fn test_sandbox_selector_execute_with_available() {
-        let mut selector = SandboxSelector::new(SandboxSelectorConfig::default());
-        selector.add_backend(Box::new(ProcessSandbox::new(30)));
-        let result = selector.execute("print(1)", "python");
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().exit_code, 0);
+    fn a_selector_that_promises_no_network_refuses_a_backend_that_has_it() {
+        let mut closed = SandboxSelector::new(SandboxSelectorConfig::default());
+        closed.add_backend(Box::new(ProcessSandbox::new(30)));
+        let err = closed.execute("echo hi", "bash").unwrap_err();
+        assert!(err.contains("network"), "{err}");
+
+        let mut open =
+            SandboxSelector::new(SandboxSelectorConfig::default().with_network_enabled(true));
+        open.add_backend(Box::new(ProcessSandbox::new(30)));
+        let result = open.execute("echo hi", "bash").unwrap();
+        assert_eq!(result.stdout.trim(), "hi", "stderr: {}", result.stderr);
+        assert_eq!(result.exit_code, 0);
     }
 
     #[test]
@@ -1106,7 +1154,7 @@ mod tests {
         let mut selector = SandboxSelector::new(config);
         // Add in reverse order to verify preference, not insertion order
         selector.add_backend(Box::new(ProcessSandbox::new(30)));
-        selector.add_backend(Box::new(WasmSandbox::new(1024)));
+        selector.add_backend(Box::new(WasmSandbox::with_availability(true, 1024)));
         selector.add_backend(Box::new(PodmanBackend::with_availability(true)));
 
         // Podman is first in preference and available, so it should be selected

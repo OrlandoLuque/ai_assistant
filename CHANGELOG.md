@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v461 (2026-12-31) - V577: tres sandbox devolvian exito sin haber ejecutado nada, y el que si ejecuta no podia con bash en Windows ni con una salida larga (0.2.544)
+
+`PodmanBackend`, `WasmSandbox` y `ProcessSandbox` (`src/container_sandbox.rs`)
+contestaban `exit_code: 0` y una linea inventada (`[podman] executed python code
+(12 bytes)`). Quien mandara codigo a `SandboxSelector::execute` recibia un exito
+de algo que no habia pasado. Salio al reescribir la guia (V575).
+
+- `ProcessSandbox` **ejecuta**: pasa el codigo a `CodeSandbox`, que ya existia.
+  Un lenguaje que no conoce es un error con su nombre.
+- `PodmanBackend` y `WasmSandbox` no tienen nada detras. Se declaran no
+  disponibles y `execute` es un error que dice que el codigo NO se ejecuto,
+  aunque se los fuerce a disponibles.
+- `SandboxSelector` rechaza un backend que no aisla la red mientras
+  `network_enabled` sea `false`, que es el valor por defecto. La configuracion
+  promete que no hay red; ejecutar igualmente la romperia en silencio. El trait
+  gana `isolates_network()`, que por defecto contesta que no.
+
+### Lo que habia debajo
+
+Al ejecutar de verdad salieron dos defectos de `CodeSandbox`. Ninguna prueba
+suya corria codigo: todas miraban la configuracion o el detector de ordenes
+peligrosas.
+
+- **En Windows no funcionaba bash.** El `PATH` restringido ponia `System32`
+  delante de Git, y ahi hay un `bash.exe`, el lanzador de WSL, que no puede abrir
+  la ruta de Windows del guion. Ahora va Git delante.
+- **Un programa con mas salida de la que cabe en una tuberia «agotaba el
+  tiempo».** La salida se leia despues de que el proceso terminara, y el proceso
+  no podia terminar porque esperaba a que alguien leyera. Ahora la leen dos hilos
+  mientras corre, guardan hasta `max_output_bytes` y tiran el resto; `truncated`
+  dice si se tiro algo (antes decia que si tambien cuando cabia justo).
+
+### Cambios que nota quien lo use
+
+- `WasmSandbox::new(..).is_available()` es `false`; era `true`.
+- `SandboxSelector` con la configuracion por defecto y solo `ProcessSandbox` da
+  error; daba un exito inventado.
+
+### Lo que NO es
+
+`ProcessSandbox` no aisla nada: el hijo corre con los ficheros y la red de este
+usuario. Sus limites de memoria y procesador (`SandboxSelectorConfig`) siguen sin
+aplicarse. Para codigo que no es de fiar, `ExecutionBackend` con Docker.
+
+### Verificacion
+
+- Pruebas nuevas: 6. Mutacion M1 y M9 de
+  `scripts/mutations/server_limits_and_mounts.toml`: mueren.
+- Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v460 (2026-12-30) - V576: los ejemplos de la guia se compilaban pero no se ejecutaban, y la puerta que los compila dio por buenos 320 bloques sin haber mirado ninguno (0.2.543)
 
 Dos cambios en `scripts/check_guide_examples.py`, del mismo fichero y de la misma

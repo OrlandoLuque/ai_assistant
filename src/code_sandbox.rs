@@ -98,6 +98,50 @@ impl Default for SandboxConfig {
 }
 
 // ============================================================================
+// Reading a child's output while it runs
+// ============================================================================
+
+/// One pipe of a child, read by its own thread. Keeps the first `cap` bytes and
+/// throws the rest away, so that the child never waits for room.
+struct Drain {
+    /// What was kept, and whether something was not.
+    kept: std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>,
+    closed: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl std::io::Read + Send + 'static, cap: usize) -> Self {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), false)));
+        let (tell, closed) = std::sync::mpsc::channel();
+        let shared = kept.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let room = cap.saturating_sub(kept.0.len());
+                kept.0.extend_from_slice(&chunk[..n.min(room)]);
+                kept.1 |= n > room;
+            }
+            let _ = tell.send(());
+        });
+        Self { kept, closed }
+    }
+
+    /// The output and whether it was cut, once the child has exited.
+    ///
+    /// The pipe closes with the child unless the child left another process
+    /// behind holding it; one second is what that process gets.
+    fn finish(self) -> (String, bool) {
+        let _ = self.closed.recv_timeout(Duration::from_secs(1));
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        (String::from_utf8_lossy(&kept.0).into_owned(), kept.1)
+    }
+}
+
+// ============================================================================
 // Execution Result
 // ============================================================================
 
@@ -354,8 +398,10 @@ impl CodeSandbox {
         // Security: use restricted PATH instead of inheriting full system PATH (M11)
         // Include only minimal system directories needed for sandboxed execution.
         let safe_path = if cfg!(target_os = "windows") {
-            // Include System32 + common Git/interpreter paths for Windows
-            r"C:\Windows\System32;C:\Windows;C:\Program Files\Git\usr\bin"
+            // Git first: System32 has a `bash.exe` too, and it is the launcher of
+            // WSL, which cannot open the Windows path of the script. With
+            // System32 first (until V577) no bash code ran on Windows.
+            r"C:\Program Files\Git\usr\bin;C:\Windows\System32;C:\Windows"
         } else {
             "/usr/bin:/usr/local/bin:/bin"
         };
@@ -402,6 +448,13 @@ impl CodeSandbox {
         mut child: std::process::Child,
         start: std::time::Instant,
     ) -> ExecutionResult {
+        // Read while it runs: a pipe holds a few KB, and a child that fills it
+        // waits for a reader. Reading only after the exit (until V577) made any
+        // program with more output than that "time out".
+        let cap = self.config.max_output_bytes;
+        let out = child.stdout.take().map(|pipe| Drain::start(pipe, cap));
+        let err = child.stderr.take().map(|pipe| Drain::start(pipe, cap));
+
         // Poll for completion with timeout
         let timeout = self.config.timeout;
         let poll_interval = Duration::from_millis(50);
@@ -410,41 +463,16 @@ impl CodeSandbox {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    // Process completed
-                    let mut stdout = String::new();
-                    let mut stderr = String::new();
-
-                    if let Some(mut out) = child.stdout.take() {
-                        use std::io::Read;
-                        let mut buf = Vec::new();
-                        let _ = out.read_to_end(&mut buf);
-                        stdout = String::from_utf8_lossy(
-                            &buf[..buf.len().min(self.config.max_output_bytes)],
-                        )
-                        .to_string();
-                    }
-                    if self.config.capture_stderr {
-                        if let Some(mut err) = child.stderr.take() {
-                            use std::io::Read;
-                            let mut buf = Vec::new();
-                            let _ = err.read_to_end(&mut buf);
-                            stderr = String::from_utf8_lossy(
-                                &buf[..buf.len().min(self.config.max_output_bytes)],
-                            )
-                            .to_string();
-                        }
-                    }
-
-                    let truncated = stdout.len() >= self.config.max_output_bytes
-                        || stderr.len() >= self.config.max_output_bytes;
-
+                    let (stdout, out_cut) = out.map(Drain::finish).unwrap_or_default();
+                    let (stderr, err_cut) = err.map(Drain::finish).unwrap_or_default();
+                    let capture = self.config.capture_stderr;
                     return ExecutionResult {
                         stdout,
-                        stderr,
+                        stderr: if capture { stderr } else { String::new() },
                         exit_code: status.code().unwrap_or(-1),
                         duration: start.elapsed(),
                         timed_out: false,
-                        truncated,
+                        truncated: out_cut || (capture && err_cut),
                     };
                 }
                 Ok(None) => {
@@ -720,6 +748,37 @@ mod tests {
     fn test_sandbox_creation() {
         let sandbox = CodeSandbox::new();
         assert_eq!(sandbox.config.timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn bash_code_runs_and_its_output_and_exit_code_come_back() {
+        let result =
+            CodeSandbox::new().execute(&Language::Bash, "echo $((6 * 7))\necho oops >&2\nexit 3");
+        assert_eq!(result.stdout.trim(), "42", "stderr: {}", result.stderr);
+        assert_eq!(result.stderr.trim(), "oops");
+        assert_eq!(result.exit_code, 3);
+    }
+
+    #[test]
+    fn more_output_than_a_pipe_holds_is_not_a_timeout() {
+        // 40,000 lines of 10 characters: several times any pipe's buffer.
+        let code = "for ((i = 100000000; i < 100040000; i++)); do echo $i; done";
+        let sandbox =
+            CodeSandbox::with_config(SandboxConfig::default().with_max_output_bytes(100_000));
+        let result = sandbox.execute(&Language::Bash, code);
+        assert!(!result.timed_out, "stderr: {}", result.stderr);
+        assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+        assert_eq!(result.stdout.len(), 100_000);
+        assert!(result.truncated);
+        assert!(result.stdout.starts_with("100000000"));
+    }
+
+    #[test]
+    fn code_that_does_not_end_is_stopped_at_the_time_limit() {
+        let sandbox = CodeSandbox::new().with_timeout(Duration::from_millis(500));
+        let result = sandbox.execute(&Language::Bash, "while true; do :; done");
+        assert!(result.timed_out);
+        assert_ne!(result.exit_code, 0);
     }
 
     #[test]
