@@ -103,6 +103,14 @@ pub struct McpError {
     pub data: Option<serde_json::Value>,
 }
 
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MCP error {}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for McpError {}
+
 impl McpError {
     pub fn parse_error(message: &str) -> Self {
         Self {

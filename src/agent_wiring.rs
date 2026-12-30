@@ -454,6 +454,8 @@ impl std::fmt::Display for AgentCreationError {
     }
 }
 
+impl std::error::Error for AgentCreationError {}
+
 /// Options for agent creation beyond the basic definition.
 #[derive(Default)]
 pub struct AgentCreateOptions {

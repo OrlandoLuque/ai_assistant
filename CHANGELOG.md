@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v466 (2026-12-31) - V582: tres errores del crate no eran `std::error::Error`, y el operador `?` no servia con ellos (0.2.549)
+
+`SandboxError`, `AgentCreationError` y `McpError` no implementaban
+`std::error::Error`. Quien los recibiera en una funcion que devuelve
+`Box<dyn Error>` o `anyhow::Result` no podia usar `?`: los ejemplos de la guia
+tenian que sacar el mensaje a mano. `McpError` gana ademas `Display`, que tampoco
+tenia: `MCP error <codigo>: <mensaje>`.
+
+No cambia ninguna firma ni ningun dato. Bateria: 37 puertas en verde sobre el arbol con V577 a V583 juntos; 9442 pruebas de biblioteca y 380 de integracion, 0 fallos. Las cifras publicas se actualizan una vez, con el ultimo cambio de la sesion.
+
 ## [Unreleased] - v465 (2026-12-31) - V581: dos conversaciones creadas en el mismo milisegundo compartian identificador, y guardar la segunda borraba la primera (0.2.548)
 
 El identificador de una sesion era `session_<milisegundos>` (`src/session.rs`).
