@@ -74,9 +74,7 @@ impl AiAssistant {
     pub fn create_agent(
         &self,
         profile_name: &str,
-        response_generator: Arc<
-            dyn Fn(&[crate::agentic_loop::LoopMessage]) -> String + Send + Sync,
-        >,
+        response_generator: crate::autonomous_loop::AgentGenerator,
     ) -> AiResult<AutonomousAgent> {
         let profile = self
             .profile_registry
@@ -127,9 +125,7 @@ impl AiAssistant {
     pub fn create_agent_headless(
         &self,
         profile_name: &str,
-        response_generator: Arc<
-            dyn Fn(&[crate::agentic_loop::LoopMessage]) -> String + Send + Sync,
-        >,
+        response_generator: crate::autonomous_loop::AgentGenerator,
     ) -> AiResult<AutonomousAgent> {
         let handler: Arc<dyn UserInteractionHandler> = Arc::new(AutoApproveInteraction::new());
         let im = Arc::new(InteractionManager::new(handler, 300));

@@ -4606,8 +4606,8 @@ mod tests {
         use crate::autonomous_loop::AutonomousAgentBuilder;
         use std::sync::Arc;
 
-        fn dummy_generator() -> Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync> {
-            Arc::new(|_msgs: &[LoopMessage]| -> String { "Done.".to_string() })
+        fn dummy_generator() -> crate::autonomous_loop::AgentGenerator {
+            Arc::new(|_msgs: &[LoopMessage], _| -> String { "Done.".to_string() })
         }
 
         #[test]

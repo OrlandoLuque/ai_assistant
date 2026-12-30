@@ -1,0 +1,46 @@
+# Los parametros de muestreo que pide una definicion de agente (V572).
+#
+# `temperature`, `top_p` y `max_tokens` de una definicion se validaban y no
+# podian aplicarse: el modelo del agente era una funcion de la conversacion y
+# nada mas. El generador recibe ahora tambien como muestrear, en cada turno.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_sampling.toml
+
+features = "full"
+filter = "agent_"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::tests::an_agent_hands_its_sampling_to_its_model_and_asks_for_nothing_by_default"
+invariant = "el agente entrega a su modelo el muestreo que se le configuro"
+before = '''&self.config.sampling);'''
+after = '''&SamplingParams::default());'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::the_definitions_sampling_reaches_the_model_on_every_turn"
+invariant = "el muestreo de la definicion llega al agente que se crea de ella"
+before = '''        .sampling(sampling_of(def))'''
+after = '''        .sampling(Default::default())'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::the_definitions_sampling_reaches_the_model_on_every_turn"
+invariant = "de los dos limites de tokens manda el menor"
+before = '''        (Some(a), Some(b)) => Some(a.min(b)),'''
+after = '''        (Some(a), Some(b)) => Some(a.max(b)),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring::tests::the_definitions_sampling_reaches_the_model_on_every_turn"
+invariant = "el limite de tokens por respuesta de las barreras cuenta aunque el agente no tenga el suyo"
+before = '''        (a, b) => a.or(b),'''
+after = '''        (a, _b) => a,'''
+occurrences = 1

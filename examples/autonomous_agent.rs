@@ -8,13 +8,15 @@
 use std::sync::Arc;
 
 use ai_assistant::{
-    AgentPolicyBuilder, AutonomousAgent, AutonomyLevel, LoopMessage, OperationMode, ToolBuilder,
+    AgentPolicyBuilder, AutonomousAgent, AutonomyLevel, OperationMode, ToolBuilder,
     UnifiedToolHandler, UnifiedToolOutput, UnifiedToolRegistry,
 };
 
 /// What the agent calls to get the next assistant turn. In a real application this
 /// wraps an LLM call; here it is a deterministic mock.
-type ResponseGenerator = Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync>;
+// The model behind the agent: the conversation and how to sample in, the next
+// message out. A real one calls a provider and passes the sampling on.
+type ResponseGenerator = ai_assistant::AgentGenerator;
 
 fn main() {
     // 1. Create a mock response generator.
@@ -23,7 +25,7 @@ fn main() {
     let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let call_count_clone = call_count.clone();
 
-    let response_generator: ResponseGenerator = Arc::new(move |_conversation| {
+    let response_generator: ResponseGenerator = Arc::new(move |_conversation, _sampling| {
         let n = call_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if n == 0 {
             // First iteration: invoke the "get_time" tool. Tool calls are a bare

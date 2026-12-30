@@ -180,7 +180,7 @@ mod tests {
 
     fn make_pool() -> Arc<Mutex<AgentPool>> {
         let factory = crate::agent_wiring::make_response_generator_factory(|_model| {
-            crate::agent_wiring::make_response_generator(|_msgs| "test response".to_string())
+            crate::agent_wiring::make_response_generator(|_msgs, _| "test response".to_string())
         });
         let registry = ToolRegistry::new();
         Arc::new(Mutex::new(AgentPool::new(4, factory, registry)))

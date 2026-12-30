@@ -415,7 +415,7 @@ fn render_conversation(conv: &[LoopMessage]) -> String {
 /// Build the response generator: each call renders the full loop conversation
 /// and asks the live model statelessly (the assistant's own history is cleared
 /// so only the rendered transcript drives generation).
-pub(crate) type Generator = Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync>;
+pub(crate) type Generator = ai_assistant::AgentGenerator;
 
 /// Stable 64-bit fingerprint of a string (FNV-1a), for comparing prompts and
 /// replies across runs. Not a hash for security — just enough to tell "same
@@ -430,13 +430,19 @@ fn fingerprint(s: &str) -> u64 {
 }
 
 pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -> Generator {
-    Arc::new(move |conv: &[LoopMessage]| {
+    Arc::new(move |conv: &[LoopMessage], sampling| {
         let prompt = render_conversation(conv);
         let mut a = match assistant.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         a.clear_conversation();
+        // The temperature an agent asks for is the one this call uses (V572).
+        // It is the only sampling value the assistant's configuration has:
+        // `top_p` and `max_tokens` have nowhere to go on this path yet.
+        if let Some(temperature) = sampling.temperature {
+            a.config.temperature = temperature;
+        }
         // AGENTIC_TRACE fingerprints each exchange so two runs can be compared
         // turn by turn. A pinned seed only makes generation reproducible for an
         // IDENTICAL prompt — when two runs diverge, this says whether the prompt

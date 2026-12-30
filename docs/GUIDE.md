@@ -10598,8 +10598,10 @@ tools.register(
     Arc::new(|_call: &ToolCall| Ok(ToolOutput::text("fn main() {}"))),
 );
 
-// Your model call: the conversation so far in, the next message out.
-let generator = make_response_generator(|_messages| "No issues found.".to_string());
+// Your model call: the conversation so far and how to sample in (the
+// definition's temperature, top-p and token limit), the next message out.
+let generator =
+    make_response_generator(|_messages, _sampling| "No issues found.".to_string());
 
 // What the runtime applies from the definition: name, system prompt (or a
 // default for the role), the tool list, the autonomy level and its approval
@@ -10607,8 +10609,10 @@ let generator = make_response_generator(|_messages| "No issues found.".to_string
 // asks on every call, `block_pii` and `blocked_patterns` stop a tool call or
 // an answer that matches, and `require_approval_for_destructive` makes
 // deletions and risky commands ask at any level. Nobody to ask is a no: pass
-// who approves in `AgentCreateOptions::approval_handler`. Sampling
-// parameters, `timeout_ms` and `max_tokens_per_response` are parsed and
+// who approves in `AgentCreateOptions::approval_handler`. `temperature`,
+// `top_p` and the token limit (the smaller of `max_tokens` and
+// `max_tokens_per_response`) reach your generator on every turn; honouring
+// them is the generator's part. `timeout_ms` and `memory` are parsed and
 // validated but not enforced. An unknown autonomy level is an error.
 let mut agent = create_agent_from_definition(&definition, generator, &tools)
     .map_err(|e| e.to_string())?;
@@ -10619,7 +10623,7 @@ println!("{} ({} iteration)", result.output, result.iterations);
 // model override, or else the definition's `model`.
 let factory = make_response_generator_factory(|model| {
     let model = model.unwrap_or("default").to_string();
-    make_response_generator(move |_messages| format!("answered by {}", model))
+    make_response_generator(move |_messages, _sampling| format!("answered by {}", model))
 });
 let mut pool = AgentPool::new(2, factory, tools);
 pool.register_definition(definition);

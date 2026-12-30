@@ -164,15 +164,22 @@ pub fn loop_message_to_pair(msg: &LoopMessage) -> (&'static str, &str) {
 // ============================================================================
 
 /// Type alias for the response generator function.
-pub type ResponseGenerator = Arc<dyn Fn(&[LoopMessage]) -> String + Send + Sync>;
+pub type ResponseGenerator = crate::autonomous_loop::AgentGenerator;
 
 /// Create a response generator from a closure.
 ///
 /// In production, this would call an LLM provider. For testing and wiring,
 /// it accepts any function that maps conversation history to a response string.
+///
+/// The second argument is how the agent's definition asks the model to sample
+/// (V572): temperature, top-p and the most tokens of an answer. A closure
+/// that stands in for a model ignores it; one that calls a model passes it on.
 pub fn make_response_generator<F>(f: F) -> ResponseGenerator
 where
-    F: Fn(&[LoopMessage]) -> String + Send + Sync + 'static,
+    F: Fn(&[LoopMessage], &crate::autonomous_loop::SamplingParams) -> String
+        + Send
+        + Sync
+        + 'static,
 {
     Arc::new(f)
 }
@@ -287,6 +294,26 @@ fn build_policy(spec: &AgentSpec, guardrails: Option<&GuardrailSpec>) -> AgentPo
     }
 
     builder.build()
+}
+
+/// How the definition asks its model to sample (V572): `temperature`, `top_p`
+/// and the most tokens of an answer, which is the smaller of the agent's
+/// `max_tokens` and the guardrails' `max_tokens_per_response`. The agent hands
+/// them to its generator on every turn; until V572 they were validated and
+/// went nowhere.
+pub fn sampling_of(def: &AgentDefinition) -> crate::autonomous_loop::SamplingParams {
+    let per_response = def
+        .guardrails
+        .as_ref()
+        .and_then(|g| g.max_tokens_per_response);
+    let max_tokens = match (def.agent.max_tokens, per_response) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    crate::autonomous_loop::SamplingParams::new()
+        .with_temperature(def.agent.temperature)
+        .with_top_p(def.agent.top_p)
+        .with_max_tokens(max_tokens)
 }
 
 /// The definition's own tool list, as the policy sees it (V569): a tool
@@ -556,6 +583,7 @@ pub fn create_agent_from_definition_with_options(
     // Build the agent
     let mut builder = AutonomousAgentBuilder::new(&def.agent.name, response_generator)
         .system_prompt(system_prompt)
+        .sampling(sampling_of(def))
         .max_iterations(max_iterations)
         .policy(policy)
         .sandbox(sandbox)
@@ -1678,7 +1706,7 @@ mod tests {
 
         let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen_by_model = Arc::clone(&seen);
-        let generator = make_response_generator(move |messages: &[LoopMessage]| {
+        let generator = make_response_generator(move |messages: &[LoopMessage], _| {
             let mut seen = seen_by_model.lock().unwrap();
             seen.extend(messages.iter().map(|m| m.content.clone()));
             "No issues found.".to_string()
@@ -1709,7 +1737,7 @@ mod tests {
 
         let factory = make_response_generator_factory(|model| {
             let model = model.unwrap_or("default").to_string();
-            make_response_generator(move |_messages| format!("answered by {}", model))
+            make_response_generator(move |_messages, _| format!("answered by {}", model))
         });
         let mut pool = AgentPool::new(2, factory, tools);
         pool.register_definition(definition);
@@ -1828,9 +1856,9 @@ mod tests {
 
     #[test]
     fn test_make_response_generator() {
-        let gen = make_response_generator(|msgs| format!("Response to {} messages", msgs.len()));
+        let gen = make_response_generator(|msgs, _| format!("Response to {} messages", msgs.len()));
         let msgs = vec![chat_to_loop_message("user", "Hello")];
-        let result = gen(&msgs);
+        let result = gen(&msgs, &Default::default());
         assert_eq!(result, "Response to 1 messages");
     }
 
@@ -1838,14 +1866,17 @@ mod tests {
     fn test_make_response_generator_factory() {
         let factory = make_response_generator_factory(|model| {
             let model_name = model.unwrap_or("default").to_string();
-            make_response_generator(move |_| format!("Response from {}", model_name))
+            make_response_generator(move |_, _| format!("Response from {}", model_name))
         });
 
         let gen_default = factory(None);
-        assert_eq!(gen_default(&[]), "Response from default");
+        assert_eq!(
+            gen_default(&[], &Default::default()),
+            "Response from default"
+        );
 
         let gen_custom = factory(Some("gpt-4"));
-        assert_eq!(gen_custom(&[]), "Response from gpt-4");
+        assert_eq!(gen_custom(&[], &Default::default()), "Response from gpt-4");
     }
 
     // ---- E4: create_agent_from_definition ----
@@ -1883,7 +1914,7 @@ mod tests {
     #[test]
     fn test_create_agent_from_definition_basic() {
         let def = make_test_definition();
-        let gen = make_response_generator(|_| "done".to_string());
+        let gen = make_response_generator(|_, _| "done".to_string());
         let registry = ToolRegistry::new();
 
         let result = create_agent_from_definition(&def, gen, &registry);
@@ -1895,7 +1926,7 @@ mod tests {
         let mut def = make_test_definition();
         def.agent.name = "".to_string();
 
-        let gen = make_response_generator(|_| "done".to_string());
+        let gen = make_response_generator(|_, _| "done".to_string());
         let registry = ToolRegistry::new();
 
         let result = create_agent_from_definition(&def, gen, &registry);
@@ -1905,7 +1936,7 @@ mod tests {
     #[test]
     fn test_create_agent_runs_task() {
         let def = make_test_definition();
-        let gen = make_response_generator(|_| "The answer is 42.".to_string());
+        let gen = make_response_generator(|_, _| "The answer is 42.".to_string());
         let registry = ToolRegistry::new();
 
         let mut agent = create_agent_from_definition(&def, gen, &registry).unwrap();
@@ -1974,7 +2005,7 @@ mod tests {
         let call = tool.map(|(name, argument)| {
             serde_json::json!([{"name": name, "arguments": {"text": argument}}]).to_string()
         });
-        let gen = make_response_generator(move |messages: &[LoopMessage]| {
+        let gen = make_response_generator(move |messages: &[LoopMessage], _| {
             let told = messages
                 .iter()
                 .any(|m| m.role == crate::agentic_loop::LoopRole::Tool);
@@ -2158,13 +2189,92 @@ mod tests {
     }
 
     #[test]
+    fn the_definitions_sampling_reaches_the_model_on_every_turn() {
+        use crate::autonomous_loop::SamplingParams;
+        // V572. Until then the generator received the conversation alone and
+        // these three fields of a definition were validated and went nowhere.
+        let mut def = a_definition("autonomous", guardrails_that_forbid_nothing(), false);
+        def.agent.temperature = Some(0.2);
+        def.agent.top_p = Some(0.9);
+        def.agent.max_tokens = Some(1000);
+        def.guardrails
+            .as_mut()
+            .expect("there")
+            .max_tokens_per_response = Some(500);
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<SamplingParams>::new()));
+        let log = Arc::clone(&seen);
+        let gen = make_response_generator(move |messages: &[LoopMessage], sampling| {
+            log.lock().expect("log").push(*sampling);
+            if messages
+                .iter()
+                .any(|m| m.role == crate::agentic_loop::LoopRole::Tool)
+            {
+                "done".to_string()
+            } else {
+                r#"[{"name": "read", "arguments": {}}]"#.to_string()
+            }
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            crate::unified_tools::ToolDef::new("read", "reads"),
+            Arc::new(|_| Ok(crate::unified_tools::ToolOutput::text("ok"))),
+        );
+        let mut agent = create_agent_from_definition(&def, gen, &registry).expect("created");
+        agent.run("go").expect("ran");
+
+        let asked = SamplingParams::new()
+            .with_temperature(Some(0.2))
+            .with_top_p(Some(0.9))
+            .with_max_tokens(Some(500));
+        assert_eq!(
+            *seen.lock().expect("log"),
+            vec![asked, asked],
+            "both turns, and the smaller of the two token limits"
+        );
+
+        // Either limit alone is the limit, and none is none.
+        def.guardrails
+            .as_mut()
+            .expect("there")
+            .max_tokens_per_response = None;
+        assert_eq!(sampling_of(&def).max_tokens, Some(1000));
+        def.agent.max_tokens = None;
+        def.guardrails
+            .as_mut()
+            .expect("there")
+            .max_tokens_per_response = Some(300);
+        assert_eq!(sampling_of(&def).max_tokens, Some(300));
+        def.guardrails = None;
+        def.agent.temperature = None;
+        def.agent.top_p = None;
+        assert_eq!(sampling_of(&def), SamplingParams::new());
+    }
+
+    #[test]
+    fn every_role_the_validator_calls_known_is_a_role_of_its_own_here() {
+        // The two lists drifted until V571: the validator knew five names and
+        // this parser nine, with three in common.
+        for role in crate::agent_definition::KNOWN_ROLES {
+            assert_ne!(
+                parse_agent_role(role),
+                AgentRole::Custom,
+                "the validator knows `{role}` and the wiring does not"
+            );
+            assert_ne!(parse_agent_role(&role.to_uppercase()), AgentRole::Custom);
+        }
+        assert_eq!(parse_agent_role("expert"), AgentRole::Custom);
+        assert!(!crate::agent_definition::KNOWN_ROLES.contains(&"expert"));
+    }
+
+    #[test]
     fn a_definition_with_an_autonomy_level_nobody_knows_is_refused() {
         // Until V567 "paranoid-mode" (a typo for "paranoid") became Normal
         // and the warning that said so was dropped: the agent ran with less
         // supervision than its definition asked for.
         let mut def = make_test_definition();
         def.agent.autonomy_level = Some("paranoid-mode".to_string());
-        let gen = make_response_generator(|_| "x".to_string());
+        let gen = make_response_generator(|_, _| "x".to_string());
         let err = match create_agent_from_definition(&def, gen.clone(), &ToolRegistry::new()) {
             Ok(_) => panic!("an agent was made out of an unknown autonomy level"),
             Err(e) => e,
@@ -2338,7 +2448,7 @@ mod tests {
 
     fn make_test_pool() -> AgentPool {
         let factory = make_response_generator_factory(|_| {
-            make_response_generator(|_| "Task completed.".to_string())
+            make_response_generator(|_, _| "Task completed.".to_string())
         });
         AgentPool::new(3, factory, ToolRegistry::new())
     }
@@ -2663,7 +2773,8 @@ mod tests {
         }"#;
 
         let def = crate::agent_definition::AgentDefinitionLoader::from_json(json).unwrap();
-        let gen = make_response_generator(|_| "Analysis complete: result is positive.".to_string());
+        let gen =
+            make_response_generator(|_, _| "Analysis complete: result is positive.".to_string());
         let registry = ToolRegistry::new();
 
         let mut agent = create_agent_from_definition(&def, gen, &registry).unwrap();
@@ -2851,8 +2962,9 @@ mod tests {
 
     #[test]
     fn test_pool_panic_recovery() {
-        let factory =
-            make_response_generator_factory(|_| make_response_generator(|_| panic!("test panic")));
+        let factory = make_response_generator_factory(|_| {
+            make_response_generator(|_, _| panic!("test panic"))
+        });
         let mut pool = AgentPool::new(3, factory, ToolRegistry::new());
         pool.register_definition(make_test_definition());
 
@@ -2989,7 +3101,7 @@ mod tests {
         // When task has model_override, it should take priority over def.agent.model
         let factory = make_response_generator_factory(|model| {
             let model_name = model.unwrap_or("default").to_string();
-            make_response_generator(move |_| format!("Response from {}", model_name))
+            make_response_generator(move |_, _| format!("Response from {}", model_name))
         });
         let mut pool = AgentPool::new(3, factory, ToolRegistry::new());
 
@@ -3022,7 +3134,7 @@ mod tests {
     #[test]
     fn test_create_agent_with_options() {
         let def = make_test_definition();
-        let gen = make_response_generator(|_| "done".to_string());
+        let gen = make_response_generator(|_, _| "done".to_string());
         let registry = ToolRegistry::new();
 
         let token = Arc::new(std::sync::atomic::AtomicBool::new(false));

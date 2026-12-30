@@ -5,6 +5,46 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v456 (2026-12-30) - V572: la temperatura, el top-p y el limite de tokens de una definicion de agente no tenian por donde llegar al modelo; el generador del agente los recibe ahora (0.2.539)
+
+**Rotura de API, decidida por el autor el 29/12.** El modelo de un agente
+autonomo era una funcion de la conversacion y nada mas:
+`Fn(&[LoopMessage]) -> String`. Una definicion podia pedir `temperature`,
+`top_p` y `max_tokens`, se validaban, y no habia donde ponerlos.
+
+El generador es ahora `AgentGenerator`:
+`Fn(&[LoopMessage], &SamplingParams) -> String`. El segundo argumento es como
+muestrear, en cada turno:
+
+- `SamplingParams { temperature, top_p, max_tokens }`, cada uno opcional:
+  `None` es «el valor por defecto del modelo», no cero.
+- `AutonomousAgentBuilder::sampling(..)` lo fija; por defecto no pide nada.
+- `create_agent_from_definition` lo saca de la definicion
+  (`agent_wiring::sampling_of`). El limite de tokens es el menor entre
+  `agent.max_tokens` y `guardrails.max_tokens_per_response`, que tampoco se
+  aplicaba.
+
+**A quien rompe:** a todo el que pasa un generador a
+`AutonomousAgent::builder`, `make_response_generator`, `create_agent` o
+`create_agent_headless`. El arreglo es un segundo argumento en el cierre
+(`|mensajes, _|`). En el repositorio eran 61 sitios en 9 ficheros, casi todos
+pruebas, mas un ejemplo y dos bloques de la guia. `ai_portable_kit` no usa el
+agente autonomo (medido con `grep`). `AgenticLoop`, que es otro bucle con su
+propio generador, no cambia.
+
+**Lo que NO es:** el agente entrega los parametros; respetarlos es cosa del
+generador, que es quien llama al modelo. El unico generador con modelo de verdad
+que hay en el repositorio, el de los bancos de `ai_test_harness`, pasa la
+temperatura y nada mas: la configuracion del asistente (`AiConfig`) no tiene
+donde poner `top_p` ni un limite de tokens. `tools[].timeout_ms` y `memory`
+siguen sin aplicarse.
+
+**Verificacion:** 2 pruebas nuevas (los parametros llegan en cada turno, y el
+menor de los dos limites manda) y 4 mutaciones en `agent_sampling.toml`, mueren
+las 4.
+Bateria de puertas: 37 de 37 en verde, la misma que V571. 9.424 tests con
+`FEATURES_STD`.
+
 ## [Unreleased] - v455 (2026-12-30) - V571: un campo mal escrito en una definicion de agente se descartaba sin decir nada; ahora es un error que lo nombra, o un aviso si se pide (0.2.538)
 
 Decidido por el autor el 29/12: configurable, por defecto error; la otra opcion

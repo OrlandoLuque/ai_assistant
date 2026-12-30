@@ -1152,9 +1152,9 @@ pub use user_interaction::{
 
 #[cfg(feature = "autonomous")]
 pub use autonomous_loop::{
-    AgentControl, AgentResult as AutonomousAgentResult, AgentState as AutonomousAgentState,
-    AutonomousAgent, AutonomousAgentBuilder, AutonomousAgentConfig, InterAgentMessage,
-    IterationOutcome, KnowledgeProvider,
+    AgentControl, AgentGenerator, AgentResult as AutonomousAgentResult,
+    AgentState as AutonomousAgentState, AutonomousAgent, AutonomousAgentBuilder,
+    AutonomousAgentConfig, InterAgentMessage, IterationOutcome, KnowledgeProvider, SamplingParams,
 };
 
 // Aliased: the crate root already exports an unrelated `Suggestion` from the

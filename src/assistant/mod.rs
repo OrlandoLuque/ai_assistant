@@ -967,15 +967,13 @@ mod tests {
     /// A model that asks once to write "hello" to `file`, and answers "done"
     /// once it has been told how that went.
     #[cfg(feature = "autonomous")]
-    fn a_model_that_writes(
-        file: &std::path::Path,
-    ) -> std::sync::Arc<dyn Fn(&[crate::agentic_loop::LoopMessage]) -> String + Send + Sync> {
+    fn a_model_that_writes(file: &std::path::Path) -> crate::autonomous_loop::AgentGenerator {
         let call = serde_json::json!([{
             "name": "write_file",
             "arguments": { "path": file.to_string_lossy(), "content": "hello" }
         }])
         .to_string();
-        std::sync::Arc::new(move |messages| {
+        std::sync::Arc::new(move |messages, _| {
             if messages
                 .iter()
                 .any(|m| m.role == crate::agentic_loop::LoopRole::Tool)
