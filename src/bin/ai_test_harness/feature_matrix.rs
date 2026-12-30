@@ -82,7 +82,11 @@ const NOT_IN_CI: &[(&str, &str)] = &[
          wrong reason can take ---it survives every review because the outcome looks \
          fine--- and it is what the third ratchet direction below now refuses",
     ),
-    ("aws-bedrock", "needs AWS credentials"),
+    // `aws-bedrock` was here until V574 with the reason "needs AWS
+    // credentials". Compiling needs none, and the reason hid that the feature
+    // did not compile under any feature set: its request code spoke ureq 2 to
+    // ureq 3. A skip with a reason that is not about what is skipped is the
+    // one that never gets re-read.
     ("server-tls", "needs PEM material at build time"),
 ];
 

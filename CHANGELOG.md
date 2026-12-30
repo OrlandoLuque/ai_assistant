@@ -5,6 +5,129 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v458 (2026-12-30) - V574: 28 de las 98 features no compilaban solas, y una de ellas, `aws-bedrock`, no compilaba con ningun conjunto (0.2.541)
+
+Decidido por el autor el 29/12: medir las 98 features de una en una y arreglarlo
+todo. La medicion es `cargo check --no-default-features --features <una> --lib`.
+
+CI no hace esa pregunta. Su matriz compila cada feature **encima** del minimo
+documentado de ocho (`FEATURES_MIN`), que es lo que el proyecto soporta, y ese
+minimo tapa cualquier dependencia que falte hacia una de sus ocho. Una feature que
+solo compila encima de otras que no declara es un manifiesto que dice algo falso.
+
+**Resultado de la primera medicion: 28 de 98 fallan.** Tres son de la maquina, no
+del manifiesto (ver abajo). Las otras 25 salen de diez causas:
+
+| causa | features que tumbaba | arreglo |
+|---|---|---|
+| `lib.rs` reexportaba `vector_db::DistributedVectorDb` bajo `distributed-network`, y el modulo `vector_db` esta bajo `embeddings` | `distributed-network`, `distributed-agents`, `gpu-sharing`, `gui-logs` | la reexportacion pide las dos |
+| `retrieval_eval::fetch`, bajo `zip`, leia una constante que vivia dentro de `retrieval_eval::sqlite`, bajo `rag` | `zip`, `documents`, `backup` | la constante sube a la raiz del modulo; `sqlite` la reexporta, asi que la ruta antigua sigue valiendo |
+| `benchmark.rs` (bajo `eval`) mide los analizadores de calidad y de sentimiento, que estan bajo `analytics` | `eval`, `eval-suite`, `self-correction`, `gui-corrections` | `eval = ["analytics"]` |
+| `widgets.rs` dibuja metricas, sentimiento, limites de tasa, herramientas y niveles de RAG | `egui-widgets`, `audio-io`, `video-io` | `egui-widgets = ["egui", "security", "rag"]` |
+| `unified_persistence.rs` (bajo `rag`) toma el esquema de tareas de `mcp_task_tools`, bajo `tools` | `rag`, `gui` | `rag` declara `tools` |
+| `async_provider_plugin.rs` es la cara asincrona de `tools::ProviderPlugin` | `async-runtime`, `models-dev-fetcher` | el modulo y su reexportacion piden `async-runtime` **y** `tools` |
+| `gdpr.rs` escribe con el registro de auditoria de `security` | `gdpr` | `gdpr = ["security"]` |
+| `vector_db_pgvector.rs` implementa el trait `VectorDb`, bajo `embeddings` | `vector-pgvector` | `vector-pgvector = ["embeddings"]` |
+| `eval_suite` registra sus herramientas en el servidor de `mcp_protocol`, bajo `tools` | `eval-suite` | `eval-suite = ["eval", "tools"]` |
+| `server_axum.rs` usa `openai_adapter` (`adapters`), `guardrail_pipeline` (`security`) y el contexto de RAG del asistente (`rag`) | `server-axum`, `server-axum-tls`, `server-openapi`, `server-cluster` | `server-axum` declara las tres |
+| `autonomous` usa `unified_tools` y `agentic_loop`, bajo `tools` | `autonomous`, y con ella `scheduler`, `butler`, `browser` y `code-sandbox`, que no declaran otra cosa | `autonomous = ["multi-agent", "tools"]` |
+
+La ultima fila estaba decidida aparte (el 29/12) y se aplico **antes** de medir:
+las 28 son lo que quedaba con ella puesta, y las diez causas de arriba son las que
+encontro la medicion. Sola daba 15 errores.
+
+Dos de las filas tenian debajo una segunda capa que solo se ve al arreglar la
+primera: `egui-widgets` daba 8 errores por `analytics` y `security`, y con esas
+dos declaradas daba otros 2 por `tools` y `rag_tiers`; `server-axum` daba 31 por
+dos modulos y luego 3 por los metodos de RAG del asistente. El compilador se para
+en la resolucion de nombres antes de mirar los metodos, asi que el primer listado
+de errores de una feature rota no es la lista de lo que le falta.
+
+### `aws-bedrock` no era una dependencia sin declarar
+
+`generate_bedrock_response` llamaba a `ureq` directamente con la API de ureq 2
+(`.set`, `.timeout`, `.send_bytes`, `.into_json`). El crate paso a ureq 3 y la
+funcion dejo de compilar **con cualquier conjunto de features**: sola, encima del
+minimo y encima de `full`. Nadie lo vio porque ningun trabajo de CI la compilaba,
+y el trinquete de features la excusaba en su lista `SKIP` con el motivo «needs AWS
+credentials». Compilar no necesita credenciales. Un motivo que no habla de lo que
+se salta es el que nadie vuelve a leer.
+
+Ahora va por el puerto `HttpClient` del crate, como el resto de modulos migrados:
+
+- `generate_bedrock_response_with(client, request, credentials)` es nueva, y
+  `generate_bedrock_response` la llama con `UreqClient`.
+- El puerto devuelve un estado que no es 2xx como **respuesta**, no como error, asi
+  que hay un `error_for_status()` explicito. Sin el, un 403 de AWS se habria leido
+  como JSON sin `content` y el error habria dicho «Unexpected Bedrock response
+  format» en vez de que la peticion fue rechazada.
+- Tres pruebas nuevas con el doble HTTP: la peticion sale firmada al endpoint del
+  modelo, con el cuerpo en formato Messages y sin la clave secreta en la cabecera;
+  un 403 es un error con el estado y el cuerpo; un 2xx sin texto y un fallo de
+  transporte son errores y no panicos.
+- Sale de `SKIP` y entra en el trabajo `uncovered-features` de CI: se compila, se
+  prueba y pasa clippy `-D warnings` en cada push. Clippy encontro un aviso
+  (`sort_by` por `sort_by_key`) en codigo que no habia compilado nunca.
+- Mutaciones (`scripts/mutations/bedrock_request.toml`): 2 de 2 mueren.
+
+**Lo que esto NO es:** no es una prueba de que Bedrock funcione contra AWS. No se
+ha hecho ninguna llamada real; lo comprobado es que la peticion se construye, se
+firma y se lee como dice el codigo. Y `generate_bedrock_response` no tiene ningun
+llamador dentro del crate: el camino de proveedores trata `AiProvider::Bedrock`
+como un servicio compatible con OpenAI. Eso queda apuntado, no arreglado.
+
+### Lo que cambia para quien usa una feature sola
+
+Ninguna de estas features compilaba sola antes, asi que nadie pierde algo que
+tuviera. Lo que cambia es lo que arrastran:
+
+- `egui-widgets` trae ahora `rag`, y con el `rusqlite`, `aes-gcm` y `zip`. La
+  alternativa era poner bajo `cfg` las secciones de `widgets.rs` que usan RAG y
+  herramientas: una veintena de funciones publicas como mucho (10 y 9, contadas
+  desde cada `use` hasta la seccion siguiente) en un fichero de 5.073 lineas. No
+  se ha hecho porque el primer listado de errores no es la lista de lo que falta
+  (ver arriba) y todos los usos reales llegan por `gui`, que ya trae `rag`. Se ha
+  declarado lo que el codigo usa hoy; queda apuntado como alternativa.
+- `server-axum` trae `adapters`, `security` y `rag` por el mismo motivo.
+- Con `async-runtime` sin `tools`, `AsyncProviderPlugin` y sus tres companeros no
+  se exportan. `async_providers` si.
+- `eval`, `gdpr` y `vector-pgvector` declaran features que no anaden dependencias
+  externas (`analytics` trae `embeddings`, y `security` y `embeddings` son `[]`).
+
+### Las tres que dependen de la maquina
+
+`local-inference-llama-cpp` y `whisper-local` compilan codigo C++ desde el script
+de construccion de su dependencia (hace falta un compilador de C++ y CMake), y
+`vector-lancedb` ejecuta `protoc`. Que compilen dice algo de la maquina y no del
+manifiesto. `vector-lancedb` tiene su propio trabajo en CI.
+
+### El instrumento se queda
+
+`scripts/check_features_alone.py` es la medicion, con autoprueba (8 casos). Informa
+aparte de las tres de arriba, y **no filtra** las lineas en que cargo va a la red:
+las repite al final. No entra en CI: son 98 compilaciones separadas, 25 minutos
+con el `target` templado en la maquina de desarrollo, y en un ejecutor frio cada
+una compila su propio arbol de dependencias. Queda declarado como paso manual en
+`check_checkers_documented.py` y en `docs/README.md`, para ejecutarlo al tocar una
+linea de `[features]` o un `#[cfg(feature)]`. Las puertas que corren en CI siguen
+siendo diecisiete.
+
+El comentario de `rag` en `Cargo.toml` decia «declarado tras comprobar cada uno
+con `cargo check --no-default-features --features rag`». Era verdad el dia que se
+escribio. Una comprobacion hecha una vez a mano no es una puerta.
+
+### Verificacion
+
+- `check_features_alone.py`: 95 compilan solas, 3 no se construyen en esta maquina y 0
+  fallan. Cargo no fue a la red en ninguna de las 98.
+- Pruebas de `aws_auth` con `FEATURES_MIN,aws-bedrock`: 19 pasan (3 nuevas).
+- Clippy `-D warnings --all-targets` con `FEATURES_MIN,aws-bedrock`: limpio.
+- Trinquete de features (`ai_test_harness`, `feature_matrix::tests`): 12 pasan.
+- Bateria completa: las 37 puertas en verde, y `check_documented_cli.py` a mano.
+  9.424 pruebas con `FEATURES_STD`, las mismas que antes del cambio.
+- Las cifras publicas de tests no se mueven con este cambio: las tres pruebas
+  nuevas estan detras de `aws-bedrock`, que no esta en `full` ni en el minimo.
+
 ## [Unreleased] - v457 (2026-12-30) - V573: el README y la guia de inicio decian que esta libreria se instala con el nombre de otro crate, con ordenes que no pueden funcionar (0.2.540)
 
 Solo documentacion. Decidido por el autor el 29/12: esta documentacion es de

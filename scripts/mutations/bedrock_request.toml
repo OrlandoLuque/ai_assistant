@@ -1,0 +1,31 @@
+# La peticion a AWS Bedrock (V574).
+#
+# `generate_bedrock_response` no compilaba con ningun conjunto de features:
+# hablaba la API de ureq 2 a ureq 3, y el trinquete de features la excusaba con
+# «needs AWS credentials». Ahora va por el puerto `HttpClient`, donde un estado
+# que no es 2xx llega como respuesta y no como error.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/bedrock_request.toml
+
+features = "aws-bedrock"
+filter = "aws_auth"
+
+[[mutation]]
+id = "M1"
+file = "src/aws_auth.rs"
+filter = "aws_auth::tests::a_bedrock_status_that_is_not_2xx_is_an_error_with_the_status_and_the_body"
+invariant = "un estado que no es 2xx es un error con el estado, no una respuesta de formato inesperado"
+before = '''    response
+        .error_for_status()
+        .context("Bedrock API returned an error")?;'''
+after = '''    let _ = response.error_for_status();'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/aws_auth.rs"
+filter = "aws_auth::tests::a_bedrock_call_is_signed_sent_to_the_models_endpoint_and_its_text_returned"
+invariant = "la peticion sale con las cabeceras de la firma"
+before = '''        req = req.header(key.as_str(), value.as_str());'''
+after = '''        let _ = (key, value);'''
+occurrences = 1

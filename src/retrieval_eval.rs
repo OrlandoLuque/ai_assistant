@@ -650,6 +650,20 @@ impl Aggregation {
 /// fetch** — a network dependency in CI is flaky *and* a redistribution question
 /// nobody reviewed. No test in this module touches the network; the ones that
 /// cover unpacking build their own archive on disk.
+/// The chunk size `index_document` aims for, mirrored here for the report.
+///
+/// Duplicated from `rag::chunk_document`'s private `TARGET_CHUNK_TOKENS`
+/// rather than read from it, because that constant is not public. If the two
+/// drift, the report misstates the unit it measured -- which is why a test
+/// pins the number here, so a change in `rag.rs` has one place that argues
+/// back instead of none.
+///
+/// At the top of the module since V574. It was inside `sqlite`, which is
+/// behind `rag`, and `fetch`, which is behind `zip`, read it from there: with
+/// `zip` and without `rag` --- `documents`, `backup` or `zip` alone --- the
+/// crate did not compile.
+pub const TARGET_CHUNK_TOKENS: usize = 400;
+
 #[cfg(feature = "zip")]
 pub mod fetch {
     use std::fs;
@@ -724,7 +738,7 @@ pub mod fetch {
         /// English rule of thumb, so the comparison is deliberately generous: this
         /// answers "could it possibly chunk", and a `false` is a solid no.
         pub fn can_discriminate_aggregation(&self) -> bool {
-            self.avg_doc_words > super::sqlite::TARGET_CHUNK_TOKENS
+            self.avg_doc_words > super::TARGET_CHUNK_TOKENS
         }
     }
 
@@ -1265,14 +1279,9 @@ pub mod sqlite {
     /// honest rather than padded.
     pub const CHUNK_OVERFETCH: usize = 5;
 
-    /// The chunk size `index_document` aims for, mirrored here for the report.
-    ///
-    /// Duplicated from `rag::chunk_document`'s private `TARGET_CHUNK_TOKENS`
-    /// rather than read from it, because that constant is not public. If the two
-    /// drift, the report misstates the unit it measured -- which is why a test
-    /// pins the number here, so a change in `rag.rs` has one place that argues
-    /// back instead of none.
-    pub const TARGET_CHUNK_TOKENS: usize = 400;
+    /// The chunk size `index_document` aims for: [`super::TARGET_CHUNK_TOKENS`],
+    /// which lived here until V574 and is still reachable by this path.
+    pub use super::TARGET_CHUNK_TOKENS;
 
     /// The crate's lexical (or hybrid) retrieval, driven over a judged corpus.
     pub struct SqliteRetriever {

@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.540"
+version = "0.2.541"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -111,7 +111,10 @@ tools = ["rusqlite"]
 documents = ["zip", "pdf-extract"]
 
 # Evaluation and benchmarking: fine-tuning, metrics, A/B testing
-eval = []
+# V574: `benchmark.rs` benchmarks the quality and sentiment analysers, which are
+# behind `analytics`. Alone, this gave 4 errors, and so did everything built on
+# it: `eval-suite`, `self-correction`, `gui-corrections`.
+eval = ["analytics"]
 
 # Distributed computing: DHT, CRDTs, MapReduce (with parallel execution via rayon)
 distributed = ["rayon"]
@@ -140,7 +143,11 @@ server-tls = ["dep:rustls", "dep:rustls-pemfile"]
 # `RagDb` usa `embeddings::LocalEmbedder` y `metrics::SearchCache` (de `analytics`),
 # y los paquetes de conocimiento cifrados son ficheros zip. Declarado tras comprobar
 # cada uno con `cargo check --no-default-features --features rag`.
-rag = ["rusqlite", "aes-gcm", "embeddings", "analytics", "zip"]
+# V574: and `tools`. The comment above was true the day it was written; later
+# `unified_persistence.rs` took the user-tasks schema from `mcp_task_tools`,
+# which is behind `tools`, and `rag` alone stopped compiling with nothing to
+# say so. A check done once by hand is not a gate.
+rag = ["rusqlite", "aes-gcm", "embeddings", "analytics", "zip", "tools"]
 
 # Tabular data: query it, do not retrieve it. See src/tabular/mod.rs.
 #
@@ -163,7 +170,11 @@ tabular-polars = ["polars"]
 research = []
 
 # egui widgets for chat UI
-egui-widgets = ["egui"]
+# V574: `widgets.rs` draws the metrics, sentiment, rate-limit, tool and RAG-tier
+# widgets, whose types are behind `analytics`, `security`, `tools` and `rag`
+# (which brings the first and the third). Alone, this gave 8 errors and then two
+# more behind them, and so did `audio-io` and `video-io`, which bring it.
+egui-widgets = ["egui", "security", "rag"]
 
 # V102: GGUF weight auto-downloader (resume, progress, SHA256, HF token).
 # Generic — usable by any local provider that loads GGUF (llama.cpp,
@@ -279,7 +290,11 @@ wasm = ["dep:web-sys", "dep:js-sys", "dep:wasm-bindgen", "dep:getrandom"]
 # V269: lib.rs re-exports multi_agent under cfg(feature = "autonomous"), so this
 # always needed multi-agent — it just never said so. Nine flags failed to build on
 # that one missing edge: everything depending on autonomous, plus gui via butler.
-autonomous = ["multi-agent"]
+# V574: and `tools`, for the same reason. `agent_wiring.rs` and the autonomous
+# loop use `unified_tools` and `agentic_loop`, which are behind `tools`; alone,
+# this feature gave 15 errors. It only ever built on top of the documented
+# minimum, which has `tools`, and that is where CI builds it.
+autonomous = ["multi-agent", "tools"]
 
 # Scheduler: cron-like task scheduling + event-driven triggers
 scheduler = ["autonomous"]
@@ -305,7 +320,8 @@ aws-bedrock = ["dep:hmac"]
 # pgvector: PostgreSQL vector database backend
 # Note: actual postgres connectivity is via ureq REST or user-supplied connection.
 # The postgres crate is heavy; this feature enables the pgvector SQL generation and types.
-vector-pgvector = []
+# V574: it implements the `VectorDb` trait of `vector_db.rs`, behind `embeddings`.
+vector-pgvector = ["embeddings"]
 
 # Code sandbox: isolated code execution for AI agents
 code-sandbox = ["autonomous"]
@@ -432,7 +448,8 @@ chaos-testing = []
 
 # Evaluation benchmark suite: standard benchmarks (HumanEval, MMLU, etc.) with real LLM calls
 # Not in 'full' by default — requires network access and LLM providers. Opt-in: --features eval-suite
-eval-suite = ["eval"]
+# V574: and `tools`: it registers its MCP tools on `mcp_protocol`'s server.
+eval-suite = ["eval", "tools"]
 
 # Local Whisper STT: offline speech-to-text via whisper.cpp bindings.
 # Not in 'full' by default — heavy native C++ dep. Opt-in: --features whisper-local
@@ -535,7 +552,7 @@ gui-pro = [
 
 # axum-based HTTP server: production-ready async, HTTP/2, native WS/SSE, tower middleware
 # Not in 'full' — opt-in. Replaces std::net::TcpListener server with axum framework.
-server-axum = ["dep:axum", "dep:axum-extra", "dep:tower", "dep:tower-http", "dep:tokio", "dep:async-stream", "dep:futures-core", "dep:futures", "dep:reqwest", "dep:toml", "dep:parking_lot", "dep:bytes"]
+server-axum = ["dep:axum", "dep:axum-extra", "dep:tower", "dep:tower-http", "dep:tokio", "dep:async-stream", "dep:futures-core", "dep:futures", "dep:reqwest", "dep:toml", "dep:parking_lot", "dep:bytes", "adapters", "security", "rag"]
 
 # axum TLS (HTTPS via rustls, separate from server-tls which is for the std server)
 server-axum-tls = ["server-axum", "dep:axum-server", "dep:rustls", "dep:rustls-pemfile"]
@@ -647,7 +664,8 @@ backup = [
 #
 # Pulls only `sha2` so audit records can carry a SHA-256 hash of the
 # erased user_id rather than the raw value. No other dep cost.
-gdpr = []
+# V574: and `security`: `gdpr.rs` writes its records with that module's audit logger.
+gdpr = ["security"]
 
 [dependencies]
 anyhow = "1"

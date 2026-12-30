@@ -841,6 +841,11 @@ jobs:
         run: cargo test --no-default-features --features "$FEATURES_MIN,hardware-metal" --lib
       - name: prompt-breeder
         run: cargo test --no-default-features --features "$FEATURES_MIN,prompt-breeder" --lib
+      # V574. Excused until then as "needs AWS credentials", which compiling does
+      # not; behind the excuse the feature did not compile under ANY feature set.
+      # Its tests use the HTTP double, so they need no network and no account.
+      - name: aws-bedrock
+        run: cargo test --no-default-features --features "$FEATURES_MIN,aws-bedrock" --lib
       # Estas cinco encienden paraguas que FEATURES_MIN no trae: `multi-agent`,
       # `advanced-memory`, `distillation`, `autonomous` y `audio`. Por eso la
       # medicion de «+0 cajas» hecha sobre `full` no decia nada de este trabajo.
@@ -906,7 +911,7 @@ jobs:
       # queda igualmente, porque los compila UNA FEATURE A LA VEZ, que es la
       # otra pregunta.
       - name: clippy sobre las once (-D warnings)
-        run: cargo clippy --no-default-features --features "$FEATURES_MIN,vector-pgvector,prompt-fragments,acp,hardware-rocm,hardware-metal,prompt-breeder,sub-agents,prompt-synthesis,feedback-loop,stall-detection,stall-detection-llm" --all-targets -- -D warnings
+        run: cargo clippy --no-default-features --features "$FEATURES_MIN,vector-pgvector,prompt-fragments,acp,hardware-rocm,hardware-metal,prompt-breeder,sub-agents,prompt-synthesis,feedback-loop,stall-detection,stall-detection-llm,aws-bedrock" --all-targets -- -D warnings
 
   feature-matrix:
     name: Feature Matrix (${{ matrix.features }})

@@ -903,12 +903,15 @@ pub use agent::{
 // ASYNC RUNTIME FEATURE
 // =============================================================================
 
-#[cfg(feature = "async-runtime")]
+// The async plugin is the async face of `tools::ProviderPlugin`: without
+// `tools` there is nothing for it to be the async face of, and until V574 it
+// was compiled anyway and `async-runtime` alone did not build.
+#[cfg(all(feature = "async-runtime", feature = "tools"))]
 pub mod async_provider_plugin;
 #[cfg(feature = "async-runtime")]
 pub mod async_providers;
 
-#[cfg(feature = "async-runtime")]
+#[cfg(all(feature = "async-runtime", feature = "tools"))]
 pub use async_provider_plugin::{
     AsyncProviderPlugin, AsyncProviderRegistry, AsyncToSyncAdapter, SyncToAsyncAdapter,
 };
@@ -1456,7 +1459,9 @@ pub mod vector_db_lance;
 #[cfg(feature = "vector-lancedb")]
 pub use vector_db_lance::LanceVectorDb;
 
-#[cfg(feature = "distributed-network")]
+// `vector_db` is behind `embeddings`. With `distributed-network` alone this
+// line named a module that was not there (V574).
+#[cfg(all(feature = "distributed-network", feature = "embeddings"))]
 pub use vector_db::DistributedVectorDb;
 
 #[cfg(feature = "embeddings")]

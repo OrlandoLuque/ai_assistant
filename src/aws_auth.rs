@@ -113,7 +113,7 @@ pub fn sign_request(params: &SigV4Params, credentials: &AwsCredentials) -> Resul
     }
 
     // Sort headers by lowercase name
-    headers_to_sign.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    headers_to_sign.sort_by_key(|h| h.0.to_lowercase());
 
     let canonical_headers: String = headers_to_sign
         .iter()
@@ -209,6 +209,27 @@ pub fn generate_bedrock_response(
     request: &BedrockRequest,
     credentials: &AwsCredentials,
 ) -> Result<String> {
+    generate_bedrock_response_with(&crate::http_client::UreqClient, request, credentials)
+}
+
+/// [`generate_bedrock_response`] through the HTTP client of your choice (V574).
+///
+/// Until V574 this function called `ureq` directly, with the API of ureq 2
+/// (`.set`, `.timeout`, `.send_bytes`). The crate moved to ureq 3 and nothing
+/// noticed: the `aws-bedrock` feature did not compile under any feature set,
+/// and no CI job built it. It goes through the crate's [`HttpClient`] port now,
+/// which is also what lets a test see the signed request without a network.
+///
+/// A status that is not 2xx is an error that carries the status and the start
+/// of the body, as it was before.
+///
+/// [`HttpClient`]: crate::http_client::HttpClient
+#[cfg(feature = "aws-bedrock")]
+pub fn generate_bedrock_response_with(
+    client: &dyn crate::http_client::HttpClient,
+    request: &BedrockRequest,
+    credentials: &AwsCredentials,
+) -> Result<String> {
     let url = format!(
         "https://bedrock-runtime.{}.amazonaws.com/model/{}/invoke",
         request.region, request.model_id
@@ -253,18 +274,24 @@ pub fn generate_bedrock_response(
 
     let signed = sign_request(&sig_params, credentials)?;
 
-    let mut req = ureq::post(&signed.url);
+    let mut req = crate::http_client::HttpRequest::new(
+        crate::http_client::HttpMethod::Post,
+        signed.url.as_str(),
+    )
+    .body(signed.body.clone())
+    .timeout(std::time::Duration::from_secs(120));
     for (key, value) in &signed.headers {
-        req = req.set(key, value);
+        req = req.header(key.as_str(), value.as_str());
     }
 
-    let response = req
-        .timeout(std::time::Duration::from_secs(120))
-        .send_bytes(&signed.body)
-        .context("Bedrock API request failed")?;
+    let response = client.send(&req).context("Bedrock API request failed")?;
+    // The port hands back a non-2xx as a response, not as an error.
+    response
+        .error_for_status()
+        .context("Bedrock API returned an error")?;
 
     let json: serde_json::Value = response
-        .into_json()
+        .json()
         .context("Failed to parse Bedrock response")?;
 
     // Parse Anthropic Messages API response format
@@ -576,6 +603,108 @@ mod tests {
             "iam",
         );
         assert_eq!(key.len(), 32); // HMAC-SHA256 output is 32 bytes
+    }
+
+    #[cfg(feature = "aws-bedrock")]
+    fn a_bedrock_request() -> (BedrockRequest, AwsCredentials) {
+        (
+            BedrockRequest {
+                model_id: "anthropic.claude-test".to_string(),
+                region: "eu-west-1".to_string(),
+                messages: vec![BedrockMessage {
+                    role: "user".to_string(),
+                    content: "What is Rust?".to_string(),
+                }],
+                system_prompt: Some("Be brief.".to_string()),
+                max_tokens: 64,
+                temperature: 0.2,
+            },
+            AwsCredentials::new(
+                "AKIDEXAMPLE".to_string(),
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            ),
+        )
+    }
+
+    /// V574. This function did not compile under any feature set until then
+    /// (it spoke ureq 2 to ureq 3), so nothing had ever run it. Through the
+    /// HTTP port a test can see what it sends and choose what comes back.
+    #[cfg(feature = "aws-bedrock")]
+    #[test]
+    fn a_bedrock_call_is_signed_sent_to_the_models_endpoint_and_its_text_returned() {
+        use crate::http_client::{CannedHttpClient, HttpMethod};
+        let client = CannedHttpClient::new(
+            200,
+            r#"{"content":[{"type":"tool_use","id":"x"},{"type":"text","text":"A language."}]}"#,
+        );
+        let (request, credentials) = a_bedrock_request();
+        let answer =
+            generate_bedrock_response_with(&client, &request, &credentials).expect("answered");
+        assert_eq!(answer, "A language.", "the first text block");
+
+        let sent = client.seen();
+        assert_eq!(sent.method, HttpMethod::Post);
+        assert_eq!(
+            sent.url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/model/anthropic.claude-test/invoke"
+        );
+        let header = |name: &str| {
+            sent.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let authorization = header("authorization").expect("signed");
+        assert!(
+            authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+            "{authorization}"
+        );
+        assert!(
+            authorization.contains("/eu-west-1/bedrock/aws4_request"),
+            "{authorization}"
+        );
+        assert!(
+            !authorization.contains("wJalrXUtnFEMI"),
+            "the secret key is in the header"
+        );
+        assert!(header("x-amz-date").is_some());
+
+        let body: serde_json::Value =
+            serde_json::from_slice(sent.body.as_deref().expect("a body")).expect("json");
+        assert_eq!(body["system"], "Be brief.");
+        assert_eq!(body["messages"][0]["content"], "What is Rust?");
+        assert_eq!(body["max_tokens"], 64);
+    }
+
+    #[cfg(feature = "aws-bedrock")]
+    #[test]
+    fn a_bedrock_status_that_is_not_2xx_is_an_error_with_the_status_and_the_body() {
+        use crate::http_client::CannedHttpClient;
+        let (request, credentials) = a_bedrock_request();
+        // The port hands back a 403 as a response. Taken for an answer, its
+        // JSON has no `content` and the caller would be told the format was
+        // unexpected, not that it was refused.
+        let client = CannedHttpClient::new(403, r#"{"message":"The security token is invalid"}"#);
+        let err =
+            generate_bedrock_response_with(&client, &request, &credentials).expect_err("refused");
+        let chain = format!("{err:#}");
+        assert!(chain.contains("403"), "{chain}");
+        assert!(chain.contains("security token is invalid"), "{chain}");
+
+        // A 2xx that is not the Messages format says so.
+        let client = CannedHttpClient::new(200, r#"{"content":[]}"#);
+        let err =
+            generate_bedrock_response_with(&client, &request, &credentials).expect_err("no text");
+        assert!(format!("{err:#}").contains("Unexpected Bedrock response format"));
+
+        // And a transport failure is an error too, not a panic.
+        let err = generate_bedrock_response_with(
+            &crate::http_client::FailingHttpClient,
+            &request,
+            &credentials,
+        )
+        .expect_err("no network");
+        assert!(format!("{err:#}").contains("Bedrock API request failed"));
     }
 
     #[cfg(feature = "aws-bedrock")]
