@@ -5,6 +5,113 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v459 (2026-12-30) - V575: 55 ejemplos de la guia construian tipos y llamaban funciones de una forma que el crate no admite, y la prosa de 31 secciones prometia mas de lo que hace el codigo (0.2.542)
+
+Primera tanda de la decision del autor del 29/12: reescribir contra la API real
+todos los bloques de `docs/GUIDE.md` que no compilan, las noches que haga falta.
+Esta tanda es la mecanica: los 39 bloques que construian una estructura
+`#[non_exhaustive]` con un literal (E0639) y los 16 que llamaban a algo con otro
+numero de argumentos (E0061). La lista de exentos baja de 221 a 166.
+
+**Detras del primer error habia mas en casi todos.** La puerta apunta el primer
+error de cada bloque; al quitarlo aparecian importaciones que faltaban, valores
+que nadie habia creado, metodos con otro nombre, un `match` sin rama `_` sobre un
+enum `#[non_exhaustive]`. Cada bloque se ha leido linea a linea contra `src/`.
+Los 55 compilan solos y **completos a la vista**: lo que el ejemplo usa, el
+ejemplo lo crea; donde hace falta un modelo o la red hay un sustituto visible con
+un comentario que lo dice.
+
+Tres agentes de lectura propusieron los bloques, con el fichero y la linea de
+cada cosa en que se apoyaban. Los aplique y los compile yo: 55 de 55 a la
+primera. Lo que afirmaban sobre la prosa lo abri en el codigo antes de tocarla.
+
+### Ejemplos que afirmaban un resultado falso
+
+| bloque | lo que decia | lo que pasa |
+|---|---|---|
+| 25 Response Caching | «What's Rust?» acierta en cache contra «What is Rust?» | no acierta: la similitud es solape de palabras, 1 de 4, contra un umbral de 0,85 |
+| 39 Adaptive Thinking | la segunda consulta es `Expert`, 0.2, «reasoning» | es `Complex`, 0.4, «complex» |
+| 42 Conversation Compaction | «Compact down to 20» | por el asistente quedan los 2 primeros y los 10 ultimos |
+| 51 Distributed Computing | `PNCounter` suma 10 y resta 3 | avanza de uno en uno |
+| 77 Multi-Modal RAG | recorre texto, imagen y tabla | con el `min_score` por defecto solo volvia el texto |
+| 83 LLM-as-Judge | escala de 1 a 5 | de 0,0 a 1,0 |
+| 89 Multi-Layer Graph | «I love Rust and prefer async code» extrae una creencia | no coincide con ningun patron y no extrae nada |
+| 112 Streaming Guardrails | cuatro trozos, el correo se marca | con la configuracion por defecto no se evalua ninguno |
+| 118 Advanced RAG | dos `assert` sobre la clase de una consulta | los dos eran falsos; no existe la clase `Comparative` |
+| 138 Butler Advisor | «security» en `active_features` quita la recomendacion de PII | esa lista solo se consulta para siete nombres, y ninguno es ese |
+
+### Prosa corregida, con el codigo delante
+
+Cada frase de esta lista sustituye a una que decia otra cosa. No se ha tocado
+codigo: se ha dejado de prometer.
+
+- **§16 Agent Framework**: no es un bucle en que el modelo razona y actua;
+  `ReactAgent` no llama a ningun modelo ni itera.
+- **§25**: «similar» es lexico, no semantico.
+- **§43**: la rotacion de claves no es *round-robin*: devuelve la misma clave
+  hasta que se marca como limitada.
+- **§50**: la nota decia que `dimensions` no se puede fijar desde fuera; se puede.
+  La busqueda hibrida vuelve a puntuar lo que devolvio la vectorial; no hay
+  indice de texto.
+- **§51**: el DHT y el coordinador de esta seccion trabajan en un solo proceso.
+- **§55 y §89**: `build_context` escribe tres secciones fijas; quien usa las
+  prioridades de capa es `query_unified`.
+- **§69**: `Cascade` llama a todos los modelos y luego elige.
+- **§76**: la REPL no tiene autocompletado, temas ni multisesion; el
+  «reranking neuronal» que viene de serie es solape de palabras (Jaccard).
+- **§77**: no hay modalidad `Audio`, no se lee ninguna imagen y `query` no genera.
+- **§83**: el modulo no tiene puerta de feature; los criterios son cinco.
+- **§87**: `DocumentPipelineConfig` y `DocumentResult` tienen los campos que
+  tienen, sin hoja de estilos ni bytes de salida.
+- **§91 RAPTOR**: nota de estado al principio. **No esta implementado**: hay
+  una configuracion y un metodo que resume un grupo de trozos.
+- **§97b**: `LlmEnhanced` y `Hybrid` aplican el heuristico; ningun modelo da pesos.
+- **§101**: sin proveedores, el agente de voz contesta con respuestas simuladas.
+- **§102**: que proveedores de imagen hacen llamadas HTTP (tres) y cuales
+  devuelven «no disponible» (los de video, los de edicion, Flux y el local).
+- **§104**: GEPA y MIPROv2 no llaman a ningun modelo y puntuan con un sustituto.
+- **§108 Durable Execution**: lo que no hace todavia (unico almacen en memoria,
+  puntos de control escritos al terminar, sin listado de ejecuciones).
+- **§112**: cuando se evaluan los trozos; el guardia de patrones es de subcadenas.
+- **§118**: donde corta de verdad `DiscourseChunker` y que clases da el enrutador.
+- **§122**: aviso de que los tres `SandboxBackend` no ejecutan nada y devuelven
+  exito; lo que de verdad hacen el depurador, el grabador y el perfilador.
+- **§123**: `/chat/stream` genera todo y luego manda una trama por palabra.
+- **§125**: sin `trust_proxy` el limite efectivo es el cupo por cliente.
+- **§128**: no existe la cabecera `X-API-Version`; `/models` y `/api/v1/models`
+  no devuelven lo mismo.
+- **§138**: `AdvisorConfig` dice que esta encendido, no describe el despliegue.
+- **§139**: la tabla listaba una suite que no existe y cuatro con otro nombre.
+- **§142**: los campos son 54, no 46 (contados).
+- **§160**: los nombres de los metodos de `LogCollector`; la retencion por tiempo
+  no es automatica.
+- **§163**: sin pares o con un par que no contesta, los trozos no se reprocesan
+  solos: faltan del resultado.
+- **§185** y **§191**: lo que hace `compact_with_llm`, y que los presupuestos se
+  registran.
+
+### Lo que NO es
+
+- **No se ha arreglado ningun defecto del codigo.** Varios de los de arriba son
+  defectos de verdad y alguno toca seguridad (los tres *sandbox* que devuelven
+  exito sin ejecutar, el limite de peticiones a un cuarto, los montajes de
+  contenedor que fallan en abierto). Quedan apuntados para que el autor decida;
+  la guia ya no dice lo contrario.
+- **No es toda la guia.** Quedan 166 bloques exentos: 79 fragmentos, 26 con
+  metodos que no existen, 25 con importaciones o tipos que no existen y el resto
+  de tipos. Y una frase de prosa solo se ha mirado si estaba junto a un bloque de
+  esta tanda.
+- Cinco configuraciones `#[non_exhaustive]` no tienen *setters* y sus ejemplos
+  asignan los campos uno a uno. Es lo que hay hoy; apuntado.
+
+### Verificacion
+
+- `check_guide_examples.py`: 154 bloques compilan, 166 exentos por nombre.
+- Los resultados que los ejemplos afirman se ejecutan en la entrada siguiente
+  (V576): 36 de estos bloques corren como pruebas y pasan.
+- Bateria: las 37 puertas en verde; 9.424 pruebas con `FEATURES_STD` y 250 de integracion.
+- Las cifras publicas de pruebas no se mueven con esta entrada.
+
 ## [Unreleased] - v458 (2026-12-30) - V574: 28 de las 98 features no compilaban solas, y una de ellas, `aws-bedrock`, no compilaba con ningun conjunto (0.2.541)
 
 Decidido por el autor el 29/12: medir las 98 features de una en una y arreglarlo

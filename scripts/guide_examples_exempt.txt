@@ -4,7 +4,7 @@
 # Most are fragments that use a value the reader is expected to have. The list
 # only shrinks: a block that starts to compile must be taken off it, and a new
 # block that does not compile is refused instead of being added by the gate.
-# 221 block(s).
+# 166 block(s).
 
 2. Streaming #1  --  E0425: cannot find value `assistant` in this scope
 2. Streaming #2  --  E0425: cannot find value `assistant` in this scope
@@ -16,7 +16,6 @@
 7. RAG (Retrieval-Augmented Generation) #2  --  E0425: cannot find value `assistant` in this scope
 7. RAG (Retrieval-Augmented Generation) #3  --  E0425: cannot find value `assistant` in this scope
 7. RAG (Retrieval-Augmented Generation) #4  --  E0425: cannot find value `assistant` in this scope
-7. RAG (Retrieval-Augmented Generation) #6  --  E0639: cannot create non-exhaustive struct using struct expression
 7. RAG (Retrieval-Augmented Generation) #7  --  E0425: cannot find value `my_llm` in this scope
 7. RAG (Retrieval-Augmented Generation) #8  --  E0425: cannot find value `pipeline` in this scope
 7. RAG (Retrieval-Augmented Generation) #9  --  E0425: cannot find value `db` in this scope
@@ -33,8 +32,7 @@
 13. Decision Trees #3  --  cannot find macro `json` in this scope
 13. Decision Trees #4  --  E0425: cannot find value `tree` in this scope
 14. Tool Use / Tool Registry #1  --  E0599: no method named `with_param` found for struct `LegacyToolDef` in the current scope
-15. Function Calling (OpenAI-compatible) #1  --  E0271: expected `Box<{closure@lib.rs:658:14}>` to return `ToolResult`, but it returns `Result<ToolOutput, _>`
-16. Agent Framework #1  --  E0639: cannot create non-exhaustive struct using struct expression
+15. Function Calling (OpenAI-compatible) #1  --  E0271: expected `Box<{closure@lib.rs:659:14}>` to return `ToolResult`, but it returns `Result<ToolOutput, _>`
 18. Persistence & Export #1  --  E0560: struct `ExportOptions` has no field named `redact_pii`
 19. Vision & Multimodal #1  --  E0599: no associated function or constant named `new` found for struct `VisionMessage` in the current scope
 20. Structured Output #1  --  E0308: mismatched types
@@ -42,21 +40,13 @@
 21. Model Profiles #1  --  E0599: no associated function or constant named `with_defaults` found for struct `ProfileManager` in the current scope
 22. Prompt Templates #1  --  E0308: mismatched types
 23. Model Routing #1  --  E0425: cannot find value `available_models` in this scope
-25. Response Caching #1  --  E0639: cannot create non-exhaustive struct using struct expression
-27. Embedding Cache #1  --  E0639: cannot create non-exhaustive struct using struct expression
-28. Streaming Metrics #1  --  E0061: this function takes 0 arguments but 1 argument was supplied
 29. Retry & Circuit Breaker #1  --  E0433: cannot find type `Duration` in this scope
-35. Benchmarking #1  --  E0639: cannot create non-exhaustive struct using struct expression
 36. Provider Discovery #1  --  E0599: no method named `base_url` found for reference `&Box<dyn ai_assistant::ProviderPlugin>` in the current scope
 37. egui Widgets #1  --  `self` parameter is only allowed in associated functions
-39. Adaptive Thinking #2  --  E0639: cannot create non-exhaustive struct using struct expression
 39. Adaptive Thinking #3  --  E0425: cannot find value `classifier` in this scope
-39. Adaptive Thinking #4  --  E0639: cannot create non-exhaustive struct using struct expression
 39. Adaptive Thinking #5  --  E0422: cannot find struct, variant or union type `AdaptiveThinkingConfig` in this scope
 39. Adaptive Thinking #7  --  E0425: cannot find value `assistant` in this scope
 41. Retry with Backoff #1  --  E0425: cannot find function `some_network_operation` in this scope
-42. Conversation Compaction #1  --  E0639: cannot create non-exhaustive struct using struct expression
-43. API Key Rotation #1  --  E0061: this function takes 3 arguments but 1 argument was supplied
 45. Journal Sessions (JSONL) #1  --  E0433: cannot find type `ChatSession` in this scope
 46. Encrypted Sessions #1  --  E0425: cannot find value `store` in this scope
 47. Binary Storage #1  --  E0425: cannot find value `my_data` in this scope
@@ -68,18 +58,11 @@
 50. Vector Database Backends #1  --  E0425: cannot find value `db` in this scope
 50. Vector Database Backends #2  --  E0599: no method named `backend` found for struct `VectorDbBuilder` in the current scope
 50. Vector Database Backends #3  --  E0599: no method named `lance` found for struct `VectorDbBuilder` in the current scope
-50. Vector Database Backends #4  --  E0061: this method takes 1 argument but 2 arguments were supplied
 50. Vector Database Backends #5  --  E0425: cannot find value `source_db` in this scope
-50. Vector Database Backends #6  --  E0061: this function takes 1 argument but 2 arguments were supplied
 51. Distributed Computing #1  --  E0277: the trait bound `std::string::String: From<MapReduceConfig>` is not satisfied
-51. Distributed Computing #2  --  E0061: this function takes 0 arguments but 1 argument was supplied
-51. Distributed Computing #3  --  E0061: this function takes 2 arguments but 1 argument was supplied
-51. Distributed Computing #4  --  E0061: this function takes 0 arguments but 1 argument was supplied
-52. Distributed Networking #1  --  E0639: cannot create non-exhaustive struct using struct expression
 52. Distributed Networking #2  --  E0425: cannot find value `node2` in this scope
 52. Distributed Networking #3  --  E0425: cannot find value `node_a` in this scope
 52. Distributed Networking #4  --  E0425: cannot find value `peer_id` in this scope
-52. Distributed Networking #7  --  E0639: cannot create non-exhaustive struct using struct expression
 52. Distributed Networking #8  --  E0425: cannot find value `node` in this scope
 52. Distributed Networking #9  --  E0425: cannot find value `node` in this scope
 52. Distributed Networking #10  --  E0425: cannot find value `node` in this scope
@@ -91,29 +74,21 @@
 53. Autonomous Agents #9  --  E0425: cannot find value `architect` in this scope
 54. Knowledge Graphs #1  --  E0425: cannot find function `my_llm_call` in this scope
 54. Knowledge Graphs #2  --  E0425: cannot find value `graph` in this scope
-56. Document Parsing #1  --  E0639: cannot create non-exhaustive struct using struct expression
 57. Feed Monitor #1  --  E0433: cannot find module or crate `reqwest` in this scope
-57. Feed Monitor #2  --  E0639: cannot create non-exhaustive struct using struct expression
-58. Content Versioning #1  --  E0639: cannot create non-exhaustive struct using struct expression
 58. Content Versioning #2  --  E0425: cannot find value `store` in this scope
 59. P2P Networking #1  --  E0432: unresolved import `ai_assistant::p2p`
 59. P2P Networking #2  --  E0432: unresolved import `ai_assistant::p2p`
 59. P2P Networking #3  --  E0432: unresolved import `ai_assistant::p2p`
 61. MCP Protocol #2  --  E0277: `?` couldn't convert the error: `McpError: std::error::Error` is not satisfied
-62. HTTP API Server #1  --  E0639: cannot create non-exhaustive struct using struct expression
 62. HTTP API Server #2  --  E0599: no associated function or constant named `with_config` found for struct `AiAssistant` in the current scope
 66. Request Signing #1  --  E0004: non-exhaustive patterns: `Err(_)` not covered
 67. Request Queue #2  --  E0425: cannot find value `queue` in this scope
-69. Model Ensemble #1  --  E0639: cannot create non-exhaustive struct using struct expression
 70. Prompt Optimizer #1  --  E0063: missing fields `notes` and `user_rating` in initializer of `PromptFeedback`
 72. WASM Support #1  --  E0432: unresolved import `ai_assistant::wasm`
 73. OpenAPI Export #2  --  E0599: no method named `expect` found for struct `std::string::String` in the current scope
 74. Model Capability Registry #1  --  E0277: `Option<usize>` doesn't implement `std::fmt::Display`
-76. REPL/CLI, Neural Reranking & A/B Testing #1  --  E0061: this function takes 1 argument but 0 arguments were supplied
-76. REPL/CLI, Neural Reranking & A/B Testing #2  --  E0061: this function takes 1 argument but 0 arguments were supplied
 77. Cost Tracking & Multi-Modal RAG #2  --  E0560: struct `RequestCostEntry` has no field named `provider`
 77. Cost Tracking & Multi-Modal RAG #3  --  E0433: cannot find type `AiAssistant` in this scope
-77. Cost Tracking & Multi-Modal RAG #4  --  E0061: this function takes 0 arguments but 1 argument was supplied
 78. UI Framework Hooks #2  --  E0433: cannot find type `StreamAdapter` in this scope
 78. UI Framework Hooks #3  --  E0433: cannot find type `ChatStatus` in this scope
 79. Agent Graph Visualization #2  --  E0425: cannot find value `graph` in this scope
@@ -124,55 +99,35 @@
 82. AsyncProviderPlugin #2  --  expected expression, found `;`
 82. AsyncProviderPlugin #3  --  expected expression, found `;`
 82. AsyncProviderPlugin #4  --  E0728: `await` is only allowed inside `async` functions and blocks
-83. LLM-as-Judge Evaluation #1  --  E0061: this function takes 1 argument but 0 arguments were supplied
 83. LLM-as-Judge Evaluation #2  --  E0425: cannot find value `judge` in this scope
 83. LLM-as-Judge Evaluation #3  --  E0425: cannot find value `judge` in this scope
 83. LLM-as-Judge Evaluation #4  --  E0425: cannot find value `judge` in this scope
 83. LLM-as-Judge Evaluation #5  --  expected expression, found `;`
 84. Guardrail Pipeline #2  --  E0425: cannot find value `pipeline` in this scope
-85. Unified Tool Calling #1  --  E0061: this method takes 1 argument but 4 arguments were supplied
 85. Unified Tool Calling #2  --  E0425: cannot find value `my_provider` in this scope
-87. Document Creation Pipeline #1  --  E0061: this function takes 3 arguments but 1 argument was supplied
 87. Document Creation Pipeline #2  --  E0425: cannot find value `pipeline` in this scope
 87. Document Creation Pipeline #3  --  E0425: cannot find value `pipeline` in this scope
 88. Speech — STT and TTS #2  --  E0425: cannot find value `provider` in this scope
 88. Speech — STT and TTS #3  --  E0599: no method named `transcribe` found for struct `OpenAISpeechProvider` in the current scope
 88. Speech — STT and TTS #4  --  E0432: unresolved import `ai_assistant::speech::WhisperLocalProvider`
-89. Multi-Layer Knowledge Graph #1  --  E0061: this function takes 3 arguments but 2 arguments were supplied
-91. RAPTOR -- Hierarchical Retrieval #1  --  E0639: cannot create non-exhaustive struct using struct expression
 95. Advanced Memory #1  --  E0728: `await` is only allowed inside `async` functions and blocks
 96. Online Evaluation #1  --  E0728: `await` is only allowed inside `async` functions and blocks
 97. Context Composition #1  --  E0599: no associated function or constant named `new` found for struct `TokenBudgetAllocator` in the current scope
-97b. Adaptive Context Budget Configuration (V74) #1  --  E0639: cannot create non-exhaustive struct using struct expression
 98. Provider Registry #1  --  E0599: no associated function or constant named `with_defaults` found for struct `ai_assistant::ProviderRegistry` in the current scope
 99. Multi-Layer Knowledge Graph Improvements #1  --  E0599: no method named `add_layer` found for struct `ai_assistant::MultiLayerGraph` in the current scope
 100. P2P Network Hardening #1  --  E0728: `await` is only allowed inside `async` functions and blocks
-101. Voice Agent #1  --  E0639: cannot create non-exhaustive struct using struct expression
-102. Media Generation #1  --  E0639: cannot create non-exhaustive struct using struct expression
-103. Distillation Pipeline #1  --  E0639: cannot create non-exhaustive struct using struct expression
-104. Advanced Prompt Optimization (v5) #1  --  E0639: cannot create non-exhaustive struct using struct expression
-106. OTel GenAI Semantic Conventions #1  --  E0061: this method takes 3 arguments but 2 arguments were supplied
-108. Durable Execution #1  --  E0639: cannot create non-exhaustive struct using struct expression
 109. Declarative Agent Definitions #1  --  E0599: no associated function or constant named `load_from_json` found for struct `AgentDefinitionLoader` in the current scope
 110. Constrained Decoding #1  --  E0599: no method named `add_alternative` found for struct `GrammarRule` in the current scope
-112. Streaming Guardrails #1  --  E0639: cannot create non-exhaustive struct using struct expression
 113. MCP Spec Completeness (Elicitation, Audio, Batching, Completions) #1  --  E0599: no associated function or constant named `new` found for struct `ElicitRequest` in the current scope
 115. Human-in-the-Loop (HITL) #1  --  E0609: no field `action_description` on type `&ApprovalRequest`
-118. Advanced RAG v2 #1  --  E0639: cannot create non-exhaustive struct using struct expression
 119. Agent Evaluation & Red Teaming #1  --  E0599: no method named `record` found for struct `TrajectoryRecorder` in the current scope
 120. MCTS Planning & Reasoning #1  --  E0053: method `apply_action` has an incompatible type for trait
-122. Platform & Infrastructure #1  --  E0639: cannot create non-exhaustive struct using struct expression
-123. SSE Streaming #1  --  E0639: cannot create non-exhaustive struct using struct expression
 124. Response Compression #1  --  E0425: cannot find function `decompress_gzip` in this scope
-125. Rate Limiting #1  --  E0639: cannot create non-exhaustive struct using struct expression
 127. Audit Logging #1  --  E0433: cannot find type `AuditLog` in this scope
-128. API Versioning #1  --  E0639: cannot create non-exhaustive struct using struct expression
 129. Structured Error Responses #1  --  unexpected closing delimiter: `}`
 130. Compressed Memory Snapshots #1  --  E0599: no method named `save_compressed` found for struct `AiAssistant` in the current scope
 131. WebSocket Chat Endpoint #1  --  E0422: cannot find struct, variant or union type `ServerConfig` in this scope
-132. TLS / HTTPS (Native) #1  --  E0639: cannot create non-exhaustive struct using struct expression
 136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #1  --  E0308: mismatched types
-136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #4  --  E0639: cannot create non-exhaustive struct using struct expression
 136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #5  --  E0425: cannot find value `pipeline` in this scope
 136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #7  --  E0425: cannot find value `nfa_a` in this scope
 137. Routing Enhancements: Composite Rewards, Preferences, and Context #2  --  E0599: no associated function or constant named `new` found for struct `QueryFeatures` in the current scope
@@ -180,21 +135,14 @@
 137. Routing Enhancements: Composite Rewards, Preferences, and Context #4  --  E0425: cannot find value `router` in this scope
 137. Routing Enhancements: Composite Rewards, Preferences, and Context #5  --  E0425: cannot find value `discovery` in this scope
 138. Butler Advisor — Optimization Guidance #1  --  E0277: `Option<std::string::String>` doesn't implement `std::fmt::Display`
-138. Butler Advisor — Optimization Guidance #2  --  E0639: cannot create non-exhaustive struct using struct expression
 138. Butler Advisor — Optimization Guidance #3  --  E0425: cannot find value `assistant` in this scope
 138. Butler Advisor — Optimization Guidance #4  --  E0425: cannot find value `assistant` in this scope
-138. Butler Advisor — Optimization Guidance #5  --  E0639: cannot create non-exhaustive struct using struct expression
-139. Eval Suite — Benchmark Suites #1  --  E0639: cannot create non-exhaustive struct using struct expression
 139. Eval Suite — Benchmark Suites #2  --  E0308: mismatched types
-141. OpenAI-Compatible API Server #1  --  E0639: cannot create non-exhaustive struct using struct expression
-142. Enrichment Config — Full Pipeline Configuration #1  --  E0639: cannot create non-exhaustive struct using struct expression
 147. Diagnostic Logging #1  --  cannot find macro `diag_debug` in this scope
 154. Load Shedding #1  --  E0004: non-exhaustive patterns: `_` not covered
 158. V44 — Procedural Memory Integration #1  --  E0422: cannot find struct, variant or union type `Procedure` in this scope
 158. V44 — Procedural Memory Integration #2  --  E0425: cannot find value `ai` in this scope
-160. V47 — Distributed Log Correlation #1  --  E0639: cannot create non-exhaustive struct using struct expression
 163. Distributed MapReduce (V50) #1  --  E0308: mismatched types
-163. Distributed MapReduce (V50) #2  --  E0061: this function takes 3 arguments but 1 argument was supplied
 164. Agent Methodology (V62) #2  --  E0425: cannot find value `agent` in this scope
 164. Agent Methodology (V62) #4  --  E0425: cannot find value `response_gen` in this scope
 165. Browser Policy — Controlling Browser Automation Safety #2  --  E0425: cannot find value `policy` in this scope
@@ -204,7 +152,6 @@
 167. Sandbox Validator — Action-Level Security #2  --  E0425: cannot find value `sandbox` in this scope
 168. Complete Agent Configuration Guide #3  --  E0599: no method named `max_runtime_secs` found for struct `AgentPolicyBuilder` in the current scope
 168. Complete Agent Configuration Guide #4  --  E0425: cannot find value `gen` in this scope
-169. Rate Limit Strategy (V62) #1  --  E0639: cannot create non-exhaustive struct using struct expression
 169. Rate Limit Strategy (V62) #2  --  E0425: cannot find value `config` in this scope
 170. Cancellation Propagation (V62) #1  --  E0425: cannot find value `assistant` in this scope
 170. Cancellation Propagation (V62) #2  --  E0425: cannot find value `job` in this scope
@@ -218,10 +165,8 @@
 179. Audio Effect Chain #1  --  E0308: mismatched types
 180. Speaker Diarization (Auto-detect Speakers) #1  --  E0425: cannot find function `capture_one_second` in this scope
 181. Voice Cloning #1  --  E0425: cannot find value `audio_bytes` in this scope
-185. LLM Enhancement — Optional Module Improvement #1  --  E0639: cannot create non-exhaustive struct using struct expression
 189. Audio Effects — Creative + Industrial Noise #1  --  E0425: cannot find value `samples` in this scope
 189. Audio Effects — Creative + Industrial Noise #2  --  E0425: cannot find value `samples` in this scope
-191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #1  --  E0639: cannot create non-exhaustive struct using struct expression
 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #2  --  E0425: cannot find value `allocator` in this scope
 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #3  --  E0425: cannot find value `dashboard` in this scope
 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #4  --  E0425: cannot find value `mcp_server` in this scope

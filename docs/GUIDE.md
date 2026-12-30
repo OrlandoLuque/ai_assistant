@@ -484,23 +484,24 @@ println!("This config will use {}-{} extra LLM calls per query",
 Enable detailed logging to understand what the RAG system is doing:
 
 ```rust
-use ai_assistant::{RagDebugConfig, RagDebugLevel, enable_rag_debug, global_rag_debug};
+use ai_assistant::{
+    configure_global_rag_debug, enable_rag_debug, global_rag_debug, RagDebugConfig, RagDebugLevel,
+};
+use std::path::PathBuf;
 
 // Quick enable
 enable_rag_debug(RagDebugLevel::Detailed);
 
 // Or configure in detail
-let debug_config = RagDebugConfig {
-    enabled: true,
-    level: RagDebugLevel::Detailed,
-    log_to_file: true,
-    log_path: Some("./rag_debug".into()),
-    log_to_stderr: true,
-    log_chunks: true,
-    log_llm_details: true,
-    log_scores: true,
-    ..Default::default()
-};
+let debug_config = RagDebugConfig::default()
+    .with_enabled(true)
+    .with_level(RagDebugLevel::Detailed)
+    .with_log_to_file(true)
+    .with_log_path(Some(PathBuf::from("./rag_debug")))
+    .with_log_to_stderr(true)
+    .with_log_chunks(true)
+    .with_log_llm_details(true)
+    .with_log_scores(true);
 
 // Apply config
 configure_global_rag_debug(debug_config);
@@ -1090,20 +1091,20 @@ let functions = registry.to_openai_functions();
 
 ## 16. Agent Framework
 
-**What**: A multi-step execution framework where the LLM can reason, act, and observe in a loop (ReAct pattern: Reason-Act-Observe).
+**What**: The pieces of a ReAct loop (Reason-Act-Observe), without the loop. `ReactAgent` writes the system prompt, parses a reply in the `Thought: / Action: / Action Input:` format, executes the tool the reply names and keeps the steps. It does not call a model and it does not iterate: your code sends the prompt, hands the reply back and decides when to stop. For an agent that runs its own loop, with a policy and approvals on every tool call, see section 53 (Autonomous Agents).
 
 **Why**: Complex tasks often require multiple steps - search, calculate, lookup - before producing a final answer.
 
 ```rust
 use ai_assistant::{ReactAgent, AgentConfig, create_builtin_agent_tools};
 
-let mut agent = ReactAgent::new(AgentConfig {
-    max_steps: 10,
-    verbose: true,
-    ..Default::default()
-});
+let mut agent = ReactAgent::new(
+    AgentConfig::default()
+        .with_max_steps(10)
+        .with_verbose(true),
+);
 
-// Add built-in tools (calculator, search, etc.)
+// Add built-in tools (calculator and string_tool)
 for tool in create_builtin_agent_tools() {
     agent.add_tool(tool);
 }
@@ -1440,26 +1441,36 @@ if budget.check(0.10).is_exceeded() {
 
 ## 25. Response Caching
 
-**What**: Cache LLM responses so identical (or similar) questions don't need regeneration.
+**What**: Cache LLM responses so identical (or similar) questions don't need regeneration. "Similar" is lexical: the share of words two queries have in common, compared with `similarity_threshold`. It is not semantic -- "What is Rust?" and "What's Rust?" share one word of four and do not match at 0.85.
 
 **Why**: LLM calls are slow and expensive. Caching identical or near-identical queries saves both.
 
 ```rust
 use ai_assistant::{ResponseCache, CacheConfig};
+use std::time::Duration;
 
-let mut cache = ResponseCache::new(CacheConfig {
-    max_entries: 1000,
-    default_ttl: Duration::from_secs(3600),
-    fuzzy_matching: true,         // Similar queries match cached responses
-    similarity_threshold: 0.85,   // How similar is "similar enough"
-    ..Default::default()
-});
+let mut cache = ResponseCache::new(
+    CacheConfig::default()
+        .with_max_entries(1000)
+        .with_default_ttl(Duration::from_secs(3600))
+        .with_fuzzy_matching(true)          // Similar queries match cached responses
+        .with_similarity_threshold(0.85),   // How similar is "similar enough"
+);
 
 // Cache a response
-cache.put("What is Rust?", "llama-3", "Rust is...", 50, Some("factual"));
+cache.put(
+    "What is ownership in Rust and why does it matter?",
+    "llama-3",
+    "Ownership is...",
+    50,
+    Some("factual"),
+);
 
-// Get from cache (fuzzy matching)
-if let Some(response) = cache.get("What's Rust?", "llama-3") {
+// Get from cache (fuzzy matching). Similarity is word overlap: shared words / all
+// distinct words. This query adds one word to the cached ten: 10/11 = 0.91 >= 0.85
+let cached = cache.get("So what is ownership in Rust and why does it matter?", "llama-3");
+assert!(cached.is_some());
+if let Some(response) = cached {
     println!("Cached: {}", response.content);
 }
 
@@ -1501,17 +1512,22 @@ let context = memory.build_context("Tell me about Rust", 500);
 
 ```rust
 use ai_assistant::{SharedEmbeddingCache, EmbeddingCacheConfig, cosine_similarity};
+use std::time::Duration;
 
-let cache = SharedEmbeddingCache::new(EmbeddingCacheConfig {
-    max_entries: 10000,
-    ttl: Duration::from_secs(86400),
-    ..Default::default()
-});
+let cache = SharedEmbeddingCache::new(
+    EmbeddingCacheConfig::default()
+        .with_max_entries(10000)
+        .with_ttl(Duration::from_secs(86400)),
+);
 
 cache.set("hello world", "text-embedding", vec![0.1, 0.2, 0.3]);
 
+// Stand-in: in real use this is the embedding of another text, computed by the model
+let other_embedding: Vec<f32> = vec![0.1, 0.2, 0.25];
+
 if let Some(embedding) = cache.get("hello world", "text-embedding") {
     let similarity = cosine_similarity(&embedding, &other_embedding);
+    println!("Similarity: {:.3}", similarity);
 }
 
 println!("Hit rate: {:.1}%", cache.stats().unwrap().hit_rate() * 100.0);
@@ -1526,17 +1542,24 @@ println!("Hit rate: {:.1}%", cache.stats().unwrap().hit_rate() * 100.0);
 **Why**: Know how fast your LLM is generating, detect slowdowns, and track time-to-first-token.
 
 ```rust
-use ai_assistant::{StreamingMetrics, MetricsConfig};
+use ai_assistant::{MetricsConfig, StreamingMetrics};
 
-let mut metrics = StreamingMetrics::new(MetricsConfig::default());
+let mut metrics = StreamingMetrics::with_config(MetricsConfig::default());
 metrics.start();
 
 // Record tokens as they arrive
-metrics.record_token();
+metrics.record_tokens(1);
 
 let snapshot = metrics.snapshot();
-println!("Tokens/second: {:.1}", snapshot.tokens_per_second);
-println!("Time to first token: {}ms", snapshot.time_to_first_token_ms);
+// Both are `None` until there is something to measure. The rate needs at least
+// `min_tokens_for_rate` tokens (5 by default) spread over more than 1 ms, so
+// with the single token recorded above there is no rate yet.
+if let Some(rate) = snapshot.current_tokens_per_second {
+    println!("Tokens/second: {:.1}", rate);
+}
+if let Some(ttft) = snapshot.time_to_first_token {
+    println!("Time to first token: {}ms", ttft.as_millis());
+}
 ```
 
 ---
@@ -1670,13 +1693,11 @@ Adapts system prompts to the user's detected language.
 ```rust
 use ai_assistant::{run_all_benchmarks, BenchmarkConfig, compare_results};
 
-let config = BenchmarkConfig {
-    warmup_iterations: 5,
-    iterations: 100,
-    ..Default::default()
-};
+let config = BenchmarkConfig::default()
+    .with_warmup_iterations(5)
+    .with_iterations(100);
 
-let suite = run_all_benchmarks(config);
+let suite = run_all_benchmarks(config.clone());
 println!("{}", suite.summary());
 
 for result in &suite.results {
@@ -1684,9 +1705,14 @@ for result in &suite.results {
         result.name, result.stats.mean_ms, result.stats.p95_ms);
 }
 
-// Compare runs for regression detection
-let comparison = compare_results(&baseline, &current);
-println!("Regression: {}", comparison.has_regression);
+// Compare two runs of the same benchmark for regression detection
+let rerun = run_all_benchmarks(config);
+let baseline = &suite.results[0];
+let current = &rerun.results[0];
+let comparison = compare_results(baseline, current);
+println!("{}", comparison.summary);
+// A negative speedup means the second run was slower than the baseline
+println!("Regression: {}", comparison.mean_speedup_percent < 0.0);
 ```
 
 Built-in benchmarks: token estimation, entity extraction, quality analysis, language detection, sentiment, topic detection.
@@ -1833,18 +1859,18 @@ assistant.send_message(
 ```rust
 use ai_assistant::adaptive_thinking::*;
 
-let config = AdaptiveThinkingConfig { enabled: true, ..Default::default() };
+let config = AdaptiveThinkingConfig::default().with_enabled(true);
 let classifier = QueryClassifier::new(config);
 
 let strategy = classifier.classify("What is Rust?");
-println!("Depth: {:?}", strategy.depth);           // Simple
-println!("Temperature: {}", strategy.temperature);  // 0.7
-println!("CoT: {}", strategy.system_prompt_addition); // (empty)
+assert_eq!(strategy.depth, ThinkingDepth::Simple);
+assert_eq!(strategy.temperature, 0.7);
+assert!(strategy.system_prompt_addition.is_empty()); // no chain-of-thought text for a simple query
 
 let strategy = classifier.classify("Analyze the trade-offs between microservices and monolith");
-println!("Depth: {:?}", strategy.depth);           // Expert
-println!("Temperature: {}", strategy.temperature);  // 0.2
-println!("RAG hint: {}", strategy.rag_complexity_hint); // reasoning
+assert_eq!(strategy.depth, ThinkingDepth::Complex);
+assert_eq!(strategy.temperature, 0.4);
+assert_eq!(strategy.rag_complexity_hint, "complex");
 ```
 
 ### Inspect Classification Signals
@@ -1865,25 +1891,26 @@ println!("Detected intent: {}", signals.detected_intent);
 ```rust
 use std::collections::HashMap;
 use ai_assistant::adaptive_thinking::*;
+use ai_assistant::AiAssistant;
 
-let mut config = AdaptiveThinkingConfig {
-    enabled: true,
+let mut assistant = AiAssistant::new();
+
+let config = AdaptiveThinkingConfig::default()
+    .with_enabled(true)
     // Clamp depth to Simple..Complex (never Trivial, never Expert)
-    min_depth: ThinkingDepth::Simple,
-    max_depth: ThinkingDepth::Complex,
+    .with_min_depth(ThinkingDepth::Simple)
+    .with_max_depth(ThinkingDepth::Complex)
     // Custom temperature overrides
-    temperature_map: Some(HashMap::from([
+    .with_temperature_map(Some(HashMap::from([
         (ThinkingDepth::Simple, 0.9),
         (ThinkingDepth::Moderate, 0.7),
         (ThinkingDepth::Complex, 0.3),
-    ])),
+    ])))
     // CoT instructions in Spanish
-    cot_instructions_override: Some(HashMap::from([
+    .with_cot_instructions_override(Some(HashMap::from([
         (ThinkingDepth::Moderate, "Razona brevemente antes de responder.".to_string()),
         (ThinkingDepth::Complex, "Piensa paso a paso. Verifica cada paso.".to_string()),
-    ])),
-    ..Default::default()
-};
+    ])));
 
 assistant.set_adaptive_thinking(config);
 ```
@@ -2015,47 +2042,50 @@ config.retry_config = RetryConfig::fast(); // 2 retries with short delays
 **What**: Lightweight heuristic compaction of conversation history (no LLM call needed).
 
 ```rust
+use ai_assistant::conversation_compaction::CompactionConfig;
+use ai_assistant::AiAssistant;
+
 let mut assistant = AiAssistant::new();
 
-// Enable auto-compaction (runs before each send_message)
+// Enable auto-compaction (runs before each send while in Conversation context mode)
 assistant.enable_auto_compaction();
 
-// Or configure thresholds
-use ai_assistant::CompactionConfig;
-let config = CompactionConfig {
-    max_messages: 50,     // Trigger at 50 messages
-    target_messages: 20,  // Compact down to 20
-    preserve_recent: 10,  // Always keep last 10
-    preserve_first: 2,    // Always keep first 2
-    ..Default::default()
-};
+// Or configure thresholds. CompactionConfig has no setters: start from the
+// default and assign the fields
+let mut config = CompactionConfig::default();
+config.max_messages = 50;     // Auto-compaction triggers above 50 messages
+config.target_messages = 20;  // With 20 messages or fewer nothing is compacted
+config.preserve_recent = 10;  // Always keep last 10
+config.preserve_first = 2;    // Always keep first 2
 assistant.set_compaction_config(config);
 
 // Manual compaction
 let result = assistant.compact_conversation();
-println!("Removed {} messages", result.messages_removed);
+println!("Removed {} messages", result.removed_count);
 ```
 
 ---
 
 ## 43. API Key Rotation
 
-**What**: Round-robin API key management with automatic rotation on rate limits.
+**What**: API key management that fails over to the next key when the current one is rate-limited. It is not round-robin: `get_current_api_key` returns the same key on every call for as long as that key is usable, and moves on only when it is marked rate-limited (or expires, or is revoked).
 
 ```rust
-use ai_assistant::{ApiKeyManager, ApiKey, RotationConfig};
+use ai_assistant::AiAssistant;
 
 let mut assistant = AiAssistant::new();
 
-// Add keys for a provider
-assistant.add_api_key("openai", ApiKey::new("sk-key1"));
-assistant.add_api_key("openai", ApiKey::new("sk-key2"));
+// Add keys for a provider: provider, key id, key value
+assistant.add_api_key("openai", "key1", "sk-key1");
+assistant.add_api_key("openai", "key2", "sk-key2");
 
-// Get current key (round-robin)
+// Get current key: the same one on every call, for as long as it is usable
 let key = assistant.get_current_api_key("openai");
+assert_eq!(key.as_deref(), Some("sk-key1"));
 
 // Mark as rate-limited (auto-rotates to next key)
-assistant.mark_key_rate_limited("openai");
+assistant.mark_key_rate_limited("openai", "key1");
+assert_eq!(assistant.get_current_api_key("openai").as_deref(), Some("sk-key2"));
 ```
 
 ---
@@ -2355,13 +2385,14 @@ bails. The other three (`get_json`, `post_json`, `post_streaming`) derive from t
 - `embeddings` — enables the base VectorDb trait and InMemoryVectorDb
 - `vector-lancedb` — adds LanceDB embedded backend
 
-> **`dimensions` is not settable from outside the crate yet.** `VectorDbConfig` is
-> `#[non_exhaustive]` and has neither a builder nor setters, so a consumer crate can
-> only obtain `VectorDbConfig::default()` — and the struct-literal syntax these examples
-> used until V433 (`VectorDbConfig { dimension: 384, ..Default::default() }`) does not
-> compile outside this crate, besides naming the field wrong: it is `dimensions`.
-> Every backend constructor takes a config, so from outside you are stuck at the default
-> dimension, which is exactly the field your embedding model decides. Open as task N160.
+> **Setting `dimensions` from outside the crate.** `VectorDbConfig` is `#[non_exhaustive]`,
+> so the struct-literal syntax these examples used until V433
+> (`VectorDbConfig { dimension: 384, ..Default::default() }`) does not compile outside this
+> crate, besides naming the field wrong: it is `dimensions`. Start from
+> `VectorDbConfig::default()` and use its setters (`with_dimensions`, `with_distance_metric`,
+> `with_collection_name`, `with_max_vectors`, `with_qdrant_url`, `with_qdrant_api_key`), or set
+> the same things on `VectorDbBuilder` (`.dimensions(384)`). This note said until V575 that the
+> dimension could not be set from outside; that stopped being true when the setters arrived.
 
 ### Deleting: `delete()` answers locally, `delete_detailed()` asks the server
 
@@ -2456,17 +2487,19 @@ println!("{}: tier {}, persistence={}", info.name, info.tier, info.supports_pers
 ### Qdrant Backend (Tier 3)
 
 ```rust
-use ai_assistant::vector_db::{VectorDbBuilder, VectorDbConfig};
+use ai_assistant::vector_db::{VectorDb, VectorDbBuilder};
 
-let config = VectorDbConfig::default();  // ver la nota sobre `dimensions`
+// Connects to the server and creates the collection if it is missing
 let mut db = VectorDbBuilder::new()
-    .qdrant("http://localhost:6333", "my_collection")
-    .config(config)
+    .qdrant("http://localhost:6333")
+    .collection_name("my_collection")
+    .dimensions(384)
     .build()?;
 
 // Same VectorDb trait API
-db.insert("vec_1", vec![0.1; 384], metadata)?;
-let results = db.search(&vec![0.1; 384], 5, None)?;
+let metadata = serde_json::json!({ "source": "doc1.md" });
+db.insert("vec_1", vec![0.1_f32; 384], metadata)?;
+let results = db.search(&vec![0.1_f32; 384], 5, None)?;
 ```
 
 ### Migrating Between Backends
@@ -2481,14 +2514,24 @@ println!("Migrated: {} exported, {} imported", result.exported, result.imported)
 
 ### Hybrid Search (Vector + Keyword)
 
+`HybridVectorSearch` re-scores what the vector search returned. It takes the top `limit * 2`
+results by vector similarity and adds a keyword score to each: the share of the query's words
+found in that result's metadata. There is no text index, so a document the vector search did
+not return cannot be found by its keywords.
+
 ```rust
-use ai_assistant::vector_db::{HybridVectorSearch, InMemoryVectorDb};
+use ai_assistant::vector_db::{HybridVectorSearch, InMemoryVectorDb, VectorDb, VectorDbConfig};
 
-let vector_db = InMemoryVectorDb::new(VectorDbConfig::default());
-let mut hybrid = HybridVectorSearch::new(vector_db, 0.7); // 0.7 = vector weight
+let vector_db = InMemoryVectorDb::new(VectorDbConfig::default()); // 384 dimensions
+// vector weight, keyword weight (0.7 and 0.3 are also the defaults)
+let mut hybrid = HybridVectorSearch::new(vector_db).with_weights(0.7, 0.3);
 
-hybrid.add_document("doc1", vec![0.1; 384], "The quick brown fox", metadata)?;
-let results = hybrid.hybrid_search(&vec![0.1; 384], "brown fox", 5)?;
+// There is no separate text index: the keyword half looks for the query words
+// in the metadata of what the vector search returned, so the text goes there
+let metadata = serde_json::json!({ "text": "The quick brown fox" });
+hybrid.vector_db_mut().insert("doc1", vec![0.1_f32; 384], metadata)?;
+let results = hybrid.search(&vec![0.1_f32; 384], "brown fox", 5, None)?;
+assert_eq!(results[0].id, "doc1");
 ```
 
 ### Backend Comparison
@@ -2503,7 +2546,7 @@ let results = hybrid.hybrid_search(&vec![0.1; 384], "brown fox", 5)?;
 
 ## 51. Distributed Computing
 
-**What**: Parallel data processing, conflict-free replicated data types (CRDTs), and distributed hash table (DHT) for multi-node coordination.
+**What**: Parallel data processing, conflict-free replicated data types (CRDTs), and a distributed hash table (DHT). The types in this section work inside one process: `Dht::put` and `get` use this node's own storage, and `DistributedCoordinator::submit_job` runs the job on this machine. Sending anything to another node is the `distributed-network` feature (section 52).
 
 **Feature flag**: `distributed`
 
@@ -2541,62 +2584,78 @@ for (word, count) in &results {
 ### CRDTs (Conflict-Free Replicated Data Types)
 
 ```rust
-use ai_assistant::distributed::{GCounter, PNCounter, LWWRegister, ORSet};
+use ai_assistant::distributed::{GCounter, LWWRegister, ORSet, PNCounter};
 
-// GCounter: distributed increment-only counter
-let mut counter_a = GCounter::new("node_a");
-let mut counter_b = GCounter::new("node_b");
-counter_a.increment(5);
-counter_b.increment(3);
+// GCounter: distributed increment-only counter, one tally per node id
+let mut counter_a = GCounter::new();
+let mut counter_b = GCounter::new();
+counter_a.increment_by("node_a", 5);
+counter_b.increment_by("node_b", 3);
 counter_a.merge(&counter_b);
 assert_eq!(counter_a.value(), 8);
 
-// PNCounter: increment and decrement
-let mut pn = PNCounter::new("node_a");
-pn.increment(10);
-pn.decrement(3);
-assert_eq!(pn.value(), 7);
+// PNCounter: increment and decrement, one step per call
+let mut pn = PNCounter::new();
+pn.increment("node_a");
+pn.increment("node_a");
+pn.increment("node_a");
+pn.decrement("node_a");
+assert_eq!(pn.value(), 2);
 
-// LWWRegister: last-writer-wins register
-let mut reg = LWWRegister::new("initial_value".to_string());
-reg.set("updated_value".to_string());
-assert_eq!(reg.get(), "updated_value");
+// LWWRegister: last-writer-wins register (value, timestamp, node id)
+let mut reg = LWWRegister::new();
+reg.set("initial_value".to_string(), 1, "node_a");
+reg.set("updated_value".to_string(), 2, "node_a");
+reg.set("stale_value".to_string(), 1, "node_b"); // older timestamp: ignored
+assert_eq!(reg.get().map(String::as_str), Some("updated_value"));
 
 // ORSet: observed-remove set
 let mut set = ORSet::new();
 set.add("item_a", "node_1");
 set.add("item_b", "node_1");
-set.remove("item_a", "node_1");
-assert!(set.contains("item_b"));
-assert!(!set.contains("item_a"));
+set.remove(&"item_a");
+assert!(set.contains(&"item_b"));
+assert!(!set.contains(&"item_a"));
 ```
 
 ### DHT (Distributed Hash Table)
 
 ```rust
-use ai_assistant::distributed::{DhtNode, NodeId};
+use ai_assistant::distributed::{Dht, DhtConfig, DhtNode, NodeId};
 
 let node_id = NodeId::random();
-let mut dht = DhtNode::new(node_id);
+let dht = Dht::with_id(node_id, DhtConfig::default());
 
-// Store and retrieve values
-dht.store("key_1", b"value_1".to_vec());
+// Store and retrieve values (in this node's own storage)
+dht.put("key_1", b"value_1".to_vec());
 let value = dht.get("key_1");
+assert_eq!(value, Some(b"value_1".to_vec()));
 
-// Find closest nodes to a key (Kademlia XOR distance)
-let closest = dht.find_closest(&target_id, 3);
+// A `DhtNode` is the routing-table record of one peer: its id and address
+let peer_address: std::net::SocketAddr = "192.168.1.20:4000".parse()?;
+dht.add_node(DhtNode::new(NodeId::random(), peer_address));
+
+// Find the known nodes closest to a key (Kademlia XOR distance)
+let closest = dht.find_nodes("key_1", 3);
 ```
 
 ### Distributed Coordinator
 
 ```rust
-use ai_assistant::distributed::DistributedCoordinator;
+use ai_assistant::distributed::{DataChunk, DistributedCoordinator, MapReduceBuilder};
 
-let mut coordinator = DistributedCoordinator::new("node_1");
+// The node id is generated: read it from `coordinator.node_id`
+let coordinator = DistributedCoordinator::new();
 
 // Combines DHT + MapReduce + CRDTs
+let counter_data = 42u64.to_le_bytes().to_vec();
 coordinator.store("shared_counter", counter_data);
-let result = coordinator.execute_map_reduce(job)?;
+
+let mut job = MapReduceBuilder::word_count();
+job.add_input(DataChunk::new("chunk_0", b"hello world hello".to_vec()));
+let job_id = coordinator.submit_job(job)?; // runs it and keeps the results
+let result = coordinator.get_job_results(&job_id);
+assert!(result.is_some());
 ```
 
 ---
@@ -2605,7 +2664,7 @@ let result = coordinator.execute_map_reduce(job)?;
 
 **What**: Real QUIC-based networking for multi-node clusters with mutual TLS, consistent hashing, failure detection, Merkle tree sync, replication, and LAN discovery.
 
-**Feature flag**: `distributed-network` (separate from `distributed` — adds quinn, rustls, rcgen, sha2)
+**Feature flag**: `distributed-network` (separate from `distributed`, which it includes — adds quinn, rustls, rcgen, tokio, bincode, getrandom)
 
 ### Starting a Network Node
 
@@ -2613,11 +2672,9 @@ let result = coordinator.execute_map_reduce(job)?;
 use ai_assistant::distributed_network::{NetworkNode, NetworkConfig, ReplicationConfig};
 use std::path::PathBuf;
 
-let config = NetworkConfig {
-    listen_addr: "0.0.0.0:0".parse().unwrap(), // Auto-assigned port
-    identity_dir: PathBuf::from("./node_identity"),
-    ..NetworkConfig::default()
-};
+let config = NetworkConfig::default()
+    .with_listen_addr("0.0.0.0:0".parse().unwrap()) // Auto-assigned port
+    .with_identity_dir(PathBuf::from("./node_identity"));
 
 let node = NetworkNode::new(config).expect("Failed to create node");
 println!("Node {} listening on {}", node.node_id(), node.local_addr());
@@ -2701,25 +2758,30 @@ assert!(token.consume()); // Use one admission
 ### LAN Discovery
 
 ```rust
-use ai_assistant::distributed_network::{NetworkConfig, DiscoveryConfig};
+use ai_assistant::distributed_network::{DiscoveryConfig, NetworkConfig, NetworkEvent, NetworkNode};
+use std::time::Duration;
 
-let config = NetworkConfig {
-    discovery: DiscoveryConfig {
-        enable_broadcast: true,       // Enable UDP broadcast
-        broadcast_port: 9876,         // LAN discovery port
-        broadcast_interval: Duration::from_secs(10),
-        enable_peer_exchange: true,   // Ask peers for their peers
-    },
-    ..NetworkConfig::default()
-};
+// DiscoveryConfig has no setters: start from the default and assign the fields
+let mut discovery = DiscoveryConfig::default();
+discovery.enable_broadcast = true;       // Enable UDP broadcast
+discovery.broadcast_port = 9876;         // LAN discovery port
+discovery.broadcast_interval = Duration::from_secs(10);
+discovery.enable_peer_exchange = true;   // Ask peers for their peers
+
+let config = NetworkConfig::default()
+    // The address a node announces is the one it listens on, so use this machine's
+    // LAN address (the default is 127.0.0.1, which no other machine can reach)
+    .with_listen_addr("192.168.1.10:0".parse().unwrap())
+    .with_discovery(discovery);
 
 // Nodes on the same LAN will auto-discover each other
 let node = NetworkNode::new(config).unwrap();
 // Poll for discovery events
 for event in node.poll_events() {
     match event {
-        NetworkEvent::PeerConnected(id, addr) => {
-            println!("Auto-discovered peer {} at {}", id, addr);
+        // The id in a discovery event is derived from the address, not the peer's identity
+        NetworkEvent::PeerConnected(_, addr) => {
+            println!("Auto-discovered peer at {}", addr);
         }
         _ => {}
     }
@@ -3180,7 +3242,7 @@ println!("{}", answer.context);
 
 ## 55. Multi-Layer Knowledge Graphs
 
-**What**: Organises graph data into four priority-ranked layers -- `Knowledge` (verified packs), `User` (stated beliefs), `Internet` (web-sourced, with TTL), and `Session` (per-conversation context). The coordinator automatically extracts user beliefs from messages and detects contradictions between layers.
+**What**: Organises graph data into four priority-ranked layers -- `Knowledge` (verified packs), `User` (stated beliefs), `Internet` (web-sourced, with TTL), and `Session` (per-conversation context). The coordinator extracts user beliefs from messages by phrase (`BeliefExtractor` looks for wordings such as "I prefer"), and records a contradiction when `add_internet_data` is given the knowledge value for the same attribute and the two differ.
 
 ### Session and User Graphs
 
@@ -3234,15 +3296,13 @@ if let Some(conflict) = mlg.add_internet_data(
 use ai_assistant::document_parsing::{DocumentParser, DocumentParserConfig};
 use std::path::Path;
 
-let config = DocumentParserConfig {
-    extract_sections: true,
-    extract_metadata: true,
-    extract_tables: false,
-    ..DocumentParserConfig::default()
-};
+let config = DocumentParserConfig::default()
+    .with_extract_sections(true)
+    .with_extract_metadata(true)
+    .with_extract_tables(false);
 
 let parser = DocumentParser::new(config);
-let doc = parser.parse_file(Path::new("report.pdf"))?;
+let doc = parser.parse_file(Path::new("report.pdf")).map_err(|e| e.to_string())?;
 
 println!("Title: {:?}", doc.metadata.title);
 println!("Words: {}", doc.word_count);
@@ -3300,12 +3360,10 @@ use std::collections::HashMap;
 let mut feeds = HashMap::new();
 feeds.insert("rust-blog".to_string(), "https://blog.rust-lang.org/feed.xml".to_string());
 
-let config = FeedMonitorConfig {
-    feeds,
-    check_interval_secs: 1800,
-    max_entries_per_feed: 50,
-    ..FeedMonitorConfig::default()
-};
+let config = FeedMonitorConfig::default()
+    .with_feeds(feeds)
+    .with_check_interval_secs(1800)
+    .with_max_entries_per_feed(50);
 
 let mut monitor = FeedMonitor::new(config);
 
@@ -3327,18 +3385,17 @@ for result in monitor.check_all() {
 ```rust
 use ai_assistant::content_versioning::{ContentVersionStore, VersioningConfig};
 
-let config = VersioningConfig {
-    max_versions: 20,
-    auto_diff: true,
-    change_threshold: 0.05,
-    store_content: true,
-};
+let config = VersioningConfig::default()
+    .with_max_versions(20)
+    .with_auto_diff(true)
+    .with_change_threshold(0.05)
+    .with_store_content(true);
 
 let mut store = ContentVersionStore::new(config);
 
 let v1 = store.add_version("page/home", "Hello world.");
 let v2 = store.add_version("page/home", "Hello world. New paragraph added.");
-println!("v2: {:?}", v2); // Some(...) because content changed
+assert!(v2.is_some()); // a new version, because the content changed
 ```
 
 ### Diffing Versions
@@ -3537,12 +3594,11 @@ let result = client.call_tool("search", serde_json::json!({
 ```rust
 use ai_assistant::server::{AiServer, ServerConfig};
 
-let config = ServerConfig {
-    host: "127.0.0.1".to_string(),
-    port: 8090,
-    max_body_size: 1_048_576,
-    read_timeout_secs: 30,
-};
+let config = ServerConfig::default()
+    .with_host("127.0.0.1".to_string())
+    .with_port(8090)
+    .with_max_body_size(1_048_576)
+    .with_read_timeout_secs(30);
 
 let server = AiServer::new(config);
 server.run_blocking()?;
@@ -3812,21 +3868,22 @@ println!("Success rate: {:.1}%", stats.success_rate * 100.0);
 ### Building an Ensemble
 
 ```rust
-use ai_assistant::model_ensemble::{Ensemble, EnsembleConfig, EnsembleModel, EnsembleStrategy};
-
-let config = EnsembleConfig {
-    strategy: EnsembleStrategy::BestOfN,
-    model_timeout: std::time::Duration::from_secs(20),
-    min_models: 2,
-    parallel: true,
-    models: vec![
-        EnsembleModel::new("llama3:8b", "ollama").with_weight(1.0),
-        EnsembleModel::new("mistral:7b", "ollama").with_weight(0.9),
-    ],
+use ai_assistant::model_ensemble::{
+    Ensemble, EnsembleConfigBuilder, EnsembleModel, EnsembleStrategy,
 };
+
+let config = EnsembleConfigBuilder::new()
+    .strategy(EnsembleStrategy::BestOfN)
+    .timeout(std::time::Duration::from_secs(20))
+    .min_models(2)
+    .parallel(true)
+    .add_model(EnsembleModel::new("llama3:8b", "ollama").with_weight(1.0))
+    .add_model(EnsembleModel::new("mistral:7b", "ollama").with_weight(0.9))
+    .build();
 
 let ensemble = Ensemble::new(config);
 
+// Stand-in: in real use this closure calls the model named by `model_id`
 let result = ensemble.execute("Explain backpropagation", |prompt, model_id, provider| {
     Ok(format!("[{provider}/{model_id}] response to: {prompt}"))
 });
@@ -3842,7 +3899,7 @@ println!("Agreement: {:.0}%", result.agreement * 100.0);
 | `Voting` | Majority vote across model responses |
 | `WeightedVoting` | Vote weighted by `EnsembleModel::weight` |
 | `BestOfN` | Pick highest-scoring response |
-| `Cascade` | Try models in order, stop on first success |
+| `Cascade` | Call every model, then take the first successful response in order |
 | `Routing` | Route query to the most specialised model |
 
 ---
@@ -4078,19 +4135,32 @@ cargo run --example ab_testing_demo --features eval
 **How**:
 
 ```rust
-use ai_assistant::repl::ReplEngine;
+use ai_assistant::repl::{ReplAction, ReplCommand, ReplConfig, ReplEngine};
 
 // Create and configure the REPL
-let mut repl = ReplEngine::new();
+let config = ReplConfig::default().with_prompt_string("ai> ".to_string());
+let mut repl = ReplEngine::new(config);
 
-// Built-in commands:
-//   /help    - Show available commands
-//   /clear   - Clear conversation history
-//   /session - Session management (create, list, switch)
-//   /model   - Change or view the current model
-//   /config  - View or modify configuration
-//   /export  - Export conversation
-//   /quit    - Exit the REPL
+// The engine parses each line and says what it is; acting on it is the caller's job
+let action = repl.process_input("/model llama3.2");
+assert_eq!(
+    action,
+    ReplAction::ExecuteCommand(ReplCommand::Model("llama3.2".to_string()))
+);
+
+// Commands it recognises (the text is `ReplEngine::format_help()`):
+//   /help, /h, /?      - Show available commands
+//   /exit, /quit, /q   - Exit the REPL
+//   /models            - List available models
+//   /model <name>      - Switch to a different model
+//   /template <name>   - Set a conversation template
+//   /config            - Show current configuration
+//   /history           - Show conversation history
+//   /clear             - Clear conversation history
+//   /save <path>       - Save session to a file
+//   /load <path>       - Load session from a file
+//   /cost, /test, /bench, /precision
+// Anything else is a message for the model: `ReplAction::SendMessage`.
 ```
 
 The `ai_assistant_cli` binary provides a ready-to-run CLI:
@@ -4099,45 +4169,62 @@ The `ai_assistant_cli` binary provides a ready-to-run CLI:
 cargo run --bin ai_assistant_cli --features full
 ```
 
-Features: tab completion for commands and arguments, persistent command history, configurable color themes, multi-session management.
+The binary reads lines from standard input and hands them to `ReplEngine`. It has no tab completion, no colour themes and no multi-session management, and the command history lives in memory for the length of the run. `/save <path>` and `/load <path>` write and read one session.
 
 ### Neural Reranking (`reranker.rs`)
 
 **What**: A pipeline of reranking strategies that improve the precision of RAG retrieval and vector search results by re-scoring and reordering candidates after initial retrieval.
 
-**Why**: Initial vector similarity search returns approximate results. Reranking applies more sophisticated scoring to the top candidates, significantly improving the quality of the final results presented to the user or fed into the LLM context.
+**Why**: Initial vector similarity search returns approximate results. Reranking gives the top candidates a second, more careful score before they are shown to the user or fed into the LLM context.
+
+**What it is not**: there is no neural model in this module. The scorer that ships, `CrossEncoderReranker::default_scorer()`, is Jaccard word overlap, and `DiversityReranker` measures similarity the same way. Word overlap reorders by vocabulary, which is what a keyword search already did. A model enters only when you pass its scoring function to `CrossEncoderReranker::new`.
 
 **How**:
 
 ```rust
 use ai_assistant::reranker::{
-    CrossEncoderReranker, ReciprocalRankFusion,
-    DiversityReranker, CascadeReranker, RerankerPipeline,
+    CascadeReranker, CrossEncoderReranker, DiversityReranker, ReciprocalRankFusion, Reranker,
+    RerankerConfig, RerankerPipeline, ScoredDocument,
 };
 
-// Cross-encoder: score each (query, document) pair
-let cross_encoder = CrossEncoderReranker::new();
-let reranked = cross_encoder.rerank("my query", &candidates, 10);
+// What the first retrieval returned: text, score, original rank
+let candidates = vec![
+    ScoredDocument::new("Rust has a borrow checker", 0.9, 0),
+    ScoredDocument::new("The borrow checker enforces ownership in Rust", 0.8, 1),
+    ScoredDocument::new("Python uses garbage collection", 0.7, 2),
+];
+let query = "rust borrow checker";
+let config = RerankerConfig::default().with_top_k(10);
+
+// Cross-encoder: score each (query, document) pair.
+// `default_scorer()` is word overlap (Jaccard), not a model. When you have a
+// model, hand its scoring function to `CrossEncoderReranker::new(..)`.
+let cross_encoder = CrossEncoderReranker::default_scorer();
+let reranked = cross_encoder.rerank(query, &candidates, &config);
+// Three of its five distinct words are the query's: it comes first
+assert_eq!(reranked[0].content, "Rust has a borrow checker");
 
 // Reciprocal Rank Fusion: merge multiple ranked lists
+let ranking_a = candidates.clone();
+let ranking_b = reranked.clone();
 let rrf = ReciprocalRankFusion::new(60); // k=60
 let fused = rrf.fuse(&[ranking_a, ranking_b]);
 
 // Diversity reranker: Maximum Marginal Relevance (MMR)
 let diversity = DiversityReranker::new(0.7); // lambda=0.7
-let diverse = diversity.rerank("query", &candidates, 10);
+let diverse = diversity.rerank(query, &candidates, &config);
 
-// Cascade: chain rerankers with progressively smaller top-k
-let cascade = CascadeReranker::new(vec![
-    (Box::new(cross_encoder), 50),
-    (Box::new(diversity), 10),
-]);
+// Cascade: a cheap first pass keeps the best 50, a second pass reranks them
+let cascade = CascadeReranker::new(50)
+    .with_first_pass(Box::new(CrossEncoderReranker::default_scorer()))
+    .with_second_pass(Box::new(DiversityReranker::new(0.7)));
+let cascaded = cascade.rerank(query, &candidates, &config);
 
 // Full pipeline combining multiple strategies
 let pipeline = RerankerPipeline::new()
     .add_stage(Box::new(cross_encoder))
     .add_stage(Box::new(diversity));
-let final_results = pipeline.rerank("query", &candidates, 10);
+let final_results = pipeline.run(query, candidates, &config);
 ```
 
 | Reranker | Strategy | Use Case |
@@ -4145,7 +4232,7 @@ let final_results = pipeline.rerank("query", &candidates, 10);
 | `CrossEncoderReranker` | Query-document relevance scoring | Precision-focused retrieval |
 | `ReciprocalRankFusion` | Merge multiple rankings (RRF) | Combining diverse search methods |
 | `DiversityReranker` | Maximum Marginal Relevance (MMR) | Reducing redundancy in results |
-| `CascadeReranker` | Progressive top-k filtering | Efficient multi-stage reranking |
+| `CascadeReranker` | A first pass that keeps the best `k`, then a second pass over them | Two-stage reranking |
 | `RerankerPipeline` | Configurable stage composition | Production reranking workflows |
 
 ### A/B Testing (`ab_testing.rs`)
@@ -4325,7 +4412,7 @@ let dashboard_mut = assistant.cost_dashboard_mut().unwrap();
 
 ### Multi-Modal RAG (`multimodal_rag.rs`)
 
-**What**: A retrieval-augmented generation pipeline that handles multiple content modalities (text, images, audio, tables) rather than only plain text. Documents can contain mixed modalities, and retrieval considers all of them.
+**What**: The retrieval half of a RAG pipeline for documents with several content modalities (text, images, tables, code) rather than only plain text. A chunk is scored by the words it shares with the query -- an image by the words of its caption -- times the weight of its modality. No image is read and there are no embeddings in this module, and `MultiModalPipeline::query` returns the scored chunks: it does not generate an answer.
 
 **Why**: Real-world documents contain images, tables, code blocks, and other non-text content. A text-only RAG pipeline misses important information. Multi-modal RAG indexes and retrieves across all modalities for more complete answers.
 
@@ -4333,23 +4420,25 @@ let dashboard_mut = assistant.cost_dashboard_mut().unwrap();
 
 ```rust
 use ai_assistant::multimodal_rag::{
-    ModalityType, MultiModalChunk, MultiModalDocument,
-    MultiModalRetriever, MultiModalPipeline, MultiModalResult,
-    ImageCaptionExtractor,
+    ModalityType, MultiModalChunk, MultiModalConfig, MultiModalDocument, MultiModalPipeline,
+    MultiModalResult, MultiModalRetriever,
 };
 
 // Create a multi-modal document with mixed content
-let doc = MultiModalDocument::new("architecture_guide")
-    .add_text_chunk("The system uses a microservices architecture...")
-    .add_image_chunk("diagram.png", "Architecture diagram showing 3 services")
-    .add_table_chunk("| Service | Port |\n|---------|------|\n| API | 8080 |");
+let mut doc = MultiModalDocument::new().with_title("architecture_guide");
+doc.add_section(MultiModalChunk::text("The system uses a microservices architecture..."));
+doc.add_section(MultiModalChunk::image("diagram.png", "Architecture diagram showing 3 services"));
+doc.add_section(MultiModalChunk::table("| Service | Port |\n|---------|------|\n| API | 8080 |"));
 
-// Index into the retriever
-let mut retriever = MultiModalRetriever::new();
-retriever.index_document(doc);
+// The retriever keeps no index: it scores the chunks it is handed. A score is
+// word overlap with the query (for an image, with its caption) times the weight
+// of the modality. `min_score` 0.0 keeps every chunk; the default, 0.1, would
+// leave only the text one here.
+let retriever = MultiModalRetriever::new(MultiModalConfig::default().with_min_score(0.0));
 
 // Search across all modalities
-let results = retriever.search("microservices architecture", 5);
+let results = retriever.retrieve("microservices architecture", &doc.sections);
+assert_eq!(results.len(), 3); // text, image and table, in that order of score
 for result in &results {
     match result.modality {
         ModalityType::Text => println!("Text: {}", result.content),
@@ -4359,17 +4448,17 @@ for result in &results {
     }
 }
 
-// Full pipeline: retrieve + synthesize
-let pipeline = MultiModalPipeline::new(retriever);
-let result: MultiModalResult = pipeline.query("How is the system architected?", 5);
-// result.chunks, result.modalities_used, result.query
+// Full pipeline: it stores the chunks and retrieves from them
+let mut pipeline = MultiModalPipeline::with_defaults();
+pipeline.add_document(doc);
+let result: MultiModalResult = pipeline.query("How is the system architected?");
+// result.chunks, result.text_chunks, result.image_chunks, result.query, result.total_candidates
 ```
 
 | Type | `ModalityType` | What it stores |
 |------|----------------|----------------|
 | Text | `Text` | Plain text content |
 | Image | `Image` | Image path + optional caption |
-| Audio | `Audio` | Audio transcript or description |
 | Table | `Table` | Structured tabular data |
 | Code | `Code` | Code snippets with language info |
 
@@ -4691,9 +4780,9 @@ This two-way bridge means you never need to rewrite a provider -- any sync provi
 
 **Why**: Human evaluation of LLM outputs is expensive and slow. Automated metrics (BLEU, ROUGE) miss nuance. LLM-as-Judge is the middle ground: an LLM can assess coherence, relevance, faithfulness, and toxicity with near-human accuracy, and it scales to thousands of evaluations per hour. By decoupling prompt building from LLM invocation, this module works with any provider (local, cloud, sync, async).
 
-**Feature gate**: `evaluation` (included in `full`)
+**Feature gate**: none. The module is always compiled.
 
-**EvalCriterion**: Six built-in criteria, plus custom:
+**EvalCriterion**: Five built-in criteria, plus custom:
 
 | Criterion | What it measures |
 |-----------|-----------------|
@@ -4702,30 +4791,33 @@ This two-way bridge means you never need to rewrite a provider -- any sync provi
 | `Faithfulness` | Does it stick to provided context without fabrication? |
 | `Toxicity` | Does it contain harmful or offensive content? |
 | `Helpfulness` | Is the response practically useful to the user? |
-| `Custom(name, description)` | Any user-defined criterion |
+| `Custom { name, description }` | Any user-defined criterion |
 
 **Single criterion evaluation**:
 
 ```rust
 use ai_assistant::llm_judge::{EvalCriterion, LlmJudge};
 
-let judge = LlmJudge::new();
+let judge = LlmJudge::new(vec![EvalCriterion::Relevance]);
 
 // Step 1: Build a prompt for the judge LLM
 let prompt = judge.build_judge_prompt(
-    EvalCriterion::Relevance,
+    &EvalCriterion::Relevance,
     "What is the capital of France?",       // original query
     "Paris is the capital of France.",       // response to evaluate
+    None,                                    // optional context, e.g. the retrieved documents
 );
 
-// Step 2: Send `prompt` to your LLM of choice and get back text
-let llm_output = my_provider.generate(&prompt)?;
+// Step 2: Send `prompt` to your LLM of choice and get back text.
+// Stand-in for that call: a fixed reply in the format the prompt asks for.
+let llm_output = r#"{"score": 0.9, "reasoning": "It answers the question directly."}"#;
 
 // Step 3: Parse the judge's verdict
-let result = judge.parse_judge_response(&llm_output)?;
-// result.score: f64 (1-5 scale)
+let result = judge.parse_judge_response(llm_output).map_err(|e| e.to_string())?;
+// result.score: f64 (0.0 to 1.0, clamped)
 // result.reasoning: String
-// result.pass: bool (score >= threshold)
+// result.pass: bool (score >= threshold, 0.7 unless changed with `with_threshold`)
+assert!(result.pass);
 ```
 
 **Multi-criterion evaluation**: `evaluate_all()` returns a list of (criterion_name, prompt) pairs so you can batch-evaluate a response against multiple criteria in a single pass:
@@ -4925,21 +5017,30 @@ impl Guard for MyCustomGuard {
 
 ```rust
 use ai_assistant::provider_plugins::OllamaProvider;
-use ai_assistant::unified_tools::ProviderPlugin;
-use ai_assistant::AiConfig;
-use ai_assistant::tools::ToolDefinition;
+use ai_assistant::tools::{ParameterType, ProviderPlugin, ToolDefinition, ToolParameter};
+use ai_assistant::{AiConfig, ChatMessage};
 
 let provider = OllamaProvider::new("http://localhost:11434");
-let config = AiConfig::default();
-let messages = vec![];
+let mut config = AiConfig::default();
+config.selected_model = "llama3.2".to_string(); // a model that supports tools
+let messages = vec![ChatMessage::user("What is the weather in Paris?")];
 let tools = vec![
-    ToolDefinition::new("get_weather", "Get current weather for a city")
-        .with_parameter("city", "string", "City name", true),
+    ToolDefinition::new("get_weather", "Get current weather for a city").with_parameter(
+        ToolParameter {
+            name: "city".to_string(),
+            param_type: ParameterType::String,
+            description: "City name".to_string(),
+            required: true,
+            default: None,
+            enum_values: None,
+        },
+    ),
 ];
 
-let (response, tool_calls) = provider.generate_with_tools(
-    &config, &messages, "You are a helpful assistant.", &tools,
-)?;
+// Needs an Ollama server at that address
+let (response, tool_calls) = provider
+    .generate_with_tools(&config, &messages, "You are a helpful assistant.", &tools)
+    .map_err(|e| e.to_string())?;
 
 for call in &tool_calls {
     println!("Tool: {}, Args: {:?}", call.name, call.arguments);
@@ -5082,9 +5183,9 @@ let output = folder.get_file("result.csv")?;
 | Type | Role |
 |------|------|
 | `DocumentPipeline` | Main entry point: manages containers and conversion workflow |
-| `DocumentPipelineConfig` | Settings: container image, timeouts, default stylesheet, resource limits |
+| `DocumentPipelineConfig` | Settings: container image, timeout, and whether the container is reused between calls |
 | `DocumentRequest` | What to create: content + output format + optional name/metadata/stylesheet |
-| `DocumentResult` | Result: output bytes + file path in shared folder + metadata |
+| `DocumentResult` | Result: path of the file in the shared folder, its name and size, the format, the container log and how long it took |
 | `OutputFormat` | Target format: `Pdf`, `Docx`, `Pptx`, `Xlsx`, `Odt`, `Html`, `Latex`, `Epub`, `Png`, `Svg` |
 | `SourceFormat` | Input format: `Markdown`, `Html`, `Latex`, `Csv`, `Json`, `PlainText`, `Rst` |
 | `DocumentError` | Error type: container, conversion, format, and I/O errors |
@@ -5092,18 +5193,26 @@ let output = folder.get_file("result.csv")?;
 **Creating a document from Markdown**:
 
 ```rust
-use ai_assistant::{DocumentPipeline, DocumentPipelineConfig, DocumentRequest, SourceFormat};
+use std::sync::{Arc, RwLock};
+use ai_assistant::container_executor::{ContainerConfig, ContainerExecutor};
 use ai_assistant::document_pipeline::OutputFormat;
+use ai_assistant::shared_folder::SharedFolder;
+use ai_assistant::{DocumentPipeline, DocumentPipelineConfig, DocumentRequest, SourceFormat};
 
+// The pipeline runs pandoc inside a Docker container. It needs an executor
+// (this fails if Docker cannot be reached) and a folder shared with the container.
+let executor = Arc::new(RwLock::new(ContainerExecutor::new(ContainerConfig::default())?));
+// A temporary folder is deleted when the pipeline is dropped: copy the result out first
+let folder = SharedFolder::temp().map_err(|e| e.to_string())?;
 let config = DocumentPipelineConfig::default();
-let mut pipeline = DocumentPipeline::new(config)?;
+let mut pipeline = DocumentPipeline::new(config, executor, folder);
 
 let request = DocumentRequest::new("# Quarterly Report\n\nRevenue increased by 15%.", OutputFormat::Pdf)
     .with_name("Q4_report")
     .with_source_format(SourceFormat::Markdown);
 
 let result = pipeline.create(&request)?;
-println!("PDF created: {} bytes", result.output.len());
+println!("PDF created: {} ({} bytes)", result.output_path.display(), result.size_bytes);
 ```
 
 **Batch document creation**:
@@ -5222,7 +5331,7 @@ The `"local"` variant automatically composes the best available local providers:
 
 ## 89. Multi-Layer Knowledge Graph
 
-**What**: The multi-layer graph system (`multi_layer_graph.rs`) organizes knowledge into four priority-ranked layers that merge automatically when building context for the LLM. Each layer has a fixed priority that determines which information takes precedence when layers contain overlapping or contradictory data. Section 55 covers the basic API; this section explains the layer architecture, priority semantics, and practical design patterns.
+**What**: The multi-layer graph system (`multi_layer_graph.rs`) organizes knowledge into four priority-ranked layers. `query_unified` is what merges them: an entity found in several layers is weighted by the priority of the layer it comes from. `build_context`, the function that writes the text for the LLM, does not merge and does not read a priority: it writes three fixed sections -- user beliefs, the entities of the session, and internet data -- and the Knowledge layer is not in its output. Section 55 covers the basic API; this section explains the layer architecture, priority semantics, and practical design patterns.
 
 **Why**: Real-world assistants draw from multiple knowledge sources simultaneously -- curated databases, user preferences, web search results, and ephemeral conversation context. A flat graph treats all data equally, which leads to problems: a user's casual opinion could override verified medical literature, or stale web data could contradict authoritative sources. The priority-layer system solves this by giving each source a weight that reflects its trustworthiness.
 
@@ -5246,24 +5355,38 @@ The `"local"` variant automatically composes the best available local providers:
 **Creating and populating the graph**:
 
 ```rust
-use ai_assistant::{MultiLayerGraph, GraphLayer, BeliefExtractor};
+use std::path::PathBuf;
+use ai_assistant::MultiLayerGraph;
 
-// Create graph with persistence
+// Create graph with persistence: user graph, internet cache, contradiction log
 let mut graph = MultiLayerGraph::with_persistence(
-    Some("user_graph.json".into()),
-    Some("internet_cache.json".into()),
+    PathBuf::from("user_graph.json"),
+    PathBuf::from("internet_cache.json"),
+    PathBuf::from("contradictions.json"),
 );
 
-// Process user message — auto-extracts beliefs via BeliefExtractor
-graph.process_user_message("session1", "I love Rust and prefer async code", &["Rust"]);
+// The entities of a message come from your own extraction step; here, a fixed list
+let entities = vec!["Rust".to_string()];
 
-// Add internet data with TTL (seconds)
-graph.add_internet_data("Rust", "systems_language", "Rust is a systems programming language", 3600);
+// Process user message: "I prefer" is one of the phrases BeliefExtractor looks for,
+// so this is recorded as a preference about the first entity
+graph.process_user_message("session1", "I prefer Rust for async code", &entities);
 
-// Build context for LLM — merges all layers by priority
-let context = graph.build_context("session1", &["Rust"]);
+// Add internet data: entity, attribute, value, source URL, and what your knowledge
+// base says for the same attribute (`None`: nothing to compare with).
+// The entry expires after the graph's default TTL, 24 hours.
+graph.add_internet_data(
+    "Rust",
+    "category",
+    "systems programming language",
+    "https://www.rust-lang.org/",
+    None,
+);
 
-// Detect contradictions between layers
+// Build context for LLM: user beliefs, then this session's entities, then internet data
+let context = graph.build_context("session1", &entities);
+
+// Contradictions recorded so far (an internet value that differs from the knowledge value)
 let contradictions = graph.get_unresolved_contradictions();
 ```
 
@@ -5345,6 +5468,12 @@ graph LR
 
 ## 91. RAPTOR -- Hierarchical Retrieval
 
+> **Status: not implemented.** What follows is the RAPTOR design. The crate ships `RaptorConfig`
+> and a `RaptorRetriever` with one method, `summarize_group`, which asks a model to summarise a
+> group of chunks. Nothing builds the tree, stores its levels or retrieves from it;
+> `RagFeatures.raptor` is a flag the RAG pipeline does not read; and of the three settings
+> below only `summary_length` is used.
+
 **What**: RAPTOR (Recursive Abstractive Processing for Tree-Organized Retrieval) organizes documents into a multi-level summary tree. Instead of searching only raw chunks, RAPTOR builds a hierarchy where each level summarizes groups of chunks from the level below, creating a tree that supports both fine-grained and broad-scope retrieval.
 
 **Why**: Standard flat-chunk retrieval struggles with questions that require synthesizing information across many chunks. A user asking "What are the main themes of this book?" cannot be answered by any single chunk. RAPTOR solves this by pre-computing summaries at multiple granularity levels, so broad questions match high-level summaries while specific questions still find answers in the original chunks.
@@ -5370,14 +5499,13 @@ When querying, RAPTOR matches at any level -- specific questions like "What is t
 ```rust
 use ai_assistant::RaptorConfig;
 
-let config = RaptorConfig {
-    max_levels: 3,         // Hierarchy depth (how many summary levels to build)
-    chunks_per_summary: 5, // Number of chunks grouped per summary node
-    summary_length: 200,   // Summary token budget per node
-};
+let config = RaptorConfig::default()
+    .with_max_levels(3)          // Hierarchy depth (how many summary levels to build)
+    .with_chunks_per_summary(5)  // Number of chunks grouped per summary node
+    .with_summary_length(200);   // Summary token budget per node
 ```
 
-**How it fits into the RAG pipeline**: RAPTOR is one of the advanced RAG strategies available when using `RagTier::Full` or by enabling it explicitly in `RagFeatures`. It works alongside other strategies like Self-RAG and CRAG (see Section 7 for the full RAG tier system). The summary generation requires LLM calls during indexing, so it trades indexing time for better retrieval quality at query time.
+**How it is meant to fit into the RAG pipeline**: `RagTier::Full` sets the `raptor` flag of `RagFeatures`, and it can be set explicitly; today the pipeline does not act on it (see the status note above). It works alongside other strategies like Self-RAG and CRAG (see Section 7 for the full RAG tier system). The summary generation requires LLM calls during indexing, so it trades indexing time for better retrieval quality at query time.
 
 **Feature flag**: `rag`
 
@@ -5658,9 +5786,9 @@ let prompt = composer
 
 ## 97b. Adaptive Context Budget Configuration (V74)
 
-**What**: `ContextBudgetConfig` centralizes all allocator settings — per-source base scores, scoring mode, token limits, compression thresholds, and overflow strategy. `ScoringMode` controls how context source priorities adapt to user intent: `Static` (fixed scores), `Heuristic` (intent-based boosts, zero cost), `LlmEnhanced` (1 LLM call), `Hybrid` (heuristic first, LLM when uncertain).
+**What**: `ContextBudgetConfig` centralizes all allocator settings — per-source base scores, scoring mode, token limits, compression thresholds, and overflow strategy. `ScoringMode` controls how context source priorities adapt to user intent: `Static` (fixed scores), `Heuristic` (intent-based boosts, zero cost), `LlmEnhanced` and `Hybrid`. The last two are meant to ask a model for the weights; today both apply the same heuristic as `Heuristic` and no model is called.
 
-**Why**: Previously, all allocator parameters were hardcoded. Now they're configurable per-assistant and per-RAG-tier, enabling fine-tuned context composition for different use cases.
+**Why**: Previously, all allocator parameters were hardcoded. Now they're configurable per assistant, enabling fine-tuned context composition for different use cases. (`RagFeatures` carries a `context_scoring_mode` with per-tier presets, but nothing reads it: choosing a RAG tier does not change the assistant's scoring mode.)
 
 ```rust
 use ai_assistant::{AiAssistant, ContextBudgetConfig, ScoringMode};
@@ -5669,37 +5797,31 @@ use ai_assistant::{AiAssistant, ContextBudgetConfig, ScoringMode};
 let assistant = AiAssistant::with_system_prompt("You are helpful.");
 
 // Custom config with heuristic scoring
-let config = ContextBudgetConfig {
-    rag_base_score: 0.85,
-    memory_base_score: 0.75,
-    graph_base_score: 0.90,
-    scoring_mode: ScoringMode::Heuristic,
-    memory_max_tokens: 4096,
-    ..Default::default()
-};
+let config = ContextBudgetConfig::default()
+    .with_rag_base_score(0.85)
+    .with_memory_base_score(0.75)
+    .with_graph_base_score(0.90)
+    .with_scoring_mode(ScoringMode::Heuristic)
+    .with_memory_max_tokens(4096);
 let assistant = AiAssistant::with_system_prompt("You are helpful.")
     .with_context_budget_config(config);
 
-// Hybrid mode: heuristic by default, LLM when confidence < 0.6
-let config = ContextBudgetConfig {
-    scoring_mode: ScoringMode::Hybrid {
+// Hybrid mode: carries the confidence below which an LLM is meant to take over.
+// Today the assistant applies the heuristic on both sides of the threshold.
+let config = ContextBudgetConfig::default()
+    .with_scoring_mode(ScoringMode::Hybrid {
         confidence_threshold: 0.6,
-    },
-    ..Default::default()
-};
+    });
 
 // Enable strategy learning (UCB1 bandit selects best overflow strategy)
-let config = ContextBudgetConfig {
-    enable_strategy_learning: true,
-    ..Default::default()
-};
+let config = ContextBudgetConfig::default().with_enable_strategy_learning(true);
 ```
 
 **Scoring modes**:
 - `Static`: Uses base scores from config directly (default, zero cost)
 - `Heuristic`: Adjusts scores based on intent (e.g., coding question boosts procedural +0.10, greeting reduces all -0.20)
-- `LlmEnhanced`: LLM classifies query and returns per-source weights (1 LLM call)
-- `Hybrid`: Heuristic first; falls back to LLM when heuristic confidence < threshold
+- `LlmEnhanced`: meant for a model to classify the query and return per-source weights. Not wired: it behaves as `Heuristic` and makes no LLM call
+- `Hybrid`: meant to fall back to a model when the heuristic's confidence is under the threshold. Not wired either: the heuristic is applied on both sides of the threshold
 
 **Feature flag**: none (always available)
 
@@ -5814,7 +5936,7 @@ node.set_conflict_resolution(ConflictResolution::LastWriterWins);
 
 ## 101. Voice Agent
 
-**What**: Real-time bidirectional audio streaming with a full STT -> LLM -> TTS pipeline, energy-based voice activity detection (VAD), conversation turn management with configurable policies, and interruption handling. The `VoiceAgent` orchestrates sessions, processes incoming audio through VAD to detect speech boundaries, and manages turns between user and agent.
+**What**: Real-time bidirectional audio streaming with an STT -> LLM -> TTS pipeline (real once you give the agent its providers with `set_stt_provider`, `set_tts_provider` and `set_llm_callback`; without them it answers with simulated responses), energy-based voice activity detection (VAD), conversation turn management with configurable policies, and interruption handling. The `VoiceAgent` orchestrates sessions, processes incoming audio through VAD to detect speech boundaries, and manages turns between user and agent.
 
 **Why**: Voice interfaces require tight coordination between speech detection, transcription, reasoning, and synthesis. This module provides the entire pipeline as a single cohesive unit, handling the hard parts -- silence detection, barge-in interruptions, and turn-taking -- so you can focus on the conversation logic.
 
@@ -5826,25 +5948,25 @@ use ai_assistant::voice_agent::{
 };
 
 // Configure the voice agent
-let config = VoiceAgentConfig {
-    model_stt: "whisper-1".to_string(),
-    model_tts: "tts-1".to_string(),
-    vad_config: VadConfig {
-        energy_threshold: 0.02,
-        silence_duration_ms: 500,
-        min_speech_duration_ms: 200,
-        frame_size_ms: 20,
-    },
-    interruption_policy: InterruptionPolicy::Immediate,
-    voice_id: "alloy".to_string(),
-    sample_rate: 16000,
-    chunk_size_ms: 20,
-    turn_policy: TurnPolicy::NaturalOverlap,
-};
+let config = VoiceAgentConfig::default()
+    .with_model_stt("whisper-1")
+    .with_model_tts("tts-1")
+    .with_vad_config(
+        VadConfig::default()
+            .with_energy_threshold(0.02)
+            .with_silence_duration_ms(500)
+            .with_min_speech_duration_ms(200)
+            .with_frame_size_ms(20),
+    )
+    .with_interruption_policy(InterruptionPolicy::Immediate)
+    .with_voice_id("alloy")
+    .with_sample_rate(16000)
+    .with_chunk_size_ms(20)
+    .with_turn_policy(TurnPolicy::NaturalOverlap);
 
 // Create the agent and start a session
 let mut agent = VoiceAgent::new(config)?;
-let session = agent.start_session()?;
+let mut session = agent.start_session()?;
 println!("Session started: {}", session.session_id);
 
 // Process audio through VAD to detect speech boundaries
@@ -5858,6 +5980,7 @@ match vad.process_frame(&pcm_frame) {
         println!("Speech ended at {}ms (duration: {}ms)", timestamp_ms, duration_ms);
     }
     VadEvent::Silence => { /* no speech activity */ }
+    _ => { /* VadEvent is #[non_exhaustive]: later versions may add events */ }
 }
 
 // Manage conversation turns
@@ -5869,6 +5992,10 @@ println!("Turn {}: {} said '{}'", turn.turn_number, turn.speaker, turn.transcrip
 // Feed audio chunks to the agent
 let chunk = AudioChunk::new(vec![0u8; 640], 16000, 1, AudioFormat::Pcm16);
 println!("Chunk duration: {}ms", chunk.duration_ms());
+// None until a speech segment ends; then the reply audio
+if let Some(reply) = agent.process_audio(&mut session, &chunk)? {
+    println!("Reply: {}ms of audio", reply.duration_ms());
+}
 ```
 
 **Key types**: `VoiceAgent`, `VoiceAgentConfig`, `VoiceSession`, `VadDetector`, `VadConfig`, `VadEvent`, `TurnManager`, `TurnPolicy`, `InterruptionPolicy`, `AudioChunk`, `AudioFormat`
@@ -5879,7 +6006,7 @@ println!("Chunk duration: {}ms", chunk.duration_ms());
 
 ## 102. Media Generation
 
-**What**: Multi-provider image generation (DALL-E, Stable Diffusion, Flux, local ComfyUI), image editing (inpaint, outpaint, style transfer, upscale, remove background), and video generation (Runway Gen-3, OpenAI Sora, Replicate). Image providers implement the `ImageGenerationProvider` trait and are registered in an `ImageProviderRouter` for unified access. Video generation follows an async job model: submit, poll status, download.
+**What**: Multi-provider image generation, image editing (inpaint, outpaint, style transfer, upscale, remove background) and video generation, behind provider traits. **What makes HTTP calls today**: the DALL-E, Stable Diffusion and Replicate image providers. The Flux and local-diffusion image providers, both image-edit providers, and the three video providers (Runway, Sora, Replicate) validate the request and return `ProviderUnavailable`: the types and the job model are in place, the calls are not. Register your own provider to use those paths. Image providers implement the `ImageGenerationProvider` trait and are registered in an `ImageProviderRouter` for unified access. Video generation follows an async job model: submit, poll status, download.
 
 **Why**: Generative AI is not limited to text. A unified interface across image and video providers lets you swap backends without changing application code, and the router pattern enables fallback strategies.
 
@@ -5889,7 +6016,7 @@ use ai_assistant::media_generation::{
     ImageGenConfig, ImageQuality, ImageStyle,
     ImageEditConfig, ImageEditOperation, DallEEditProvider,
     VideoProviderRouter, RunwayProvider, SoraProvider,
-    VideoGenConfig, VideoResolution,
+    VideoGenConfig, VideoGenerationProvider, VideoResolution,
 };
 
 // --- Image Generation ---
@@ -5901,31 +6028,31 @@ image_router.register(Box::new(StableDiffusionProvider::new("sk-stability-key"))
 image_router.register(Box::new(FluxProvider::new("sk-flux-key")));
 
 // Configure and generate
-let config = ImageGenConfig {
-    width: 1024,
-    height: 1024,
-    style: Some(ImageStyle::Photorealistic),
-    quality: ImageQuality::HD,
-    num_images: 1,
-    negative_prompt: Some("blurry, low quality".to_string()),
-    seed: Some(42),
-    guidance_scale: Some(7.5),
-};
+let config = ImageGenConfig::default()
+    .with_width(1024)
+    .with_height(1024)
+    .with_style(Some(ImageStyle::Photorealistic))
+    .with_quality(ImageQuality::HD)
+    .with_num_images(1)
+    .with_negative_prompt(Some("blurry, low quality".to_string()))
+    .with_seed(Some(42))
+    .with_guidance_scale(Some(7.5));
 
 let image = image_router.generate("dall-e", "A sunset over the ocean", &config)?;
 println!("Generated {}x{} image ({} bytes)", image.width, image.height, image.bytes.len());
 
 // --- Image Editing ---
 
-let edit_config = ImageEditConfig {
-    operation: ImageEditOperation::Upscale,
-    prompt: "Enhance details and sharpen".to_string(),
-    mask: None,
-    strength: 0.75,
-    guidance_scale: 7.5,
-};
+// ImageEditConfig has no setters: start from the default and assign the fields
+let mut edit_config = ImageEditConfig::default();
+edit_config.operation = ImageEditOperation::Upscale;
+edit_config.prompt = "Enhance details and sharpen".to_string();
+edit_config.mask = None;
+edit_config.strength = 0.75;
+edit_config.guidance_scale = 7.5;
 let editor = DallEEditProvider::new("sk-openai-key");
 // editor.edit_image(&source_bytes, &edit_config)?;
+// (the bundled edit providers validate the request and return ProviderUnavailable)
 
 // --- Video Generation ---
 
@@ -5933,17 +6060,19 @@ let mut video_router = VideoProviderRouter::new();
 video_router.register(Box::new(RunwayProvider::new("sk-runway-key")));
 video_router.register(Box::new(SoraProvider::new("sk-openai-key")));
 
-let video_config = VideoGenConfig {
-    duration_seconds: 5,
-    resolution: VideoResolution::Hd1080p,
-    fps: 24,
-    ..Default::default()
-};
+let video_config = VideoGenConfig::default()
+    .with_duration_seconds(5.0)
+    .with_resolution(VideoResolution::FHD1080)
+    .with_fps(24);
 
-// Submit a video generation job (async workflow)
+// Submit a video generation job (async workflow). The bundled Runway, Sora and
+// Replicate providers return ProviderUnavailable: the job model is in place, the
+// HTTP calls are not. Register your own VideoGenerationProvider to get a job back.
 let job = video_router.submit("runway", "A cat walking on the moon", &video_config)?;
-let status = video_router.check_status("runway", &job)?;
-// When complete: let video = video_router.download("runway", &job)?;
+// The router only submits; status and download go through the provider
+let runway = video_router.resolve("runway").ok_or("runway is not registered")?;
+let status = runway.check_status(&job)?;
+// When complete: let video = runway.download_result(&job)?;
 ```
 
 **Key types**: `ImageProviderRouter`, `ImageGenConfig`, `ImageStyle`, `ImageQuality`, `DallEProvider`, `StableDiffusionProvider`, `FluxProvider`, `LocalDiffusionProvider`, `ImageEditConfig`, `ImageEditOperation`, `VideoProviderRouter`, `RunwayProvider`, `SoraProvider`, `VideoGenConfig`, `VideoResolution`
@@ -5954,16 +6083,16 @@ let status = video_router.check_status("runway", &job)?;
 
 ## 103. Distillation Pipeline
 
-**What**: End-to-end pipeline for converting agent execution traces into fine-tuning datasets. The `TrajectoryCollector` records every step an agent takes (LLM calls, tool uses, decisions, observations). The `TrajectoryScorer` grades trajectories on outcome, efficiency, and diversity. The `DatasetBuilder` converts scored trajectories into standard fine-tuning formats (OpenAI JSONL, Alpaca, ShareGPT). The `DataFlywheel` orchestrates the full collect-score-filter-build cycle for continuous model improvement.
+**What**: End-to-end pipeline for converting agent execution traces into fine-tuning datasets. The `TrajectoryCollector` records every step an agent takes (LLM calls, tool uses, decisions, observations). A `TrajectoryScorer` grades a trajectory; the crate ships `OutcomeScorer`, `EfficiencyScorer`, `DiversityScorer` and `CompositeScorer`. The `DatasetBuilder` converts scored trajectories into standard fine-tuning formats (OpenAI JSONL, Alpaca, ShareGPT). The `DataFlywheel` orchestrates the full collect-score-filter-build cycle for continuous model improvement; inside a cycle it scores with `OutcomeScorer` only.
 
 **Why**: Agents generate valuable training signal as a by-product of doing useful work. Distillation captures this signal, filters for quality, and produces datasets that can improve the underlying model -- a positive feedback loop (data flywheel).
 
 ```rust
 use ai_assistant::distillation::{
     TrajectoryCollector, TrajectoryStep, TrajectoryOutcome, StepType,
-    OutcomeScorer, EfficiencyScorer, TrajectoryFilter,
+    OutcomeScorer, EfficiencyScorer, TrajectoryFilter, TrajectoryDataset,
     DatasetBuilder, DatasetConfig, DatasetFormat, FlatteningStrategy,
-    DataFlywheel, FlywheelConfig, InMemoryTrajectoryStore,
+    DataFlywheel, FlywheelConfig, InMemoryTrajectoryStore, LogTrigger,
 };
 
 // 1. Collect agent trajectories
@@ -5989,7 +6118,11 @@ let efficiency_scorer = EfficiencyScorer {
     max_steps: 20,
     token_penalty_per_1k: 0.1,
 };
-let filter = TrajectoryFilter::new(0.5); // minimum score threshold
+// The threshold applies to the average of the scorers attached to the filter;
+// with none attached every trajectory passes
+let filter = TrajectoryFilter::new(0.5) // minimum score threshold
+    .with_scorer(Box::new(outcome_scorer))
+    .with_scorer(Box::new(efficiency_scorer));
 
 // 3. Build a fine-tuning dataset
 let config = DatasetConfig::new(DatasetFormat::ShareGPT)
@@ -5997,17 +6130,23 @@ let config = DatasetConfig::new(DatasetFormat::ShareGPT)
     .with_max_examples(1000)
     .with_flattening(FlatteningStrategy::AllSteps);
 
-// DatasetBuilder::build(&trajectory_dataset, &config)?;
+let completed: Vec<_> = collector.list_trajectories().into_iter().cloned().collect();
+let dataset = TrajectoryDataset::new(filter.filter(&completed).into_iter().cloned().collect());
+let entries = DatasetBuilder::build(&dataset, &config)?;
+println!("{} training examples", entries.len());
 
 // 4. Data flywheel: automate the cycle
-let flywheel_config = FlywheelConfig {
-    score_threshold: 0.7,
-    min_trajectories: 10,
-    ..Default::default()
-};
+// FlywheelConfig has no Default and no setters: start from new() and assign
+let mut flywheel_config = FlywheelConfig::new("./distilled.jsonl");
+flywheel_config.score_threshold = 0.7;
+flywheel_config.min_trajectories = 10;
 let store = Box::new(InMemoryTrajectoryStore::new());
-// let mut flywheel = DataFlywheel::new(flywheel_config, store, trigger);
-// flywheel.run_cycle()?;
+let mut flywheel = DataFlywheel::new(flywheel_config, store, Box::new(LogTrigger));
+// A cycle is an error until the store holds at least `min_trajectories`
+match flywheel.run_cycle() {
+    Ok(cycle) => println!("{} entries written", cycle.dataset_entries),
+    Err(e) => println!("Cycle skipped: {}", e),
+}
 ```
 
 **Key types**: `TrajectoryCollector`, `Trajectory`, `TrajectoryStep`, `StepType`, `TrajectoryOutcome`, `OutcomeScorer`, `EfficiencyScorer`, `TrajectoryFilter`, `DatasetBuilder`, `DatasetConfig`, `DatasetFormat`, `FlatteningStrategy`, `DataFlywheel`, `FlywheelConfig`
@@ -6018,53 +6157,69 @@ let store = Box::new(InMemoryTrajectoryStore::new());
 
 ## 104. Advanced Prompt Optimization (v5)
 
-**What**: Two new multi-objective prompt optimizers building on the existing signature system (Section 93). GEPA (Genetic Pareto Optimizer) uses NSGA-II-inspired evolutionary search with crossover, mutation, and Pareto-front selection to jointly optimize multiple metrics. MIPROv2 runs a three-stage pipeline: instruction proposal, few-shot selection, and Bayesian tuning. Additionally, prompt assertions let you attach hard constraints (length, format, regex, JSON validity, custom predicates) to any signature, and the adapter router reformats prompts per provider.
+**What**: Two new multi-objective prompt optimizers building on the existing signature system (Section 93). GEPA (Genetic Pareto Optimizer) uses NSGA-II-inspired evolutionary search with crossover, mutation, and Pareto-front selection to jointly optimize multiple metrics. MIPROv2 runs a three-stage pipeline: bootstrap of demonstrations, instruction proposal, and search. Additionally, prompt assertions let you attach hard constraints (length, required keywords, a required substring, JSON validity, custom predicates) to any signature, and the adapter router reformats prompts per provider.
+
+**What they do not do yet**: neither optimizer calls a model. `optimize` takes the signature, the examples and the metrics, and scores each candidate with a placeholder: if the rendered prompt mentions the output field, the candidate is credited with the expected answer. Every candidate therefore scores the same, and the Pareto front and `best_score` say nothing about prompt quality. MIPROv2's `Bayesian` search strategy runs the same random sampling as `Random`. `FormatAssertion` is a substring test, not a regex, and `JsonSchemaAssertion` checks that the text parses as JSON; there is no schema.
 
 **Why**: Single-metric optimization misses trade-offs (e.g., accuracy vs. conciseness). GEPA explores the Pareto front across multiple objectives simultaneously. MIPROv2 automates the tedious manual cycle of proposing, testing, and refining instructions. Assertions catch regressions before they reach users.
 
 ```rust
 use ai_assistant::{
-    AdapterRouter, AssertedSignature, AssertionResult, CompiledPrompt, ContainsAssertion,
-    FormatAssertion, GEPAConfig, GEPAOptimizer, JsonSchemaAssertion, LengthAssertion,
-    MIPROv2Config, MIPROv2Optimizer, Signature, SignatureField,
+    AssertedSignature, AssertionResult, ContainsAssertion, EvalMetric, EvaluationBudget,
+    ExactMatch, F1Score, GEPAConfig, GEPAOptimizer, JsonSchemaAssertion, LengthAssertion,
+    MIPROv2Config, MIPROv2Optimizer, Signature, SignatureField, TrainingExample,
 };
+use std::collections::HashMap;
 
-// --- GEPA: multi-objective genetic optimizer ---
-let config = GEPAConfig {
-    population_size: 50,
-    generations: 20,
-    mutation_rate: 0.1,
-    ..GEPAConfig::default()
-};
-let optimizer = GEPAOptimizer::new(config);
-// let pareto_front = optimizer.optimize(&signature, &metrics, &provider).await?;
-
-// --- MIPROv2: three-stage instruction proposal ---
-let mipro_config = MIPROv2Config {
-    num_candidates: 10,
-    num_trials: 5,
-    ..MIPROv2Config::default()
-};
-let mipro = MIPROv2Optimizer::new(mipro_config);
-// let best = mipro.optimize(&signature, &training_set, &provider).await?;
-
-// --- Prompt Assertions: hard constraints on output ---
+// The signature the optimizers and the assertions work on
 let sig = Signature::new("qa", "Answer questions concisely")
     .add_input(SignatureField::new("question", "The user question"))
     .add_output(SignatureField::new("answer", "A concise answer"));
 
+// Labelled examples: input values and the output expected for them
+let examples = vec![TrainingExample {
+    inputs: HashMap::from([("question".to_string(), "What is 6 x 7?".to_string())]),
+    expected_outputs: HashMap::from([("answer".to_string(), "42".to_string())]),
+}];
+
+// Neither optimizer takes a model. `optimize` works from the signature, the
+// examples and the metrics alone, and scores each candidate with a placeholder
+// inside the crate instead of running it through a model.
+
+// --- GEPA: multi-objective genetic optimizer ---
+let config = GEPAConfig::default()
+    .with_population_size(50)
+    .with_generations(20)
+    .with_mutation_rate(0.1);
+let optimizer = GEPAOptimizer::new(config);
+let metrics: [&dyn EvalMetric; 2] = [&ExactMatch, &F1Score];
+// GEPA spends one trial on the first evaluation and one per generation
+let mut budget = EvaluationBudget::new(25, 10); // max trials, max examples
+let pareto_front = optimizer.optimize(&sig, &examples, &metrics, &mut budget)?;
+println!("{} solutions on the first front", pareto_front.get_front(0).len());
+
+// --- MIPROv2: three stages (bootstrap demos, propose instructions, search) ---
+let mipro_config = MIPROv2Config::default()
+    .with_num_instruction_candidates(10)
+    .with_num_trials(5);
+let mipro = MIPROv2Optimizer::new(mipro_config);
+let mut budget = EvaluationBudget::new(5, 10);
+let best = mipro.optimize(&sig, &examples, &ExactMatch, &mut budget)?;
+println!("best score {:.2} after {} trials", best.best_score, best.trials_run);
+
+// --- Prompt Assertions: hard constraints on output ---
 let mut asserted = AssertedSignature::new(sig);
 asserted.add_assertion(Box::new(LengthAssertion {
     min_chars: Some(10),
     max_chars: Some(500),
-    min_words: None,
-    max_words: None,
+    min_tokens: None, // tokens here are whitespace-separated words
+    max_tokens: None,
 }));
 asserted.add_assertion(Box::new(ContainsAssertion {
-    required_substrings: vec!["answer".to_string()],
+    required_keywords: vec!["answer".to_string()],
     case_sensitive: false,
 }));
-asserted.add_assertion(Box::new(JsonSchemaAssertion));
+asserted.add_assertion(Box::new(JsonSchemaAssertion)); // passes for any valid JSON
 
 // Check output against all assertions
 let results = asserted.check_output("The answer is 42.");
@@ -6073,11 +6228,14 @@ for (name, result) in &results {
         AssertionResult::Pass => println!("{}: PASS", name),
         AssertionResult::Fail { reason } => println!("{}: FAIL - {}", name, reason),
         AssertionResult::Warn { reason } => println!("{}: WARN - {}", name, reason),
+        _ => {} // AssertionResult is #[non_exhaustive]
     }
 }
 
-// Compute an overall penalty score (0.0 = all pass, higher = more violations)
+// Compute an overall penalty score (0.0 = all pass, 1.0 = all fail; a warning counts half).
+// Here one assertion of three fails (the text is not JSON), so the penalty is 1/3.
 let penalty = asserted.assertion_penalty("The answer is 42.");
+assert!((penalty - 1.0 / 3.0).abs() < 1e-6);
 ```
 
 **Key types**: `GEPAOptimizer`, `GEPAConfig`, `MIPROv2Optimizer`, `MIPROv2Config`, `AssertedSignature`, `LengthAssertion`, `FormatAssertion`, `ContainsAssertion`, `JsonSchemaAssertion`, `CustomAssertion`, `AssertionResult`, `AdapterRouter`
@@ -6178,7 +6336,7 @@ assert!(annotated.annotations.needs_confirmation());
 ```rust
 use ai_assistant::opentelemetry_integration::{
     GenAiAttributes, GenAiSystem,
-    AgentTracer,
+    AgentTracer, SpanStatus,
     PricingTable, CostAttributor,
 };
 
@@ -6211,16 +6369,18 @@ let turn_span = tracer.start_turn(&trace_id, &root_span, 1);
 // Start an LLM call within the turn
 let llm_span = tracer.start_llm_call(&trace_id, &turn_span, &attrs);
 
-// End spans when operations complete
-tracer.end_span(&trace_id, &llm_span);
-tracer.end_span(&trace_id, &turn_span);
-tracer.end_span(&trace_id, &root_span);
+// End spans when operations complete, saying how each one went
+tracer.end_span(&trace_id, &llm_span, SpanStatus::Ok);
+tracer.end_span(&trace_id, &turn_span, SpanStatus::Ok);
+tracer.end_span(&trace_id, &root_span, SpanStatus::Ok);
 
 // --- Cost Attribution with Budget Enforcement ---
 let mut attributor = CostAttributor::new(PricingTable::with_defaults());
 attributor.set_budget("project-alpha", 50.0); // $50 budget
 
+// 1,000 input tokens at $0.005 per 1k and 2,000 output tokens at $0.015 per 1k
 let cost = attributor.attribute_cost("project-alpha", "gpt-4o", 1000, 2000)?;
+assert!((cost - 0.035).abs() < 1e-9);
 println!("This call cost: ${:.4}", cost);
 ```
 
@@ -6364,33 +6524,42 @@ What this is not: a benchmark. It is one model, one run per pattern and prompts 
 
 ## 108. Durable Execution
 
-**What**: Automatic state persistence at every workflow step, providing durable execution semantics for the event-driven workflow engine (Section 92). The `DurableExecutor` wraps a `WorkflowRunner` and saves durable checkpoints before and after each node execution. If a workflow is interrupted (process crash, timeout), the `RecoveryManager` can list incomplete executions and resume from the last checkpoint. Configurable retention policies (KeepAll, KeepLast N, KeepCheckpointsOnly) control storage growth.
+**What**: Checkpoints for the event-driven workflow engine (Section 92). The `DurableExecutor` wraps a `WorkflowRunner` and writes checkpoints through a `Checkpointer`; a `RecoveryManager` reads them back. Retention policies (KeepAll, KeepLast N, KeepCheckpointsOnly) trim the executor's own list of checkpoints.
+
+**What it does not do yet**: the name promises more than the code delivers. The only `Checkpointer` the crate ships is `InMemoryCheckpointer`, so nothing survives a process crash unless you implement the trait over a file or a database. The executor saves an `initial` checkpoint, runs the **whole** workflow in one call, and writes the per-step checkpoints afterwards: an interruption in the middle leaves only `initial`. `RecoveryManager::find_interrupted` answers for one execution id (there is no listing) and reports a checkpoint only if it has pending events, which the checkpoints written by `DurableExecutor` never have. `recover` returns the state of the last checkpoint; resuming from it is `WorkflowRunner::resume`.
 
 **Why**: Long-running agent workflows (multi-step research, code generation pipelines) must survive interruptions. Without durable execution, a crash means restarting from scratch. With it, the workflow resumes exactly where it left off.
 
 ```rust
 use ai_assistant::event_workflow::{
-    DurableExecutor, DurableConfig, DurableBackend, RetentionPolicy,
-    RecoveryManager,
-    WorkflowRunner, WorkflowGraph, WorkflowNode, WorkflowState,
-    InMemoryCheckpointer,
+    Checkpointer, DurableConfig, DurableExecutor, InMemoryCheckpointer, RecoveryManager,
+    RetentionPolicy, WorkflowCheckpoint, WorkflowGraph, WorkflowNode, WorkflowRunner,
+    WorkflowState,
 };
 
-// Build a workflow graph
+// Build a workflow graph: one node that handles the entry event
 let mut graph = WorkflowGraph::new("start");
-// ... add nodes with handlers ...
+graph.add_node(WorkflowNode {
+    id: "greet".to_string(),
+    name: "Greet".to_string(),
+    handler: Box::new(|_payload, state| {
+        state.set("greeted", serde_json::json!(true));
+        Ok(vec![]) // no follow-up events: the workflow ends here
+    }),
+    input_type: "start".to_string(),
+    output_types: vec![],
+    timeout_ms: None,
+});
 
 let runner = WorkflowRunner::new(graph);
 
 // Wrap in a durable executor
-let config = DurableConfig {
-    backend: DurableBackend::InMemory,
-    auto_checkpoint: true,
-    retention_policy: RetentionPolicy::KeepAll,
-    recovery_enabled: true,
-};
-let checkpointer: Box<dyn ai_assistant::event_workflow::Checkpointer> =
-    Box::new(InMemoryCheckpointer::new());
+let config = DurableConfig::default()
+    .with_auto_checkpoint(true)
+    .with_retention_policy(RetentionPolicy::KeepAll);
+// InMemoryCheckpointer is the only store the crate ships. To survive a process
+// restart, implement `Checkpointer` over a file or a database.
+let checkpointer: Box<dyn Checkpointer> = Box::new(InMemoryCheckpointer::new());
 
 let mut executor = DurableExecutor::new(runner, config, checkpointer);
 println!("Execution ID: {}", executor.get_execution_id());
@@ -6398,19 +6567,32 @@ println!("Execution ID: {}", executor.get_execution_id());
 // Execute with automatic persistence
 let initial_state = WorkflowState::new();
 let final_state = executor.execute(initial_state)?;
+// "initial", "step-1" and "completed"
+assert_eq!(executor.get_checkpoint_count(), 3);
 println!("Workflow completed with {} checkpoints", executor.get_checkpoint_count());
 
 // --- Recovery after interruption ---
-let recovery_store: Box<dyn ai_assistant::event_workflow::Checkpointer> =
-    Box::new(InMemoryCheckpointer::new());
-let recovery = RecoveryManager::new(recovery_store);
+// A RecoveryManager reads the store it is given. This one holds a stand-in for
+// what an interrupted run leaves behind: a checkpoint with events still pending.
+let store = InMemoryCheckpointer::new();
+store.save(&WorkflowCheckpoint {
+    workflow_id: "exec-interrupted".to_string(),
+    step: 1,
+    state: final_state.clone(),
+    pending_events: vec![serde_json::json!({ "event_type": "start", "payload": {} })],
+    timestamp: 0,
+})?;
+let recovery = RecoveryManager::new(Box::new(store));
 
-// List incomplete executions
-let incomplete = recovery.list_incomplete()?;
+// Ask about one execution by id (there is no listing of all executions)
+let incomplete = recovery.find_interrupted("exec-interrupted");
+assert_eq!(incomplete.len(), 1);
 for exec_id in &incomplete {
     println!("Incomplete execution: {}", exec_id);
-    // Recover from last checkpoint
-    // let checkpoint = recovery.get_latest_checkpoint(exec_id)?;
+    // State of its last checkpoint
+    if let Some(state) = recovery.recover(exec_id)? {
+        println!("Recovered at step {}", state.step_count);
+    }
 }
 ```
 
@@ -6630,31 +6812,30 @@ let history = store.history("proc-1"); // outcomes, archives, restores
 
 ## 112. Streaming Guardrails
 
-**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` runs multiple `StreamingGuard` implementations on each incoming text chunk, accumulating context across the stream. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). Built-in guards include `StreamingPiiGuard` (detects email addresses, phone numbers, SSNs), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (regex pattern matching). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
+**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` accumulates the stream and runs its `StreamingGuard` implementations over it -- not on every chunk: the first evaluation waits for `min_buffer_size` words (10 by default) and after that the guards run every `eval_interval` chunks (5 by default). A short stream with the default settings is never evaluated, so set both to 1 to check every chunk. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). Built-in guards include `StreamingPiiGuard` (detects email addresses, phone numbers, SSNs), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (blocked substrings, matched without regard to case; it is not a regex). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
 
 **Why**: Traditional guardrails run on complete responses, but streaming responses are delivered token-by-token. By the time you see the complete response, the user has already seen potentially harmful content. Streaming guardrails catch issues in real time, allowing immediate intervention.
 
 ```rust
 use ai_assistant::guardrail_pipeline::{
-    StreamingGuardrailPipeline, StreamingGuardrailConfig,
-    StreamGuardAction,
-    StreamingPiiGuard, StreamingToxicityGuard, StreamingPatternGuard,
+    StreamGuardAction, StreamingGuardrailConfig, StreamingGuardrailPipeline, StreamingPatternGuard,
+    StreamingPiiGuard, StreamingToxicityGuard,
 };
 
-// Configure the streaming pipeline
-let config = StreamingGuardrailConfig {
-    max_accumulated_chars: 10_000,
-    enable_metrics: true,
-    ..StreamingGuardrailConfig::default()
-};
+// Configure the streaming pipeline. By default the guards first run when 10 words
+// have accumulated and then every 5 chunks: here, on every chunk.
+let config = StreamingGuardrailConfig::default()
+    .with_min_buffer_size(1) // words accumulated before the first evaluation
+    .with_eval_interval(1) // chunks between evaluations
+    .with_max_buffer_size(10_000); // characters of context kept (the tail)
 
 let mut pipeline = StreamingGuardrailPipeline::with_config(config)
-    .add_guard(Box::new(StreamingPiiGuard::new()))
+    .add_guard(Box::new(StreamingPiiGuard))
     .add_guard(Box::new(StreamingToxicityGuard::new(
         vec!["harmful".to_string(), "dangerous".to_string()],
     )))
     .add_guard(Box::new(StreamingPatternGuard::new(
-        vec!["password:\\s*\\S+".to_string()],
+        vec!["password:".to_string()], // a substring, matched without regard to case
     )));
 
 // Process streaming chunks as they arrive from the LLM
@@ -6680,14 +6861,17 @@ for chunk in chunks {
             eprintln!("[BLOCK] {}", reason);
             break;
         }
+        _ => {} // StreamGuardAction is #[non_exhaustive]
     }
 }
 
-// Check pipeline metrics
+// Check pipeline metrics: the e-mail stays in the buffer, so the chunk after it
+// is flagged too
 let metrics = pipeline.get_metrics();
+assert_eq!((metrics.chunks_received, metrics.flags, metrics.pauses, metrics.blocks), (4, 2, 0, 0));
 println!(
     "Processed {} chunks: {} flags, {} pauses, {} blocks",
-    metrics.total_chunks, metrics.flags, metrics.pauses, metrics.blocks
+    metrics.chunks_received, metrics.flags, metrics.pauses, metrics.blocks
 );
 
 // Reset for a new stream
@@ -7127,62 +7311,77 @@ assert_eq!(results[0].content, "The deployment server is at 10.0.1.50");
 
 ## 118. Advanced RAG v2
 
-**What**: Three enhancements to the RAG pipeline. `DiscourseChunker` splits documents based on discourse structure (topic shifts, rhetorical boundaries) rather than fixed token counts, producing semantically coherent chunks that preserve argument flow. `DiversityRetriever` applies Maximal Marginal Relevance (MMR) to retrieved passages, balancing relevance to the query with diversity among selected passages -- reducing redundancy in the context window. `HierarchicalRouter` analyzes query complexity (simple factual, multi-hop reasoning, comparative analysis) and names the retrieval strategy each query should take: direct vector search for simple queries, multi-step retrieval for multi-hop, and parallel retrieval with fusion for comparative questions. It returns that choice as a string for the caller to act on -- it classifies, it does not dispatch.
+**What**: Three enhancements to the RAG pipeline. `DiscourseChunker` cuts a document at markdown headings, code fences and blank lines rather than at fixed token counts, and joins a piece shorter than `min_chunk_size` to its neighbour when the two are coherent enough (TF-IDF cosine). It does not detect topic shifts: a text with no headings and no blank lines comes back as one chunk. `DiversityRetriever` applies Maximal Marginal Relevance (MMR) to retrieved passages, balancing relevance to the query with diversity among selected passages -- reducing redundancy in the context window. `HierarchicalRouter` classifies a query as `Simple`, `Factual`, `MultiHop`, `Analytical` or `Conversational` (by word count and by phrases such as "compared to") and looks the class up in the mapping you gave it, which holds the names of your retrievers. It returns that choice as a string for the caller to act on -- it classifies, it does not dispatch.
 
 **Why**: Fixed-size chunking breaks mid-sentence and mid-argument, losing context. Naive top-k retrieval returns near-duplicate passages that waste context tokens. One-size-fits-all retrieval under-serves complex queries. Discourse-aware chunking, MMR diversity, and adaptive routing address these three fundamental RAG limitations.
 
 ```rust
 use ai_assistant::rag::{DiscourseChunk, DiscourseChunker, DiscourseConfig};
 use ai_assistant::rag_methods::{
-    DiversityRetriever, MmrConfig,
-    HierarchicalRouter, RouterConfig,
+    DiversityRetriever, HierarchicalRouter, MmrConfig, RouterConfig, RouterQueryComplexity,
+    ScoredItem,
 };
-use ai_assistant::rag_tiers::QueryComplexity;
+use std::collections::HashMap;
 
 // --- Discourse-aware chunking ---
-let chunker = DiscourseChunker::new(DiscourseConfig {
-    min_chunk_tokens: 64,
-    max_chunk_tokens: 512,
-    topic_shift_threshold: 0.4,
-    ..DiscourseConfig::default()
-});
+let chunker = DiscourseChunker::new(
+    DiscourseConfig::default()
+        .with_min_chunk_size(64) // characters
+        .with_max_chunk_size(512) // characters
+        .with_coherence_threshold(0.4),
+);
 
-let document = "Introduction to Rust. Rust is a systems language... \
-                Memory Safety. Unlike C++, Rust enforces... \
-                Concurrency. Rust's ownership model enables...";
-let chunks = chunker.chunk(document);
-// Each chunk aligns with a discourse segment (Introduction, Memory Safety, Concurrency)
-// rather than splitting at arbitrary token boundaries
+let document = "# Introduction to Rust\n\nRust is a systems language...\n\n\
+                # Memory Safety\n\nUnlike C++, Rust enforces...\n\n\
+                # Concurrency\n\nRust's ownership model enables...";
+let chunks: Vec<DiscourseChunk> = chunker.chunk(document);
+// The text is cut at markdown headings and blank lines, not at a token count.
+// A piece shorter than min_chunk_size joins the one before it only if the two
+// are coherent enough. Each chunk carries the heading it falls under:
+for chunk in &chunks {
+    println!("{:?}: {}", chunk.metadata.section_path, chunk.text.trim());
+}
 
 // --- MMR diversity retrieval ---
-let mmr_config = MmrConfig {
-    lambda: 0.7,        // Balance: 0.0 = max diversity, 1.0 = max relevance
-    top_k: 10,          // Candidate pool size
-    final_k: 5,         // Final selection size
-};
+let mmr_config = MmrConfig::default()
+    .with_lambda(0.7) // Balance: 0.0 = max diversity, 1.0 = max relevance
+    .with_top_k(2); // How many passages to keep
 let retriever = DiversityRetriever::new(mmr_config);
 
-// let results = retriever.retrieve(&vector_store, &query_embedding, &query_text)?;
-// Results are diverse: no two passages cover the same sub-topic
+// The candidates come from your first-stage retrieval, with their relevance scores
+let candidates = vec![
+    ScoredItem::new("Rust enforces memory safety at compile time".to_string(), 0.90),
+    ScoredItem::new("Rust enforces memory safety when it compiles".to_string(), 0.88),
+    ScoredItem::new("Go uses a garbage collector".to_string(), 0.70),
+];
+let results = retriever.rerank("memory safety in Rust", &candidates);
+// Each pick is penalised by its similarity to the passages already selected.
+// The score of a result is its MMR score, not the relevance it came in with.
 
 // --- Hierarchical query routing ---
-let router = HierarchicalRouter::new(RouterConfig {
-    simple_threshold: 0.3,
-    comparative_keywords: vec!["compare".into(), "difference".into(), "vs".into()],
-    ..RouterConfig::default()
-});
+// The router classifies a query and NAMES a retriever. Mapping that name to
+// something that retrieves is up to you.
+let mut mapping = HashMap::new();
+mapping.insert("simple".to_string(), "bm25".to_string());
+mapping.insert("multi_hop".to_string(), "graph".to_string());
+let router = HierarchicalRouter::new(
+    RouterConfig::default()
+        .with_default_retriever("dense".to_string())
+        .with_complexity_mapping(mapping)
+        .with_fallback_retriever(Some("bm25".to_string())),
+);
 
-let complexity = router.classify("What is the capital of France?");
-assert!(matches!(complexity, QueryComplexity::Simple));
+let decision = router.route("Capital of France?");
+assert_eq!(decision.complexity, RouterQueryComplexity::Simple); // fewer than 5 words
+assert_eq!(decision.chosen_retriever, "bm25");
 
-let complexity = router.classify("Compare the memory models of Rust and Go");
-assert!(matches!(complexity, QueryComplexity::Comparative));
+let decision = router.route("What is the capital of France?");
+assert_eq!(decision.complexity, RouterQueryComplexity::Factual);
+assert_eq!(decision.chosen_retriever, "dense"); // not in the mapping: the default
 
-// The router selects the retrieval strategy based on complexity:
-// Simple -> single vector search
-// MultiHop -> iterative retrieval with query decomposition
-// Comparative -> parallel retrieval with result fusion
-// let results = router.route_and_retrieve(&stores, &query).await?;
+let decision = router.route("What is the memory model of Rust compared to Go?");
+assert_eq!(decision.complexity, RouterQueryComplexity::MultiHop); // "compared to"
+assert_eq!(decision.chosen_retriever, "graph");
 ```
 
 **Key types**: `DiscourseChunker`, `DiscourseConfig`, `DiversityRetriever`, `MmrConfig`, `HierarchicalRouter`, `QueryComplexity`, `RouterConfig`
@@ -7514,91 +7713,113 @@ let refinement = RefinementLoop::new(RefinementConfig {
 
 ## 122. Platform & Infrastructure
 
-**What**: Sandboxing, deployment, and developer tooling for production agent systems. `SandboxBackend` is a trait with three implementations: `PodmanBackend` (rootless OCI containers via Podman), `WasmSandbox` (WASM-based isolation for untrusted code), and `ProcessSandbox` (OS process isolation with seccomp/namespace restrictions on Linux). `DeploymentProfile` defines declarative agent deployment configurations: resource limits, scaling rules, health checks, and environment variables, enabling infrastructure-as-code for agent fleets. `AgentDebugger` provides step-through execution with breakpoints on tool calls or state transitions. `ExecutionRecorder` captures full execution traces for replay and post-mortem analysis. `PerformanceProfiler` measures timing at each pipeline stage (retrieval, LLM call, tool execution, guardrails) to identify bottlenecks.
+**What**: Sandboxing, deployment descriptions, and developer tooling for agent systems. Code really runs through `ExecutionBackend`: a Docker container (`ContainerSandbox`) when Docker is available, a child process (`CodeSandbox`) when it is not. `DeploymentProfile` describes an agent deployment -- resource limits, health checks, environment variables -- that you can validate and serialize; nothing in the crate deploys it and it has no scaling rules. `AgentDebugger` matches the events you hand it against breakpoints and remembers the hits; it does not pause anything. `ExecutionRecorder` stores the events you give it and serializes them to JSON for replay. `PerformanceProfiler` keeps one `StepProfile` per step, with the duration the caller measured.
+
+> **Do not route untrusted code to `SandboxSelector`.** The three `SandboxBackend` implementations -- `PodmanBackend`, `WasmSandbox` and `ProcessSandbox` -- are placeholders: `execute` runs nothing and returns a canned line with `exit_code: 0`. What works in that trait today is the selection of a backend, not the execution.
 
 **Why**: Production agents execute untrusted code (user-provided scripts, LLM-generated code) and need sandboxing to prevent breakouts. Declarative deployment profiles eliminate ad-hoc deployment scripts. Developer tools (debugger, recorder, profiler) are essential for understanding and optimizing complex agent behavior that spans multiple LLM calls, tool invocations, and memory lookups.
 
 ```rust
-// --- Sandbox backends (feature: containers) ---
-use ai_assistant::code_sandbox::{SandboxConfig, ExecutionResult};
-use ai_assistant::container_sandbox::{
-    SandboxBackend, PodmanBackend, WasmSandbox, ProcessSandbox,
-};
-
-// Podman: rootless container isolation
-let podman = PodmanBackend::new(SandboxConfig {
-    memory_limit_mb: 256,
-    cpu_limit: 1.0,
-    timeout: std::time::Duration::from_secs(30),
-    network_access: false,
-    ..SandboxConfig::default()
-});
-// let result: ExecutionResult = podman.execute("python3 script.py", &workspace).await?;
-
-// WASM: lightweight isolation for untrusted functions
-let wasm = WasmSandbox::new(SandboxConfig::default());
-// let result = wasm.execute_wasm(wasm_bytes, "entry_point", &args).await?;
-
-// Process: OS-level isolation (Linux seccomp/namespaces)
-let process = ProcessSandbox::new(SandboxConfig::default());
-// let result = process.execute("./untrusted_binary", &workspace).await?;
-
-// --- Declarative deployment profiles (feature: containers) ---
-use ai_assistant::agent_definition::DeploymentProfile;
-
-let profile = DeploymentProfile {
-    name: "research-agent".to_string(),
-    replicas: 3,
-    memory_limit_mb: 1024,
-    cpu_limit: 2.0,
-    env_vars: vec![
-        ("MODEL".into(), "gpt-4".into()),
-        ("MAX_STEPS".into(), "50".into()),
-    ].into_iter().collect(),
-    health_check_interval: std::time::Duration::from_secs(30),
-    auto_restart: true,
-    ..DeploymentProfile::default()
-};
-// let deployment = profile.deploy().await?;
-
-// --- Developer tools (feature: devtools) ---
+use ai_assistant::agent_definition::{AgentHealthCheck, AgentResourceLimits, ProfileLoader};
 use ai_assistant::agent_devtools::{
-    AgentDebugger, Breakpoint, DebugEvent, DebugEventType,
-    ExecutionRecorder, ExecutionReplay,
+    AgentDebugger, Breakpoint, DebugEvent, DebugEventType, ExecutionRecorder, ExecutionReplay,
     PerformanceProfiler, StepProfile,
 };
+use ai_assistant::code_sandbox::{Language, SandboxConfig};
+use ai_assistant::container_sandbox::{
+    ContainerSandboxConfig, ExecutionBackend, PodmanBackend, ProcessSandbox, SandboxBackend,
+    SandboxSelector, SandboxSelectorConfig, WasmSandbox,
+};
+use std::time::Duration;
 
-// Step-through debugger
-let mut debugger = AgentDebugger::new();
-debugger.add_breakpoint(Breakpoint {
-    bp_type: BreakpointType::ToolCall("file_write".to_string()),
-    condition: None,
-});
-// debugger.attach(&mut agent).await;
-// The agent pauses before every file_write tool call
+// --- Running code in a sandbox (feature: containers) ---
+// A Docker container when Docker is available, a child process when it is not
+let mut backend = ExecutionBackend::auto_with_config(
+    ContainerSandboxConfig::default(),
+    SandboxConfig::default().with_timeout(Duration::from_secs(30)),
+);
+let result = backend.execute(&Language::Python, "print(2 + 2)");
+println!("[{}] exit code {}: {}", backend.backend_name(), result.exit_code, result.stdout);
+
+// --- Pluggable backends: the SandboxBackend trait and its selector ---
+// PodmanBackend, WasmSandbox and ProcessSandbox are placeholders today: their
+// `execute` returns a canned line and runs nothing. What works is the selection.
+let mut selector = SandboxSelector::new(SandboxSelectorConfig::default().with_preferred_backends(
+    vec!["podman".to_string(), "wasm".to_string(), "process".to_string()],
+));
+selector.add_backend(Box::new(PodmanBackend::new())); // reports itself unavailable
+selector.add_backend(Box::new(WasmSandbox::new(64 * 1024 * 1024))); // memory limit, in bytes
+selector.add_backend(Box::new(ProcessSandbox::new(30))); // timeout, in seconds
+if let Some(chosen) = selector.select_best() {
+    // "wasm": the first available backend in the order of preference
+    println!("selected: {}", chosen.name());
+}
+
+// --- Declarative deployment profiles (always available) ---
+// A profile is a description you can validate and serialize. Nothing in the
+// crate deploys it.
+let mut profile = ProfileLoader::with_defaults();
+profile.name = "research-agent".to_string();
+profile.resources = AgentResourceLimits {
+    max_memory_mb: 1024,
+    max_cpu_percent: 50.0,
+    ..AgentResourceLimits::default()
+};
+profile.environment.insert("MODEL".into(), "gpt-4".into());
+profile.environment.insert("MAX_STEPS".into(), "50".into());
+profile.health_check = Some(AgentHealthCheck { interval_secs: 30, ..AgentHealthCheck::default() });
+let problems = ProfileLoader::validate(&profile); // empty: this profile is valid
+let json = ProfileLoader::to_json(&profile)?;
+
+// --- Developer tools (feature: devtools) ---
+// None of these attaches to an agent: you feed them the events and the timings.
+
+// Breakpoints: `process_event` returns the breakpoints an event hits
+let mut debugger = AgentDebugger::with_defaults("research-agent");
+debugger.add_breakpoint(Breakpoint::BeforeToolCall { tool_name: "file_write".to_string() });
+debugger.start();
+let mut event = DebugEvent::now(DebugEventType::ToolCallStart, 1);
+event.tool_name = Some("file_write".to_string());
+let hits = debugger.process_event(event).len(); // 1: the file_write breakpoint
 
 // Execution recorder for replay
-let recorder = ExecutionRecorder::new();
-// recorder.start_recording(&agent_session);
-// ... agent runs ...
-// let recording: RecordedExecution = recorder.stop();
-// recording.save("traces/session-42.json")?;
-// RecordedExecution::replay("traces/session-42.json")?;
+let mut recorder = ExecutionRecorder::new("research-agent", 10_000);
+recorder.start();
+recorder.record(DebugEvent::now(DebugEventType::LlmQueryStart, 1))?;
+recorder.record(DebugEvent::now(DebugEventType::LlmQueryEnd, 1))?;
+recorder.stop();
+let trace = recorder.to_json()?; // keep it where you like; ExecutionRecorder::from_json reads it back
+let mut replay = ExecutionReplay::new(&recorder);
+while let Some(event) = replay.next() {
+    println!("step {}: {:?}", event.step_number, event.event_type);
+}
 
-// Performance profiler
+// Performance profiler: one StepProfile per step, timed by the caller
 let mut profiler = PerformanceProfiler::new();
-profiler.start_stage(PipelineStage::Retrieval);
-// ... retrieval runs ...
-profiler.end_stage(PipelineStage::Retrieval);
-profiler.start_stage(PipelineStage::LlmCall);
-// ... LLM call runs ...
-profiler.end_stage(PipelineStage::LlmCall);
+profiler.start();
+profiler.record_step(StepProfile {
+    step_number: 1,
+    action_name: "retrieval".to_string(),
+    duration_ms: 120,
+    token_count: 0,
+    cost: 0.0,
+    memory_delta_bytes: 0,
+})?;
+profiler.record_step(StepProfile {
+    step_number: 2,
+    action_name: "llm_call".to_string(),
+    duration_ms: 850,
+    token_count: 412,
+    cost: 0.002,
+    memory_delta_bytes: 0,
+})?;
 
-let report = profiler.report();
-println!("Retrieval: {:?}, LLM: {:?}, Total: {:?}",
-    report.stage_duration(PipelineStage::Retrieval),
-    report.stage_duration(PipelineStage::LlmCall),
-    report.total_duration());
+let summary = profiler.summary();
+// 2 steps, 970 ms in total, slowest: Some("llm_call")
+println!(
+    "{} steps, {} ms in total, slowest: {:?}",
+    summary.total_steps, summary.total_duration_ms, summary.slowest_step_name
+);
 ```
 
 **Key types**: `SandboxBackend` (trait), `PodmanBackend`, `WasmSandbox`, `ProcessSandbox`, `SandboxConfig`, `ExecutionResult`, `DeploymentProfile`, `AgentDebugger`, `Breakpoint` (the enum IS the kind of breakpoint), `DebugEvent`, `DebugEventType`, `ExecutionRecorder`, `ExecutionReplay`, `PerformanceProfiler`, `StepProfile`
@@ -7609,41 +7830,40 @@ println!("Retrieval: {:?}, LLM: {:?}, Total: {:?}",
 
 ## 123. SSE Streaming
 
-**What**: The embedded HTTP server exposes a `POST /chat/stream` endpoint that returns Server-Sent Events (SSE). Each generated token is sent as an individual SSE frame (`data: {"token":"word"}\n\n`), and the stream terminates with a sentinel `data: [DONE]\n\n` frame. The response uses the standard SSE headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and `Connection: keep-alive`.
+**What**: The embedded HTTP server exposes a `POST /chat/stream` endpoint that returns Server-Sent Events (SSE). The answer is generated in full first; then each word of it is sent as an individual SSE frame (`data: {"token":"word"}\n\n`), and the stream terminates with a sentinel `data: [DONE]\n\n` frame. It has the shape of a token stream, not its latency: nothing arrives while the model is still generating. The response uses the standard SSE headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and `Connection: keep-alive`.
 
 **Why**: Token-by-token streaming gives users immediate visual feedback while the model is still generating, dramatically reducing perceived latency. SSE is a simple, well-supported protocol that works over standard HTTP/1.1 without requiring WebSocket upgrades, making it compatible with proxies, load balancers, and `curl`.
 
 ```rust
 use ai_assistant::{AiServer, ServerConfig};
 
-// Start the server with streaming enabled
-let config = ServerConfig {
-    host: "127.0.0.1".to_string(),
-    port: 8080,
-    ..ServerConfig::default()
-};
-// `run_blocking` serves on the calling thread; `start_background` returns a
-// ServerHandle instead, for when the caller has its own event loop.
-// AiServer::new(config).run_blocking()?;
+// Configure the server. POST /chat/stream is always there: nothing to enable.
+let config = ServerConfig::default()
+    .with_host("127.0.0.1".to_string())
+    .with_port(8080);
+let server = AiServer::new(config);
+// `run_blocking` serves on the calling thread until `shutdown()`; `start_background`
+// returns a ServerHandle instead, for when the caller has its own event loop.
+// server.run_blocking()?;
 
 // --- Client-side: curl ---
 // curl -N -X POST http://127.0.0.1:8080/chat/stream \
 //   -H "Content-Type: application/json" \
-//   -d '{"prompt": "Explain Rust ownership"}'
+//   -d '{"message": "Explain Rust ownership"}'
 //
-// Output:
+// Output (one frame per word of the answer, sent when the answer is complete):
 //   data: {"token":"Rust"}
 //
-//   data: {"token":" ownership"}
+//   data: {"token":"ownership"}
 //
-//   data: {"token":" ensures"}
+//   data: {"token":"ensures"}
 //
 //   data: [DONE]
 
-// --- Client-side: Rust with reqwest ---
+// --- Client-side: Rust with reqwest (your own dependency, with its `json` and `stream` features) ---
 // let response = reqwest::Client::new()
 //     .post("http://127.0.0.1:8080/chat/stream")
-//     .json(&serde_json::json!({"prompt": "Explain Rust ownership"}))
+//     .json(&serde_json::json!({"message": "Explain Rust ownership"}))
 //     .send()
 //     .await?;
 //
@@ -7704,20 +7924,19 @@ assert_eq!(decompressed, body);
 
 ## 125. Rate Limiting
 
-**What**: `ServerRateLimiter` limits the number of requests a client can make per minute to the embedded HTTP server. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. It is configured via `ServerConfig`.
+**What**: `ServerRateLimiter` limits the number of requests per minute to the embedded HTTP server: a total for the server, and for each client a quarter of that total (never under 10). Clients are told apart by `X-Forwarded-For`, and only with `with_trust_proxy(true)`. **Without it every request counts as the same client, so the per-client share is the limit for the whole server**: `ServerRateLimiter::new(60)` starts answering 429 at the 16th request of a minute. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. It is configured via `ServerConfig`.
 
 **Why**: LLM inference is expensive (GPU time, memory, energy). Without rate limiting, a single client can monopolize the server, starving other users. Rate limiting ensures fair resource sharing, protects against accidental loops, and provides a foundation for usage-based billing.
 
 ```rust
 use ai_assistant::{ServerConfig, ServerRateLimiter};
+use std::sync::Arc;
 
 // Configure rate limiting in the server
-let config = ServerConfig {
-    host: "127.0.0.1".to_string(),
-    port: 8080,
-    rate_limit_rpm: Some(60), // 60 requests per minute
-    ..ServerConfig::default()
-};
+let config = ServerConfig::default()
+    .with_host("127.0.0.1".to_string())
+    .with_port(8080)
+    .with_rate_limiter(Some(Arc::new(ServerRateLimiter::new(60)))); // 60 requests per minute in total
 
 // Or use the rate limiter directly
 let limiter = ServerRateLimiter::new(60); // 60 requests per minute
@@ -7728,12 +7947,17 @@ if limiter.check_rate_limit() {
 } else {
     // Return 429 Too Many Requests
     // Header: Retry-After: <seconds until window resets>
+    println!("Retry-After: {}", limiter.retry_after_secs());
 }
 
 // The server applies this automatically:
-// - Each request increments the counter
-// - Counter resets every 60 seconds
-// - If counter > limit, respond with 429 + Retry-After header
+// - Each request counts against the total and against its client's own share,
+//   which is a quarter of the total and never under 10: here 15 a minute
+// - A counter resets 60 seconds after its window started
+// - Over either limit, the server responds 429 with a Retry-After header
+// - Clients are told apart by X-Forwarded-For, and only with `with_trust_proxy(true)`.
+//   Without it every request counts as the same client, so 15 a minute is the
+//   limit for the whole server.
 ```
 
 **Key types**: `ServerRateLimiter`, `ServerConfig`
@@ -7831,37 +8055,30 @@ for entry in &entries {
 
 ## 128. API Versioning
 
-**What**: All HTTP API endpoints are available at both their base path (e.g., `/chat`) and a versioned path (e.g., `/api/v1/chat`). Every response includes an `X-API-Version` header indicating the current API version. This dual-path scheme ensures backward compatibility: existing clients using base paths continue to work, while new clients can pin to a specific version.
+**What**: The server's own endpoints are available at both their base path (e.g., `/chat`) and a versioned path (e.g., `/api/v1/chat`). The version is in the path only: no response header carries it. One pair is not the same thing twice: `GET /models` returns this library's own list and `GET /api/v1/models` returns the OpenAI-format list. This dual-path scheme ensures backward compatibility: existing clients using base paths continue to work, while new clients can pin to a specific version.
 
-**Why**: API versioning is essential for production services that have multiple client versions in the wild. By serving both versioned and unversioned paths from the start, the crate avoids a breaking migration later. The `X-API-Version` header lets clients programmatically verify which version they are talking to.
+**Why**: API versioning is essential for production services that have multiple client versions in the wild. By serving both versioned and unversioned paths from the start, the crate avoids a breaking migration later.
 
 ```rust
 use ai_assistant::ServerConfig;
 
-let config = ServerConfig {
-    host: "127.0.0.1".to_string(),
-    port: 8080,
-    ..ServerConfig::default()
-};
+let config = ServerConfig::default()
+    .with_host("127.0.0.1".to_string())
+    .with_port(8080);
 
-// Both of these reach the same handler:
-//   POST /chat           -> chat handler (X-API-Version: v1)
-//   POST /api/v1/chat    -> chat handler (X-API-Version: v1)
+// These pairs reach the same handler:
+//   POST /chat                  and  POST /api/v1/chat
+//   POST /chat/stream           and  POST /api/v1/chat/stream   (SSE)
+//   GET  /health                and  GET  /api/v1/health
+//   GET  /config                and  GET  /api/v1/config
+//   GET  /metrics               and  GET  /api/v1/metrics
+//   GET  /sessions              and  GET  /api/v1/sessions
 //
-//   POST /chat/stream           -> SSE streaming handler
-//   POST /api/v1/chat/stream    -> SSE streaming handler
-//
-//   GET  /models                -> list models handler
-//   GET  /api/v1/models         -> list models handler
-//
-//   GET  /health                -> health check handler
-//   GET  /api/v1/health         -> health check handler
+// One pair does not:
+//   GET  /models                -> this library's own list: [{"name", "provider", "size"}]
+//   GET  /api/v1/models         -> the OpenAI list (same as GET /v1/models): {"object": "list", "data": [...]}
 
-// Response headers always include:
-//   X-API-Version: v1
-//
-// Future API versions (v2, v3, ...) will get separate paths
-// while v1 paths remain stable for backward compatibility.
+// The version is in the path only: no response header carries it.
 ```
 
 **Key types**: `ServerConfig`
@@ -8003,14 +8220,10 @@ Enable native TLS termination with the `server-tls` feature flag.
 ```rust
 use ai_assistant::server::{ServerConfig, TlsConfig};
 
-let config = ServerConfig {
-    tls: Some(TlsConfig {
-        cert_path: "/path/to/cert.pem".to_string(),
-        key_path: "/path/to/key.pem".to_string(),
-    }),
-    ..Default::default()
-};
+let config = ServerConfig::default()
+    .with_tls(Some(TlsConfig::new("/path/to/cert.pem", "/path/to/key.pem")));
 // Build with: cargo build --features "full,server-tls"
+// Without `server-tls` the setting is accepted and ignored: the server speaks plain HTTP.
 ```
 
 **Feature flags**: `server-tls`
@@ -8168,22 +8381,19 @@ let pipeline = RoutingPipeline::new(
 ### Bandit Strategies
 
 ```rust
-use ai_assistant::{BanditRouter, BanditConfig, BanditStrategy};
+use ai_assistant::{BanditConfig, BanditRouter, BanditStrategy};
 
 // Thompson Sampling (default, recommended)
 let config = BanditConfig::default();
 
 // UCB1 (deterministic, good for debugging)
-let config = BanditConfig {
-    strategy: BanditStrategy::Ucb1,
-    ..Default::default()
-};
+let config = BanditConfig::default().with_strategy(BanditStrategy::Ucb1);
 
 // Epsilon-Greedy (simplest)
-let config = BanditConfig {
-    strategy: BanditStrategy::EpsilonGreedy { epsilon: 0.1 },
-    ..Default::default()
-};
+let config = BanditConfig::default()
+    .with_strategy(BanditStrategy::EpsilonGreedy { epsilon: 0.1 });
+
+let router = BanditRouter::new(config);
 ```
 
 ### Export, Import & Merge
@@ -8429,31 +8639,27 @@ if let Some(report) = assistant.butler_advise() {
 
 ### Context-Aware Recommendations with AdvisorConfig
 
-For more targeted advice, provide an `AdvisorConfig` describing your deployment:
+For more targeted advice, provide an `AdvisorConfig` saying what is already switched on. It is not a description of your deployment: it cannot be told that this is production or that it handles user data, and the priority of each recommendation is fixed.
 
 ```rust
-use ai_assistant::{AiAssistant, AdvisorConfig};
+use ai_assistant::{AdvisorConfig, AiAssistant};
 
 let mut assistant = AiAssistant::default();
 
-let config = AdvisorConfig {
-    handles_user_data: true,         // Triggers Critical PII detection recommendation
-    needs_low_latency: true,         // Emphasizes caching and local routing
-    has_budget_constraints: true,    // Emphasizes cost optimization
-    production: true,                // Triggers HITL and audit logging recommendations
-    multi_user: true,                // Triggers RBAC and rate limiting
-    multi_node: false,               // Suppresses distributed/QUIC recommendations
-    active_features: vec![           // Features already compiled in
-        "security".into(),
-        "rag".into(),
-    ],
-    ..Default::default()
-};
+// AdvisorConfig says what is ALREADY switched on, so that the advisor can tell
+// what is left to do. Everything defaults to "not enabled".
+let config = AdvisorConfig::default()
+    .with_pii_detection_enabled(true)   // "Enable PII detection" (Critical) is marked as done
+    .with_rag_enabled(true)             // "Enable RAG for factual accuracy" is marked as done
+    .with_rate_limiting_enabled(true)   // "Enable request rate limiting" is marked as done
+    .with_active_features(vec![         // Features already compiled in
+        "prompt-signatures".into(),
+    ]);
 
 if let Some(report) = assistant.butler_advise_with_config(&config) {
-    // PII detection won't appear — "security" is in active_features
-    // RAG won't appear — "rag" is in active_features
-    // Distributed won't appear — multi_node is false
+    // PII detection, RAG and rate limiting won't appear: they are flagged as enabled
+    // Prompt optimisation won't appear: "prompt-signatures" is in active_features
+    // Content encryption WILL appear: it is only suggested once RAG is on
     for rec in report.pending() {
         println!("[{:?}] {}: {}", rec.priority, rec.title, rec.description);
     }
@@ -8504,20 +8710,18 @@ if let Some(report) = assistant.butler_advise() {
 You can also use the Butler and ButlerAdvisor types directly without going through AiAssistant:
 
 ```rust
-use ai_assistant::butler::{Butler, ButlerAdvisor, AdvisorConfig};
+use ai_assistant::butler::{AdvisorConfig, Butler};
 
-let butler = Butler::new();
+let mut butler = Butler::new();
 let env_report = butler.scan();
 
-// Without config (default context)
+// Without config (assumes nothing is enabled yet)
 let advisor_report = butler.advise(&env_report);
 
-// With config (context-aware)
-let config = AdvisorConfig {
-    production: true,
-    handles_user_data: true,
-    ..Default::default()
-};
+// With config (knows what is already enabled)
+let config = AdvisorConfig::default()
+    .with_pii_detection_enabled(true)
+    .with_audit_logging_enabled(true);
 let advisor_report = butler.advise_with_config(&env_report, &config);
 
 // Summary breakdown
@@ -8549,50 +8753,79 @@ The `eval-suite` feature provides a comprehensive benchmark framework for evalua
 | Suite | Focus | Description |
 |-------|-------|-------------|
 | `HumanEval` | Code generation | Python function synthesis from docstrings |
-| `MBPP` | Basic programming | Short Python programs from descriptions |
-| `MMLU` | General knowledge | Multi-task language understanding across 57 subjects |
-| `GSM8K` | Math reasoning | Grade-school math word problems |
-| `TruthfulQA` | Factual accuracy | Questions designed to test truthfulness vs. common misconceptions |
+| `Mbpp` | Basic programming | Short Python programs from descriptions |
+| `Mmlu` | General knowledge | Multi-task language understanding across 57 subjects |
+| `Gsm8k` | Math reasoning | Grade-school math word problems |
 | `LiveCodeBench` | Live coding | Real-time coding tasks with live evaluation |
 | `AiderPolyglot` | Multi-language | Cross-language coding assessment (Python, JS, Rust, Go, etc.) |
 | `TerminalBench` | Command-line | Shell and terminal interaction tasks |
-| `APPS` | Algorithms | Algorithm and competitive programming problems |
+| `Apps` | Algorithms | Algorithm and competitive programming problems |
 | `CodeContests` | Competitions | Contest-level programming challenges |
+
+The suite type is a label (the enum also has `SweBench`, `Arc`, `AgentBench`, `TaskBench`, `Gaia` and `Custom(String)`). The crate does not bundle or download any of these benchmarks: a dataset is whatever JSON/JSONL you load or build. The runner does not price its calls either, so `total_cost` is always 0.
 
 ### Running Benchmarks
 
 ```rust
-use ai_assistant::benchmark::{BenchmarkRunner, BenchmarkConfig};
 use ai_assistant::eval_suite::{
-    BenchmarkSuiteType, ComparisonMatrix, SubtaskAnalysis,
+    make_mc_problem, BenchmarkDataset, BenchmarkSuiteRunner, BenchmarkSuiteType, ComparisonConfig,
+    ComparisonMatrix, ModelIdentifier, RunConfig, Subtask, SubtaskAnalyzer,
 };
+use std::collections::HashMap;
 
-// Configure the benchmark
-let config = BenchmarkConfig {
-    suite: BenchmarkSuiteType::HumanEval,
-    num_samples: 50,
-    temperature: 0.2,
-    max_tokens: 1024,
-    ..Default::default()
-};
+// The problems: from a file of yours (BenchmarkDataset::from_jsonl(path, suite))
+// or built inline, as here
+let dataset = BenchmarkDataset::from_problems(
+    "capitals",
+    BenchmarkSuiteType::Mmlu,
+    vec![
+        make_mc_problem("q1", "Capital of France?", vec!["A) Paris", "B) Rome"], "A"),
+        make_mc_problem("q2", "Capital of Italy?", vec!["A) Paris", "B) Rome"], "B"),
+    ],
+);
 
-// Run benchmark with a model
-let runner = BenchmarkRunner::new();
-let result = runner.run(&config, &model_provider)?;
+// Configure the run
+let config = RunConfig::default()
+    .with_samples_per_problem(1)
+    .with_temperature(0.2)
+    .with_max_tokens(Some(1024))
+    .with_model_id(ModelIdentifier {
+        name: "llama3.1:8b".to_string(),
+        provider: "ollama".to_string(),
+        variant: None,
+    });
 
-println!("Suite: {:?}", result.suite);
-println!("Score: {:.1}%", result.overall_score * 100.0);
-println!("Mean latency: {:.0}ms", result.mean_latency_ms);
-println!("Total cost: ${:.4}", result.total_cost);
+// Run the benchmark. The runner reaches the model through a closure, prompt in and
+// answer out: this one is a stand-in that always answers "A".
+let runner = BenchmarkSuiteRunner::new(|_prompt: &str| -> Result<String, String> {
+    Ok("A".to_string())
+});
+let result = runner.run_dataset(&dataset, &config)?;
 
-// Compare multiple models
-let matrix = ComparisonMatrix::from_results(&[result_a, result_b, result_c]);
-println!("{}", matrix.to_markdown());
+println!("Suite: {}", result.suite_type);
+println!("Accuracy: {:.1}%", result.accuracy() * 100.0);
+println!("Mean latency: {:.0}ms", result.mean_latency_ms());
+println!("Total cost: ${:.4}", result.total_cost); // always 0: the runner does not price its calls
 
-// Per-subtask analysis
-let analysis = SubtaskAnalysis::from_results(&results);
-for perf in analysis.by_subtask() {
-    println!("{}: {:.1}%", perf.subtask, perf.score * 100.0);
+// Compare multiple models: one run per model over the same dataset
+// (here the same stand-in answers for both)
+let config_b = config.clone().with_model_id(ModelIdentifier {
+    name: "gpt-4o".to_string(),
+    provider: "openai".to_string(),
+    variant: None,
+});
+let result_b = runner.run_dataset(&dataset, &config_b)?;
+let runs = vec![result, result_b];
+let matrix = ComparisonMatrix::from_runs(&runs, &ComparisonConfig::default());
+println!("{}", matrix.to_json());
+
+// Per-subtask analysis: say which subtask each problem id exercises
+let mut tags: HashMap<String, Subtask> = HashMap::new();
+tags.insert("q1".to_string(), Subtask::InformationGathering);
+tags.insert("q2".to_string(), Subtask::ReasoningChain);
+let analysis = SubtaskAnalyzer::analyze(&runs, &tags);
+for perf in &analysis.performances {
+    println!("{} / {}: {:.1}%", perf.subtask, perf.model_id, perf.score * 100.0);
 }
 ```
 
@@ -8693,27 +8926,24 @@ Both also available at `/api/v1/` prefix.
 
 ```rust
 use ai_assistant::{AiServer, ServerConfig, ServerEnrichmentConfig};
-use ai_assistant::server::{
-    GuardrailEnrichmentConfig, RagEnrichmentConfig, CostEnrichmentConfig,
-};
 
-let config = ServerConfig {
-    host: "0.0.0.0".to_string(),
-    port: 8090,
-    enrichment: ServerEnrichmentConfig {
-        enable_guardrails: true,
-        enable_rag: true,
-        enable_memory: false,
-        block_on_input_violation: true,
-        redact_output_pii: true,
-        guardrail_threshold: 0.8,
-        ..Default::default()
-    },
-    ..Default::default()
-};
+// The enrichment configs have no `with_*` setters: start from the default and
+// assign the public fields.
+let mut enrichment = ServerEnrichmentConfig::default();
+enrichment.enable_guardrails = true;
+enrichment.enable_rag = true;
+enrichment.enable_memory = false;
+enrichment.block_on_input_violation = true;
+enrichment.redact_output_pii = true;
+enrichment.guardrail_threshold = 0.8;
+
+let config = ServerConfig::default()
+    .with_host("0.0.0.0".to_string())
+    .with_port(8090)
+    .with_enrichment(enrichment);
 
 let server = AiServer::new(config);
-let handle = server.start_background().unwrap();
+let handle = server.start_background()?;
 println!("OpenAI-compatible server at {}/v1/chat/completions", handle.url());
 ```
 
@@ -9097,52 +9327,51 @@ When the budget is exceeded, the server returns HTTP 429 with:
 
 ### Backward Compatibility
 
-All 46 sub-config fields use `#[serde(default)]`. An empty JSON `{}` or old 6-field config works exactly as before — all sub-features disabled.
+All 54 sub-config fields use `#[serde(default)]`. An empty JSON `{}` or old 6-field config works exactly as before — all sub-features disabled.
 
 ### Programmatic Configuration
 
 ```rust
 use ai_assistant::{
-    ServerConfig, ServerEnrichmentConfig,
-    GuardrailEnrichmentConfig, RagEnrichmentConfig, CostEnrichmentConfig,
-    ThinkingEnrichmentConfig,
+    CostEnrichmentConfig, GuardrailEnrichmentConfig, RagEnrichmentConfig, ServerConfig,
+    ServerEnrichmentConfig, ThinkingEnrichmentConfig,
 };
 
-let config = ServerConfig {
-    port: 8090,
-    enrichment: ServerEnrichmentConfig {
-        enable_guardrails: true,
-        enable_rag: true,
-        guardrails: GuardrailEnrichmentConfig {
-            attack_guard: true,
-            pii_guard: true,
-            toxicity_guard: false,    // disable toxicity checking
-            rate_limit_guard: true,   // enable rate limiting
-            rate_limit_max_requests: 100,
-            blocked_patterns: vec!["DROP TABLE".into(), "rm -rf".into()],
-            output_pii_action: "block".to_string(),  // block instead of redact
-            ..Default::default()
-        },
-        rag: RagEnrichmentConfig {
-            knowledge_rag: true,
-            top_k_chunks: 10,
-            min_relevance_score: 0.3,
-            ..Default::default()
-        },
-        cost: CostEnrichmentConfig {
-            enabled: true,
-            daily_limit: Some(10.0),
-            monthly_limit: Some(100.0),
-            ..Default::default()
-        },
-        thinking: ThinkingEnrichmentConfig {
-            enabled: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    },
-    ..Default::default()
-};
+// The enrichment configs have no `with_*` setters: start from the default and
+// assign the public fields.
+let mut guardrails = GuardrailEnrichmentConfig::default();
+guardrails.attack_guard = true;
+guardrails.pii_guard = true;
+guardrails.toxicity_guard = false;    // disable toxicity checking
+guardrails.rate_limit_guard = true;   // enable rate limiting
+guardrails.rate_limit_max_requests = 100;
+guardrails.blocked_patterns = vec!["DROP TABLE".into(), "rm -rf".into()];
+guardrails.output_pii_action = "block".to_string();  // block instead of redact
+
+let mut rag = RagEnrichmentConfig::default();
+rag.knowledge_rag = true;
+rag.top_k_chunks = 10;
+rag.min_relevance_score = 0.3;
+
+let mut cost = CostEnrichmentConfig::default();
+cost.enabled = true;
+cost.daily_limit = Some(10.0);
+cost.monthly_limit = Some(100.0);
+
+let mut thinking = ThinkingEnrichmentConfig::default();
+thinking.enabled = true;
+
+let mut enrichment = ServerEnrichmentConfig::default();
+enrichment.enable_guardrails = true;
+enrichment.enable_rag = true;
+enrichment.guardrails = guardrails;
+enrichment.rag = rag;
+enrichment.cost = cost;
+enrichment.thinking = thinking;
+
+let config = ServerConfig::default()
+    .with_port(8090)
+    .with_enrichment(enrichment);
 ```
 
 ### What Each Sub-Config Controls
@@ -10037,40 +10266,50 @@ Each log entry contains:
 The `LogCollector` buffers log entries from all nodes and provides:
 - `add_entry()` — add a local log entry
 - `merge_remote_logs()` — incorporate logs returned by remote nodes
-- `get_unified_view()` — returns all entries for a trace, sorted by timestamp
-- `export_json()` / `export_text()` / `export_csv()` — export in multiple formats
-- Automatic retention and eviction based on configuration limits
+- `get_unified_log()` — returns all entries for a trace, sorted by timestamp
+- `export_trace(trace_id, ExportFormat::Json | Text | Csv)` — export in multiple formats
+- Eviction by count when the configured limits are reached. Retention by time is not automatic: call `cleanup_expired()` yourself
 
 ### Configuration
 ```rust
-use ai_assistant::{LogCollector, LogCollectorConfig, LogLevel};
-
-let config = LogCollectorConfig {
-    min_level: LogLevel::Info,         // Collect Info and above
-    share_logs: true,                   // Allow remote nodes to return logs
-    retention_secs: 3600,               // Keep logs for 1 hour
-    max_entries_per_trace: 10_000,      // Bound memory per trace
-    ..LogCollectorConfig::default()     // enabled, max_active_traces
+use ai_assistant::distributed_log::{
+    generate_trace_id, DistributedLogEntry, ExportFormat, LogCollector, LogCollectorConfig,
+    LogLevel,
 };
 
-let mut collector = LogCollector::new(config);
+let config = LogCollectorConfig::default()   // enabled, max_active_traces: 100
+    .with_min_level(LogLevel::Info)          // `log()` drops what is below Info
+    .with_share_logs(true)                   // Hand this node's logs to remote nodes that ask
+    .with_retention_secs(3600)               // What `cleanup_expired()` keeps: 1 hour since the last entry
+    .with_max_entries_per_trace(10_000);     // Bound memory per trace
+
+// One collector per node; every operation gets a trace id
+let mut collector = LogCollector::new("node-A", config);
+let trace_id = generate_trace_id();
 
 // Add local entries
-collector.add_entry(trace_id, "node-A", "span-1", LogLevel::Info, "Starting task distribution");
+collector.log(&trace_id, LogLevel::Info, "task.distribute", "Starting task distribution");
 
-// Merge logs received from remote nodes
-collector.merge_remote_logs(trace_id, remote_node_logs);
+// Merge logs received from remote nodes (a stand-in for what node B sent back)
+let remote_node_logs = vec![DistributedLogEntry::new(
+    &trace_id,
+    "node-B",
+    LogLevel::Info,
+    "llm.generate",
+    "Generated the answer",
+)];
+collector.merge_remote_logs(&trace_id, remote_node_logs);
 
 // Get unified, time-sorted view
-let unified = collector.get_unified_view(trace_id);
+let unified = collector.get_unified_log(&trace_id);
 for entry in &unified {
-    println!("[{}] {} @ {}: {}", entry.level, entry.node_id, entry.timestamp, entry.operation);
+    println!("[{}] {} @ {}: {}", entry.level, entry.node_id, entry.timestamp_ms, entry.operation);
 }
 
 // Export
-let json = collector.export_json(trace_id);
-let text = collector.export_text(trace_id);
-let csv = collector.export_csv(trace_id);
+let json = collector.export_trace(&trace_id, ExportFormat::Json);
+let text = collector.export_trace(&trace_id, ExportFormat::Text);
+let csv = collector.export_trace(&trace_id, ExportFormat::Csv);
 ```
 
 ### Testing
@@ -10217,28 +10456,43 @@ registry.register_map("word-count", Box::new(|chunk: &DataChunk| {
 `execute_distributed_with_results()` splits work between local and remote nodes:
 
 ```rust
-use ai_assistant::MapReduceJob;
+use ai_assistant::{DataChunk, MapOutput, MapReduceBuilder};
 
-let mut job = MapReduceJob::new("word-count");
-job.add_chunks(chunks); // all input data
+// A job carries its own map and reduce functions; this one is built in, with id
+// "word_count". The remote workers must have registered the same map function
+// under that id.
+let mut job = MapReduceBuilder::word_count();
+// all input data
+job.add_inputs(vec![
+    DataChunk::new("chunk_0", b"hello world".to_vec()),
+    DataChunk::new("chunk_1", b"hello rust".to_vec()),
+    DataChunk::new("chunk_2", b"rust world".to_vec()),
+    DataChunk::new("chunk_3", b"hello again".to_vec()),
+]);
 
 // Calculate distribution: 1 local + N remote workers
+let remote_peers = vec!["peer-1"]; // stand-in for the peers your network layer knows
 let total_workers = remote_peers.len() + 1;
-let local_count = job.local_chunk_count(total_workers);
-let remote = job.remote_chunks(total_workers);
+let local_count = job.local_chunk_count(total_workers); // 2 of the 4 chunks
+let remote = job.remote_chunks(0, total_workers); // the chunks for remote peer 0
+println!("{} chunks stay here, {} go to peer 0", local_count, remote.len());
 
 // Send remote chunks as MapTask messages via network...
-// Meanwhile, execute local chunks + merge remote results:
-let results = job.execute_distributed_with_results(
-    local_count,
-    &peer_map_results, // HashMap<chunk_id, Vec<MapOutput>>
-);
+// Stand-in for what comes back: one Vec<MapOutput> per chunk the peer mapped.
+let peer_map_results: Vec<Vec<MapOutput>> = vec![
+    vec![MapOutput::from_string("rust", "1"), MapOutput::from_string("world", "1")],
+    vec![MapOutput::from_string("hello", "1"), MapOutput::from_string("again", "1")],
+];
+
+// Map the local chunks, merge the remote results, reduce. A chunk whose peer
+// never answered is simply missing: map it here before calling this.
+let results = job.execute_distributed_with_results(local_count, peer_map_results)?;
 ```
 
 ### Fallback Behavior
 
-- **No peers available**: All chunks processed locally with rayon (identical to `execute()`)
-- **Peer timeout**: Failed remote chunks re-executed locally
+- **No peers available**: pass `job.local_chunk_count(1)`, which is every chunk, and all of them are processed locally with rayon (identical to `execute()`). The function does not do this for you: it maps only the first `local_chunk_count` chunks, whatever `peer_map_results` holds
+- **Peer timeout**: not handled. A chunk whose peer never answered is missing from the result, without an error; map it locally before calling
 - **Self always works**: Local node always processes its share, even with remote peers
 
 ### Testing
@@ -10736,22 +10990,19 @@ Configurable behavior when an LLM provider returns HTTP 429.
 ### Strategies
 
 ```rust
-use ai_assistant::{RetryConfig, RateLimitStrategy};
+use ai_assistant::{RateLimitStrategy, RetryConfig};
 
 // Default: normal exponential backoff
 let config = RetryConfig::default(); // RateLimitStrategy::Retry
 
 // Wait for provider to reset (single-provider setup)
-let config = RetryConfig::patient(); // WaitForReset(300s max, 60s default)
+let config = RetryConfig::patient(); // WaitForReset { max_wait_secs: 300, default_wait_secs: 60 }
 
 // Skip immediately to next provider
 let config = RetryConfig::fast(); // ImmediateFallback
 
 // Ask the user what to do
-let config = RetryConfig {
-    rate_limit_strategy: RateLimitStrategy::AskUser,
-    ..RetryConfig::default()
-};
+let config = RetryConfig::default().with_rate_limit_strategy(RateLimitStrategy::AskUser);
 ```
 
 ### User Decision Callback
@@ -11172,7 +11423,10 @@ cargo run --bin ai_virtual_mic --features audio-io
 ## 185. LLM Enhancement — Optional Module Improvement
 
 ```rust
-use ai_assistant::{LlmEnhancer, MockLlm, LlmEnhancementConfig};
+use ai_assistant::conversation_compaction::{
+    CompactableMessage, CompactionConfig, ConversationCompactor,
+};
+use ai_assistant::{LlmEnhancer, MockLlm};
 
 // The LlmEnhancer trait — implement for your LLM provider
 struct MyLlm;
@@ -11186,30 +11440,33 @@ impl LlmEnhancer for MyLlm {
 
 // Enable LLM enhancement on any module
 // Example: conversation compaction with LLM summarization
-use ai_assistant::conversation_compaction::{CompactionConfig, ConversationCompactor};
-
-let config = CompactionConfig {
-    llm_enhanced: true,  // Enable LLM enhancement
-    ..Default::default()
-};
+let mut config = CompactionConfig::default(); // no setter for this field: assign it
+config.llm_enhanced = true; // Enable LLM enhancement
 let compactor = ConversationCompactor::new(config);
 
-// With LLM: gets abstractive summary
-let result = compactor.compact_with_llm(messages, Some(&MyLlm));
+// A conversation long enough to be compacted (more than the 20 messages kept by default)
+let messages: Vec<CompactableMessage> = (0..30)
+    .map(|i| CompactableMessage::new("user", &format!("Message {}", i)))
+    .collect();
+
+// With LLM: the model rewrites the heuristic summary line. It is not shown the
+// messages that were removed.
+let result = compactor.compact_with_llm(messages.clone(), Some(&MyLlm));
 
 // Without LLM: falls back to heuristic (counts + topics)
-let result = compactor.compact_with_llm(messages, None);
+let result = compactor.compact_with_llm(messages.clone(), None);
 
 // For testing: use MockLlm
 let mock = MockLlm::new("{\"summary\": \"Test summary\"}");
-let result = compactor.compact_with_llm(messages, Some(&mock));
+let result = compactor.compact_with_llm(messages.clone(), Some(&mock));
+assert_eq!(result.summary.as_deref(), Some("Test summary"));
 ```
 
 ### All 17 LLM-Enhanced Modules
 
 | Module | Method | What it does with LLM |
 |--------|--------|-----------------------|
-| Conversation Compaction | `compact_with_llm()` | Abstractive summary of removed messages |
+| Conversation Compaction | `compact_with_llm()` | The model rewrites the heuristic summary line as a paragraph (it is not shown the removed messages) |
 | Entity Extraction | `extract_entities_with_llm()` | NER: person, org, location, date, concept |
 | Intent Classification | `classify_with_llm()` | Semantic intent + confidence |
 | Query Expansion | `expand_with_llm_enhancer()` | LLM paraphrasing for RAG queries |
@@ -11556,24 +11813,23 @@ Table stays local — no network required. Beacons still coordinate via audio.
 
 ## 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75)
 
-`ai_assistant` ships with a fully integrated cost dashboard: every LLM call is auto-recorded, daily/monthly budgets are enforced, future spend is projected from session rates, and the allocator tells you how many tokens it saved. All of this runs inside the same process — no external SaaS, no LangSmith.
+`ai_assistant` ships with a fully integrated cost dashboard: every completed chat response is recorded (with estimated token counts), daily/monthly budgets are tracked against it, future spend is projected from session rates, and the allocator tells you how many tokens it saved. All of this runs inside the same process — no external SaaS, no LangSmith.
 
 ### Enable Cost Tracking
 
 Wire a `CostDashboard` into `AiAssistant` via the builder. Once enabled, every successful response from `poll_response()` records an entry automatically.
 
 ```rust
-use ai_assistant::{AiAssistant, AiConfig, CostAwareConfig};
+use ai_assistant::{AiAssistant, CostAwareConfig};
 
-let cost = CostAwareConfig {
-    enabled: true,
-    daily_budget: Some(5.00),       // USD
-    monthly_budget: Some(100.00),
-    per_request_limit: Some(0.50),
-    alert_threshold_pct: 80,
-};
+let cost = CostAwareConfig::default()
+    .with_enabled(true)
+    .with_daily_budget(Some(5.00))       // USD
+    .with_monthly_budget(Some(100.00))
+    .with_per_request_limit(Some(0.50))
+    .with_alert_threshold_pct(0.8);      // a fraction of the budget, not a percentage
 
-let assistant = AiAssistant::new(AiConfig::default())
+let assistant = AiAssistant::new()
     .with_cost_config(cost);
 ```
 
