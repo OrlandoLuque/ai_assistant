@@ -23,7 +23,23 @@ use crate::error::{AiError, AiResult, SerializationError};
 
 // ── Known valid values ──────────────────────────────────────────────────────
 
-const KNOWN_ROLES: &[&str] = &["Analyst", "Manager", "Worker", "Expert", "Validator"];
+/// The role names that have a role of their own behind them. Matching is
+/// case-insensitive. It must stay aligned with `agent_wiring::parse_agent_role`,
+/// which a test there checks: until V571 this list had five names, three of
+/// them the parser's and one, "Expert", that the parser did not know, while
+/// the parser's "researcher", "writer", "reviewer", "executor" and
+/// "coordinator" got an "unknown role" warning here.
+pub(crate) const KNOWN_ROLES: &[&str] = &[
+    "coordinator",
+    "manager",
+    "researcher",
+    "analyst",
+    "writer",
+    "reviewer",
+    "executor",
+    "worker",
+    "validator",
+];
 // Accepted autonomy-level strings. Must stay aligned with
 // `agent_wiring::parse_autonomy_level`, which collapses these synonyms to
 // three runtime variants (`AutonomyLevel::Paranoid | Normal | Autonomous`).
@@ -71,7 +87,9 @@ pub struct AgentDefinition {
 pub struct AgentSpec {
     /// Unique agent name (must be non-empty).
     pub name: String,
-    /// Role: "Analyst", "Manager", "Worker", "Expert", or "Validator".
+    /// Role: "coordinator" (or "manager"), "researcher", "analyst", "writer",
+    /// "reviewer", "executor" (or "worker") or "validator", in any case. Any
+    /// other text is allowed and gets the general prompt, with a warning.
     #[serde(default)]
     pub role: Option<String>,
     /// Human-readable description.
@@ -195,16 +213,197 @@ pub struct ValidationWarning {
 /// subset.
 pub struct AgentDefinitionLoader;
 
+/// What a loader does with a field the definition format does not have (V571).
+///
+/// Until V571 it was dropped without a word, whatever it was. The guide itself
+/// wrote `forbidden_patterns` for `blocked_patterns`, and the list of patterns
+/// the reader thought they had blocked was simply not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum UnknownFields {
+    /// The definition is refused, naming every such field. The default.
+    #[default]
+    Reject,
+    /// The definition loads and each such field is a warning.
+    Warn,
+}
+
+/// A definition with every field present, so that what it serialises to is the
+/// whole set of fields the format has. The literals are exhaustive on purpose:
+/// a field added to any of these types does not compile until it is here.
+fn every_field() -> AgentDefinition {
+    AgentDefinition {
+        agent: AgentSpec {
+            name: String::new(),
+            role: Some(String::new()),
+            description: Some(String::new()),
+            system_prompt: Some(String::new()),
+            model: Some(String::new()),
+            temperature: Some(0.0),
+            max_tokens: Some(0),
+            top_p: Some(0.0),
+            autonomy_level: Some(String::new()),
+            #[cfg(feature = "vision")]
+            accepts_images: false,
+            #[cfg(feature = "vision")]
+            max_images_per_request: Some(0),
+        },
+        tools: vec![ToolRef {
+            name: String::new(),
+            needs_approval: false,
+            description: Some(String::new()),
+            timeout_ms: Some(0),
+        }],
+        memory: Some(MemorySpec {
+            memory_type: String::new(),
+            max_episodes: Some(0),
+            max_procedures: Some(0),
+            max_entities: Some(0),
+            consolidation_enabled: false,
+        }),
+        guardrails: Some(GuardrailSpec {
+            max_tokens_per_response: Some(0),
+            block_pii: false,
+            max_turns: Some(0),
+            blocked_patterns: Vec::new(),
+            require_approval_for_destructive: false,
+        }),
+        metadata: Some(HashMap::new()),
+    }
+}
+
+/// Fields of `agent` that exist only in a build with the `vision` feature. In
+/// a build without it they are not unknown, they are unavailable: a warning,
+/// never a refusal, so that one definition file serves both builds.
+#[cfg(not(feature = "vision"))]
+const VISION_ONLY_FIELDS: &[&str] = &["agent.accepts_images", "agent.max_images_per_request"];
+
+/// The fields of `given` that `known` does not have, as dotted paths
+/// (`guardrails.forbidden_patterns`, `tools[1].needs_aproval`). `metadata` is a
+/// free map and anything goes in it.
+fn unknown_fields(
+    given: &serde_json::Value,
+    known: &serde_json::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    match (given, known) {
+        (serde_json::Value::Object(given), serde_json::Value::Object(known)) => {
+            for (key, value) in given {
+                let here = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                if here == "metadata" {
+                    continue;
+                }
+                match known.get(key) {
+                    Some(known) => unknown_fields(value, known, &here, out),
+                    None => out.push(here),
+                }
+            }
+        }
+        (serde_json::Value::Array(given), serde_json::Value::Array(known)) => {
+            if let Some(known) = known.first() {
+                for (i, value) in given.iter().enumerate() {
+                    unknown_fields(value, known, &format!("{path}[{i}]"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 impl AgentDefinitionLoader {
-    /// Parse an [`AgentDefinition`] from a JSON string.
+    /// Parse an [`AgentDefinition`] from a JSON string. A field the format
+    /// does not have is an error that names it (V571); to load it with a
+    /// warning instead, use [`from_json_with`](Self::from_json_with).
     pub fn from_json(content: &str) -> AiResult<AgentDefinition> {
-        serde_json::from_str(content).map_err(|e| {
+        Self::from_json_with(content, UnknownFields::Reject).map(|(definition, _)| definition)
+    }
+
+    /// [`from_json`](Self::from_json), choosing what an unknown field is
+    /// (V571). Returns the definition and the warnings of the load itself:
+    /// the unknown fields under [`UnknownFields::Warn`], and the fields that
+    /// need a feature this build does not have.
+    pub fn from_json_with(
+        content: &str,
+        unknown: UnknownFields,
+    ) -> AiResult<(AgentDefinition, Vec<ValidationWarning>)> {
+        let value: serde_json::Value = serde_json::from_str(content).map_err(|e| {
             AiError::Serialization(SerializationError {
                 format: "JSON".to_string(),
                 operation: "deserialize".to_string(),
                 reason: e.to_string(),
             })
-        })
+        })?;
+        Self::from_value(value, "JSON", unknown)
+    }
+
+    /// The one place a parsed document becomes a definition.
+    fn from_value(
+        value: serde_json::Value,
+        format: &str,
+        unknown: UnknownFields,
+    ) -> AiResult<(AgentDefinition, Vec<ValidationWarning>)> {
+        let refused = |reason: String| {
+            AiError::Serialization(SerializationError {
+                format: format.to_string(),
+                operation: "deserialize".to_string(),
+                reason,
+            })
+        };
+        let known = serde_json::to_value(every_field()).map_err(|e| refused(e.to_string()))?;
+        let mut found = Vec::new();
+        unknown_fields(&value, &known, "", &mut found);
+
+        let mut warnings = Vec::new();
+        #[cfg(not(feature = "vision"))]
+        found.retain(|field| {
+            if VISION_ONLY_FIELDS.contains(&field.as_str()) {
+                warnings.push(ValidationWarning {
+                    field: field.clone(),
+                    message: "this field needs the `vision` feature, which this build does not \
+                              have; it is ignored"
+                        .to_string(),
+                    severity: WarningSeverity::Warning,
+                });
+                false
+            } else {
+                true
+            }
+        });
+
+        if !found.is_empty() {
+            match unknown {
+                UnknownFields::Reject => {
+                    return Err(refused(format!(
+                        "unknown field{}: {}. A field the format does not have is refused so that \
+                         a misspelt one is not silently dropped; load with UnknownFields::Warn to \
+                         accept it",
+                        if found.len() == 1 { "" } else { "s" },
+                        found
+                            .iter()
+                            .map(|f| format!("`{f}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )));
+                }
+                UnknownFields::Warn => {
+                    for field in found {
+                        warnings.push(ValidationWarning {
+                            field,
+                            message: "unknown field; it is ignored".to_string(),
+                            severity: WarningSeverity::Warning,
+                        });
+                    }
+                }
+            }
+        }
+
+        let definition = serde_json::from_value(value).map_err(|e| refused(e.to_string()))?;
+        Ok((definition, warnings))
     }
 
     /// Parse an [`AgentDefinition`] from a basic TOML subset.
@@ -219,22 +418,36 @@ impl AgentDefinitionLoader {
     ///
     /// Inline tables, multi-line strings, dates, and other advanced TOML
     /// features are **not** supported.
+    ///
+    /// A field the format does not have is an error that names it (V571);
+    /// see [`from_toml_with`](Self::from_toml_with).
     pub fn from_toml(content: &str) -> AiResult<AgentDefinition> {
+        Self::from_toml_with(content, UnknownFields::Reject).map(|(definition, _)| definition)
+    }
+
+    /// [`from_toml`](Self::from_toml), choosing what an unknown field is (V571).
+    pub fn from_toml_with(
+        content: &str,
+        unknown: UnknownFields,
+    ) -> AiResult<(AgentDefinition, Vec<ValidationWarning>)> {
         let value = Self::parse_toml_to_json_value(content)?;
-        serde_json::from_value(value).map_err(|e| {
-            AiError::Serialization(SerializationError {
-                format: "TOML".to_string(),
-                operation: "deserialize".to_string(),
-                reason: e.to_string(),
-            })
-        })
+        Self::from_value(value, "TOML", unknown)
     }
 
     /// Parse from a file, auto-detecting the format by extension.
     ///
     /// `.json` is parsed as JSON; `.toml` is parsed as the basic TOML subset.
-    /// Other extensions produce an error.
+    /// Other extensions produce an error. A field the format does not have is
+    /// an error that names it (V571); see [`from_file_with`](Self::from_file_with).
     pub fn from_file(path: &str) -> AiResult<AgentDefinition> {
+        Self::from_file_with(path, UnknownFields::Reject).map(|(definition, _)| definition)
+    }
+
+    /// [`from_file`](Self::from_file), choosing what an unknown field is (V571).
+    pub fn from_file_with(
+        path: &str,
+        unknown: UnknownFields,
+    ) -> AiResult<(AgentDefinition, Vec<ValidationWarning>)> {
         let content = std::fs::read_to_string(path).map_err(|e| {
             AiError::Serialization(SerializationError {
                 format: "file".to_string(),
@@ -244,9 +457,9 @@ impl AgentDefinitionLoader {
         })?;
 
         if path.ends_with(".json") {
-            Self::from_json(&content)
+            Self::from_json_with(&content, unknown)
         } else if path.ends_with(".toml") {
-            Self::from_toml(&content)
+            Self::from_toml_with(&content, unknown)
         } else {
             Err(AiError::Serialization(SerializationError {
                 format: "file".to_string(),
@@ -310,11 +523,12 @@ impl AgentDefinitionLoader {
 
         // ── agent.role ─────────────────────────────────────────────────
         if let Some(ref role) = def.agent.role {
-            if !KNOWN_ROLES.contains(&role.as_str()) {
+            if !KNOWN_ROLES.contains(&role.to_lowercase().as_str()) {
                 warnings.push(ValidationWarning {
                     field: "agent.role".to_string(),
                     message: format!(
-                        "unknown role '{}'; known roles: {}",
+                        "role '{}' has no role of its own and gets the general prompt; \
+                         the ones that do: {}",
                         role,
                         KNOWN_ROLES.join(", ")
                     ),
@@ -885,6 +1099,132 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.field == "agent.role" && w.severity == WarningSeverity::Warning));
+    }
+
+    // ── Fields the format does not have (V571) ──────────────────────────
+
+    /// A definition with three misspelt fields: one at the top, one inside
+    /// `guardrails` and one in the second tool.
+    const MISSPELT: &str = r#"{
+        "agent": { "name": "auditor" },
+        "tools": [
+            { "name": "read_file" },
+            { "name": "write_file", "needs_aproval": true }
+        ],
+        "guardrails": { "forbidden_patterns": ["rm -rf"] },
+        "guardrail": {},
+        "metadata": { "anything": "goes here" }
+    }"#;
+
+    #[test]
+    fn a_field_the_format_does_not_have_is_refused_and_named() {
+        // Until V571 these three loaded without a word, and the reader's list
+        // of blocked patterns and their approval flag were simply not there.
+        let err = AgentDefinitionLoader::from_json(MISSPELT)
+            .expect_err("three unknown fields")
+            .to_string();
+        for field in [
+            "`guardrails.forbidden_patterns`",
+            "`tools[1].needs_aproval`",
+            "`guardrail`",
+        ] {
+            assert!(err.contains(field), "{field} is not named in: {err}");
+        }
+        assert!(!err.contains("metadata"), "metadata is a free map: {err}");
+        assert!(!err.contains("tools[0]"), "{err}");
+    }
+
+    #[test]
+    fn asked_to_warn_an_unknown_field_loads_and_is_a_warning() {
+        let (definition, warnings) =
+            AgentDefinitionLoader::from_json_with(MISSPELT, UnknownFields::Warn).expect("loads");
+        assert_eq!(definition.agent.name, "auditor");
+        assert_eq!(definition.tools.len(), 2);
+        // What was misspelt is still not applied: the warning is the point.
+        assert!(!definition.tools[1].needs_approval);
+        assert!(definition
+            .guardrails
+            .expect("there")
+            .blocked_patterns
+            .is_empty());
+
+        let mut fields: Vec<&str> = warnings.iter().map(|w| w.field.as_str()).collect();
+        fields.sort_unstable();
+        assert_eq!(
+            fields,
+            vec![
+                "guardrail",
+                "guardrails.forbidden_patterns",
+                "tools[1].needs_aproval"
+            ]
+        );
+        assert!(warnings
+            .iter()
+            .all(|w| w.severity == WarningSeverity::Warning));
+    }
+
+    #[test]
+    fn the_default_is_to_refuse_and_every_real_field_is_accepted() {
+        assert_eq!(UnknownFields::default(), UnknownFields::Reject);
+        // A definition with every field the format has is not refused.
+        let whole = serde_json::to_string(&every_field()).expect("serialises");
+        let (_, warnings) =
+            AgentDefinitionLoader::from_json_with(&whole, UnknownFields::Reject).expect("known");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_misspelt_field_is_refused_in_toml_and_from_a_file_too() {
+        let toml = "[agent]\nname = \"auditor\"\n\n[guardrails]\nforbidden_patterns = \"x\"\n";
+        let err = AgentDefinitionLoader::from_toml(toml)
+            .expect_err("unknown field")
+            .to_string();
+        assert!(err.contains("`guardrails.forbidden_patterns`"), "{err}");
+        let (definition, warnings) =
+            AgentDefinitionLoader::from_toml_with(toml, UnknownFields::Warn).expect("loads");
+        assert_eq!(definition.agent.name, "auditor");
+        assert_eq!(warnings.len(), 1);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("agent.json");
+        std::fs::write(&path, MISSPELT).expect("written");
+        let path = path.to_string_lossy().into_owned();
+        assert!(AgentDefinitionLoader::from_file(&path).is_err());
+        let (_, warnings) =
+            AgentDefinitionLoader::from_file_with(&path, UnknownFields::Warn).expect("loads");
+        assert_eq!(warnings.len(), 3);
+    }
+
+    #[test]
+    fn a_role_is_known_in_any_case_and_an_unknown_one_is_only_a_warning() {
+        let warnings_for = |role: &str| {
+            let json = format!(r#"{{ "agent": {{ "name": "x", "role": "{role}" }} }}"#);
+            let def = AgentDefinitionLoader::from_json(&json).expect("parses");
+            AgentDefinitionLoader::validate(&def).expect("validates")
+        };
+        for role in [
+            "Analyst",
+            "analyst",
+            "RESEARCHER",
+            "Writer",
+            "executor",
+            "Manager",
+        ] {
+            assert!(
+                warnings_for(role).iter().all(|w| w.field != "agent.role"),
+                "{role} is a role the wiring knows"
+            );
+        }
+        // "Expert" was on the list until V571 and the wiring never knew it.
+        for role in ["Expert", "wizard"] {
+            let warnings = warnings_for(role);
+            let about_role: Vec<_> = warnings
+                .iter()
+                .filter(|w| w.field == "agent.role")
+                .collect();
+            assert_eq!(about_role.len(), 1, "{role}");
+            assert_eq!(about_role[0].severity, WarningSeverity::Warning);
+        }
     }
 
     // ── 8. Validate unknown autonomy level (an error since V567) ────────

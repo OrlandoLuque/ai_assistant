@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v455 (2026-12-30) - V571: un campo mal escrito en una definicion de agente se descartaba sin decir nada; ahora es un error que lo nombra, o un aviso si se pide (0.2.538)
+
+Decidido por el autor el 29/12: configurable, por defecto error; la otra opcion
+es aviso.
+
+`AgentDefinitionLoader` aceptaba cualquier campo que el formato no tuviera y lo
+tiraba. La propia guia escribia `forbidden_patterns` por `blocked_patterns`: la
+definicion se cargaba y la lista de patrones que el lector creia bloqueados no
+estaba en ningun sitio. Con las barreras aplicadas desde V570, una errata asi es
+una barrera que no existe.
+
+- `from_json`, `from_toml` y `from_file` **rechazan** la definicion y nombran
+  cada campo desconocido por su ruta: `guardrails.forbidden_patterns`,
+  `tools[1].needs_aproval`.
+- `from_json_with(.., UnknownFields::Warn)` y sus dos hermanas la cargan y
+  devuelven esos campos como avisos.
+- `metadata` es un mapa libre y admite lo que sea.
+- Los campos que solo existen con la feature `vision` no son desconocidos en una
+  compilacion sin ella: son un aviso, nunca un rechazo, para que el mismo
+  fichero sirva a las dos.
+
+El conjunto de campos conocidos no es una lista escrita a mano: sale de
+serializar una definicion con todos sus campos, construida con literales
+completos, asi que anadir un campo a un tipo no compila hasta ponerlo ahi.
+
+**De paso, los roles.** El validador tenia cinco roles «conocidos» y el codigo
+que los usa nueve, con tres en comun: «Expert» pasaba la validacion y no tenia
+rol propio, y «researcher», «writer», «reviewer», «executor» y «coordinator»
+daban aviso de rol desconocido teniendolo. Ahora hay una lista, sin distinguir
+mayusculas, y una prueba que la compara con el analizador.
+
+**Lo que NO es:** un rol que no esta en la lista sigue siendo solo un aviso: un
+rol propio es legitimo y recibe el prompt general. Puede romper definiciones
+existentes que lleven campos de mas; para eso esta `UnknownFields::Warn`. No
+comprueba los ejemplos de definiciones que hay en la documentacion.
+
+**Verificacion:** 5 pruebas en `agent_definition` y 6 mutaciones en
+`agent_definition_fields.toml`, mueren las 6. La prueba que compara la lista de
+roles con el analizador esta en `agent_wiring.rs` y entra con el commit de V572,
+que toca el mismo fichero.
+Bateria de puertas sobre el arbol que lleva tambien V572: 37 de 37 en verde.
+Tests medidos en esa bateria: 9.424 con `FEATURES_STD` (+8 entre los dos cambios;
+4 ignorados) y 5.417 con el minimo (+5: `agent_definition` no depende de ninguna
+feature). Las cifras publicas se actualizan con el ultimo cambio de la noche.
+
 ## [Unreleased] - v454 (2026-12-30) - V570: las barreras de una definicion de agente se leian y no se aplicaban; ahora bloquean, y una definicion autonoma deja de aprobarse a si misma (0.2.537)
 
 Decidido por el autor el 29/12. Una `AgentDefinition` admitia cuatro campos de

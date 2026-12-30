@@ -1,0 +1,68 @@
+# Los campos que el formato de una definicion de agente no tiene (V571).
+#
+# Hasta V571 un campo desconocido en el JSON o el TOML de una definicion se
+# descartaba sin decir nada. La propia guia escribia `forbidden_patterns` por
+# `blocked_patterns`, y la lista de patrones que el lector creia bloqueados no
+# estaba. Ahora es un error que nombra el campo, o un aviso si se pide. Y la
+# lista de roles «conocidos» del validador no era la del codigo que los usa.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_definition_fields.toml
+
+features = "full"
+filter = "agent_definition"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::a_field_the_format_does_not_have_is_refused_and_named"
+invariant = "un campo que el formato no tiene hace que la definicion se rechace"
+before = '''        if !found.is_empty() {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::a_field_the_format_does_not_have_is_refused_and_named"
+invariant = "un campo desconocido dentro de un elemento de una lista tambien se encuentra"
+before = '''                    unknown_fields(value, known, &format!("{path}[{i}]"), out);'''
+after = '''                    let _ = (value, i, known);'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::a_field_the_format_does_not_have_is_refused_and_named"
+invariant = "un campo desconocido dentro de una seccion conocida tambien se encuentra"
+before = '''                    Some(known) => unknown_fields(value, known, &here, out),'''
+after = '''                    Some(_known) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::a_field_the_format_does_not_have_is_refused_and_named"
+invariant = "metadata es un mapa libre: lo que lleve dentro no es un campo desconocido"
+before = '''                if here == "metadata" {'''
+after = '''                if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::asked_to_warn_an_unknown_field_loads_and_is_a_warning"
+invariant = "si se pide aviso, la definicion con un campo desconocido se carga"
+before = '''            match unknown {
+                UnknownFields::Reject => {'''
+after = '''            match UnknownFields::Reject {
+                UnknownFields::Reject => {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/agent_definition.rs"
+filter = "agent_definition::tests::a_role_is_known_in_any_case_and_an_unknown_one_is_only_a_warning"
+invariant = "un rol se reconoce sin distinguir mayusculas"
+before = '''            if !KNOWN_ROLES.contains(&role.to_lowercase().as_str()) {'''
+after = '''            if !KNOWN_ROLES.contains(&role.as_str()) {'''
+occurrences = 1

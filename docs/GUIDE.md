@@ -10632,6 +10632,8 @@ println!("{}", pooled.output);
 
 **Feature flags**: `autonomous` (the wiring) and `tools` (the registry); both are in `full`.
 
+A field the format does not have --- a misspelt `blocked_patterns`, say --- is an error that names it (`guardrails.forbidden_patterns`), in JSON, in TOML and from a file. `AgentDefinitionLoader::from_json_with(json, UnknownFields::Warn)` loads the definition anyway and returns the unknown fields as warnings. `metadata` is a free map.
+
 ### Option B: From Profile (ProfileRegistry)
 
 ```rust

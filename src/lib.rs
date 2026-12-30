@@ -2874,7 +2874,7 @@ pub mod agent_definition;
 
 pub use agent_definition::{
     AgentDefinition, AgentDefinitionLoader, AgentSpec, GuardrailSpec, MemorySpec, ToolRef,
-    ValidationWarning, WarningSeverity,
+    UnknownFields, ValidationWarning, WarningSeverity,
 };
 
 #[cfg(feature = "autonomous")]
