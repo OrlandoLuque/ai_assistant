@@ -1,0 +1,46 @@
+# Blocks of docs/GUIDE.md whose example is RUN, by name. Read by
+#   python scripts/check_guide_examples.py
+# which writes tests/guide_examples.rs from them (--write-tests) and fails when
+# that file is not what the guide generates.
+#
+# A block belongs here when it can run anywhere, at once and alone: no network,
+# no model, no Docker, no file written beside the caller, and no global state
+# shared with a test running in parallel. Blocks that only build a config say
+# little, but they cost nothing and they do run.
+
+16. Agent Framework #1
+25. Response Caching #1
+27. Embedding Cache #1
+28. Streaming Metrics #1
+39. Adaptive Thinking #2
+39. Adaptive Thinking #4
+42. Conversation Compaction #1
+43. API Key Rotation #1
+50. Vector Database Backends #6
+51. Distributed Computing #2
+51. Distributed Computing #3
+51. Distributed Computing #4
+58. Content Versioning #1
+69. Model Ensemble #1
+76. REPL/CLI, Neural Reranking & A/B Testing #1
+76. REPL/CLI, Neural Reranking & A/B Testing #2
+77. Cost Tracking & Multi-Modal RAG #4
+83. LLM-as-Judge Evaluation #1
+91. RAPTOR -- Hierarchical Retrieval #1
+97b. Adaptive Context Budget Configuration (V74) #1
+104. Advanced Prompt Optimization (v5) #1
+106. OTel GenAI Semantic Conventions #1
+108. Durable Execution #1
+112. Streaming Guardrails #1
+118. Advanced RAG v2 #1
+125. Rate Limiting #1
+128. API Versioning #1
+132. TLS / HTTPS (Native) #1
+136. Advanced Model Routing (Bandit + NFA/DFA Pipeline) #4
+139. Eval Suite — Benchmark Suites #1
+142. Enrichment Config — Full Pipeline Configuration #1
+160. V47 — Distributed Log Correlation #1
+163. Distributed MapReduce (V50) #2
+169. Rate Limit Strategy (V62) #1
+185. LLM Enhancement — Optional Module Improvement #1
+191. Cost Intelligence — Integrated Budget & Savings Tracking (V75) #1

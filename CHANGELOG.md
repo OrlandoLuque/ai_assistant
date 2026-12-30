@@ -5,6 +5,82 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v460 (2026-12-30) - V576: los ejemplos de la guia se compilaban pero no se ejecutaban, y la puerta que los compila dio por buenos 320 bloques sin haber mirado ninguno (0.2.543)
+
+Dos cambios en `scripts/check_guide_examples.py`, del mismo fichero y de la misma
+noche.
+
+### Los ejemplos se ejecutan
+
+Compilar un ejemplo prueba que las firmas existen. No prueba que haga lo que su
+comentario dice: en la tanda anterior (V575) diez ejemplos afirmaban un resultado
+falso y compilaban, o habrian compilado.
+
+- `scripts/guide_examples_run.txt` nombra los bloques cuyo ejemplo se ejecuta.
+- De ellos el script escribe `tests/guide_examples.rs` (`--write-tests`): una
+  prueba por bloque, `the_guides_<nombre>_example_runs`, cuyo cuerpo **es el
+  bloque**, copiado de la guia tal como lo ve quien la lee.
+- La puerta falla si ese fichero no es el que la guia genera hoy. La prueba no
+  puede separarse del texto: un `assert!` en la guia es una comprobacion que CI
+  ejecuta, y cambiar el ejemplo sin regenerar es rojo.
+- Corren con las pruebas de integracion, bajo `FEATURES_STD`, y el fichero se
+  compila solo con ese conjunto (lleva el `cfg` escrito desde `ci.yml`, y si el
+  conjunto cambia la puerta pide regenerarlo).
+
+Antes, una prueba `the_guides_*_example_runs` era una copia a mano del ejemplo
+dentro del modulo: nada impedia que la guia cambiara y la prueba siguiera verde
+sobre el texto viejo. Las 14 de V559 siguen donde estaban.
+
+**36 bloques** de la tanda de V575 entran en la lista y **los 36 pasan**. En
+trece de ellos el resultado que antes iba en un comentario (`// Simple`,
+`// 0.7`, `// Some(...)`) es ahora un `assert`. Un bloque entra en la lista si
+puede correr en cualquier maquina, en el acto y solo: sin red, sin modelo, sin
+Docker, sin escribir ficheros junto a quien lo llama y sin estado global
+compartido con otra prueba.
+
+### La puerta se comprueba a si misma
+
+Mientras hacia V575 la puerta dijo «320 compile, 0 do not» y, con `--update`,
+escribio una lista de exentos vacia. 166 bloques no compilaban.
+
+La causa fue mia: una herramienta de trabajo generaba otro crate con el mismo
+nombre de paquete (`guide_examples`) en el mismo directorio `target`. A la
+siguiente llamada de la puerta, cargo contesto «Finished» en medio segundo sin
+leer el fichero que la puerta acababa de escribir, y la puerta se creyo el
+codigo de salida. Lo observado es eso; que los dos crates compartan la huella
+de cargo es mi lectura de por que, no algo que haya comprobado en cargo. Quitar
+el segundo crate devolvio la puerta a su resultado de siempre.
+
+Es la trampa que la memoria del proyecto ya tenia apuntada para los crates de
+los bancos de pruebas (todos llamados `task`, un solo `target`), y la regla solo
+vivia donde se aprendio.
+
+Ahora la puerta lee de la salida de cargo si el crate generado se dio por fresco.
+Como acaba de reescribir el fichero, fresco significa que no se compilo, y eso es
+**salida 2 (fallo del instrumento)**, no verde. Comprobado contra cargo de
+verdad: una segunda pasada sin cambios da `fresh: true`.
+
+La lista vacia no llego a ningun commit: se restauro y se volvio a generar con la
+puerta ya diciendo la verdad (166).
+
+### Lo que NO es
+
+- No ejecuta todos los ejemplos: 36 de los 154 que compilan. Los que necesitan
+  red, un modelo, Docker o escriben en el directorio de trabajo no pueden estar.
+- Una prueba que pasa dice que el ejemplo corre y que sus `assert` se cumplen. Un
+  ejemplo sin `assert` solo demuestra que no entra en panico.
+- La comprobacion de frescura cubre el caso visto. No convierte a cargo en una
+  fuente fiable ante cualquier otro estado raro de `target`.
+
+### Verificacion
+
+- Autoprueba de la puerta: de 37 casos a 61, todos en verde.
+- `cargo test --features "$FEATURES_STD" --test guide_examples`: 36 pasan.
+- La puerta: 154 compilan, 166 exentos, 36 se ejecutan.
+- Bateria: las 37 puertas en verde; 9.424 pruebas con `FEATURES_STD` y 250 de integracion.
+- Pruebas de integracion: de 214 a 250. La cifra publica de pruebas (`--lib`) no
+  se mueve.
+
 ## [Unreleased] - v459 (2026-12-30) - V575: 55 ejemplos de la guia construian tipos y llamaban funciones de una forma que el crate no admite, y la prosa de 31 secciones prometia mas de lo que hace el codigo (0.2.542)
 
 Primera tanda de la decision del autor del 29/12: reescribir contra la API real

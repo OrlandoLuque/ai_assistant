@@ -45,9 +45,30 @@ What this gate does NOT prove:
   * that an exempt block is right. An exempt fragment may still call a method
     that does not exist; rustc reports its first problems and the gate records
     one of them.
-  * that a compiled block does what the prose says. For that an example needs a
-    test that runs it (`the_guides_*_example_runs`).
+  * that a compiled block does what the prose says. For that the example has
+    to RUN, which is the second half of this gate (V576, below).
   * anything about features outside `FEATURES_STD`.
+
+V576 -- the guide's examples are run.
+
+`scripts/guide_examples_run.txt` names the blocks whose example is executed.
+From them this script writes `tests/guide_examples.rs`: one test per block,
+`the_guides_<name>_example_runs`, whose body IS the block, copied from the
+guide. The gate fails when that file is not what the guide generates today, so
+the test cannot drift from the text a reader sees: an `assert!` in the guide is
+an assertion CI runs. The tests run with the integration tests, under
+`FEATURES_STD`.
+
+A block goes on the run list when it can run anywhere, at once and alone: no
+network, no model, no Docker, no file written beside the caller, no global
+state shared with a test running in parallel. The list is by name and by hand.
+
+And one thing the gate checks about ITSELF since V576: that cargo compiled the
+file it had just written. The night this was added, a scratch crate with the
+same package name in the same target directory left a fingerprint that made
+cargo answer "Finished" in half a second without reading the new file, and the
+gate reported that all 320 blocks compiled -- 166 of them did not. A green that
+comes from not having looked is exit 2 now.
 
 A block is named `<heading> #<n>`: the nearest `## ` heading above it and its
 position among that heading's rust blocks. Line numbers would move with every
@@ -56,6 +77,7 @@ edit of the guide.
 Usage:
     python scripts/check_guide_examples.py            # the gate; exit 1 on drift
     python scripts/check_guide_examples.py --update   # rewrite the exempt list
+    python scripts/check_guide_examples.py --write-tests  # rewrite tests/guide_examples.rs
     python scripts/check_guide_examples.py --self-test
     python scripts/check_guide_examples.py --list     # block names, no cargo
 
@@ -79,6 +101,8 @@ GUIDE = ROOT / "docs" / "GUIDE.md"
 EXEMPT = ROOT / "scripts" / "guide_examples_exempt.txt"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 OUT = ROOT / "target" / "guide_examples"
+RUN = ROOT / "scripts" / "guide_examples_run.txt"
+TESTS = ROOT / "tests" / "guide_examples.rs"
 
 # Crates an example may name besides this one. The spec of each is copied from
 # this crate's own manifest, so there is one place where a version is written.
@@ -319,24 +343,25 @@ def manifest(features: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def cargo_check() -> tuple[int, list[dict], str]:
-    env = dict(os.environ)
-    env["CARGO_TARGET_DIR"] = str(ROOT / "target")
-    proc = subprocess.run(
-        ["cargo", "check", "--lib", "--message-format=json", "--manifest-path",
-         str(OUT / "Cargo.toml")],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
-    )
-    messages = []
-    for line in proc.stdout.splitlines():
+def read_events(stdout: str) -> tuple[list[dict], bool | None]:
+    """The diagnostics of the generated crate, and whether cargo called it fresh.
+
+    `fresh` is None when cargo produced no artifact for it (it did not compile).
+    """
+    messages: list[dict] = []
+    fresh: bool | None = None
+    for line in stdout.splitlines():
         if not line.startswith("{"):
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("reason") == "compiler-message":
-            if event.get("target", {}).get("name") == "guide_examples":
+        ours = event.get("target", {}).get("name") == "guide_examples"
+        if event.get("reason") == "compiler-artifact" and ours:
+            fresh = bool(event.get("fresh"))
+        elif event.get("reason") == "compiler-message":
+            if ours:
                 messages.append(event["message"])
             elif event["message"].get("level") == "error":
                 # An error in a dependency is not a guide problem: the crate
@@ -344,7 +369,19 @@ def cargo_check() -> tuple[int, list[dict], str]:
                 raise RuntimeError(
                     "a dependency failed to compile: " + event["message"].get("message", "")
                 )
-    return proc.returncode, messages, proc.stderr
+    return messages, fresh
+
+
+def cargo_check() -> tuple[int, list[dict], str, bool | None]:
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(ROOT / "target")
+    proc = subprocess.run(
+        ["cargo", "check", "--lib", "--message-format=json", "--manifest-path",
+         str(OUT / "Cargo.toml")],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+    )
+    messages, fresh = read_events(proc.stdout)
+    return proc.returncode, messages, proc.stderr, fresh
 
 
 def failing_blocks(blocks: list[Block], verbose: bool) -> dict[str, str]:
@@ -360,10 +397,18 @@ def failing_blocks(blocks: list[Block], verbose: bool) -> dict[str, str]:
     for attempt in range(1, MAX_PASSES + 1):
         source, spans = render(blocks, set(failing))
         (OUT / "lib.rs").write_text(source, encoding="utf-8", newline="\n")
-        code, messages, stderr = cargo_check()
+        code, messages, stderr, fresh = cargo_check()
         new, lost = attribute(messages, spans, "guide_examples/lib.rs")
         if verbose:
             print(f"  pass {attempt}: {len(new)} more block(s) do not compile", flush=True)
+        if code == 0 and fresh:
+            # The file was written a moment ago: cargo cannot have it compiled.
+            raise RuntimeError(
+                "cargo reported the generated crate as fresh, so it did not compile the file "
+                "this gate had just written, and its green says nothing. Another crate named "
+                "`guide_examples` built into the same target directory leaves that fingerprint. "
+                "Remove it (and target/guide_examples) and run again."
+            )
         if code == 0:
             return failing
         if not new:
@@ -376,6 +421,93 @@ def failing_blocks(blocks: list[Block], verbose: bool) -> dict[str, str]:
             )
         failing.update(new)
     raise RuntimeError(f"still failing after {MAX_PASSES} passes")
+
+
+# --------------------------------------------------------------------------
+# The examples that are run
+# --------------------------------------------------------------------------
+
+def parse_run(text: str) -> list[str]:
+    """The names on the run list, in order. Blank lines and `#` lines are comments."""
+    out: list[str] = []
+    for raw in text.replace("\r\n", "\n").split("\n"):
+        line = raw.strip()
+        if not line or line == "#" or line.startswith("# "):
+            continue
+        if line in out:
+            raise ValueError(f"the run list names {line!r} twice")
+        out.append(line)
+    return out
+
+
+def test_name(block_name: str) -> str:
+    """`25. Response Caching #1` -> `the_guides_25_response_caching_1_example_runs`."""
+    slug = re.sub(r"[^a-z0-9]+", "_", block_name.lower()).strip("_")
+    return f"the_guides_{slug}_example_runs"
+
+
+def render_tests(blocks: list[Block], run: list[str], features: str) -> str:
+    """The source of `tests/guide_examples.rs`: one test per block on the run list."""
+    by_name = {b.name: b for b in blocks}
+    gates = [f'feature = "{f}"' for f in features.split(",")]
+    cfg = "#![cfg(all(" + ", ".join(gates) + "))]"
+    if len(cfg) > 100:
+        # The shape rustfmt gives a list that does not fit in one line:
+        # `cargo fmt --check` reads this file too.
+        cfg = "#![cfg(all(\n" + "".join(f"    {g},\n" for g in gates)[:-2] + "\n))]"
+    lines = [
+        "// Generated by `python scripts/check_guide_examples.py --write-tests` from",
+        "// docs/GUIDE.md and scripts/guide_examples_run.txt. Do not edit: the gate",
+        "// fails when this file is not what the guide generates.",
+        "//",
+        "// Each test body is a block of the guide, copied as the reader sees it. That",
+        "// is why lints are off here (an example names a value to show it, and does",
+        "// not go on to use it) and why rustfmt skips every body: reformatting it",
+        "// would make the test something other than the text of the guide.",
+        "#![allow(warnings, clippy::all)]",
+        "// The feature set the guide is compiled under (FEATURES_STD in ci.yml).",
+        cfg,
+        "",
+    ]
+    for name in run:
+        block = by_name[name]
+        lines.append(f"/// docs/GUIDE.md, block `{name}`.")
+        lines.append("#[test]")
+        lines.append("#[rustfmt::skip]")
+        lines.append(f"fn {test_name(name)}() -> Result<(), Box<dyn std::error::Error>> {{")
+        lines.extend(block.body)
+        lines.append("    #[allow(unreachable_code)]")
+        lines.append("    Ok(())")
+        lines.append("}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_problems(blocks: list[Block], run: list[str], failing: dict[str, str],
+                 written: str | None, features: str) -> list[str]:
+    """What is wrong with the run list or with the generated test file."""
+    known = {b.name for b in blocks}
+    problems = [f"the run list names {n!r}, which is not a block of the guide" for n in run
+                if n not in known]
+    problems += [f"the run list names {n!r}, which does not compile ({failing[n]})" for n in run
+                 if n in failing]
+    seen: dict[str, str] = {}
+    for n in run:
+        t = test_name(n)
+        if t in seen:
+            problems.append(f"{n!r} and {seen[t]!r} would both be the test `{t}`")
+        seen[t] = n
+    if problems:
+        return problems
+    expected = render_tests(blocks, run, features)
+    if written is None:
+        problems.append("tests/guide_examples.rs does not exist: run --write-tests")
+    elif written.replace("\r\n", "\n") != expected:
+        problems.append(
+            "tests/guide_examples.rs is not what the guide generates today (a block on the run "
+            "list changed, or the list did): run --write-tests"
+        )
+    return problems
 
 
 # --------------------------------------------------------------------------
@@ -506,6 +638,67 @@ def self_test() -> int:
     case("an optional dependency is not optional there", "optional" not in text and "tokio = {" in text)
     case("FEATURES_STD is read from ci.yml", "full" in features_std().split(","))
 
+    def artifact(name, fresh):
+        return json.dumps({"reason": "compiler-artifact", "target": {"name": name}, "fresh": fresh})
+
+    _, fresh = read_events(artifact("serde", True) + "\n" + artifact("guide_examples", False))
+    case("a crate cargo compiled is not fresh", fresh is False)
+    _, fresh = read_events(artifact("guide_examples", True))
+    case("a crate cargo did not compile is seen as fresh", fresh is True)
+    _, fresh = read_events(artifact("serde", True))
+    case("no artifact of ours is neither", fresh is None)
+    msgs, _ = read_events(json.dumps({"reason": "compiler-message", "target": {"name": "guide_examples"},
+                                      "message": {"level": "error", "message": "x"}}))
+    case("the diagnostics of the generated crate are kept", len(msgs) == 1)
+    try:
+        read_events(json.dumps({"reason": "compiler-message", "target": {"name": "ai_assistant"},
+                                "message": {"level": "error", "message": "x"}}))
+        case("an error in a dependency stops the gate", False)
+    except RuntimeError:
+        case("an error in a dependency stops the gate", True)
+
+    case("a test is named after its block",
+         test_name("25. Response Caching #1") == "the_guides_25_response_caching_1_example_runs")
+    case("punctuation in a heading does not reach the test name",
+         test_name("76. REPL/CLI, Neural Reranking & A/B Testing #2")
+         == "the_guides_76_repl_cli_neural_reranking_a_b_testing_2_example_runs")
+    run = parse_run("# comment\n#\n\n2. Second #1\n1. First #1\n")
+    case("the run list is read by name, in its own order", run == ["2. Second #1", "1. First #1"])
+    try:
+        parse_run("A #1\nA #1\n")
+        case("a name twice in the run list is refused", False)
+    except ValueError:
+        case("a name twice in the run list is refused", True)
+    tests = render_tests(blocks, run, "full,a2a")
+    case("every block on the run list is a test", tests.count("#[test]") == 2)
+    case("the body of a test is the block, as written", "\nlet c = 3;\nlet d = 4;\n" in tests)
+    case("the tests are compiled only under the guide's features",
+         '#![cfg(all(feature = "full", feature = "a2a"))]' in tests)
+    case("a block not on the list is not a test", "let before = 1;" not in tests)
+    case("rustfmt is told to leave every body alone", tests.count("#[rustfmt::skip]") == 2)
+    long = render_tests(blocks, run, ",".join(f"feature-number-{i}" for i in range(9)))
+    case("a feature list too long for one line is written the way rustfmt writes it",
+         '#![cfg(all(\n    feature = "feature-number-0",\n' in long
+         and '    feature = "feature-number-8"\n))]' in long)
+    case("no line number is written, so an edit elsewhere in the guide changes nothing",
+         "GUIDE.md:" not in tests)
+    case("a list that matches its file is green", run_problems(blocks, run, {}, tests, "full,a2a") == [])
+    case("CRLF in the written file is not drift",
+         run_problems(blocks, run, {}, tests.replace("\n", "\r\n"), "full,a2a") == [])
+    changed = [Block(b.name, b.line, ["let c = 4;"] if b.name == "2. Second #1" else b.body) for b in blocks]
+    case("a block that changed in the guide makes the file stale",
+         len(run_problems(changed, run, {}, tests, "full,a2a")) == 1)
+    case("a change of feature set makes the file stale",
+         len(run_problems(blocks, run, {}, tests, "full")) == 1)
+    case("a missing file is a problem", len(run_problems(blocks, run, {}, None, "full,a2a")) == 1)
+    case("a name that is no block is a problem",
+         "not a block" in run_problems(blocks, ["9. Gone #1"], {}, tests, "full")[0])
+    case("a block that does not compile cannot be on the run list",
+         "does not compile" in run_problems(blocks, run, {"1. First #1": "E0425: x"}, tests, "full")[0])
+    twins = [Block("A b #1", 1, ["let x = 1;"]), Block("A-b #1", 5, ["let y = 2;"])]
+    case("two blocks that would share a test name are refused",
+         "would both be" in run_problems(twins, ["A b #1", "A-b #1"], {}, "", "full")[0])
+
     print(f"\n{'OK' if not failures else 'FAILED'}: {len(failures)} failure(s)")
     return 1 if failures else 0
 
@@ -517,6 +710,8 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--update", action="store_true", help="rewrite the exempt list")
     parser.add_argument("--list", action="store_true", help="print the block names and stop")
+    parser.add_argument("--write-tests", action="store_true",
+                        help="rewrite tests/guide_examples.rs from the guide and the run list")
     args = parser.parse_args()
 
     if args.self_test:
@@ -528,6 +723,17 @@ def main() -> int:
     if args.list:
         for b in blocks:
             print(f"{b.line:6}  {b.name}")
+        return 0
+
+    run = parse_run(RUN.read_text(encoding="utf-8")) if RUN.exists() else []
+    if args.write_tests:
+        missing = [n for n in run if n not in names]
+        if missing:
+            print(f"the run list names blocks the guide does not have: {missing}", file=sys.stderr)
+            return 1
+        TESTS.parent.mkdir(exist_ok=True)
+        io.open(TESTS, "w", encoding="utf-8", newline="\n").write(render_tests(blocks, run, features_std()))
+        print(f"wrote {TESTS.relative_to(ROOT)} with {len(run)} test(s)")
         return 0
 
     print(f"{len(blocks)} rust block(s) in docs/GUIDE.md", flush=True)
@@ -553,10 +759,15 @@ def main() -> int:
     ]:
         for item in items:
             print(f"DRIFT ({title}): {item}")
-    if broken or healed or stale:
-        print(f"\n{len(broken) + len(healed) + len(stale)} problem(s). See the header of this script.")
+    written = TESTS.read_text(encoding="utf-8") if TESTS.exists() else None
+    stale_tests = run_problems(blocks, run, failing, written, features_std()) if run or written else []
+    for item in stale_tests:
+        print(f"DRIFT (the examples that are run): {item}")
+    count = len(broken) + len(healed) + len(stale) + len(stale_tests)
+    if count:
+        print(f"\n{count} problem(s). See the header of this script.")
         return 1
-    print(f"OK: {compiled} block(s) compile, {len(exempt)} exempt by name")
+    print(f"OK: {compiled} block(s) compile, {len(exempt)} exempt by name, {len(run)} run as tests")
     return 0
 
 

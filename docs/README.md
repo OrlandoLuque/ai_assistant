@@ -141,8 +141,13 @@ Documentation drifts silently, so some of it is enforced:
   that does not compile is refused, and a listed one that starts to compile must leave the
   list. The first run found 222 of 319 that do not, and for more than half of them the first
   error is not a missing placeholder but an API the crate does not have. It proves nothing
-  about an exempt block, and nothing about whether a compiled example does what the prose
-  says.
+  about an exempt block. Whether a compiled example does what the prose says is the second
+  half (V576): the blocks named in `scripts/guide_examples_run.txt` are **run**. The script
+  writes `tests/guide_examples.rs` from them, one test per block whose body is the block as
+  the reader sees it, and fails when that file is not what the guide generates today, so an
+  `assert!` in the guide is an assertion CI runs. It also checks itself: a `cargo check` that
+  answers without having compiled the file the gate had just written is exit 2, not a green
+  (that happened once, and the gate said 320 of 320 compiled while 166 did not).
 - `scripts/check_config_constructible.py` — a `#[non_exhaustive]` struct that a public
   function takes as an argument must be configurable from another crate **in one
   expression**. Measured 2026-10-26: **174 of 316** such structs were not. The attribute
