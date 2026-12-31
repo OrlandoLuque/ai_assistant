@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v529 (2026-12-31) - V645: los dos proveedores de `model_integration` no distinguian un no de un servidor apagado (0.2.612)
+
+Las dos cosas eran el mismo error.
+
+### Que cambia
+
+- Son dos, y van detras del puerto.
+
+**Verificacion:** 4 mutaciones (`model_integration_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v528 (2026-12-31) - V644: cualquier respuesta contaba como un servidor vivo (0.2.611)
 
 Tambien un 500. Y una pagina de error podia parecer una version nueva.

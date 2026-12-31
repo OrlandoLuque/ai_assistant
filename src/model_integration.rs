@@ -3,10 +3,13 @@
 //! Unified interface for integrating any LLM (local or cloud) with
 //! tool calling, web search, and agentic capabilities.
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use crate::tool_calling::{Tool, ToolCall, ToolRegistry};
 use crate::web_search::{SearchConfig, WebSearchEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Unified message format for any model
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,10 +138,38 @@ impl std::fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+/// Asks a chat endpoint for its JSON. A refusal keeps what the server says.
+fn ask(
+    client: &dyn HttpClient,
+    url: &str,
+    body: &serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, ModelError> {
+    let request = HttpRequest::post_json(url, body)
+        .map_err(|e| ModelError::InvalidRequest(e.to_string()))?
+        .timeout(timeout);
+    let response = client
+        .send(&request)
+        .map_err(|e| ModelError::ConnectionError(format!("{e:#}")))?;
+    match response.status {
+        401 | 403 => return Err(ModelError::AuthenticationError),
+        429 => return Err(ModelError::RateLimitError),
+        _ => {}
+    }
+    let read = response.error_for_status().and_then(|()| response.json());
+    read.map_err(|e| ModelError::ProviderError(format!("{e:#}")))
+}
+
+/// What a whole answer may take, if nobody says otherwise: a local model may
+/// have to be loaded first.
+const CHAT_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Ollama provider implementation
 pub struct OllamaProvider {
     base_url: String,
     model: String,
+    timeout: Duration,
+    client: Arc<dyn HttpClient>,
 }
 
 impl OllamaProvider {
@@ -146,11 +177,25 @@ impl OllamaProvider {
         Self {
             base_url: "http://localhost:11434".to_string(),
             model: model.to_string(),
+            timeout: CHAT_TIMEOUT,
+            client: Arc::new(UreqClient),
         }
     }
 
     pub fn with_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
+        self
+    }
+
+    /// How long a whole answer may take. Five minutes if it is not said.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
         self
     }
 }
@@ -177,14 +222,8 @@ impl ModelProvider for OllamaProvider {
             "stream": false
         });
 
-        let mut response = ureq::post(&format!("{}/api/chat", self.base_url))
-            .send_json(&request_body)
-            .map_err(|e| ModelError::ConnectionError(e.to_string()))?;
-
-        let response_json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| ModelError::ProviderError(e.to_string()))?;
+        let url = format!("{}/api/chat", self.base_url);
+        let response_json = ask(self.client.as_ref(), &url, &request_body, self.timeout)?;
 
         let content = response_json["message"]["content"]
             .as_str()
@@ -214,17 +253,33 @@ impl ModelProvider for OllamaProvider {
 /// LM Studio provider implementation
 pub struct LMStudioProvider {
     base_url: String,
+    timeout: Duration,
+    client: Arc<dyn HttpClient>,
 }
 
 impl LMStudioProvider {
     pub fn new() -> Self {
         Self {
             base_url: "http://localhost:1234/v1".to_string(),
+            timeout: CHAT_TIMEOUT,
+            client: Arc::new(UreqClient),
         }
     }
 
     pub fn with_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
+        self
+    }
+
+    /// How long a whole answer may take. Five minutes if it is not said.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
         self
     }
 }
@@ -269,14 +324,8 @@ impl ModelProvider for LMStudioProvider {
             request_body["tools"] = serde_json::Value::Array(tools.to_vec());
         }
 
-        let mut response = ureq::post(&format!("{}/chat/completions", self.base_url))
-            .send_json(&request_body)
-            .map_err(|e| ModelError::ConnectionError(e.to_string()))?;
-
-        let response_json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| ModelError::ProviderError(e.to_string()))?;
+        let url = format!("{}/chat/completions", self.base_url);
+        let response_json = ask(self.client.as_ref(), &url, &request_body, self.timeout)?;
 
         let choice = &response_json["choices"][0];
         let message = &choice["message"];
@@ -578,6 +627,49 @@ pub fn create_lm_studio_client() -> IntegratedModelClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_told_apart_from_a_server_that_is_not_there() {
+        use crate::http_client::{CannedHttpClient, FailingHttpClient};
+        let ask = |client: Arc<dyn HttpClient>| {
+            let ollama = OllamaProvider::new("m").with_http_client(client.clone());
+            let studio = LMStudioProvider::new().with_http_client(client);
+            let asked = [ChatMessage {
+                role: ChatRole::User,
+                content: "hi".to_string(),
+                name: None,
+                tool_calls: None,
+                tool_call_id: None,
+                #[cfg(feature = "vision")]
+                images: Vec::new(),
+            }];
+            [ollama.chat(&asked, None), studio.chat(&asked, None)]
+        };
+        for answer in ask(Arc::new(FailingHttpClient)) {
+            assert!(matches!(answer, Err(ModelError::ConnectionError(_))));
+        }
+        for answer in ask(Arc::new(CannedHttpClient::new(429, ""))) {
+            assert!(matches!(answer, Err(ModelError::RateLimitError)));
+        }
+        for answer in ask(Arc::new(CannedHttpClient::new(401, ""))) {
+            assert!(matches!(answer, Err(ModelError::AuthenticationError)));
+        }
+        for answer in ask(Arc::new(CannedHttpClient::new(404, "model 'm' not found"))) {
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains("model 'm' not found"), "{error}");
+        }
+        let said = r#"{"message":{"content":"a"},"choices":[{"message":{"content":"b"}}]}"#;
+        let served = Arc::new(CannedHttpClient::new(200, said));
+        let [ollama, studio] = ask(served.clone()).map(|answer| answer.unwrap().content);
+        assert_eq!(
+            (ollama.as_deref(), studio.as_deref()),
+            (Some("a"), Some("b"))
+        );
+        assert_eq!(
+            served.seen().url,
+            "http://localhost:1234/v1/chat/completions"
+        );
+    }
 
     #[test]
     fn test_ollama_provider_creation() {

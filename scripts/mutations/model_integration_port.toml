@@ -1,0 +1,39 @@
+# Los proveedores de model_integration detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/model_integration_port.toml
+
+features = "full"
+filter = "model_integration::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/model_integration.rs"
+invariant = "un 429 es de limite"
+before = '''        429 => return Err(ModelError::RateLimitError),
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/model_integration.rs"
+invariant = "un 401 es de credenciales"
+before = '''        401 | 403 => return'''
+after = '''        403 => return'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/model_integration.rs"
+invariant = "que no haya servidor no es una negativa"
+before = '''ModelError::ConnectionError(format!("{e:#}"))'''
+after = '''ModelError::ProviderError(format!("{e:#}"))'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/model_integration.rs"
+invariant = "una negativa no es una respuesta"
+before = '''response.error_for_status().and_then(|()| response.json())'''
+after = '''response.json()'''
+occurrences = 1
