@@ -36,6 +36,8 @@ pub enum McpMessageType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpRequest {
     pub jsonrpc: String,
+    /// Without one it is a notification, which nobody answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<serde_json::Value>,
     pub method: String,
     #[serde(skip_serializing_if = "Option::is_none")]

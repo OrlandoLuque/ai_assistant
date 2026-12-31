@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use super::types::*;
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
 // ---------------------------------------------------------------------------
 // 2.1 -- Streamable HTTP Transport
@@ -71,78 +72,58 @@ impl StreamableHttpTransport {
 
         let timeout = std::time::Duration::from_secs(self.timeout_secs.unwrap_or(30));
 
-        let mut req = ureq::post(&self.base_url)
-            .header("Content-Type", "application/json")
+        let mut req = HttpRequest::post_json(&self.base_url, &body)
+            .map_err(|e| format!("Serialization error: {}", e))?
             .header("Accept", "application/json, text/event-stream")
-            .config()
-            .timeout_global(Some(timeout))
-            .build();
-
-        // Attach session ID header if present.
+            .timeout(timeout);
         if let Some(ref sid) = self.session_id {
             req = req.header("Mcp-Session-Id", sid);
         }
-
-        // Attach Bearer token if configured.
         if let Some(ref token) = self.auth_token {
-            req = req.header("Authorization", &format!("Bearer {}", token));
+            req = req.header("Authorization", format!("Bearer {}", token));
         }
 
-        match req.send_json(&body) {
-            Ok(mut resp) => {
-                // Capture session ID from response header if the server provides one.
-                if let Some(sid) = resp
-                    .headers()
-                    .get("Mcp-Session-Id")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    self.session_id = Some(sid.to_string());
-                }
+        let response = UreqClient
+            .send(&req)
+            .and_then(|response| response.error_for_status().map(|()| response))
+            .map_err(|e| format!("HTTP request failed: {e:#}"))?;
 
-                // ureq 2 daba `resp.content_type() -> &str`; en ureq 3 la
-                // respuesta es un `http::Response` y hay que leer la cabecera.
-                // Ausente se trata como cadena vacia, igual que antes: el que
-                // decide es `detect_transport`, que ya contempla no reconocerla.
-                let content_type = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                self.mode = Self::detect_transport(&content_type);
+        // Capture session ID from response header if the server provides one.
+        if let Some(sid) = response.header("Mcp-Session-Id") {
+            self.session_id = Some(sid.to_string());
+        }
+        // Without one, `detect_transport` decides.
+        let content_type = response.header("content-type").unwrap_or_default();
+        self.mode = Self::detect_transport(content_type);
 
-                if content_type.contains("text/event-stream") {
-                    // Parse SSE: read the body as text and extract the first
-                    // JSON object from `data:` lines.
-                    let body_text = resp
-                        .body_mut()
-                        .read_to_string()
-                        .map_err(|e| format!("Failed to read SSE body: {}", e))?;
-                    Self::parse_sse_to_response(&body_text)
-                } else {
-                    // Direct JSON response.
-                    let json_str = resp
-                        .body_mut()
-                        .read_to_string()
-                        .map_err(|e| format!("Failed to read response body: {}", e))?;
-                    serde_json::from_str::<McpResponse>(&json_str)
-                        .map_err(|e| format!("Failed to parse JSON response: {}", e))
-                }
-            }
-            Err(e) => Err(format!("HTTP request failed: {}", e)),
+        if content_type.contains("text/event-stream") {
+            let text = String::from_utf8_lossy(&response.body);
+            Self::parse_sse_to_response(&text, request.id.as_ref())
+        } else {
+            serde_json::from_slice(&response.body)
+                .map_err(|e| format!("Failed to parse JSON response: {}", e))
         }
     }
 
-    /// Parse an SSE response body and extract the first JSON-RPC response.
-    fn parse_sse_to_response(body: &str) -> Result<McpResponse, String> {
+    /// The answer to the request `id` in the body of an SSE stream.
+    ///
+    /// The server may say other things first in the same stream, notifications
+    /// and requests of its own, and none of them is the answer.
+    fn parse_sse_to_response(
+        body: &str,
+        id: Option<&serde_json::Value>,
+    ) -> Result<McpResponse, String> {
         for line in body.lines() {
-            let trimmed = line.trim();
-            if let Some(data) = trimmed.strip_prefix("data:") {
-                let data = data.trim();
-                if data.starts_with('{') {
-                    return serde_json::from_str::<McpResponse>(data)
-                        .map_err(|e| format!("Failed to parse SSE data as JSON-RPC: {}", e));
-                }
+            let Some(data) = line.trim().strip_prefix("data:") else {
+                continue;
+            };
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+                continue;
+            };
+            let answers = message.get("result").is_some() || message.get("error").is_some();
+            if answers && (id.is_none() || message.get("id") == id) {
+                return serde_json::from_value(message)
+                    .map_err(|e| format!("Failed to parse SSE data as JSON-RPC: {}", e));
             }
         }
         Err("No JSON-RPC response found in SSE stream".to_string())
@@ -264,5 +245,35 @@ impl McpSessionStore for InMemorySessionStore {
             let age = now.signed_duration_since(session.last_active).num_seconds();
             age >= 0 && (age as u64) < max_age_secs
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_is_the_one_with_our_id_and_a_refusal_says_why() {
+        let server = crate::http_client::MockHttpServer::start();
+        let mut transport = StreamableHttpTransport::new(&server.url());
+        let request = McpRequest::new("tools/list").with_id(7);
+        let stream = concat!(
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"n\":6}}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"n\":7}}\n\n",
+        );
+        let headers = vec![
+            ("Content-Type".to_string(), "text/event-stream".to_string()),
+            ("Mcp-Session-Id".to_string(), "s1".to_string()),
+        ];
+        server.enqueue_with_headers(200, headers, stream);
+        let answer = transport.send_request(&request).unwrap();
+        assert_eq!(answer.result.unwrap()["n"], 7);
+
+        server.enqueue_text(404, "no such session");
+        let error = transport.send_request(&request).unwrap_err();
+        assert!(error.contains("no such session"), "{error}");
+        let head = server.last_request_head().unwrap().to_ascii_lowercase();
+        assert!(head.contains("mcp-session-id: s1"), "{head}");
     }
 }

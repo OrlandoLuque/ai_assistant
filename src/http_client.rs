@@ -1241,11 +1241,16 @@ impl MockHttpServer {
     /// Encola una respuesta con cabeceras propias.
     ///
     /// Existe para poder devolver un `Retry-After` --- el 429 de N46 --- y
-    /// comprobar que el puerto lo entrega al llamante.
+    /// comprobar que el puerto lo entrega al llamante. Un `Content-Type` entre
+    /// ellas sustituye al `text/plain` de esta respuesta, y no se manda dos veces.
     pub fn enqueue_with_headers(&self, status: u16, headers: Vec<(String, String)>, body: &str) {
+        let (own, headers): (Vec<_>, Vec<_>) = headers
+            .into_iter()
+            .partition(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        let own = own.into_iter().next().map(|(_, value)| value);
         self.responses.lock().unwrap().push((
             status,
-            "text/plain".to_string(),
+            own.unwrap_or_else(|| "text/plain".to_string()),
             headers,
             body.to_string(),
         ));

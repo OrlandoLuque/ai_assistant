@@ -1,6 +1,6 @@
 //! MCP v2 OAuth 2.1 + PKCE + Dynamic Client Registration.
 
-use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -175,43 +175,49 @@ impl OAuthTokenManager {
             return Err("PKCE verifier is empty".to_string());
         }
 
-        // Try real HTTP first.
-        let body = serde_json::json!({
-            "grant_type": "authorization_code",
-            "code": code,
-            "redirect_uri": self.config.redirect_uri,
-            "client_id": self.config.client_id,
-            "code_verifier": pkce.verifier
-        });
+        let scope = self.config.scopes.join(" ");
+        let redirect_uri = self.config.redirect_uri.clone();
+        self.ask_for_token(
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", &redirect_uri),
+                ("code_verifier", &pkce.verifier),
+            ],
+            &scope,
+        )
+    }
 
-        match ureq::post(&self.config.token_endpoint)
-            .header("Content-Type", "application/json")
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build()
-            .send_json(&body)
-        {
-            Ok(mut resp) => {
-                let json_str = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| format!("Failed to read token response: {}", e))?;
-                let json: serde_json::Value = serde_json::from_str(&json_str)
-                    .map_err(|e| format!("Failed to parse token response: {}", e))?;
-                let token = Self::parse_token_response(&json, &self.config.scopes.join(" "))?;
-                self.current_token = Some(token.clone());
-                Ok(token)
-            }
-            Err(e) => {
-                // SECURITY: never fabricate a token on a network/transport
-                // failure — that would hand out a fake Bearer credential to
-                // the caller. Fail closed and surface the error instead.
-                Err(format!(
-                    "OAuth token endpoint unreachable, refusing to fabricate a token: {}",
-                    e
-                ))
-            }
-        }
+    /// Asks the token endpoint, with the form RFC 6749 has for it. A server
+    /// that does not answer, or refuses, is an error: a token is never made up.
+    fn ask_for_token(
+        &mut self,
+        form: &[(&str, &str)],
+        default_scope: &str,
+    ) -> Result<OAuthToken, String> {
+        // The secret, of who has one, goes in the form too (section 2.3.1).
+        let client_id = self.config.client_id.as_deref().map(|id| ("client_id", id));
+        let secret = self.config.client_secret.as_deref();
+        let secret = secret.filter(|secret| !secret.is_empty());
+        let client = client_id
+            .into_iter()
+            .chain(secret.map(|secret| ("client_secret", secret)));
+        let pair = |(name, value): (&str, &str)| format!("{name}={}", urlencoding::encode(value));
+        let form: Vec<String> = form.iter().copied().chain(client).map(pair).collect();
+        let request = HttpRequest::new(HttpMethod::Post, &self.config.token_endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .body(form.join("&").into_bytes());
+        let json = UreqClient
+            .send(&request)
+            .and_then(|response| {
+                response.error_for_status()?;
+                response.json()
+            })
+            .map_err(|e| format!("The OAuth token endpoint gave no token: {e:#}"))?;
+        let token = Self::parse_token_response(&json, default_scope)?;
+        self.current_token = Some(token.clone());
+        Ok(token)
     }
 
     /// Refresh the current token.
@@ -227,41 +233,18 @@ impl OAuthTokenManager {
 
         let scope = self.current_token.as_ref().and_then(|t| t.scope.clone());
 
-        // Try real HTTP first.
-        let body = serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh,
-            "client_id": self.config.client_id
-        });
-
-        match ureq::post(&self.config.token_endpoint)
-            .header("Content-Type", "application/json")
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build()
-            .send_json(&body)
-        {
-            Ok(mut resp) => {
-                let json_str = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| format!("Failed to read refresh response: {}", e))?;
-                let json: serde_json::Value = serde_json::from_str(&json_str)
-                    .map_err(|e| format!("Failed to parse refresh response: {}", e))?;
-                let scope_str = scope.unwrap_or_default();
-                let token = Self::parse_token_response(&json, &scope_str)?;
-                self.current_token = Some(token.clone());
-                Ok(token)
-            }
-            Err(e) => {
-                // SECURITY: fail closed instead of fabricating a refreshed token.
-                let _ = (&refresh, &scope);
-                Err(format!(
-                    "OAuth refresh endpoint unreachable, refusing to fabricate a token: {}",
-                    e
-                ))
-            }
+        let form = [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ];
+        let mut token = self.ask_for_token(&form, &scope.unwrap_or_default())?;
+        // One that does not come with another keeps being the good one
+        // (RFC 6749, section 6).
+        if token.refresh_token.is_none() {
+            token.refresh_token = Some(refresh);
+            self.current_token = Some(token.clone());
         }
+        Ok(token)
     }
 
     /// Parse an OAuth token endpoint JSON response into an `OAuthToken`.
@@ -275,8 +258,10 @@ impl OAuthTokenManager {
             .to_string();
         let token_type = json["token_type"].as_str().unwrap_or("Bearer").to_string();
         let expires_in = json["expires_in"].as_u64();
-        let expires_at =
-            expires_in.map(|secs| chrono::Utc::now() + chrono::Duration::seconds(secs as i64));
+        // Longer than can be counted is the same as not saying when.
+        let expires_at = expires_in
+            .and_then(|secs| chrono::Duration::try_seconds(i64::try_from(secs).ok()?))
+            .and_then(|lasts| chrono::Utc::now().checked_add_signed(lasts));
         let refresh_token = json["refresh_token"].as_str().map(|s| s.to_string());
         let scope = json["scope"].as_str().map(|s| s.to_string()).or_else(|| {
             if default_scope.is_empty() {
@@ -468,6 +453,44 @@ impl DynamicClientRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_asked_for_with_a_form_and_a_refresh_keeps_what_it_needs() {
+        let server = crate::http_client::MockHttpServer::start();
+        let mut config = McpV2OAuthConfig::new("me&you", "s3cr3t");
+        config.token_endpoint = server.url();
+        config.redirect_uri = "http://localhost/cb".to_string();
+        let mut manager = OAuthTokenManager::new(config);
+        let pkce = PkceChallenge::from_verifier("v");
+
+        let first =
+            r#"{"access_token":"a1","refresh_token":"r1","expires_in":18446744073709551615}"#;
+        server.enqueue_text(200, first);
+        let token = manager.exchange_code("c d", &pkce).unwrap();
+        assert_eq!(
+            (token.access_token.as_str(), token.expires_at),
+            ("a1", None)
+        );
+        let (_, _, form) = server.last_request().unwrap();
+        let expected = "grant_type=authorization_code&code=c%20d\
+            &redirect_uri=http%3A%2F%2Flocalhost%2Fcb&code_verifier=v\
+            &client_id=me%26you&client_secret=s3cr3t";
+        assert_eq!(form, expected);
+        let head = server.last_request_head().unwrap().to_ascii_lowercase();
+        assert!(head.contains("application/x-www-form-urlencoded"), "{head}");
+
+        server.enqueue_text(200, r#"{"access_token":"a2"}"#);
+        let token = manager.refresh_token().unwrap();
+        assert_eq!(token.refresh_token.as_deref(), Some("r1"));
+        server.enqueue_text(400, r#"{"error":"invalid_grant"}"#);
+        let error = manager.refresh_token().unwrap_err();
+        assert!(error.contains("invalid_grant"), "{error}");
+        let (_, _, form) = server.last_request().unwrap();
+        assert!(
+            form.contains("refresh_token=r1"),
+            "after two refreshes: {form}"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Helper: create a default test config

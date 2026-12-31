@@ -1,8 +1,10 @@
 //! MCP Client for connecting to MCP servers.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::types::*;
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
 /// MCP Client for connecting to MCP servers
 pub struct McpClient {
@@ -10,6 +12,7 @@ pub struct McpClient {
     initialized: bool,
     server_capabilities: Option<McpServerCapabilities>,
     request_id: u64,
+    client: Arc<dyn HttpClient>,
 }
 
 impl McpClient {
@@ -19,7 +22,14 @@ impl McpClient {
             initialized: false,
             server_capabilities: None,
             request_id: 0,
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     fn next_id(&mut self) -> u64 {
@@ -53,7 +63,8 @@ impl McpClient {
             self.initialized = true;
 
             // Send initialized notification (fire-and-forget per MCP spec)
-            let notif = McpRequest::new("notifications/initialized");
+            let mut notif = McpRequest::new("notifications/initialized");
+            notif.id = None;
             let _ = self.send_notification(notif);
 
             Ok(capabilities)
@@ -70,12 +81,7 @@ impl McpClient {
         let response = self.send_request(request)?;
 
         if let Some(result) = response.result {
-            let tools: Vec<McpTool> = result
-                .get("tools")
-                .cloned()
-                .and_then(|t| serde_json::from_value(t).ok())
-                .unwrap_or_default();
-            Ok(tools)
+            listed(&result, "tools")
         } else {
             Err(response
                 .error
@@ -113,12 +119,7 @@ impl McpClient {
         let response = self.send_request(request)?;
 
         if let Some(result) = response.result {
-            let resources: Vec<McpResource> = result
-                .get("resources")
-                .cloned()
-                .and_then(|r| serde_json::from_value(r).ok())
-                .unwrap_or_default();
-            Ok(resources)
+            listed(&result, "resources")
         } else {
             Err(response
                 .error
@@ -135,12 +136,7 @@ impl McpClient {
         let response = self.send_request(request)?;
 
         if let Some(result) = response.result {
-            let contents: Vec<McpResourceContent> = result
-                .get("contents")
-                .cloned()
-                .and_then(|c| serde_json::from_value(c).ok())
-                .unwrap_or_default();
-            Ok(contents)
+            listed(&result, "contents")
         } else {
             Err(response
                 .error
@@ -154,12 +150,7 @@ impl McpClient {
         let response = self.send_request(request)?;
 
         if let Some(result) = response.result {
-            let prompts: Vec<McpPrompt> = result
-                .get("prompts")
-                .cloned()
-                .and_then(|p| serde_json::from_value(p).ok())
-                .unwrap_or_default();
-            Ok(prompts)
+            listed(&result, "prompts")
         } else {
             Err(response
                 .error
@@ -183,12 +174,7 @@ impl McpClient {
         let response = self.send_request(request)?;
 
         if let Some(result) = response.result {
-            let messages: Vec<McpPromptMessage> = result
-                .get("messages")
-                .cloned()
-                .and_then(|m| serde_json::from_value(m).ok())
-                .unwrap_or_default();
-            Ok(messages)
+            listed(&result, "messages")
         } else {
             Err(response
                 .error
@@ -198,32 +184,66 @@ impl McpClient {
 
     /// Send a notification to the server (fire-and-forget, no response expected)
     fn send_notification(&self, request: McpRequest) -> Result<(), McpError> {
-        let body = serde_json::to_string(&request)
-            .map_err(|e| McpError::internal_error(&e.to_string()))?;
-
-        ureq::post(&self.server_url)
-            .header("Content-Type", "application/json")
-            .send(&body)
-            .map_err(|e| McpError::internal_error(&e.to_string()))?;
-
-        Ok(())
+        self.post(&request).map(|_| ())
     }
 
     /// Send a request to the server (HTTP implementation)
     fn send_request(&self, request: McpRequest) -> Result<McpResponse, McpError> {
-        let body = serde_json::to_string(&request)
-            .map_err(|e| McpError::internal_error(&e.to_string()))?;
+        let body = self.post(&request)?;
+        serde_json::from_slice(&body).map_err(|e| McpError::parse_error(&e.to_string()))
+    }
 
-        let mut response = ureq::post(&self.server_url)
-            .header("Content-Type", "application/json")
-            .send(&body)
-            .map_err(|e| McpError::internal_error(&e.to_string()))?;
+    fn post(&self, request: &McpRequest) -> Result<Vec<u8>, McpError> {
+        let send = || {
+            let body = serde_json::to_value(request)?;
+            let response = self
+                .client
+                .send(&HttpRequest::post_json(&self.server_url, &body)?)?;
+            response.error_for_status()?;
+            Ok(response.body)
+        };
+        send().map_err(|e: anyhow::Error| McpError::internal_error(&format!("{e:#}")))
+    }
+}
 
-        let response_body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| McpError::internal_error(&e.to_string()))?;
+/// The list called `name` of a result. One that is not there or is not what it
+/// should be is an error, and not a server with nothing to offer.
+fn listed<T: serde::de::DeserializeOwned>(
+    result: &serde_json::Value,
+    name: &str,
+) -> Result<Vec<T>, McpError> {
+    let list = result.get(name).cloned().unwrap_or_default();
+    serde_json::from_value(list).map_err(|e| McpError::parse_error(&format!("{name}: {e}")))
+}
 
-        serde_json::from_str(&response_body).map_err(|e| McpError::parse_error(&e.to_string()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    fn against(status: u16, body: &str) -> McpClient {
+        let served = Arc::new(CannedHttpClient::new(status, body));
+        McpClient::new("http://mcp.test").with_http_client(served)
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_not_an_empty_list() {
+        let none = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+        assert!(against(200, none).list_tools().unwrap().is_empty());
+        for wrong in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"nombre":"x"}]}}"#,
+        ] {
+            assert!(against(200, wrong).list_tools().is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_says_why() {
+        let error = against(401, "token expired").list_tools().unwrap_err();
+        assert!(error.message.contains("token expired"), "{}", error.message);
+        let request = McpRequest::new("notifications/initialized");
+        assert!(against(500, "").send_notification(request.clone()).is_err());
+        assert!(against(202, "").send_notification(request).is_ok());
     }
 }

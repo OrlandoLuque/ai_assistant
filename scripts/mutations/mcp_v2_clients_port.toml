@@ -1,0 +1,56 @@
+# Los clientes de mcp_protocol detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_v2_clients_port.toml
+
+features = "full"
+filter = "mcp_protocol"
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_protocol/client.rs"
+invariant = "una lista ilegible no es una lista vacia"
+before = '''serde_json::from_value(list).map_err(|e| McpError::parse_error(&format!("{name}: {e}")))'''
+after = '''Ok(serde_json::from_value(list).unwrap_or_default())'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_protocol/client.rs"
+invariant = "una negativa es un error"
+before = '''            response.error_for_status()?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_protocol/v2_transport.rs"
+invariant = "la respuesta es la de nuestra peticion"
+before = '''(id.is_none() || message.get("id") == id)'''
+after = '''true'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/mcp_protocol/v2_oauth.rs"
+invariant = "el token se pide con un formulario"
+before = '''.header("Content-Type", "application/x-www-form-urlencoded")'''
+after = '''.header("Content-Type", "application/json")'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/mcp_protocol/v2_oauth.rs"
+invariant = "el secreto declarado se manda"
+before = '''("client_secret", secret)'''
+after = '''("secret", secret)'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/mcp_protocol/v2_oauth.rs"
+invariant = "el de refresco sigue si no viene otro"
+before = '''            token.refresh_token = Some(refresh);
+'''
+after = ''''''
+occurrences = 1

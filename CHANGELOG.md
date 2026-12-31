@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v534 (2026-12-31) - V650: el cliente MCP pedia el testigo con un formato que ningun servidor espera (0.2.617)
+
+En JSON, y el RFC 6749 dice formulario. Y una lista que no se entendia salia vacia.
+
+### Que cambia
+
+- Se pide como dice el RFC, la renovacion conserva lo que no cambia y se lee la respuesta que lleva nuestro identificador.
+
+**Verificacion:** 6 mutaciones (`mcp_v2_clients_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v533 (2026-12-31) - V649: quien leia una direccion ajena podia acabar dentro de la red (0.2.616)
 
 Se comprobaba la primera y no las redirecciones, y la clave de una fuente viajaba al servidor al que esta mandara.
