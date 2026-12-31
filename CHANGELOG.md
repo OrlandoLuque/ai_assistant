@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v542 (2026-12-31) - V658: una herramienta de contenedores podia no acabar nunca (0.2.625)
+
+El plazo se leia y no se aplicaba, y un nombre que empezara por guion llegaba a Docker como una opcion.
+
+### Que cambia
+
+- Lo que no acaba a su hora se mata, y un nombre asi se rechaza.
+
+**Verificacion:** 4 mutaciones (`container_tools_limits`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v541 (2026-12-31) - V657: los servidores con HTTPS entraban en panico al arrancar (0.2.624)
 
 Habia dos proveedores de cifrado y nadie decia cual. Ninguna prueba abria una conexion.

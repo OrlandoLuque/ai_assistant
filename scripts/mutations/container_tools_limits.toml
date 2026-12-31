@@ -1,0 +1,38 @@
+# Las herramientas de contenedores: el plazo se cumple y un identificador no es una opcion.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/container_tools_limits.toml
+
+features = "full,autonomous"
+filter = "container_tools::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/container_tools.rs"
+invariant = "el plazo se cumple"
+before = '''        .with_timeout(Duration::from_secs(timeout_secs));'''
+after = '''        .with_timeout(Duration::from_secs(timeout_secs + 60));'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/container_tools.rs"
+invariant = "un identificador no es una opcion"
+before = '''if container_id.is_empty() || container_id.starts_with('-') {'''
+after = '''if container_id.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/container_tools.rs"
+invariant = "sin red"
+before = '''args.extend(["--network=none", "--memory=512m", "--cpus=1"]);'''
+after = '''args.extend(["--memory=512m", "--cpus=1"]);'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/container_tools.rs"
+invariant = "un tiempo negativo se rechaza"
+before = '''        Some(n) => u64::try_from(n).map_err('''
+after = '''        Some(n) => u64::try_from(n as u64).map_err('''
+occurrences = 1

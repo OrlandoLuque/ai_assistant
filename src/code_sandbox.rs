@@ -454,7 +454,7 @@ impl CodeSandbox {
         result
     }
 
-    fn wait_with_timeout(
+    pub(crate) fn wait_with_timeout(
         &self,
         mut child: std::process::Child,
         start: std::time::Instant,

@@ -115,6 +115,52 @@ fn mount_host_path(mount: &str) -> &str {
     }
 }
 
+/// Runs `command` and kills it when `timeout_secs` have passed. Until V658 the
+/// time was looked at once it had ended: what did not end was waited for ever.
+fn run_for(
+    mut command: std::process::Command,
+    timeout_secs: u64,
+) -> Result<ExecResult, ContainerError> {
+    let start = std::time::Instant::now();
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| ContainerError::IoError(e.to_string()))?;
+    let limits = crate::code_sandbox::SandboxConfig::default()
+        .with_timeout(Duration::from_secs(timeout_secs));
+    let ran = crate::code_sandbox::CodeSandbox::with_config(limits).wait_with_timeout(child, start);
+    Ok(ExecResult {
+        stdout: ran.stdout,
+        stderr: ran.stderr,
+        exit_code: ran.exit_code,
+        duration: ran.duration,
+        timed_out: ran.timed_out,
+    })
+}
+
+/// Refuses an identifier that Docker would read as an option: `--privileged`
+/// among them, before the real one in the command.
+fn check_id(container_id: &str) -> Result<(), ContainerError> {
+    if container_id.is_empty() || container_id.starts_with('-') {
+        return Err(ContainerError::PolicyViolation(format!(
+            "'{container_id}' is not a container"
+        )));
+    }
+    Ok(())
+}
+
+/// The arguments of `docker` to run something in a container that has no
+/// network, has limits and goes away when it ends.
+fn throwaway_args<'a>(name: &'a str, image: &'a str, cmd: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["run", "--rm", "--name", name];
+    args.extend(["--network=none", "--memory=512m", "--cpus=1"]);
+    args.extend(["--pids-limit=256", image]);
+    args.extend(cmd);
+    args
+}
+
 /// Executor for Docker container operations.
 ///
 /// Wraps the Docker CLI to create, start, stop, remove, and exec into
@@ -236,6 +282,7 @@ impl ContainerExecutor {
 
     /// Start a stopped container.
     pub fn start(&self, container_id: &str) -> Result<(), ContainerError> {
+        check_id(container_id)?;
         let output = std::process::Command::new("docker")
             .args(["start", container_id])
             .output()
@@ -255,6 +302,7 @@ impl ContainerExecutor {
 
     /// Stop a running container.
     pub fn stop(&self, container_id: &str, timeout_secs: u64) -> Result<(), ContainerError> {
+        check_id(container_id)?;
         let output = std::process::Command::new("docker")
             .args(["stop", "-t", &timeout_secs.to_string(), container_id])
             .output()
@@ -274,6 +322,7 @@ impl ContainerExecutor {
 
     /// Remove a container.
     pub fn remove(&self, container_id: &str, force: bool) -> Result<(), ContainerError> {
+        check_id(container_id)?;
         let mut args = vec!["rm".to_string()];
         if force {
             args.push("-f".to_string());
@@ -297,18 +346,24 @@ impl ContainerExecutor {
         }
     }
 
-    /// Execute a command inside a running container.
+    /// Execute a command inside a running container: a program and its
+    /// arguments, separated by spaces. There is no shell in between, and what
+    /// only a shell understands is refused.
+    ///
+    /// When `timeout_secs` pass, the answer is `timed_out` and the program
+    /// **goes on running** in the container: stop the container to end it.
     pub fn exec(
         &self,
         container_id: &str,
         command: &str,
         timeout_secs: u64,
     ) -> Result<ExecResult, ContainerError> {
-        let start = std::time::Instant::now();
+        check_id(container_id)?;
 
-        // Security: reject shell metacharacters to prevent injection via sh -c
+        // Nobody would interpret them: a quoted argument would be broken at its
+        // spaces, with the quotes in the pieces.
         const SHELL_META: &[char] = &[
-            ';', '|', '&', '$', '`', '(', ')', '>', '<', '{', '}', '\n', '\r',
+            ';', '|', '&', '$', '`', '(', ')', '>', '<', '{', '}', '\n', '\r', '"', '\'', '\\',
         ];
         for ch in SHELL_META {
             if command.contains(*ch) {
@@ -327,31 +382,14 @@ impl ContainerExecutor {
         let mut exec_args: Vec<&str> = vec!["exec", container_id];
         exec_args.extend(&parts);
 
-        let child = std::process::Command::new("docker")
-            .args(&exec_args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| ContainerError::IoError(e.to_string()))?;
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| ContainerError::IoError(e.to_string()))?;
-
-        let duration = start.elapsed();
-        let timed_out = duration.as_secs() >= timeout_secs;
-
-        Ok(ExecResult {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.status.code().unwrap_or(-1),
-            duration,
-            timed_out,
-        })
+        let mut docker = std::process::Command::new("docker");
+        docker.args(&exec_args);
+        run_for(docker, timeout_secs)
     }
 
     /// Get logs from a container.
     pub fn logs(&self, container_id: &str, tail: u64) -> Result<String, ContainerError> {
+        check_id(container_id)?;
         let output = std::process::Command::new("docker")
             .args(["logs", "--tail", &tail.to_string(), container_id])
             .output()
@@ -417,6 +455,10 @@ impl ContainerExecutor {
     }
 
     /// Run code in a temporary container: create, start, capture output, remove.
+    ///
+    /// The container has no network, 512 MB of memory, one CPU and 256
+    /// processes. When `timeout_secs` pass --- the download of the image
+    /// included --- it is removed with what runs in it.
     pub fn run_code(
         &self,
         language: &str,
@@ -435,30 +477,24 @@ impl ContainerExecutor {
             }
         };
 
-        let start = std::time::Instant::now();
-
-        let child = std::process::Command::new("docker")
-            .args(["run", "--rm", "--network=none", image])
-            .args(&cmd)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| ContainerError::IoError(e.to_string()))?;
-
-        let output = child
-            .wait_with_output()
-            .map_err(|e| ContainerError::IoError(e.to_string()))?;
-
-        let duration = start.elapsed();
-        let timed_out = duration.as_secs() >= timeout_secs;
-
-        Ok(ExecResult {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            exit_code: output.status.code().unwrap_or(-1),
-            duration,
-            timed_out,
-        })
+        let name = format!(
+            "ai_run_{}",
+            crate::unique_name::tag_at(crate::unique_name::now_nanos())
+        );
+        let mut docker = std::process::Command::new("docker");
+        docker.args(throwaway_args(&name, image, &cmd));
+        let result = run_for(docker, timeout_secs)?;
+        if result.timed_out {
+            // Only the client was killed: the container goes on without it.
+            if let Err(e) = self.remove(&name, true) {
+                log::warn!("The container {name} ran out of time and was not removed: {e}");
+            }
+        }
+        // 125 is Docker's own failure: the code was not run.
+        if result.exit_code == 125 && result.stderr.contains("docker:") {
+            return Err(ContainerError::OperationFailed(result.stderr));
+        }
+        Ok(result)
     }
 }
 
@@ -539,7 +575,10 @@ pub fn container_tool_definitions() -> Vec<ToolDef> {
             "container_id",
             "ID of the container to exec into",
         ))
-        .param(ParamSchema::string("command", "Shell command to execute"))
+        .param(ParamSchema::string(
+            "command",
+            "Program and arguments separated by spaces. No shell: no quotes, pipes or variables",
+        ))
         .param(
             ParamSchema::integer("timeout", "Execution timeout in seconds (default: 30)")
                 .optional(),
@@ -578,6 +617,17 @@ pub fn container_tool_definitions() -> Vec<ToolDef> {
 // ============================================================================
 // Tool Implementations
 // ============================================================================
+
+/// An optional number of a call, which cannot be negative.
+fn count_of(call: &ToolCall, name: &str, default: u64) -> Result<u64, ToolError> {
+    match call.get_integer(name) {
+        None => Ok(default),
+        Some(n) => u64::try_from(n).map_err(|_| ToolError::InvalidParameter {
+            name: name.to_string(),
+            message: format!("{n} is negative"),
+        }),
+    }
+}
 
 fn register_container_create(
     registry: &mut ToolRegistry,
@@ -711,7 +761,7 @@ fn register_container_stop(
             .get_string("container_id")
             .ok_or_else(|| ToolError::MissingParameter("container_id".into()))?;
 
-        let timeout = call.get_integer("timeout").unwrap_or(10) as u64;
+        let timeout = count_of(call, "timeout", 10)?;
 
         // Low risk
         sandbox
@@ -788,7 +838,10 @@ fn register_container_exec(
         "container_id",
         "ID of the container to exec into",
     ))
-    .param(ParamSchema::string("command", "Shell command to execute"))
+    .param(ParamSchema::string(
+        "command",
+        "Program and arguments separated by spaces. No shell: no quotes, pipes or variables",
+    ))
     .param(ParamSchema::integer("timeout", "Execution timeout in seconds (default: 30)").optional())
     .category("container")
     .build();
@@ -802,7 +855,7 @@ fn register_container_exec(
             .get_string("command")
             .ok_or_else(|| ToolError::MissingParameter("command".into()))?;
 
-        let timeout = call.get_integer("timeout").unwrap_or(30) as u64;
+        let timeout = count_of(call, "timeout", 30)?;
 
         // Medium risk — validate with sandbox
         sandbox
@@ -838,6 +891,7 @@ fn register_container_exec(
                 "stdout": result.stdout,
                 "stderr": result.stderr,
                 "exit_code": result.exit_code,
+                "timed_out": result.timed_out,
             }),
         ))
     });
@@ -863,7 +917,7 @@ fn register_container_logs(
             .get_string("container_id")
             .ok_or_else(|| ToolError::MissingParameter("container_id".into()))?;
 
-        let tail = call.get_integer("tail").unwrap_or(100) as u64;
+        let tail = count_of(call, "tail", 100)?;
 
         // Safe / low risk
         sandbox
@@ -962,7 +1016,7 @@ fn register_container_run_code(
             }
         }
 
-        let timeout = call.get_integer("timeout").unwrap_or(30) as u64;
+        let timeout = count_of(call, "timeout", 30)?;
 
         // Medium risk — validate with sandbox
         sandbox
@@ -1082,6 +1136,71 @@ mod tests {
             .create("-v/:/host", None, &CreateOptions::default())
             .unwrap_err();
         assert!(matches!(err, ContainerError::PolicyViolation(_)), "{err}");
+    }
+
+    #[test]
+    fn what_does_not_end_is_killed_at_its_time() {
+        let slow = if cfg!(windows) {
+            let mut ping = std::process::Command::new("ping");
+            ping.args(["-n", "30", "127.0.0.1"]);
+            ping
+        } else {
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("30");
+            sleep
+        };
+        let start = std::time::Instant::now();
+        let result = run_for(slow, 1).unwrap();
+        assert!(result.timed_out && result.exit_code != 0);
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn an_identifier_is_not_an_option_of_docker() {
+        let exec = ContainerExecutor::new();
+        for id in ["--privileged", "-f", ""] {
+            let refused = [
+                exec.start(id),
+                exec.stop(id, 1),
+                exec.remove(id, false),
+                exec.logs(id, 1).map(drop),
+                exec.exec(id, "real_one sh", 1).map(drop),
+            ];
+            for answer in refused {
+                let policy = matches!(answer, Err(ContainerError::PolicyViolation(_)));
+                assert!(policy, "{id:?}: {answer:?}");
+            }
+        }
+        let quoted = exec.exec("abc", "echo \"a b\"", 1);
+        assert!(matches!(quoted, Err(ContainerError::PolicyViolation(_))));
+    }
+
+    #[test]
+    fn code_runs_without_network_and_with_limits() {
+        let args = throwaway_args("n", "img", &["sh", "-c", "--network=host"]);
+        let image = args.iter().position(|a| *a == "img").unwrap();
+        // What comes after the image is of the command, and not of Docker.
+        for limit in [
+            "--network=none",
+            "--memory=512m",
+            "--cpus=1",
+            "--pids-limit=256",
+        ] {
+            assert!(args[..image].contains(&limit), "{limit}: {args:?}");
+        }
+        assert_eq!(args[image + 1..], ["sh", "-c", "--network=host"]);
+    }
+
+    #[test]
+    fn a_negative_time_is_refused() {
+        let args = HashMap::from([
+            ("language".to_string(), serde_json::json!("bash")),
+            ("code".to_string(), serde_json::json!("true")),
+            ("timeout".to_string(), serde_json::json!(-1)),
+        ]);
+        let answer = test_registry().execute(&ToolCall::new("container_run_code", args));
+        let error = answer.unwrap_err().to_string();
+        assert!(error.contains("negative"), "{error}");
     }
 
     // ---- Tool count ----
