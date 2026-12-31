@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::http_client::{HttpMethod, HttpRequest, UreqClient};
+
 // ============================================================================
 // Authentication
 // ============================================================================
@@ -661,7 +663,7 @@ impl DataSourceClient {
     // Private: Authentication
     // ========================================================================
 
-    fn apply_auth(&self, request: ureq::http::request::Builder) -> ureq::http::request::Builder {
+    fn apply_auth(&self, request: HttpRequest) -> HttpRequest {
         match &self.config.auth {
             AuthMethod::None => request,
             AuthMethod::Bearer(token) => {
@@ -797,226 +799,43 @@ impl DataSourceClient {
         method: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<DataSourceResponse> {
-        // SSRF protection: reject requests to private/internal addresses
-        if self.config.ssrf_protection && Self::is_private_url(url) {
-            return Err(anyhow!(
+        let start = Instant::now();
+        let verb = HttpMethod::from_name(method)
+            .ok_or_else(|| anyhow!("unsupported HTTP method '{}'", method))?;
+        let mut request = HttpRequest::new(verb, url)
+            .timeout(Duration::from_millis(self.config.timeout_ms.max(1)))
+            .header("User-Agent", &self.config.user_agent);
+        for (key, value) in &self.config.headers {
+            request = request.header(key, value);
+        }
+        request = self.apply_auth(request);
+        if let Some(body) = body {
+            request = request.json(body)?;
+        }
+
+        // Every hop is checked, and the credentials stay with the first server.
+        let protected = self.config.ssrf_protection;
+        let check = |url: &str| match protected && Self::is_private_url(url) {
+            true => Err(anyhow!(
                 "SSRF protection: request to private/internal address blocked: {}",
                 url
-            ));
-        }
-
-        let start = Instant::now();
-        let timeout_secs = self.config.timeout_ms / 1000;
-
-        // With SSRF protection on we must re-validate the host of every
-        // redirect hop, so disable ureq's transparent auto-follow and follow
-        // manually below. Otherwise a 3xx pointing at http://169.254.169.254/
-        // (cloud metadata) or any internal host would be followed without
-        // re-checking, defeating the initial `is_private_url` guard. Without
-        // protection, keep ureq's default redirect handling.
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
-                // `build_response` se llamaba desde la rama Ok Y desde
-                // `Err(Status(..))`, porque las dos querian el cuerpo. En ureq 3
-                // `Error::StatusCode` no lo lleva, asi que se desactiva el
-                // estado-como-error y las dos ramas colapsan en una.
-                .max_redirects(if self.config.ssrf_protection { 0 } else { 5 })
-                .http_status_as_error(false)
-                .build(),
-        );
-
-        // Turn a finished ureq response into our DataSourceResponse.
-        let build_response = |status: u16,
-                              mut resp: ureq::http::Response<ureq::Body>,
-                              duration_ms: u64|
-         -> DataSourceResponse {
-            let mut headers = HashMap::new();
-            // ureq 2 tenia `headers_names()`; en ureq 3 el `HeaderMap`
-            // se itera directamente, lo que ademas evita la segunda busqueda.
-            for (name, value) in resp.headers() {
-                if let Ok(value) = value.to_str() {
-                    headers.insert(name.as_str().to_string(), value.to_string());
-                }
-            }
-            let body_str = resp.body_mut().read_to_string().unwrap_or_default();
-            let json = serde_json::from_str::<serde_json::Value>(&body_str).ok();
-            DataSourceResponse {
-                status,
-                body: body_str,
-                json,
-                headers,
-                from_cache: false,
-                duration_ms,
-            }
+            )),
+            false => Ok(()),
         };
+        // The root cause and not the whole chain, which has the URL in it and
+        // with it the key of `AuthMethod::ApiKeyQuery`.
+        let response = crate::ssrf::send_checked(&UreqClient, request, &check)
+            .map_err(|e| anyhow!("Transport error: {}", e.root_cause()))?;
 
-        const MAX_REDIRECTS: u32 = 5;
-        let mut redirects_followed = 0u32;
-        let mut current_url = url.to_string();
-        let mut current_method = method.to_string();
-        let mut current_body: Option<serde_json::Value> = body.cloned();
-
-        loop {
-            // Se construye una `http::Request` y se manda con `Agent::run` en
-            // vez del `match current_method` que habia: en ureq 3 `get`/`delete`
-            // devuelven `RequestBuilder<WithoutBody>` y `post`/`put`
-            // `RequestBuilder<WithBody>`, tipos distintos que no unifican en las
-            // ramas de un `match`. Y `ureq::Agent::request(metodo, url)` ya no
-            // existe, que es como se colaba el PATCH. `run` acepta cualquier
-            // metodo, asi que el PATCH deja de ser un caso aparte.
-            let mut builder = ureq::http::Request::builder()
-                .method(current_method.as_str())
-                .uri(&current_url)
-                .header("User-Agent", &self.config.user_agent);
-            for (key, value) in &self.config.headers {
-                builder = builder.header(key, value);
-            }
-            builder = self.apply_auth(builder);
-
-            // `send_json` ponia el `Content-Type: application/json` por su
-            // cuenta; con el cuerpo a mano hay que ponerlo, o el servidor
-            // recibiria JSON sin declararlo y algunos lo rechazan.
-            let body_bytes = match &current_body {
-                Some(json_body) => {
-                    builder = builder.header("Content-Type", "application/json");
-                    serde_json::to_vec(json_body)
-                        .map_err(|e| anyhow!("failed to serialize request body: {}", e))?
-                }
-                None => Vec::new(),
-            };
-
-            let http_request = builder.body(body_bytes).map_err(|e| {
-                anyhow!("bad {} request for {}: {}", current_method, current_url, e)
-            })?;
-
-            let result = agent.run(http_request);
-
-            let duration_ms = start.elapsed().as_millis() as u64;
-
-            // Manual redirect handling under SSRF protection: re-validate each
-            // hop's host before following it.
-            if self.config.ssrf_protection {
-                if let Ok(resp) = &result {
-                    let status = resp.status().as_u16();
-                    // 3xx except 304 Not Modified is a redirect.
-                    if (300..400).contains(&status) && status != 304 {
-                        let location = resp
-                            .headers()
-                            .get("location")
-                            .and_then(|v| v.to_str().ok())
-                            .map(|s| s.to_string());
-                        match location {
-                            Some(location) => {
-                                if redirects_followed >= MAX_REDIRECTS {
-                                    return Err(anyhow!(
-                                        "SSRF protection: too many redirects (> {})",
-                                        MAX_REDIRECTS
-                                    ));
-                                }
-                                let target = Self::resolve_redirect(&current_url, &location)
-                                    .ok_or_else(|| {
-                                        anyhow!(
-                                            "SSRF protection: unsupported redirect target '{}'",
-                                            location
-                                        )
-                                    })?;
-                                if Self::is_private_url(&target) {
-                                    return Err(anyhow!(
-                                        "SSRF protection: redirect to private/internal address blocked: {}",
-                                        target
-                                    ));
-                                }
-                                // 303 and (by browser convention) 301/302 drop
-                                // to GET without a body; 307/308 preserve both.
-                                if status != 307 && status != 308 {
-                                    current_method = "GET".to_string();
-                                    current_body = None;
-                                }
-                                current_url = target;
-                                redirects_followed += 1;
-                                continue;
-                            }
-                            None => {
-                                // Redirect with no Location header: return it.
-                                let resp = result.expect("result is Ok in this branch");
-                                return Ok(build_response(status, resp, duration_ms));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Una sola rama: con `http_status_as_error(false)` el 2xx y el no-2xx
-            // llegan los dos como `Ok`, y `build_response` los trataba ya igual.
-            // Lo que queda en `Err` son fallos de transporte de verdad.
-            return match result {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    Ok(build_response(status, resp, duration_ms))
-                }
-                Err(e) => Err(anyhow!("Transport error: {}", e)),
-            };
-        }
-    }
-
-    /// Resolve a redirect `Location` value against the request `base` URL into
-    /// an absolute `http(s)` URL so the target host can be re-validated.
-    /// Handles absolute, scheme-relative (`//host/..`), absolute-path
-    /// (`/path`) and relative-path locations. Returns `None` for an empty
-    /// target or one carrying a non-http(s) scheme (e.g. `javascript:`).
-    fn resolve_redirect(base: &str, location: &str) -> Option<String> {
-        let location = location.trim();
-        if location.is_empty() {
-            return None;
-        }
-        // Absolute http(s) URL.
-        if location.starts_with("http://") || location.starts_with("https://") {
-            return Some(location.to_string());
-        }
-        let (scheme, base_rest) = if let Some(rest) = base.strip_prefix("https://") {
-            ("https", rest)
-        } else {
-            let rest = base.strip_prefix("http://")?;
-            ("http", rest)
-        };
-        // Scheme-relative: //host/path
-        if let Some(hostpath) = location.strip_prefix("//") {
-            return Some(format!("{}://{}", scheme, hostpath));
-        }
-        // Reject an explicit non-http scheme (javascript:, ftp:, data:, ...).
-        // A scheme is `[a-zA-Z][a-zA-Z0-9+.-]*:` at the very start.
-        if let Some(colon) = location.find(':') {
-            let before = &location[..colon];
-            let looks_like_scheme = before
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic())
-                && before
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
-            if looks_like_scheme {
-                return None;
-            }
-        }
-        // Split the base into authority and path.
-        let (authority, base_path) = match base_rest.find('/') {
-            Some(i) => (&base_rest[..i], &base_rest[i..]),
-            None => (base_rest, "/"),
-        };
-        if let Some(abs_path) = location.strip_prefix('/') {
-            Some(format!("{}://{}/{}", scheme, authority, abs_path))
-        } else {
-            // Relative path: replace the last segment of the base path.
-            let dir_end = base_path.rfind('/').map(|i| i + 1).unwrap_or(0);
-            Some(format!(
-                "{}://{}{}{}",
-                scheme,
-                authority,
-                &base_path[..dir_end],
-                location
-            ))
-        }
+        let body = String::from_utf8_lossy(&response.body).into_owned();
+        Ok(DataSourceResponse {
+            status: response.status,
+            json: serde_json::from_str(&body).ok(),
+            body,
+            headers: response.headers.into_iter().collect(),
+            from_cache: false,
+            duration_ms: start.elapsed().as_millis() as u64,
+        })
     }
 }
 
@@ -1076,37 +895,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_key_stays_with_the_server_it_was_given_for() {
+        use crate::http_client::MockHttpServer;
+        let (api, other) = (MockHttpServer::start(), MockHttpServer::start());
+        let to = vec![("Location".to_string(), format!("{}/b", other.url()))];
+        let config = DataSourceConfig {
+            base_url: api.url(),
+            ssrf_protection: false,
+            auth: AuthMethod::ApiKey {
+                header: "X-Key".to_string(),
+                key: "secret".to_string(),
+            },
+            ..Default::default()
+        };
+        let mut client = DataSourceClient::new(config);
+        api.enqueue_with_headers(302, to, "");
+        other.enqueue_text(404, r#"{"error":"gone"}"#);
+        let response = client.execute_request(&api.url(), "GET", None).unwrap();
+        assert_eq!(response.status, 404);
+        assert_eq!(response.json.unwrap()["error"], "gone");
+        assert!(api.last_request_head().unwrap().contains("secret"));
+        assert!(!other.last_request_head().unwrap().contains("secret"));
+
+        client.config.ssrf_protection = true;
+        let error = client.execute_request(&api.url(), "GET", None).unwrap_err();
+        assert!(error.to_string().contains("SSRF protection"), "{error}");
+        assert_eq!(api.request_count(), 1);
+    }
+
+    #[test]
+    fn a_failure_does_not_show_the_key_of_the_url() {
+        let config = DataSourceConfig {
+            ssrf_protection: false,
+            ..Default::default()
+        };
+        let client = DataSourceClient::new(config);
+        let url = "http://127.0.0.1:1/x?key=secret";
+        let error = client.execute_request(url, "GET", None).unwrap_err();
+        assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+    }
+
+    #[test]
     fn test_resolve_redirect_forms() {
         // Absolute target is returned verbatim (may change host — caller
         // re-validates it).
         assert_eq!(
-            DataSourceClient::resolve_redirect("http://a.com/x", "https://evil.com/y").as_deref(),
+            crate::ssrf::resolve_redirect("http://a.com/x", "https://evil.com/y").as_deref(),
             Some("https://evil.com/y")
         );
         // Scheme-relative keeps the base scheme.
         assert_eq!(
-            DataSourceClient::resolve_redirect("https://a.com/x", "//b.com/z").as_deref(),
+            crate::ssrf::resolve_redirect("https://a.com/x", "//b.com/z").as_deref(),
             Some("https://b.com/z")
         );
         // Absolute path on the same authority (port preserved).
         assert_eq!(
-            DataSourceClient::resolve_redirect("http://a.com:8080/x/y", "/z").as_deref(),
+            crate::ssrf::resolve_redirect("http://a.com:8080/x/y", "/z").as_deref(),
             Some("http://a.com:8080/z")
         );
         // Relative path replaces the last segment.
         assert_eq!(
-            DataSourceClient::resolve_redirect("http://a.com/x/y", "z").as_deref(),
+            crate::ssrf::resolve_redirect("http://a.com/x/y", "z").as_deref(),
             Some("http://a.com/x/z")
         );
         // Non-http schemes and empty targets are refused.
         assert_eq!(
-            DataSourceClient::resolve_redirect("http://a.com/", "javascript:alert(1)"),
+            crate::ssrf::resolve_redirect("http://a.com/", "javascript:alert(1)"),
             None
         );
-        assert_eq!(
-            DataSourceClient::resolve_redirect("http://a.com/", ""),
-            None
-        );
+        assert_eq!(crate::ssrf::resolve_redirect("http://a.com/", ""), None);
     }
 
     #[test]

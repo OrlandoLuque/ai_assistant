@@ -4,6 +4,7 @@
 //! tool call validated through the sandbox before execution.
 
 use crate::agent_sandbox::SandboxValidator;
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use crate::unified_tools::{
     ParamSchema, ToolBuilder, ToolCall, ToolDef, ToolError, ToolHandler, ToolOutput, ToolRegistry,
 };
@@ -463,6 +464,25 @@ fn register_git_log(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVali
 // Network Tools
 // ============================================================================
 
+/// What `http_get` hands back: the status, whichever it is, and up to 1 MB of
+/// the page. If there was more, it says so.
+fn read_page(
+    client: &dyn HttpClient,
+    url: &str,
+    check: &dyn Fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    const MOST: u64 = 1_000_000;
+    let request = HttpRequest::get(url).timeout(std::time::Duration::from_secs(30));
+    let page = crate::ssrf::open_checked(client, request, check)?;
+    let mut body = Vec::new();
+    page.body.take(MOST + 1).read_to_end(&mut body)?;
+    let cut = body.len() as u64 > MOST;
+    body.truncate(MOST as usize);
+    let shown = String::from_utf8_lossy(&body);
+    let rest = if cut { "\n\n[cut at 1 MB]" } else { "" };
+    Ok(format!("Status: {}\n\n{shown}{rest}", page.status))
+}
+
 fn register_http_get(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxValidator>>) {
     let def = ToolBuilder::new("http_get", "Fetch content from a URL via HTTP GET")
         .param(ParamSchema::string("url", "The URL to fetch"))
@@ -476,7 +496,8 @@ fn register_http_get(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVal
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("url".into()))?;
 
-        // Block requests to private/internal IP ranges (SSRF protection).
+        // Asked about the URL and about each one it redirects to.
+        //
         // NOTE: This is a best-effort pre-flight check.  It does NOT resolve
         // DNS names to IPs, so a malicious DNS name that resolves to 127.0.0.1
         // (DNS rebinding) can still bypass this guard.  Full protection
@@ -484,39 +505,22 @@ fn register_http_get(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVal
         // client, which ureq does not currently expose.  The shared
         // `ssrf` normalizer closes the encoded-IP (decimal/hex/octal),
         // `userinfo@host` and bracketed/mapped-IPv6 bypasses.
-        if let Some(host) = crate::ssrf::extract_host(url) {
-            if crate::ssrf::is_internal_hostname(host) {
-                return Err(ToolError::ExecutionFailed(
-                    "SSRF blocked: requests to internal hostnames are not allowed".into(),
-                ));
+        let check = |url: &str| {
+            if crate::ssrf::is_ssrf_blocked_url(url) {
+                anyhow::bail!(
+                    "SSRF blocked: requests to private/internal addresses are not allowed"
+                );
             }
-            if crate::ssrf::parse_host_ip(host).is_some_and(|ip| crate::ssrf::is_blocked_ip(&ip)) {
-                return Err(ToolError::ExecutionFailed(
-                    "SSRF blocked: requests to private/internal IP addresses are not allowed"
-                        .into(),
-                ));
-            }
-        }
-
-        sandbox
-            .write()
-            .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?
-            .validate_url(url)
-            .map_err(|e| ToolError::ExecutionFailed(e.message))?;
-
-        let resp = ureq::get(url)
-            .call()
-            .map_err(|e| ToolError::ExecutionFailed(format!("HTTP GET failed: {}", e)))?;
-
-        let status = resp.status();
-        let mut body = String::new();
-        resp.into_body()
-            .into_reader()
-            .take(1_000_000) // 1MB limit
-            .read_to_string(&mut body)
-            .map_err(|e| ToolError::ExecutionFailed(format!("Failed to read body: {}", e)))?;
-
-        Ok(ToolOutput::text(format!("Status: {}\n\n{}", status, body)))
+            let mut sandbox = sandbox
+                .write()
+                .map_err(|_| anyhow::anyhow!("sandbox lock poisoned"))?;
+            sandbox
+                .validate_url(url)
+                .map_err(|e| anyhow::anyhow!(e.message))
+        };
+        read_page(&UreqClient, url, &check)
+            .map(ToolOutput::text)
+            .map_err(|e| ToolError::ExecutionFailed(format!("HTTP GET failed: {e:#}")))
     });
 
     registry.register(def, handler);
@@ -850,6 +854,27 @@ mod tests {
         let result = registry.execute(&call).unwrap();
         assert!(result.content.contains("hello_test"));
         assert!(result.content.contains("Exit code: 0"));
+    }
+
+    #[test]
+    fn a_page_comes_with_its_status_and_says_if_it_was_cut() {
+        let server = crate::http_client::MockHttpServer::start();
+        let read = |check: &dyn Fn(&str) -> anyhow::Result<()>| {
+            read_page(&UreqClient, &server.url(), check)
+        };
+        server.enqueue_text(404, "no such page");
+        assert_eq!(read(&|_| Ok(())).unwrap(), "Status: 404\n\nno such page");
+        // Two bytes each, so that the cut falls inside of one.
+        server.enqueue_text(200, &format!("a{}", "\u{e9}".repeat(600_000)));
+        let page = read(&|_| Ok(())).unwrap();
+        assert!(page.ends_with("[cut at 1 MB]"));
+        let to = vec![("Location".to_string(), "/inside".to_string())];
+        server.enqueue_with_headers(302, to, "");
+        let refuse = |url: &str| match url.ends_with("/inside") {
+            true => Err(anyhow::anyhow!("not there")),
+            false => Ok(()),
+        };
+        assert!(read(&refuse).is_err());
     }
 
     /// Wiring regression (audit V188): http_get's SSRF pre-flight must block

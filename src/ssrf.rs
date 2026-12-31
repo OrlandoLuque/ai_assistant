@@ -16,8 +16,134 @@
 //! best-effort *pre-flight* check: it does NOT resolve DNS, so a hostname
 //! whose A record points at a private address (DNS rebinding) still needs a
 //! connect-time guard, which the HTTP clients used here do not expose.
+//!
+//! Checking the first URL is not enough: the server it names may answer with a
+//! redirect to an internal one. `send_checked` and `open_checked` check
+//! every address before going to it.
 
+use crate::http_client::{HttpClient, HttpRequest, HttpResponse};
+use anyhow::{anyhow, bail, Result};
 use std::net::{IpAddr, Ipv4Addr};
+
+/// How many redirects are followed before giving up.
+const MAX_REDIRECTS: usize = 5;
+
+/// The headers that go along to another server. Any other may be a credential
+/// that was meant for the first one.
+const NOT_SECRET: [&str; 5] = [
+    "accept",
+    "accept-language",
+    "cache-control",
+    "content-type",
+    "user-agent",
+];
+
+/// Sends `request`, and `check` decides about its URL and about each one it is
+/// redirected to, before anything is sent there.
+pub(crate) fn send_checked(
+    client: &dyn HttpClient,
+    request: HttpRequest,
+    check: &dyn Fn(&str) -> Result<()>,
+) -> Result<HttpResponse> {
+    follow(request, check, |request| {
+        let response = client.send(request)?;
+        let to = response.header("location").map(String::from);
+        Ok((response.status, to, response))
+    })
+}
+
+/// `send_checked`, without reading the body.
+#[cfg(any(test, feature = "autonomous"))]
+pub(crate) fn open_checked(
+    client: &dyn HttpClient,
+    request: HttpRequest,
+    check: &dyn Fn(&str) -> Result<()>,
+) -> Result<crate::http_client::HttpStream> {
+    follow(request, check, |request| {
+        let stream = client.send_streaming(request)?;
+        let to = stream.header("location").map(String::from);
+        Ok((stream.status, to, stream))
+    })
+}
+
+fn follow<T>(
+    request: HttpRequest,
+    check: &dyn Fn(&str) -> Result<()>,
+    send: impl Fn(&HttpRequest) -> Result<(u16, Option<String>, T)>,
+) -> Result<T> {
+    let mut request = request.max_redirects(0);
+    for _ in 0..=MAX_REDIRECTS {
+        check(&request.url)?;
+        let (status, to, answer) = send(&request)?;
+        let to = match to {
+            Some(to) if matches!(status, 301 | 302 | 303 | 307 | 308) => to,
+            _ => return Ok(answer),
+        };
+        let to = resolve_redirect(&request.url, &to)
+            .ok_or_else(|| anyhow!("unsupported redirect target '{to}'"))?;
+        // Only 307 and 308 repeat the request as it was; the others ask for the
+        // new address, which is what every client does with them.
+        if !matches!(status, 307 | 308) {
+            request.method = crate::http_client::HttpMethod::Get;
+            request.body = None;
+        }
+        if origin(&to) != origin(&request.url) {
+            let plain = |name: &str| NOT_SECRET.contains(&name.to_ascii_lowercase().as_str());
+            request.headers.retain(|(name, _)| plain(name));
+        }
+        request.url = to;
+    }
+    bail!("too many redirects (> {MAX_REDIRECTS})")
+}
+
+/// Scheme and authority.
+fn origin(url: &str) -> String {
+    let after = url.find("://").map_or(0, |at| at + 3);
+    let end = url[after..].find(['/', '?', '#', '\\']);
+    let end = end.map_or(url.len(), |at| after + at);
+    url[..end].to_ascii_lowercase()
+}
+
+/// Resolve a redirect `Location` value against the request `base` URL into
+/// an absolute `http(s)` URL so the target host can be re-validated.
+/// Handles absolute, scheme-relative (`//host/..`), absolute-path
+/// (`/path`), relative-path and query-only locations. Returns `None` for an
+/// empty target or one carrying a non-http(s) scheme (e.g. `javascript:`).
+pub(crate) fn resolve_redirect(base: &str, location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return None;
+    }
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Some(location.to_string());
+    }
+    let scheme = ["https", "http"]
+        .into_iter()
+        .find(|scheme| base.starts_with(&format!("{scheme}://")))?;
+    if let Some(hostpath) = location.strip_prefix("//") {
+        return Some(format!("{scheme}://{hostpath}"));
+    }
+    // Reject an explicit non-http scheme (javascript:, ftp:, data:, ...).
+    // A scheme is `[a-zA-Z][a-zA-Z0-9+.-]*:` at the very start.
+    if let Some((before, _)) = location.split_once(':') {
+        let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-');
+        if before.starts_with(|c: char| c.is_ascii_alphabetic()) && before.chars().all(scheme_char)
+        {
+            return None;
+        }
+    }
+    let (authority, rest) = base.split_at(origin(base).len());
+    if location.starts_with('/') {
+        return Some(format!("{authority}{location}"));
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    if location.starts_with('?') {
+        return Some(format!("{authority}{path}{location}"));
+    }
+    // Relative path: replace the last segment of the base path.
+    let dir = path.rfind('/').map_or("/", |at| &path[..=at]);
+    Some(format!("{authority}{dir}{location}"))
+}
 
 /// Extract the host from a URL, stripping the scheme, path, query, fragment,
 /// `userinfo@` prefix, `:port` suffix and the root dot, and unwrapping a
@@ -191,6 +317,91 @@ pub fn is_ssrf_blocked_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::{MockHttpServer, UreqClient};
+
+    fn to(place: String) -> Vec<(String, String)> {
+        vec![("Location".to_string(), place)]
+    }
+
+    #[test]
+    fn every_redirect_is_checked_before_going_there() {
+        let server = MockHttpServer::start();
+        let inside = |url: &str| match url.ends_with("/inside") {
+            true => Err(anyhow!("not there")),
+            false => Ok(()),
+        };
+        let ask = || HttpRequest::get(format!("{}/a", server.url()));
+
+        server.enqueue_with_headers(302, to("/b".to_string()), "");
+        server.enqueue_text(200, "arrived");
+        let response = send_checked(&UreqClient, ask(), &inside).unwrap();
+        assert_eq!(response.text().unwrap(), "arrived");
+        assert_eq!(server.last_request().unwrap().1, "/b");
+
+        for open in [false, true] {
+            let before = server.request_count();
+            server.enqueue_with_headers(302, to("/inside".to_string()), "");
+            let error = match open {
+                true => open_checked(&UreqClient, ask(), &inside).err(),
+                false => send_checked(&UreqClient, ask(), &inside).err(),
+            };
+            assert!(error.unwrap().to_string().contains("not there"));
+            assert_eq!(server.request_count(), before + 1, "it was not asked");
+        }
+
+        let nowhere = HttpRequest::get(format!("{}/inside", server.url()));
+        let before = server.request_count();
+        assert!(send_checked(&UreqClient, nowhere, &inside).is_err());
+        assert_eq!(server.request_count(), before);
+
+        for _ in 0..=MAX_REDIRECTS {
+            server.enqueue_with_headers(302, to("/again".to_string()), "");
+        }
+        let error = send_checked(&UreqClient, ask(), &inside).err().unwrap();
+        assert!(error.to_string().contains("too many redirects"), "{error}");
+    }
+
+    #[test]
+    fn a_credential_does_not_travel_to_another_server() {
+        let (first, other) = (MockHttpServer::start(), MockHttpServer::start());
+        let body = serde_json::json!({"a": 1});
+        let ask = || {
+            let url = format!("{}/a", first.url());
+            let request = HttpRequest::post_json(url, &body).unwrap();
+            request
+                .header("X-Api-Key", "secret")
+                .header("User-Agent", "me")
+        };
+        let head = |server: &MockHttpServer| {
+            let head = server.last_request_head().unwrap();
+            head.to_ascii_lowercase()
+        };
+
+        first.enqueue_with_headers(307, to(format!("{}/b", other.url())), "");
+        other.enqueue_text(200, "");
+        send_checked(&UreqClient, ask(), &|_| Ok(())).unwrap();
+        assert!(!head(&other).contains("secret"), "{}", head(&other));
+        assert!(head(&other).contains("user-agent: me"));
+        let (method, _, sent) = other.last_request().unwrap();
+        assert_eq!((method.as_str(), sent.as_str()), ("POST", r#"{"a":1}"#));
+
+        first.enqueue_with_headers(303, to("/b".to_string()), "");
+        first.enqueue_text(200, "");
+        send_checked(&UreqClient, ask(), &|_| Ok(())).unwrap();
+        assert!(
+            head(&first).contains("x-api-key: secret"),
+            "the same server"
+        );
+        assert_eq!(first.last_request().unwrap().0, "GET");
+    }
+
+    #[test]
+    fn a_relative_redirect_starts_from_the_path_and_not_from_the_query() {
+        let resolve = |base, location| resolve_redirect(base, location).unwrap();
+        assert_eq!(resolve("http://a.com/x/y?u=/b/c", "z"), "http://a.com/x/z");
+        assert_eq!(resolve("http://a.com?u=/b", "z"), "http://a.com/z");
+        assert_eq!(resolve("http://a.com/x?y", "?p=2"), "http://a.com/x?p=2");
+    }
 
     #[test]
     fn extracts_host_stripping_userinfo_port_brackets() {

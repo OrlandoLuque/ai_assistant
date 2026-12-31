@@ -1,0 +1,92 @@
+# Cada redireccion se comprueba, y las credenciales se quedan con el primer servidor.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/checked_redirects.toml
+
+features = "full"
+filter = "ssrf::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/ssrf.rs"
+invariant = "se comprueba antes de ir"
+before = '''        check(&request.url)?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/ssrf.rs"
+invariant = "las credenciales no viajan a otro servidor"
+before = '''        if origin(&to) != origin(&request.url) {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/ssrf.rs"
+invariant = "en el mismo servidor siguen"
+before = '''        if origin(&to) != origin(&request.url) {'''
+after = '''        if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/ssrf.rs"
+invariant = "un 303 pide la direccion nueva con GET"
+before = '''!matches!(status, 307 | 308)'''
+after = '''!matches!(status, 303 | 307 | 308)'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/ssrf.rs"
+invariant = "un 307 repite la peticion"
+before = '''!matches!(status, 307 | 308)'''
+after = '''!matches!(status, 308)'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/ssrf.rs"
+invariant = "la ruta no es la consulta"
+before = '''    let path = rest.split(['?', '#']).next().unwrap_or("");'''
+after = '''    let path = rest;'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/data_source_client.rs"
+invariant = "la clave de la URL no sale en el error"
+before = '''anyhow!("Transport error: {}", e.root_cause())'''
+after = '''anyhow!("Transport error: {e:#}")'''
+occurrences = 1
+filter = "data_source_client::tests"
+
+[[mutation]]
+id = "M8"
+file = "src/data_source_client.rs"
+invariant = "la proteccion protege"
+before = '''match protected && Self::is_private_url(url)'''
+after = '''match false && Self::is_private_url(url)'''
+occurrences = 1
+filter = "data_source_client::tests"
+
+[[mutation]]
+id = "M9"
+file = "src/event_source.rs"
+invariant = "un sitio que se niega no ha cambiado"
+before = '''        .and_then(|response| response.error_for_status().map(|()| response))
+'''
+after = ''''''
+occurrences = 1
+filter = "event_source::tests"
+
+[[mutation]]
+id = "M10"
+file = "src/os_tools.rs"
+invariant = "lo cortado se dice"
+before = '''    let cut = body.len() as u64 > MOST;'''
+after = '''    let cut = false;'''
+occurrences = 1
+filter = "os_tools::tests"

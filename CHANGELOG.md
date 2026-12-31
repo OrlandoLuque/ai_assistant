@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v533 (2026-12-31) - V649: quien leia una direccion ajena podia acabar dentro de la red (0.2.616)
+
+Se comprobaba la primera y no las redirecciones, y la clave de una fuente viajaba al servidor al que esta mandara.
+
+### Que cambia
+
+- Cada redireccion se comprueba antes de ir, y una credencial no pasa a otro servidor.
+- Una pagina dice si se corto, y una fuente que se niega es un error y no un cambio.
+
+### Lo que NO es
+
+El nombre se resuelve antes de conectar: un DNS que cambie entre medias no se detecta.
+
+**Verificacion:** 10 mutaciones (`checked_redirects`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v532 (2026-12-31) - V648: los proveedores en la nube perdian el motivo de una negativa (0.2.615)
 
 Y un flujo de Azure cortado acababa como si estuviera completo.

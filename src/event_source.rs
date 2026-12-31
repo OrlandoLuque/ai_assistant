@@ -8,7 +8,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, HttpResponse, UreqClient};
 
 // ============================================================================
 // Core Types
@@ -219,7 +221,7 @@ const MAX_PROMPTS_PER_MINUTE: u32 = 10;
 /// Max RSS entries per poll (#35).
 const MAX_RSS_ENTRIES: usize = 50;
 /// Max scraper response body (#18).
-const MAX_SCRAPE_BODY_BYTES: usize = 5_000_000;
+const MAX_SCRAPE_BODY_BYTES: u64 = 5_000_000;
 /// Max email body size (#48). Enforced once IMAP poll path lands
 /// (post-V133); kept as authoritative policy value.
 #[allow(dead_code)]
@@ -230,8 +232,6 @@ const MAX_ICAL_EVENTS: usize = 1000;
 /// (post-V133); kept as authoritative policy value.
 #[allow(dead_code)]
 const MAX_WS_FRAME_BYTES: usize = 1_000_000;
-/// Max redirects for scraper (#17).
-const MAX_REDIRECTS: usize = 5;
 /// Notification expiry days (#34).
 const NOTIFICATION_EXPIRY_DAYS: u64 = 7;
 
@@ -648,24 +648,36 @@ pub fn validate_mqtt_topic_safe(topic: &str) -> Result<(), String> {
 // Source Implementations (polling)
 // ============================================================================
 
+/// The answer of a source, if it is a 2xx. The address is validated, and so is
+/// each one it redirects to.
+fn read_source(
+    client: &dyn HttpClient,
+    request: HttpRequest,
+    what: &str,
+) -> Result<HttpResponse, String> {
+    let check = |url: &str| validate_url(url, what).map_err(|e| anyhow::anyhow!(e));
+    let request = request.timeout(Duration::from_secs(30));
+    crate::ssrf::send_checked(client, request, &check)
+        .and_then(|response| response.error_for_status().map(|()| response))
+        .map_err(|e| format!("{what} error: {e:#}"))
+}
+
 /// Poll an RSS feed and return new entries as events.
 pub fn poll_rss_feed(
     feed_url: &str,
     seen_ids: &mut HashMap<String, u64>,
 ) -> Result<Vec<IncomingEvent>, String> {
-    validate_url(feed_url, "RSS feed")?;
+    poll_rss_feed_with(&UreqClient, feed_url, seen_ids)
+}
 
-    let mut response = ureq::get(feed_url)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .build()
-        .call()
-        .map_err(|e| format!("RSS fetch error: {}", e))?;
-
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("RSS read error: {}", e))?;
+/// [`poll_rss_feed`] over another transport.
+pub fn poll_rss_feed_with(
+    client: &dyn HttpClient,
+    feed_url: &str,
+    seen_ids: &mut HashMap<String, u64>,
+) -> Result<Vec<IncomingEvent>, String> {
+    let response = read_source(client, HttpRequest::get(feed_url), "RSS feed")?;
+    let body = String::from_utf8_lossy(&response.body);
 
     // Simple RSS/Atom parsing (regex-based, no XXE #13)
     let mut events = Vec::new();
@@ -725,32 +737,19 @@ pub fn poll_web_scraper(
     selector: Option<&str>,
     previous_value: &mut Option<String>,
 ) -> Result<Vec<IncomingEvent>, String> {
-    validate_url(url, "Scraper URL")?;
+    poll_web_scraper_with(&UreqClient, url, selector, previous_value)
+}
 
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .max_redirects(MAX_REDIRECTS as u32)
-            .timeout_global(Some(std::time::Duration::from_secs(30)))
-            .build(),
-    );
-    let mut response = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("Scrape error: {}", e))?;
-
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("Scrape read error: {}", e))?;
-
-    // Enforce max body size (#18)
-    if body.len() > MAX_SCRAPE_BODY_BYTES {
-        return Err(format!(
-            "Response too large: {} bytes (max {})",
-            body.len(),
-            MAX_SCRAPE_BODY_BYTES
-        ));
-    }
+/// [`poll_web_scraper`] over another transport.
+pub fn poll_web_scraper_with(
+    client: &dyn HttpClient,
+    url: &str,
+    selector: Option<&str>,
+    previous_value: &mut Option<String>,
+) -> Result<Vec<IncomingEvent>, String> {
+    let request = HttpRequest::get(url).max_body_bytes(MAX_SCRAPE_BODY_BYTES);
+    let response = read_source(client, request, "Scraper URL")?;
+    let body = String::from_utf8_lossy(&response.body);
 
     // Extract value to watch
     let current_value = if let Some(sel) = selector {
@@ -801,46 +800,38 @@ pub fn poll_rest_api(
     watch_path: Option<&str>,
     previous_value: &mut Option<String>,
 ) -> Result<Vec<IncomingEvent>, String> {
-    validate_url(url, "REST poll URL")?;
+    poll_rest_api_with(
+        &UreqClient,
+        url,
+        method,
+        headers,
+        watch_path,
+        previous_value,
+    )
+}
 
-    // En ureq 3 `post` devuelve `RequestBuilder<WithBody>` y `get`
-    // `RequestBuilder<WithoutBody>`: son tipos distintos y las ramas de un
-    // `match` no unifican. Se decide al ENVIAR, no al construir.
-    //
-    // El POST va con `send_empty()` porque en ureq 2 este sitio llamaba a
-    // `.call()` sobre el builder del POST, que mandaba la peticion SIN cuerpo.
-    // `send_empty` es lo que conserva ese comportamiento; `.call()` en ureq 3
-    // solo existe para `WithoutBody`.
-    let timeout = std::time::Duration::from_secs(30);
-    let extra: Vec<(String, String)> = headers
-        .map(|h| h.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-
-    let mut response = if method.unwrap_or("GET") == "POST" {
-        let mut req = ureq::post(url)
-            .config()
-            .timeout_global(Some(timeout))
-            .build();
-        for (k, v) in &extra {
-            req = req.header(k, v);
-        }
-        req.send_empty()
-    } else {
-        let mut req = ureq::get(url)
-            .config()
-            .timeout_global(Some(timeout))
-            .build();
-        for (k, v) in &extra {
-            req = req.header(k, v);
-        }
-        req.call()
+/// [`poll_rest_api`] over another transport.
+pub fn poll_rest_api_with(
+    client: &dyn HttpClient,
+    url: &str,
+    method: Option<&str>,
+    headers: Option<&HashMap<String, String>>,
+    watch_path: Option<&str>,
+    previous_value: &mut Option<String>,
+) -> Result<Vec<IncomingEvent>, String> {
+    // A POST goes without a body: there is nowhere to say one.
+    let method = match method {
+        Some("POST") => HttpMethod::Post,
+        _ => HttpMethod::Get,
+    };
+    let mut request = HttpRequest::new(method, url);
+    for (name, value) in headers.into_iter().flatten() {
+        request = request.header(name, value);
     }
-    .map_err(|e| format!("REST poll error: {}", e))?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| format!("REST JSON error: {}", e))?;
+    let response = read_source(client, request, "REST poll URL")?;
+    let json = response
+        .json()
+        .map_err(|e| format!("REST JSON error: {e:#}"))?;
 
     let current_value = if let Some(path) = watch_path {
         let pointer = if path.starts_with('/') {
@@ -1116,6 +1107,52 @@ fn extract_ical_field(vevent: &str, field: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn a_source_that_refuses_is_an_error_and_not_a_change() {
+        let mut before = Some("1".to_string());
+        let down = CannedHttpClient::new(503, r#"{"v":2}"#);
+        let url = "https://api.example.com/v";
+        let error = poll_rest_api_with(&down, url, None, None, Some("v"), &mut before);
+        assert!(error.unwrap_err().contains("503"));
+        assert_eq!(before.as_deref(), Some("1"));
+        assert!(poll_web_scraper_with(&down, url, None, &mut before).is_err());
+        assert!(poll_rss_feed_with(&down, url, &mut HashMap::new()).is_err());
+
+        let up = CannedHttpClient::new(200, r#"{"v":2}"#);
+        let headers = HashMap::from([("X-Key".to_string(), "k".to_string())]);
+        let changed = poll_rest_api_with(
+            &up,
+            url,
+            Some("POST"),
+            Some(&headers),
+            Some("v"),
+            &mut before,
+        );
+        assert_eq!(changed.unwrap().len(), 1);
+        assert_eq!(up.seen().method, HttpMethod::Post);
+        assert!(up
+            .seen()
+            .headers
+            .contains(&("X-Key".to_string(), "k".to_string())));
+        assert_eq!(up.seen().max_redirects, Some(0), "each hop is validated");
+
+        let inside = "http://192.168.1.1/";
+        assert!(poll_rss_feed_with(&up, inside, &mut HashMap::new()).is_err());
+        assert_eq!(up.calls(), 1);
+    }
+
+    #[test]
+    fn a_feed_that_is_not_utf8_is_read_all_the_same() {
+        let mut feed = b"<rss><item><title>caf".to_vec();
+        feed.push(0xE9);
+        feed.extend(b"</title><guid>1</guid></item></rss>");
+        let served = CannedHttpClient::raw(200, feed);
+        let url = "https://blog.example.com/rss";
+        let read = poll_rss_feed_with(&served, url, &mut HashMap::new()).unwrap();
+        assert_eq!(read[0].id, "1");
+    }
 
     fn sample_event(id: &str, title: &str) -> IncomingEvent {
         IncomingEvent {
