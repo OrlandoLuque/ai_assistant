@@ -104,6 +104,8 @@ pub struct GroupQueueRuntime {
     status: RuntimeStatus,
     ptt_held: bool,
     override_held: bool,
+    /// Since when our beacon says that a message is about to start.
+    announced: Option<Instant>,
     /// Instant the runtime started, used for startup jitter.
     started_at: Instant,
     /// Our random offset (0..jitter_max_ms) applied before first beacon.
@@ -142,6 +144,7 @@ impl GroupQueueRuntime {
             status: RuntimeStatus::Disabled,
             ptt_held: false,
             override_held: false,
+            announced: None,
             started_at: Instant::now(),
             jitter_offset_ms,
             decoder_accum: Vec::new(),
@@ -218,6 +221,7 @@ impl GroupQueueRuntime {
         let allowed = self.table.can_override(self.config.my_slot);
         self.override_held = held && allowed;
         self.scheduler.set_override(self.override_held);
+        self.withdraw();
         if self.override_held {
             self.status = RuntimeStatus::Overriding;
         } else if self.player.is_playing() {
@@ -374,8 +378,48 @@ impl GroupQueueRuntime {
         }
     }
 
+    /// Take back that a message is about to start, if it was said.
+    fn withdraw(&mut self) {
+        if self.announced.take().is_some() {
+            self.scheduler.set_state(NodeState::Idle);
+        }
+    }
+
+    /// Whether nobody who goes before us is on the floor: more priority, or the
+    /// same and a lower slot.
+    fn is_our_turn(&self) -> bool {
+        let turn = |slot| (self.table.priority_of(slot), std::cmp::Reverse(slot));
+        let ours = turn(self.config.my_slot);
+        let others = self.monitor.active_slots();
+        others.into_iter().all(|slot| turn(slot) < ours)
+    }
+
+    /// Whether a message can start now. Our beacon says it first, and
+    /// `csma_wait_ms` later it starts, if nobody who goes before us said the same.
+    fn takes_the_floor(&mut self, can_speak: bool, now: Instant) -> bool {
+        let since = match self.announced {
+            Some(since) => since,
+            None if can_speak => {
+                self.announced = Some(now);
+                self.scheduler.set_state(NodeState::Transmitting);
+                now
+            }
+            None => return false,
+        };
+        if !self.is_our_turn() {
+            self.withdraw();
+            return false;
+        }
+        let wait = Duration::from_millis(self.config.protocol.csma_wait_ms);
+        if now.saturating_duration_since(since) < wait {
+            return false;
+        }
+        self.announced = None;
+        true
+    }
+
     /// Internal state transitions: handle floor changes, interruption, etc.
-    fn advance_state(&mut self, _now: Instant) {
+    fn advance_state(&mut self, now: Instant) {
         if self.override_held {
             return;
         } // status is `Overriding`, nothing else to do
@@ -392,11 +436,12 @@ impl GroupQueueRuntime {
                 };
                 self.scheduler.set_state(NodeState::Idle);
             }
+            self.withdraw();
             return;
         }
 
-        // If higher priority slot is active, interrupt our playback
-        if self.player.is_playing() && !can {
+        // If one that goes before us is active, interrupt our playback
+        if self.player.is_playing() && !self.is_our_turn() {
             self.player.request_interrupt();
             self.status = RuntimeStatus::Interrupted {
                 queued: self.queue.len(),
@@ -406,12 +451,18 @@ impl GroupQueueRuntime {
         }
 
         // If player finished, emit END beacon then return to idle
-        if !self.player.is_playing() && self.scheduler.state() == NodeState::Transmitting {
+        let on_air = self.scheduler.state() == NodeState::Transmitting;
+        let ended = on_air && self.announced.is_none();
+        if !self.player.is_playing() && ended {
             self.scheduler.set_state(NodeState::EndingMessage);
+        }
+        if self.queue.is_empty() {
+            self.withdraw();
         }
 
         // If not playing and queue has messages and floor clear, start next
-        if !self.player.is_playing() && !self.queue.is_empty() && can {
+        let waiting = !self.player.is_playing() && !self.queue.is_empty();
+        if waiting && self.takes_the_floor(can, now) {
             // First resume interrupted message if any
             if self.player.has_interrupted() {
                 self.player.resume_interrupted();
@@ -599,5 +650,59 @@ mod tests {
         rt.clear_queue();
         assert!(len_before > 0);
         assert_eq!(rt.queue_len(), 0);
+    }
+
+    #[test]
+    fn a_message_is_announced_and_two_at_once_do_not_overlap() {
+        let node = |slot: u8| {
+            let mut cfg = test_cfg();
+            cfg.protocol.csma_wait_ms = 500;
+            cfg.my_slot = SlotId(slot);
+            let mut rt = GroupQueueRuntime::new(cfg, PriorityTable::flat(4));
+            rt.queue
+                .push(VoiceMessage {
+                    id: 0,
+                    samples: vec![0.2; 48_000],
+                    sample_rate: 48_000,
+                    recorded_at: Instant::now(),
+                })
+                .expect("there is room");
+            rt
+        };
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let hears = |rt: &mut GroupQueueRuntime, slot: u8, ms| {
+            let frame = DetectionFrame {
+                active_slots: vec![SlotId(slot)],
+                ..Default::default()
+            };
+            rt.monitor.update(&frame, at(ms));
+        };
+        let mut out = vec![0.0f32; 480];
+        let (mut first, mut second) = (node(1), node(2));
+        first.tick_output(&mut out, at(0));
+        second.tick_output(&mut out, at(0));
+        assert!(out.iter().any(|s| *s != 0.0), "the beacon says it");
+        assert!(!first.player.is_playing(), "it waits first");
+        hears(&mut first, 2, 100);
+        hears(&mut second, 1, 100);
+        for ms in [100, 499] {
+            first.tick_output(&mut out, at(ms));
+            second.tick_output(&mut out, at(ms));
+            assert!(!first.player.is_playing(), "{ms}");
+        }
+        assert_eq!(second.scheduler.state(), NodeState::Idle);
+        first.tick_output(&mut out, at(500));
+        first.tick_output(&mut out, at(510));
+        assert!(first.player.is_playing());
+        hears(&mut second, 1, 600);
+        second.tick_output(&mut out, at(700));
+        assert!(!second.player.is_playing());
+
+        let mut alone = node(3);
+        alone.tick_output(&mut out, at(0));
+        alone.clear_queue();
+        alone.tick_output(&mut out, at(100));
+        assert_eq!(alone.scheduler.state(), NodeState::Idle);
     }
 }

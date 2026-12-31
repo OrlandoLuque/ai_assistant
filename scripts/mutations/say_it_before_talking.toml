@@ -1,0 +1,38 @@
+# Un mensaje se avisa, y dos a la vez no se pisan.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/say_it_before_talking.toml
+
+features = "full,audio"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/group_queue_runtime.rs"
+invariant = "se espera"
+before = '''now.saturating_duration_since(since) < wait'''
+after = '''false'''
+occurrences = 1
+filter = "a_message_is_announced"
+
+[[mutation]]
+id = "M2"
+file = "src/group_queue_runtime.rs"
+invariant = "el turno es de uno"
+before = '''others.into_iter().all(|slot| turn(slot) < ours)'''
+after = '''others.is_empty() || turn(self.config.my_slot) == ours'''
+occurrences = 1
+filter = "a_message_is_announced"
+
+[[mutation]]
+id = "M3"
+file = "src/group_queue_runtime.rs"
+invariant = "sin cola no hay aviso"
+before = '''            self.withdraw();
+        }
+
+        // If not playing and queue'''
+after = '''        }
+
+        // If not playing and queue'''
+occurrences = 1
+filter = "a_message_is_announced"

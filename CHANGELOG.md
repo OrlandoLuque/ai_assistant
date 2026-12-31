@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v640 (2026-12-31) - V756: dos personas podian empezar a hablar a la vez (0.2.723)
+
+El aviso previo y su espera estaban en la configuracion del protocolo y no los hacia nadie.
+
+### Que cambia
+
+- Un mensaje se anuncia con el tono y empieza `csma_wait_ms` despues.
+- Si dos avisan a la vez va el de mas prioridad y, entre iguales, el de canal mas bajo.
+
+### Lo que NO es
+
+Cada mensaje empieza medio segundo mas tarde que antes, con los valores por defecto.
+
+**Verificacion:** 3 mutaciones (`say_it_before_talking`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v639 (2026-12-31) - V755: el nodo de GPU no aplicaba sus limites, su comision ni sus plazos (0.2.722)
 
 La configuracion se imprimia y nada mas.
