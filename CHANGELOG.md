@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v480 (2026-12-31) - V596: la herramienta de mutaciones decia «ninguna prueba lo distingue» cuando no se habia ejecutado ninguna (0.2.563)
+
+Al comprobar V585 y V590, seis mutaciones salieron SURVIVED. En las seis el filtro
+no casaba con ninguna prueba: en tres faltaba la feature `browser`, que no esta en
+`full`, y en las otras tres el modulo estaba mal escrito. Cargo termina en verde con
+cero pruebas, y `mutate.py` lo leia como un superviviente.
+
+### Que cambia en `scripts/mutate.py`
+
+- Un veredicto nuevo, `NO_TESTS_RAN`, cuando cargo dice que ha ejecutado cero.
+- `--dry-run`, que es lo que corre en CI, falla si el filtro nombra una prueba que
+  vive en otro modulo.
+
+### Lo que NO es
+
+`--dry-run` no compila, asi que una feature que falta solo se ve al ejecutar la
+mutacion. Ninguna de las 260 especificaciones que hay tenia el modulo mal.
+
+**Verificacion:** 7 casos nuevos en `--self-test`. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v479 (2026-12-31) - V595: un programa que no leia los eventos de la red se quedaba colgado al guardar el valor 257 (0.2.562)
 
 El nodo deja sus eventos en una cola de 256 y esperaba a que hubiera sitio. Quien

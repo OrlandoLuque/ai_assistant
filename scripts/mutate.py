@@ -89,6 +89,10 @@ SPEC_DIR = REPO / "scripts" / "mutations"
 DIED = "DIED"
 SURVIVED = "SURVIVED"
 NOT_COMPILED = "NOT_COMPILED"
+# The filter matched no test. Until V596 this read SURVIVED, "no test
+# distinguishes it": a claim about tests that had not run. A module misnamed in
+# the filter does it, and so does a feature the spec's `features` leaves out.
+NO_TESTS_RAN = "NO_TESTS_RAN"
 NOT_APPLIED = "NOT_APPLIED"
 
 
@@ -276,6 +280,39 @@ def run_tests(mutation: Mutation) -> tuple[bool, list[str], str]:
     return compiled, failing, out
 
 
+def tests_run(out: str) -> int:
+    """How many tests cargo says it ran, from its `running N tests` lines."""
+    return sum(int(n) for n in re.findall(r"^running (\d+) tests?$", out, re.M))
+
+
+MODULE = re.compile(r"^( *)(?:pub(?:\([^)]*\))? )?mod (\w+) \{", re.M)
+
+
+def misplaced_filter(test: str, sources: dict[Path, str]) -> str | None:
+    """Why a filter `...::module::test` matches nothing, or None if it may.
+
+    Only a filter that names a whole test can be judged from the text: a prefix
+    or a module name is left alone.
+    """
+    parts = test.split("::")
+    if len(parts) < 2:
+        return None
+    module, name = parts[-2:]
+    homes = set()
+    for path, text in sources.items():
+        at = text.find(f"fn {name}(")
+        if at >= 0:
+            # The module around it is the last one indented less than it; one
+            # closed before it is indented the same or more.
+            line = text[text.rfind("\n", 0, at) + 1 : at]
+            indent = len(line) - len(line.lstrip(" "))
+            around = [m for pad, m in MODULE.findall(text[:at]) if len(pad) < indent]
+            homes.add(around[-1] if around else path.stem)
+    if not homes or module in homes:
+        return None
+    return f"`{name}` is in module `{'`, `'.join(sorted(homes))}`, not in `{module}`"
+
+
 def needle_regex(needle: str) -> re.Pattern[str]:
     r"""A pattern matching `needle` with **any** run of whitespace where it has one.
 
@@ -413,6 +450,10 @@ def apply_one(mutation: Mutation, verbose: bool) -> list[tuple[str, str, str]]:
             short = ", ".join(name.split("::")[-1] for name in failing[:3])
             more = f" (+{len(failing) - 3})" if len(failing) > 3 else ""
             results.append((label, DIED, f"{where} -- {short}{more}"))
+        elif tests_run(out) == 0:
+            results.append(
+                (label, NO_TESTS_RAN, f"{where} -- `{mutation.filter}` matches no test here")
+            )
         else:
             results.append((label, SURVIVED, f"{where} -- no test distinguishes it"))
     return results
@@ -450,6 +491,10 @@ def dry_run(specs: list[Path]) -> int:
     """
     problems = 0
     checked = 0
+    sources = {
+        path: path.read_text(encoding="utf-8", errors="replace")
+        for path in (REPO / "src").rglob("*.rs")
+    }
     for spec_path in specs:
         try:
             mutations = load_spec(spec_path)
@@ -481,6 +526,9 @@ def dry_run(specs: list[Path]) -> int:
                     f"!! {name}: spec says {mutation.occurrences} occurrence(s), "
                     f"{show(mutation.file)} has {found}"
                 )
+                problems += 1
+            elif wrong := misplaced_filter(mutation.filter or "", sources):
+                print(f"!! {name}: {wrong} -- this mutation runs NO test")
                 problems += 1
             else:
                 sites = "" if found == 1 else f" ({found} sites)"
@@ -612,6 +660,27 @@ def self_test() -> int:
         failures += 0 if ok else 1
         print(f"  {'ok ' if ok else 'FAIL'} {got} site(s) (wanted {want}) -- {label}")
 
+    # Two filters matched no test and the verdict was SURVIVED (V596).
+    none = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 9 filtered out\n"
+    some = "running 1 test\ntest a::b ... ok\n"
+    code = {
+        Path("src/b.rs"): "mod tests {\n    mod inner {\n        fn x() {}\n    }\n    fn after() {}\n}\n",
+        Path("src/a.rs"): "mod tests {\n    fn here() {}\n}\nmod more_tests {\n    fn there() {}\n}\n",
+        Path("src/a/tests.rs"): "fn apart() {}\n",
+    }
+    for label, got, want in [
+        ("no test ran", tests_run(none), 0),
+        ("one ran", tests_run(some), 1),
+        ("the module is right", misplaced_filter("a::more_tests::there", code), None),
+        ("a tests.rs is its own module", misplaced_filter("a::tests::apart", code), None),
+        ("a module closed before is not its own", misplaced_filter("b::tests::after", code), None),
+        ("a prefix is left alone", misplaced_filter("a::tests::he", code), None),
+        ("the module is another", bool(misplaced_filter("a::tests::there", code)), True),
+    ]:
+        ok = got == want
+        failures += 0 if ok else 1
+        print(f"  {'ok ' if ok else 'FAIL'} {got} (wanted {want}) -- {label}")
+
     print()
     if failures:
         print(f"{failures} self-test case(s) failed: --dry-run does not catch what it claims to.")
@@ -710,6 +779,7 @@ def main() -> int:
         print("  1. no test covers the invariant   -> add the test")
         print("  2. the mutated code is redundant  -> delete the code")
         print("  3. the mutation is equivalent     -> set expect=\"survives\" WITH a note")
+        print("A NO_TESTS_RAN proves nothing: fix the filter, or add the feature its test needs.")
         print("A NOT_COMPILED proves nothing: the tests never ran. Fix the mutation.")
         print("A NOT_APPLIED usually means the code moved. Re-read it before editing the spec.")
     return 0 if (args.keep_going or not bad) else 1
