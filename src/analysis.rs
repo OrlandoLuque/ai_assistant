@@ -271,8 +271,12 @@ impl SentimentAnalyzer {
         while i < words.len() {
             let word = words[i];
 
-            // Check for intensifier
-            let intensifier = self.intensifiers.get(word).copied().unwrap_or(1.0);
+            // «very good»: the word before says how much
+            let intensifier = i
+                .checked_sub(1)
+                .and_then(|before| self.intensifiers.get(words[before]))
+                .copied()
+                .unwrap_or(1.0);
 
             // Check for negation in previous words
             let negated = if i > 0 {
@@ -1951,6 +1955,14 @@ mod tests {
             "\"perfect\" score ({}) should be higher than \"excellent\" score ({})",
             perfect_result.score,
             excellent_result.score,
+        );
+
+        let very = analyzer.analyze_message("very good");
+        assert!(
+            very.score > good_result.score,
+            "{} {}",
+            very.score,
+            good_result.score
         );
 
         // Verify that the intensifier map is populated (smoke test)

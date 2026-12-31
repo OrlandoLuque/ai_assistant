@@ -319,7 +319,7 @@ impl Guard for ContentLengthGuard {
     }
 
     fn check(&self, text: &str) -> GuardCheckResult {
-        let len = text.len();
+        let len = text.chars().count();
         if len > self.max_chars {
             let ratio = (len as f64 / self.max_chars as f64).min(2.0) / 2.0;
             GuardCheckResult {
@@ -3078,6 +3078,12 @@ mod tests {
         let result = guard.check("short text");
         assert!(matches!(result.action, GuardAction::Pass));
         assert_eq!(result.score, 0.0);
+    }
+
+    #[test]
+    fn the_length_is_in_characters() {
+        let result = ContentLengthGuard::new(4).check("ñúñú");
+        assert!(matches!(result.action, GuardAction::Pass), "{result:?}");
     }
 
     #[test]

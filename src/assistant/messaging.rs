@@ -1175,8 +1175,10 @@ impl AiAssistant {
     }
 
     /// Extract preferences from conversation (basic implementation)
-    fn extract_preferences_from_response(&mut self, _response: &str) {
-        for msg in self.conversation.iter().rev().take(5) {
+    pub(super) fn extract_preferences_from_response(&mut self, _response: &str) {
+        // From the oldest to the newest, so that the last one said is the one that stays
+        let recent = self.conversation.len().saturating_sub(5);
+        for msg in &self.conversation[recent..] {
             if msg.role == "user" {
                 let content_lower = msg.content.to_lowercase();
 

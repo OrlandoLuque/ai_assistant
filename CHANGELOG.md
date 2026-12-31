@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v606 (2026-12-31) - V722: «very good» puntuaba como «good» (0.2.689)
+
+El intensificador se buscaba en la propia palabra.
+
+### Que cambia
+
+- Se mira la palabra de antes.
+- De dos preferencias dichas, vale la ultima.
+- El resultado de un juez dice su criterio (`parse_judge_response_for` si hay varios).
+- `ContentLengthGuard` cuenta letras y no bytes.
+
+**Verificacion:** 4 mutaciones (`read_the_text_right`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v605 (2026-12-31) - V721: un modelo que nadie conoce se elegia para ver imagenes (0.2.688)
 
 Sin ficha no se comprobaba ningun requisito.

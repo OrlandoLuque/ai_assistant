@@ -295,7 +295,29 @@ impl LlmJudge {
     /// Extracts JSON from the response (handling code blocks, raw JSON, etc.),
     /// parses `score` and `reasoning`, clamps score to [0.0, 1.0], and determines
     /// pass/fail against the threshold.
+    ///
+    /// The answer does not say which criterion it is about. With only one, its name
+    /// goes in the result; with several, use
+    /// [`parse_judge_response_for`](Self::parse_judge_response_for), or
+    /// [`aggregate_results`](Self::aggregate_results) puts them all together.
     pub fn parse_judge_response(&self, response: &str) -> Result<JudgeResult> {
+        let criterion = match self.criteria.as_slice() {
+            [only] => only.to_string(),
+            _ => String::new(),
+        };
+        self.parse_for(criterion, response)
+    }
+
+    /// Parse the answer to the prompt of one criterion.
+    pub fn parse_judge_response_for(
+        &self,
+        criterion: &EvalCriterion,
+        response: &str,
+    ) -> Result<JudgeResult> {
+        self.parse_for(criterion.to_string(), response)
+    }
+
+    fn parse_for(&self, criterion: String, response: &str) -> Result<JudgeResult> {
         let json_str =
             extract_json(response).ok_or_else(|| anyhow!("No JSON found in response"))?;
 
@@ -316,7 +338,7 @@ impl LlmJudge {
         let clamped_score = score.clamp(0.0, 1.0);
 
         Ok(JudgeResult {
-            criterion: String::new(),
+            criterion,
             score: clamped_score,
             reasoning,
             pass: clamped_score >= self.pass_threshold,
@@ -1108,6 +1130,19 @@ mod tests {
         assert!((result.score - 0.85).abs() < f64::EPSILON);
         assert_eq!(result.reasoning, "The response is relevant and accurate.");
         assert!(result.pass);
+    }
+
+    #[test]
+    fn a_result_says_which_criterion_it_is_about() {
+        let answer = r#"{"score": 0.5}"#;
+        let one = LlmJudge::new(vec![EvalCriterion::Relevance]);
+        assert_eq!(
+            one.parse_judge_response(answer).unwrap().criterion,
+            "Relevance"
+        );
+        let two = LlmJudge::new(vec![EvalCriterion::Relevance, EvalCriterion::Coherence]);
+        let told = two.parse_judge_response_for(&EvalCriterion::Coherence, answer);
+        assert_eq!(told.unwrap().criterion, "Coherence");
     }
 
     #[test]

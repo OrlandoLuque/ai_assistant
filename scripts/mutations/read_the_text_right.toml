@@ -1,0 +1,42 @@
+# Lo que se dice al final cuenta, y «very good» es mas que «good».
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/read_the_text_right.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/analysis.rs"
+invariant = "la palabra de antes"
+before = '''.and_then(|before| self.intensifiers.get(words[before]))'''
+after = '''.and_then(|before| self.intensifiers.get(words[before + 1]))'''
+occurrences = 1
+filter = "test_sentiment_intensifiers"
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/messaging.rs"
+invariant = "lo ultimo gana"
+before = '''        for msg in &self.conversation[recent..] {'''
+after = '''        for msg in self.conversation[recent..].iter().rev() {'''
+occurrences = 1
+filter = "the_last_preference"
+
+[[mutation]]
+id = "M3"
+file = "src/llm_judge.rs"
+invariant = "el criterio"
+before = '''            [only] => only.to_string(),'''
+after = '''            [_] => String::new(),'''
+occurrences = 1
+filter = "a_result_says_which"
+
+[[mutation]]
+id = "M4"
+file = "src/guardrail_pipeline.rs"
+invariant = "en caracteres"
+before = '''        let len = text.chars().count();'''
+after = '''        let len = text.len();'''
+occurrences = 1
+filter = "the_length_is_in_characters"

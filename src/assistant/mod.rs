@@ -2097,6 +2097,16 @@ mod tests {
     // --- Preference Extraction Tests ---
 
     #[test]
+    fn the_last_preference_said_is_the_one_that_counts() {
+        let mut ai = AiAssistant::new();
+        ai.conversation.push(ChatMessage::user("be brief"));
+        ai.conversation
+            .push(ChatMessage::user("now explain in detail"));
+        ai.extract_preferences_from_response("");
+        assert_eq!(ai.preferences.response_style, ResponseStyle::Detailed);
+    }
+
+    #[test]
     fn test_extract_preferences_with_custom_extractor() {
         let mut ai = AiAssistant::new();
         ai.conversation
