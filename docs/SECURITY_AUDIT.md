@@ -49,7 +49,7 @@
   `check_rate_limit_for_ip()` aplica límite por-IP (rpm/4, min 10) + global.
 
 - [x] **H3. X-Forwarded-For parsing** (`src/server.rs`)
-  `extract_client_ip()` extrae IP de `X-Forwarded-For` (primer entry) y `X-Real-IP`.
+  `extract_client_ip()` extrae IP de `X-Forwarded-For` (la ultima, que es la que escribe el proxy; hasta V591, la primera) y `X-Real-IP`.
   Solo cuando `ServerConfig::trust_proxy = true` (default: false).
 
 - [x] **H4. IP range fail-closed** (`src/access_control.rs`)

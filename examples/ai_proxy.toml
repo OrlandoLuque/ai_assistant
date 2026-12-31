@@ -45,7 +45,8 @@ weight = 1
 
 # --- Rate limiting (per api-key / per session / per client IP) ---
 enable_rate_limit = true
-rate_limit_rpm = 60          # requests per minute per bucket
+rate_limit_rpm = 60          # requests per minute per bucket (the API key, or the client address)
+# trust_proxy = true          # only behind a proxy of yours: the client address is the last one in X-Forwarded-For
 rate_limit_burst = 10        # allowed initial burst within the window
 
 # --- PII pre-filter (input side) ---

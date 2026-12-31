@@ -43,9 +43,9 @@ file = "src/server.rs"
 filter = "server::tests::each_connection_address_has_its_own_share_of_the_limit"
 invariant = "una cabecera del cliente no le da un cupo nuevo"
 before = '''    if trust_proxy {
-        // X-Forwarded-For'''
+        // The LAST entry'''
 after = '''    if trust_proxy || peer.is_some() {
-        // X-Forwarded-For'''
+        // The LAST entry'''
 occurrences = 1
 
 [[mutation]]

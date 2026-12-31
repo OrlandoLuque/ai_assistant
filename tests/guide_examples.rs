@@ -4542,8 +4542,8 @@ if limiter.check_rate_limit() {
 //   which is a quarter of the total and never under 10: here 15 a minute
 // - A counter resets 60 seconds after its window started
 // - Over either limit, the server responds 429 with a Retry-After header
-// - A client is the address of the connection, or X-Forwarded-For with
-//   `with_trust_proxy(true)`. What a client is refused does not spend the total.
+// - A client is the address of the connection, or the last one in
+//   X-Forwarded-For with `with_trust_proxy(true)`. What a client is refused does not spend the total.
     #[allow(unreachable_code)]
     Ok(())
 }

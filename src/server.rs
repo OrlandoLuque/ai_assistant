@@ -239,10 +239,11 @@ fn extract_client_ip(
     peer: Option<std::net::IpAddr>,
 ) -> String {
     if trust_proxy {
-        // X-Forwarded-For: client, proxy1, proxy2 — first entry is the real client
-        if let Some((_, xff)) = headers.iter().find(|(k, _)| k == "x-forwarded-for") {
-            if let Some(first_ip) = xff.split(',').next() {
-                let ip = first_ip.trim();
+        // The LAST entry is the one the trusted proxy wrote; those before it are
+        // what the client sent (V591: until then the first one was used).
+        if let Some((_, xff)) = headers.iter().rev().find(|(k, _)| k == "x-forwarded-for") {
+            if let Some(last_ip) = xff.rsplit(',').next() {
+                let ip = last_ip.trim();
                 if !ip.is_empty() {
                     return ip.to_string();
                 }

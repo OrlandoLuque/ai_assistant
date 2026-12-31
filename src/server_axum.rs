@@ -674,11 +674,15 @@ async fn metrics_middleware(
 fn extract_client_ip(req: &axum::http::Request<Body>, trust_proxy: bool) -> IpAddr {
     if trust_proxy {
         let header = |name: &str| {
+            // The last entry is the one the trusted proxy wrote; those before
+            // it are what the client sent.
             req.headers()
-                .get(name)
+                .get_all(name)
+                .iter()
+                .next_back()
                 .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .and_then(|first| first.trim().parse::<IpAddr>().ok())
+                .and_then(|s| s.rsplit(',').next())
+                .and_then(|last| last.trim().parse::<IpAddr>().ok())
         };
         if let Some(ip) = header("x-forwarded-for").or_else(|| header("x-real-ip")) {
             return ip;
@@ -3695,7 +3699,7 @@ mod tests {
     fn test_extract_client_ip_xff() {
         let req = axum::http::Request::builder()
             .uri("/test")
-            .header("x-forwarded-for", "192.168.1.100, 10.0.0.1")
+            .header("x-forwarded-for", "10.0.0.1, 192.168.1.100")
             .body(Body::empty())
             .unwrap();
         assert_eq!(

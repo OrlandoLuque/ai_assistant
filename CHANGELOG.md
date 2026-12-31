@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v475 (2026-12-31) - V591: un cliente del proxy se saltaba su limite de peticiones cambiando una cabecera (0.2.558)
+
+`ai_proxy` contaba las peticiones por `x-session-id`, o por la direccion que
+dijera `X-Forwarded-For`, o por cualquier token si el proxy no pedia clave. Las
+tres cosas las escribe el cliente: con otra, un cupo nuevo.
+
+Y detras de un proxy, los dos servidores del crate tomaban la **primera**
+direccion de `X-Forwarded-For`, que tambien la escribe el cliente. Fue una eleccion
+de V578, y era la equivocada: la que pone el proxy de confianza es la ultima.
+
+### Que cambia
+
+- `ai_proxy` cuenta por la clave, solo si el cliente ha demostrado conocer la que
+  el proxy espera, y si no por la direccion de la conexion.
+- `--trust-proxy` (o `trust_proxy` en la configuracion) para quien lo tenga detras
+  de un proxy suyo.
+- Los tres programas toman la ultima direccion de la cabecera.
+
+### Cambio que se nota
+
+Detras de un proxy inverso y sin `--trust-proxy`, todos los clientes cuentan como
+uno. Y con dos proxies encadenados la ultima es la del primero de ellos, no la del
+cliente: varios clientes comparten cupo, pero ninguno se lo salta.
+
+**Verificacion:** 2 pruebas nuevas del proxy y 2 corregidas en los servidores. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v474 (2026-12-31) - V590: los limites que un agente llevaba escritos en su politica no se aplicaban (0.2.557)
 
 | lo que dice la politica | lo que pasaba |

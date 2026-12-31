@@ -63,6 +63,7 @@ struct CliArgs {
     audit_log: Option<PathBuf>,
     audit_max_files: Option<u32>,
     enable_pii_redaction: bool,
+    trust_proxy: bool,
     disable_cache: bool,
     cost_snapshot: Option<PathBuf>,
     dry_run: bool,
@@ -1213,6 +1214,11 @@ struct MiddlewareSection {
     rate_limit_rpm: Option<u32>,
     #[serde(default)]
     rate_limit_burst: Option<u32>,
+    /// Count a client under the address its proxy wrote in `X-Forwarded-For`
+    /// (the last one) instead of the connection's. Only behind a proxy of yours:
+    /// without one, the client writes that header itself.
+    #[serde(default)]
+    trust_proxy: bool,
 
     #[serde(default)]
     enable_pii_input: bool,
@@ -1433,6 +1439,9 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     }
     if let Some(n) = cli.audit_max_files {
         audit.max_files = Some(n);
+    }
+    if cli.trust_proxy {
+        middleware.trust_proxy = true;
     }
     if cli.enable_pii_redaction {
         middleware.enable_pii_input = true;
@@ -2314,7 +2323,7 @@ fn main() -> ExitCode {
                 eprintln!("Proxy ready (HTTPS). Forwarding requests on https://{} ...", addr);
                 if let Err(e) = axum_server::bind_rustls(socket, tls_config)
                     .handle(handle)
-                    .serve(app.into_make_service())
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                     .await
                 {
                     eprintln!("Proxy error: {}", e);
@@ -2342,7 +2351,10 @@ fn main() -> ExitCode {
 
             eprintln!("Proxy ready. Forwarding requests...");
 
-            if let Err(e) = axum::serve(listener, app)
+            if let Err(e) = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
                 .with_graceful_shutdown(shutdown_signal())
                 .await
             {
@@ -3009,7 +3021,11 @@ async fn gateway_passthrough_handler(State(ctx): State<GatewayContext>, req: Req
         return with_request_id_header(resp, &request_id);
     }
     // Rate limit using whichever key dimension exists.
-    let rate_key = pick_rate_limit_key(&req, ctx.proxy.api_key.as_deref());
+    let rate_key = pick_rate_limit_key(
+        &req,
+        ctx.proxy.api_key.as_deref(),
+        ctx.middleware_cfg.trust_proxy,
+    );
     if let Some(ref rl) = ctx.rate_limiter {
         if let Err(retry) = rl.try_acquire(&rate_key) {
             return finalize_self(rate_limited(retry), &request_id, &ctx.proxy);
@@ -3017,7 +3033,7 @@ async fn gateway_passthrough_handler(State(ctx): State<GatewayContext>, req: Req
     }
 
     let start = std::time::Instant::now();
-    let client_ip = extract_client_ip(&req);
+    let client_ip = extract_client_ip(&req, ctx.middleware_cfg.trust_proxy);
     let (parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
         Ok(b) => b.to_vec(),
@@ -3080,7 +3096,7 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
     }
 
     let start = std::time::Instant::now();
-    let client_ip = extract_client_ip(&req);
+    let client_ip = extract_client_ip(&req, ctx.middleware_cfg.trust_proxy);
     let session_id = req
         .headers()
         .get("x-session-id")
@@ -3088,7 +3104,11 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         .map(|s| s.to_string());
 
     // Rate-limit first so abusers don't exercise the JSON parser.
-    let rate_key = pick_rate_limit_key(&req, ctx.proxy.api_key.as_deref());
+    let rate_key = pick_rate_limit_key(
+        &req,
+        ctx.proxy.api_key.as_deref(),
+        ctx.middleware_cfg.trust_proxy,
+    );
     if let Some(ref rl) = ctx.rate_limiter {
         if let Err(retry) = rl.try_acquire(&rate_key) {
             write_audit(
@@ -3917,41 +3937,48 @@ fn extract_response_text_and_usage(body: &[u8]) -> (String, usize, usize) {
     (out, usage_in, usage_out)
 }
 
-/// Pick the rate-limit bucket key. Priority: API key hash > session id > client IP.
+/// Pick the rate-limit bucket key: the API key, if the client proved it knows
+/// the one this proxy expects, or else the address.
+///
+/// Nothing the client can make up chooses the bucket (V591). A session id did
+/// until then, and so did any `Bearer` token when no key was expected: writing
+/// another one bought a fresh limit.
 #[cfg(feature = "security")]
-fn pick_rate_limit_key(req: &Request, api_key: Option<&str>) -> String {
-    // Hash any Bearer token the client sent (since we may be running without
-    // an expected api_key but still want fairness).
+fn pick_rate_limit_key(req: &Request, api_key: Option<&str>, trust_proxy: bool) -> String {
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.to_string()));
-    if let Some(token) = bearer.as_deref() {
-        // Only use the Bearer key if it matches the expected one, OR if
-        // we have no expected key (free mode). Prevents a random token from
-        // creating an anonymous bucket that differs across requests.
-        if api_key.map(|k| k == token).unwrap_or(true) {
-            return format!("key:{}", audit::hash_api_key(token));
+        .and_then(|v| v.strip_prefix("Bearer "));
+    match (bearer, api_key) {
+        (Some(token), Some(expected)) if token == expected => {
+            format!("key:{}", audit::hash_api_key(token))
         }
+        _ => format!("ip:{}", extract_client_ip(req, trust_proxy)),
     }
-    if let Some(sid) = req
-        .headers()
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-    {
-        return format!("sess:{sid}");
-    }
-    format!("ip:{}", extract_client_ip(req))
 }
 
+/// The address a request comes from: the connection's, or with `--trust-proxy`
+/// the last one in `X-Forwarded-For`, which is the one the trusted proxy wrote.
+/// Those before it are whatever the client sent.
 #[cfg(feature = "security")]
-fn extract_client_ip(req: &Request) -> String {
-    req.headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "unknown".to_string())
+fn extract_client_ip(req: &Request, trust_proxy: bool) -> String {
+    if trust_proxy {
+        let forwarded = req
+            .headers()
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|last| last.trim().parse::<std::net::IpAddr>().ok());
+        if let Some(ip) = forwarded {
+            return ip.to_string();
+        }
+    }
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or_else(|| "unknown".to_string(), |info| info.0.ip().to_string())
 }
 
 /// Best-effort audit write. Failures are logged but do NOT affect the
@@ -4183,6 +4210,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 );
             }
             "--enable-pii-redaction" => cli.enable_pii_redaction = true,
+            "--trust-proxy" => cli.trust_proxy = true,
             "--disable-cache" => cli.disable_cache = true,
             "--cost-snapshot" => {
                 i += 1;
@@ -4234,6 +4262,7 @@ fn print_usage() {
     eprintln!("  --audit-log <PATH>            Path to audit log (JSONL, append-only)");
     eprintln!("  --audit-max-files <N>         Max rotated audit files to keep");
     eprintln!("  --enable-pii-redaction        Force PII input redaction on");
+    eprintln!("  --trust-proxy                 Take the client address from X-Forwarded-For");
     eprintln!("  --disable-cache               Force response cache off");
     eprintln!("  --cost-snapshot <PATH>        Path to cost-dashboard snapshot (budget mw)");
     eprintln!(
@@ -5367,33 +5396,51 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer the-secret")
             .body(Body::empty())
             .unwrap();
-        let key = pick_rate_limit_key(&req, Some("the-secret"));
+        let key = pick_rate_limit_key(&req, Some("the-secret"), false);
         assert!(key.starts_with("key:"));
         assert!(!key.contains("the-secret"));
     }
 
+    /// A request from 10.0.0.7 with the given headers.
     #[cfg(feature = "security")]
-    #[test]
-    fn test_pick_rate_limit_key_falls_back_to_session() {
-        let req = Request::builder()
-            .uri("/v1/chat/completions")
-            .header("x-session-id", "sess-42")
-            .body(Body::empty())
-            .unwrap();
-        let key = pick_rate_limit_key(&req, Some("expected"));
-        assert_eq!(key, "sess:sess-42");
+    fn a_request(headers: &[(&str, &str)]) -> Request {
+        let mut builder = Request::builder().uri("/v1/chat/completions");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        let peer: std::net::SocketAddr = "10.0.0.7:5000".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(peer));
+        req
     }
 
     #[cfg(feature = "security")]
     #[test]
-    fn test_pick_rate_limit_key_falls_back_to_ip() {
-        let req = Request::builder()
-            .uri("/v1/chat/completions")
-            .header("x-forwarded-for", "203.0.113.7, 10.0.0.1")
-            .body(Body::empty())
-            .unwrap();
-        let key = pick_rate_limit_key(&req, Some("expected"));
-        assert_eq!(key, "ip:203.0.113.7");
+    fn a_client_does_not_choose_its_rate_limit_bucket() {
+        for headers in [
+            &[][..],
+            &[("x-session-id", "another")],
+            &[("x-forwarded-for", "9.9.9.9")],
+            &[("authorization", "Bearer made-up")],
+        ] {
+            for expected in [None, Some("the-secret")] {
+                assert_eq!(
+                    pick_rate_limit_key(&a_request(headers), expected, false),
+                    "ip:10.0.0.7",
+                    "{headers:?} with the key {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn behind_a_trusted_proxy_the_address_is_the_one_the_proxy_wrote() {
+        // The client sent 9.9.9.9; the proxy added the address it saw.
+        let req = a_request(&[("x-forwarded-for", "9.9.9.9, 203.0.113.7")]);
+        assert_eq!(pick_rate_limit_key(&req, None, true), "ip:203.0.113.7");
+        assert_eq!(extract_client_ip(&a_request(&[]), true), "10.0.0.7");
     }
 
     #[cfg(feature = "security")]
@@ -5403,7 +5450,7 @@ mod tests {
             .uri("/v1/chat/completions")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(extract_client_ip(&req), "unknown");
+        assert_eq!(extract_client_ip(&req, false), "unknown");
     }
 
     #[cfg(feature = "security")]

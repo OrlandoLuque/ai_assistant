@@ -9363,7 +9363,7 @@ assert_eq!(decompressed, body);
 
 ## 125. Rate Limiting
 
-**What**: `ServerRateLimiter` limits the number of requests per minute to the embedded HTTP server: a total for the server, and for each client a quarter of that total (never under 10). Clients are told apart by the address of their connection. Behind a reverse proxy every connection comes from the proxy: set `with_trust_proxy(true)` and the client is the address the proxy writes in `X-Forwarded-For`. Without that setting the header is ignored, because a client can write it. With `ServerRateLimiter::new(60)` one client gets 15 requests a minute. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. It is configured via `ServerConfig`.
+**What**: `ServerRateLimiter` limits the number of requests per minute to the embedded HTTP server: a total for the server, and for each client a quarter of that total (never under 10). Clients are told apart by the address of their connection. Behind a reverse proxy every connection comes from the proxy: set `with_trust_proxy(true)` and the client is the last address in `X-Forwarded-For`, which is the one the proxy writes. Without that setting the header is ignored, because a client can write it. With `ServerRateLimiter::new(60)` one client gets 15 requests a minute. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. It is configured via `ServerConfig`.
 
 **Why**: LLM inference is expensive (GPU time, memory, energy). Without rate limiting, a single client can monopolize the server, starving other users. Rate limiting ensures fair resource sharing, protects against accidental loops, and provides a foundation for usage-based billing.
 
@@ -9394,8 +9394,8 @@ if limiter.check_rate_limit() {
 //   which is a quarter of the total and never under 10: here 15 a minute
 // - A counter resets 60 seconds after its window started
 // - Over either limit, the server responds 429 with a Retry-After header
-// - A client is the address of the connection, or X-Forwarded-For with
-//   `with_trust_proxy(true)`. What a client is refused does not spend the total.
+// - A client is the address of the connection, or the last one in
+//   X-Forwarded-For with `with_trust_proxy(true)`. What a client is refused does not spend the total.
 ```
 
 **Key types**: `ServerRateLimiter`, `ServerConfig`
