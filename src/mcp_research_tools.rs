@@ -6,6 +6,15 @@
 
 use std::collections::HashMap;
 
+use super::academic_search::{
+    provider_by_name, AcademicPaper, AcademicSearchConfig, AcademicSearchEngine,
+    AcademicSearchError, AcademicSearchProvider, DEFAULT_PROVIDER_NAMES,
+};
+use super::literature_review::{
+    BibliographyFormat, LiteratureReviewConfig, LiteratureReviewPipeline, SearchDepth,
+    SynthesisStyle,
+};
+
 // =============================================================================
 // Tool Definitions
 // =============================================================================
@@ -105,7 +114,7 @@ impl ResearchToolRegistry {
     fn search_papers_tool() -> ResearchTool {
         ResearchTool {
             name: "search_papers".to_string(),
-            description: "Search academic databases (arXiv, Semantic Scholar, PubMed) for papers matching a query.".to_string(),
+            description: "Search academic databases (arXiv, Semantic Scholar, PubMed, OpenAlex, Crossref) for papers matching a query. Says which ones did not answer.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -122,7 +131,7 @@ impl ResearchToolRegistry {
                         "type": "integer",
                         "description": "Maximum results per provider (default: 10)",
                         "minimum": 1,
-                        "maximum": 50
+                        "maximum": 100
                     },
                     "year_range": {
                         "type": "object",
@@ -148,7 +157,7 @@ impl ResearchToolRegistry {
                 "properties": {
                     "paper_id": {
                         "type": "string",
-                        "description": "Paper ID (e.g., '2301.01234' for arXiv, PMID for PubMed, 'W2741809807' or a DOI for OpenAlex, a DOI for Crossref)"
+                        "description": "Paper ID (e.g., '2301.01234' for arXiv, PMID for PubMed, 'W2741809807' or a DOI for OpenAlex, a DOI for Crossref, 'DOI:10.1/x' for Semantic Scholar)"
                     },
                     "provider": {
                         "type": "string",
@@ -166,7 +175,7 @@ impl ResearchToolRegistry {
         ResearchTool {
             name: "import_bibtex".to_string(),
             description:
-                "Parse a BibTeX string or file and import entries into the knowledge base."
+                "Read a BibTeX text: how many entries it has and their keys. It stores nothing."
                     .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -174,16 +183,9 @@ impl ResearchToolRegistry {
                     "bibtex": {
                         "type": "string",
                         "description": "BibTeX content to parse"
-                    },
-                    "file_path": {
-                        "type": "string",
-                        "description": "Path to .bib file (alternative to bibtex content)"
                     }
                 },
-                "oneOf": [
-                    { "required": ["bibtex"] },
-                    { "required": ["file_path"] }
-                ]
+                "required": ["bibtex"]
             }),
             category: ResearchToolCategory::Bibliography,
         }
@@ -192,19 +194,38 @@ impl ResearchToolRegistry {
     fn export_bibtex_tool() -> ResearchTool {
         ResearchTool {
             name: "export_bibtex".to_string(),
-            description: "Export citations from recent searches or knowledge base as BibTeX."
+            description: "Write papers as BibTeX: those you send, as search_papers gives them, or those a query finds."
                 .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "paper_ids": {
+                    "papers": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Specific paper IDs to export (default: all recent)"
+                        "items": { "type": "object", "required": ["title"] },
+                        "description": "Papers as search_papers gives them"
                     },
-                    "output_path": {
+                    "query": {
                         "type": "string",
-                        "description": "Path to write .bib file (default: return as text)"
+                        "description": "What to search for, if there are no papers"
+                    },
+                    "providers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["arxiv", "semantic_scholar", "pubmed", "openalex", "crossref"] },
+                        "description": "Which providers to search (default: all)"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum results per provider (default: 10)",
+                        "minimum": 1,
+                        "maximum": 100
+                    },
+                    "year_range": {
+                        "type": "object",
+                        "properties": {
+                            "min": { "type": "integer" },
+                            "max": { "type": "integer" }
+                        },
+                        "description": "Filter by publication year range"
                     }
                 }
             }),
@@ -216,7 +237,7 @@ impl ResearchToolRegistry {
         ResearchTool {
             name: "literature_review".to_string(),
             description:
-                "Generate a structured literature review on a topic using academic search."
+                "Search a topic and put the papers in order: a list by category, tables and bibliography. No model reads them."
                     .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -233,18 +254,35 @@ impl ResearchToolRegistry {
                     "max_papers": {
                         "type": "integer",
                         "description": "Maximum papers to include (default: 50)",
-                        "minimum": 5,
+                        "minimum": 1,
                         "maximum": 100
                     },
                     "depth": {
                         "type": "string",
                         "enum": ["quick", "standard", "deep"],
-                        "description": "Search depth (default: standard)"
+                        "description": "Papers asked of each provider: 20, 50 or 100 (default: standard)"
                     },
                     "format": {
                         "type": "string",
                         "enum": ["bibtex", "apa", "mla", "chicago", "ieee"],
                         "description": "Bibliography format (default: bibtex)"
+                    },
+                    "citation_graph": {
+                        "type": "boolean",
+                        "description": "Say which of the papers cite each other; one more request for each (default: false)"
+                    },
+                    "providers": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["arxiv", "semantic_scholar", "pubmed", "openalex", "crossref"] },
+                        "description": "Which providers to search (default: all)"
+                    },
+                    "year_range": {
+                        "type": "object",
+                        "properties": {
+                            "min": { "type": "integer" },
+                            "max": { "type": "integer" }
+                        },
+                        "description": "Filter by publication year range"
                     }
                 },
                 "required": ["topic"]
@@ -256,21 +294,14 @@ impl ResearchToolRegistry {
     fn extract_paper_metadata_tool() -> ResearchTool {
         ResearchTool {
             name: "extract_paper_metadata".to_string(),
-            description: "Extract structured metadata (title, authors, abstract, sections) from paper text or PDF content.".to_string(),
+            description: "Extract the title, abstract, sections and DOI from the text of a paper."
+                .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "text": {
                         "type": "string",
                         "description": "Plain text content of the paper"
-                    },
-                    "extract_sections": {
-                        "type": "boolean",
-                        "description": "Whether to detect and extract sections (default: true)"
-                    },
-                    "extract_references": {
-                        "type": "boolean",
-                        "description": "Whether to extract reference strings (default: true)"
                     }
                 },
                 "required": ["text"]
@@ -289,123 +320,179 @@ impl Default for ResearchToolRegistry {
 /// Dispatch a research tool call.
 ///
 /// Returns a JSON result or error message. This is the main entry point
-/// for MCP tool execution.
+/// for MCP tool execution. An argument that the schema of the tool does not
+/// have is refused, not ignored.
 pub fn dispatch_tool(
     tool_name: &str,
-    _args: &HashMap<String, serde_json::Value>,
+    args: &HashMap<String, serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    dispatch_with(tool_name, args, &provider_by_name)
+}
+
+/// [`dispatch_tool`] with the providers of whoever calls.
+fn dispatch_with(
+    tool_name: &str,
+    args: &HashMap<String, serde_json::Value>,
+    find: Find<'_>,
+) -> Result<serde_json::Value, String> {
+    let registry = ResearchToolRegistry::new();
+    let tool = registry
+        .get_tool(tool_name)
+        .ok_or_else(|| format!("Unknown research tool: {tool_name}"))?;
+    if let Some(known) = tool.input_schema["properties"].as_object() {
+        if let Some(other) = args.keys().find(|k| !known.contains_key(*k)) {
+            let known: Vec<&str> = known.keys().map(String::as_str).collect();
+            return Err(format!(
+                "'{tool_name}' has no '{other}' parameter; it has: {}",
+                known.join(", ")
+            ));
+        }
+    }
     match tool_name {
         "search_papers" => {
-            let query = require_str(_args, "query")?;
-            let engine = super::academic_search::AcademicSearchEngine::with_default_providers();
-            let config = search_config_from(_args);
-            let papers = engine.search_all(query, &config);
+            let (papers, failed) = search(args, find)?;
             Ok(serde_json::json!({
-                "query": query,
+                "query": args.get("query"),
                 "total": papers.len(),
-                "providers": engine.provider_names(),
                 "papers": papers.iter().map(paper_json).collect::<Vec<_>>(),
+                "failed": failed_json(&failed),
             }))
         }
         "get_paper_metadata" => {
-            // Accept either an identifier or a title: a caller holding a DOI
-            // should not have to know that the providers are searched by text.
-            let needle = require_str(_args, "paper_id").or_else(|_| require_str(_args, "title"))?;
-            let engine = super::academic_search::AcademicSearchEngine::with_default_providers();
-            let mut config = search_config_from(_args);
-            config.max_results = config.max_results.max(1);
-            let papers = engine.search_all(needle, &config);
-            match papers.first() {
-                Some(p) => Ok(paper_json(p)),
-                // An honest empty result, not a placeholder: the search ran.
-                None => Ok(serde_json::json!({
+            let id = require_str(args, "paper_id")?;
+            let name = require_str(args, "provider")?;
+            match provider(name, find)?.get_paper(id) {
+                Ok(paper) => Ok(paper_json(&paper)),
+                Err(AcademicSearchError::NoResults) => Ok(serde_json::json!({
                     "found": false,
-                    "query": needle,
-                    "providers": engine.provider_names(),
+                    "paper_id": id,
+                    "provider": name,
                 })),
+                Err(e) => Err(format!("{name}: {e}")),
             }
         }
         "import_bibtex" => {
-            if let Some(bibtex) = _args.get("bibtex").and_then(|v| v.as_str()) {
-                match super::bibtex::BibParser::parse(bibtex) {
-                    Ok(entries) => Ok(serde_json::json!({
-                        "status": "ok",
-                        "entries_parsed": entries.len(),
-                        "cite_keys": entries.iter().map(|e| e.cite_key.as_str()).collect::<Vec<_>>(),
-                    })),
-                    Err(e) => Err(format!("BibTeX parse error: {}", e)),
-                }
-            } else {
-                Err("Missing 'bibtex' parameter".to_string())
-            }
+            let entries = super::bibtex::BibParser::parse(require_str(args, "bibtex")?)
+                .map_err(|e| format!("BibTeX parse error: {e}"))?;
+            Ok(serde_json::json!({
+                "status": "ok",
+                "entries_parsed": entries.len(),
+                "cite_keys": entries.iter().map(|e| e.cite_key.as_str()).collect::<Vec<_>>(),
+            }))
         }
         "export_bibtex" => {
             // Two ways in, because both are natural for an agent: hand over the
             // papers from a previous `search_papers` call, or just name a query
             // and let this run the search.
-            let papers = match _args.get("papers").and_then(|v| v.as_array()) {
-                Some(items) => items.iter().filter_map(paper_from_json).collect::<Vec<_>>(),
-                None => {
-                    let query = require_str(_args, "query").map_err(|_| {
+            let (papers, failed) =
+                match args.get("papers") {
+                    Some(given) => {
+                        let given = given.as_array().ok_or("'papers' has to be a list")?;
+                        let papers: Option<Vec<_>> = given.iter().map(paper_from_json).collect();
+                        (
+                            papers.ok_or("each of the 'papers' needs a 'title'")?,
+                            vec![],
+                        )
+                    }
+                    None if !args.contains_key("query") => return Err(
                         "export_bibtex needs either 'papers' (from a previous search) or 'query'"
-                            .to_string()
-                    })?;
-                    let engine =
-                        super::academic_search::AcademicSearchEngine::with_default_providers();
-                    engine.search_all(query, &search_config_from(_args))
-                }
-            };
-            let bibtex = super::bibtex::BibGenerator::from_papers(&papers);
+                            .to_string(),
+                    ),
+                    None => search(args, find)?,
+                };
             Ok(serde_json::json!({
                 "entries": papers.len(),
-                "bibtex": bibtex,
+                "bibtex": super::bibtex::BibGenerator::from_papers(&papers),
+                "failed": failed_json(&failed),
             }))
         }
         "literature_review" => {
-            let topic = require_str(_args, "topic").or_else(|_| require_str(_args, "query"))?;
-            let config = match _args.get("mode").and_then(|v| v.as_str()) {
-                Some("systematic") => {
-                    super::literature_review::LiteratureReviewConfig::systematic()
-                }
-                _ => super::literature_review::LiteratureReviewConfig::quick(),
-            };
-            let engine = super::academic_search::AcademicSearchEngine::with_default_providers();
-            let pipeline = super::literature_review::LiteratureReviewPipeline::new(engine, config);
-            let review = pipeline.execute(topic);
+            let topic = require_str(args, "topic")?;
+            let mut config = LiteratureReviewConfig::default();
+            if let Some(style) = one_of(
+                args,
+                "style",
+                &[
+                    ("narrative", SynthesisStyle::Narrative),
+                    ("systematic", SynthesisStyle::Systematic),
+                    ("annotated", SynthesisStyle::Annotated),
+                    ("comparative", SynthesisStyle::Comparative),
+                ],
+            )? {
+                config.synthesis_style = style;
+            }
+            if let Some(depth) = one_of(
+                args,
+                "depth",
+                &[
+                    ("quick", SearchDepth::Quick),
+                    ("standard", SearchDepth::Standard),
+                    ("deep", SearchDepth::Deep),
+                ],
+            )? {
+                config.search_depth = depth;
+            }
+            if let Some(format) = one_of(
+                args,
+                "format",
+                &[
+                    ("bibtex", BibliographyFormat::BibTeX),
+                    ("apa", BibliographyFormat::Apa),
+                    ("mla", BibliographyFormat::Mla),
+                    ("chicago", BibliographyFormat::Chicago),
+                    ("ieee", BibliographyFormat::Ieee),
+                ],
+            )? {
+                config.bibliography_format = format;
+            }
+            if let Some(most) = whole(args, "max_papers", 100)? {
+                config.max_papers = most;
+            }
+            if let Some(graph) = args.get("citation_graph") {
+                config.include_citation_graph = graph
+                    .as_bool()
+                    .ok_or("'citation_graph' has to be true or false")?;
+            }
+            config.year_range = years(args)?;
+            let in_bibtex = config.bibliography_format == BibliographyFormat::BibTeX;
+            let engine = engine(args, find)?;
+            let sources = engine.provider_names().len();
+            let (review, failed) =
+                LiteratureReviewPipeline::new(engine, config).execute_reporting(topic);
+            somebody_answered(sources, &failed)?;
             Ok(serde_json::json!({
                 "topic": topic,
                 "sections": review.sections.len(),
                 "word_count": review.total_word_count(),
-                "references": review.bib_entries().len(),
+                "references": review.papers.len(),
                 "markdown": review.to_markdown(),
+                "bibtex": in_bibtex.then_some(&review.bibtex),
+                "failed": failed_json(&failed),
             }))
         }
         "extract_paper_metadata" => {
-            if let Some(text) = _args.get("text").and_then(|v| v.as_str()) {
-                let extractor = super::paper_metadata::PaperMetadataExtractor::new();
-                let meta = extractor.extract(text);
-                Ok(serde_json::json!({
-                    "title": meta.title,
-                    "abstract": meta.abstract_text,
-                    "doi": meta.doi,
-                    "year": meta.year,
-                    "keywords": meta.keywords,
-                    "sections": meta.sections.iter().map(|s| {
-                        serde_json::json!({
-                            "heading": s.title,
-                            "type": s.section_type.display_name(),
-                            "word_count": s.word_count(),
-                        })
-                    }).collect::<Vec<_>>(),
-                    "references_count": meta.references_raw.len(),
-                    "page_count": meta.page_count,
-                    "extraction_confidence": meta.extraction_confidence,
-                }))
-            } else {
-                Err("Missing 'text' parameter".to_string())
-            }
+            let text = require_str(args, "text")?;
+            let extractor = super::paper_metadata::PaperMetadataExtractor::new();
+            let meta = extractor.extract(text);
+            Ok(serde_json::json!({
+                "title": meta.title,
+                "abstract": meta.abstract_text,
+                "doi": meta.doi,
+                "year": meta.year,
+                "keywords": meta.keywords,
+                "sections": meta.sections.iter().map(|s| {
+                    serde_json::json!({
+                        "heading": s.title,
+                        "type": s.section_type.display_name(),
+                        "word_count": s.word_count(),
+                    })
+                }).collect::<Vec<_>>(),
+                "references_count": meta.references_raw.len(),
+                "page_count": meta.page_count,
+                "extraction_confidence": meta.extraction_confidence,
+            }))
         }
-        _ => Err(format!("Unknown research tool: {}", tool_name)),
+        _ => Err(format!("'{tool_name}' is in the list and does nothing")),
     }
 }
 
@@ -427,27 +514,120 @@ fn require_str<'a>(
         .ok_or_else(|| format!("Missing or empty '{key}' parameter"))
 }
 
-/// Build a search config from the optional tuning arguments.
-///
-/// Every field has a working default, so a caller that passes only the query
-/// still gets a sensible search.
-fn search_config_from(
+type Failed = Vec<(String, AcademicSearchError)>;
+type Find<'a> = &'a dyn Fn(&str) -> Option<Box<dyn AcademicSearchProvider>>;
+
+/// The provider called `name`. A search in another one is not what was asked.
+fn provider(name: &str, find: Find<'_>) -> Result<Box<dyn AcademicSearchProvider>, String> {
+    find(name).ok_or_else(|| {
+        let known = DEFAULT_PROVIDER_NAMES.join(", ");
+        format!("There is no provider '{name}'; there are: {known}")
+    })
+}
+
+/// The providers in `providers`, or all of them.
+fn engine(
     args: &HashMap<String, serde_json::Value>,
-) -> super::academic_search::AcademicSearchConfig {
-    let mut config = super::academic_search::AcademicSearchConfig::default();
-    if let Some(n) = args.get("max_results").and_then(|v| v.as_u64()) {
-        // Clamped, not trusted: this reaches five public APIs, and an agent
-        // asking for ten thousand results would be rate-limited into looking
-        // like an outage.
-        config.max_results = (n as usize).clamp(1, 100);
+    find: Find<'_>,
+) -> Result<AcademicSearchEngine, String> {
+    let names: Vec<&str> = match args.get("providers") {
+        None => DEFAULT_PROVIDER_NAMES.to_vec(),
+        Some(given) => given
+            .as_array()
+            .and_then(|list| list.iter().map(|v| v.as_str()).collect())
+            .filter(|list: &Vec<&str>| !list.is_empty())
+            .ok_or("'providers' has to be a list of names")?,
+    };
+    let mut engine = AcademicSearchEngine::new();
+    for name in names {
+        engine.add_provider(provider(name, find)?);
     }
-    if let (Some(from), Some(to)) = (
-        args.get("year_from").and_then(|v| v.as_u64()),
-        args.get("year_to").and_then(|v| v.as_u64()),
-    ) {
-        config.year_range = Some((from as u16, to as u16));
+    Ok(engine)
+}
+
+fn search(
+    args: &HashMap<String, serde_json::Value>,
+    find: Find<'_>,
+) -> Result<(Vec<AcademicPaper>, Failed), String> {
+    let query = require_str(args, "query")?;
+    let mut config = AcademicSearchConfig::default();
+    if let Some(most) = whole(args, "max_results", 100)? {
+        config.max_results = most;
     }
-    config
+    config.year_range = years(args)?;
+    let engine = engine(args, find)?;
+    let (papers, failed) = engine.search_reporting(query, &config);
+    somebody_answered(engine.provider_names().len(), &failed)?;
+    Ok((papers, failed))
+}
+
+/// With every source down there is no answer to give: "no papers" would be one.
+fn somebody_answered(sources: usize, failed: &Failed) -> Result<(), String> {
+    if failed.len() < sources {
+        return Ok(());
+    }
+    let why: Vec<String> = failed
+        .iter()
+        .map(|(who, e)| format!("{who}: {e}"))
+        .collect();
+    Err(format!("No source answered. {}", why.join("; ")))
+}
+
+fn failed_json(failed: &Failed) -> Vec<serde_json::Value> {
+    failed
+        .iter()
+        .map(|(who, e)| serde_json::json!({ "provider": who, "error": e.to_string() }))
+        .collect()
+}
+
+/// A whole number from 1 to `most`, which is what the public services stand.
+fn whole(
+    args: &HashMap<String, serde_json::Value>,
+    key: &str,
+    most: u64,
+) -> Result<Option<usize>, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    match value.as_u64() {
+        Some(n) if (1..=most).contains(&n) => Ok(Some(n as usize)),
+        _ => Err(format!("'{key}' has to be a whole number from 1 to {most}")),
+    }
+}
+
+/// `year_range`, with either end open.
+fn years(args: &HashMap<String, serde_json::Value>) -> Result<Option<(u16, u16)>, String> {
+    let Some(range) = args.get("year_range") else {
+        return Ok(None);
+    };
+    let year = |key: &str, open: u16| match range.get(key) {
+        None => Some(open),
+        Some(v) => v.as_u64().and_then(|y| u16::try_from(y).ok()),
+    };
+    match (range.is_object(), year("min", 1500), year("max", 2100)) {
+        (true, Some(from), Some(to)) if from <= to => Ok(Some((from, to))),
+        _ => Err("'year_range' has to be like {\"min\": 2020, \"max\": 2024}".to_string()),
+    }
+}
+
+fn one_of<T: Copy>(
+    args: &HashMap<String, serde_json::Value>,
+    key: &str,
+    options: &[(&str, T)],
+) -> Result<Option<T>, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let found = options
+        .iter()
+        .find(|(name, _)| value.as_str() == Some(*name));
+    match found {
+        Some((_, option)) => Ok(Some(*option)),
+        None => {
+            let names: Vec<&str> = options.iter().map(|(name, _)| *name).collect();
+            Err(format!("'{key}' has to be one of: {}", names.join(", ")))
+        }
+    }
 }
 
 /// A paper as JSON, in the shape `paper_from_json` reads back.
@@ -637,6 +817,158 @@ mod tests {
             err.contains("papers") && err.contains("query"),
             "got {err:?}"
         );
+    }
+
+    fn args(of: serde_json::Value) -> HashMap<String, serde_json::Value> {
+        serde_json::from_value(of).unwrap()
+    }
+
+    /// arXiv has two papers and PubMed is down; the others do not exist.
+    fn find(name: &str) -> Option<Box<dyn AcademicSearchProvider>> {
+        use crate::academic_search::{AcademicSource, Scripted};
+        let paper = |id: &str, title: &str| AcademicPaper::new(id, title, AcademicSource::ArXiv);
+        let papers = vec![paper("1", "One Thing"), paper("2", "Another Thing")];
+        match name {
+            "arxiv" => Some(Box::new(Scripted::new(AcademicSource::ArXiv, Some(papers)))),
+            "pubmed" => Some(Box::new(Scripted::new(AcademicSource::PubMed, None))),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_search_goes_where_it_is_told_and_says_who_was_down() {
+        let both = args(serde_json::json!({"query": "x", "providers": ["arxiv", "pubmed"]}));
+        let out = dispatch_with("search_papers", &both, &find).unwrap();
+        assert_eq!(out["total"], 2);
+        assert_eq!(out["failed"][0]["provider"], "PubMed");
+
+        // With nobody left there is no answer: no papers would be a false one.
+        let down = args(serde_json::json!({"query": "x", "providers": ["pubmed"]}));
+        for tool in ["search_papers", "export_bibtex"] {
+            let err = dispatch_with(tool, &down, &find).unwrap_err();
+            assert!(err.contains("PubMed: Network error: down"), "{tool}: {err}");
+        }
+        let down = args(serde_json::json!({"topic": "x", "providers": ["pubmed"]}));
+        assert!(dispatch_with("literature_review", &down, &find).is_err());
+
+        let other = args(serde_json::json!({"query": "x", "providers": ["scopus"]}));
+        let err = dispatch_with("search_papers", &other, &find).unwrap_err();
+        assert!(err.contains("scopus"), "{err}");
+    }
+
+    #[test]
+    fn what_the_schema_offers_reaches_the_search() {
+        use crate::academic_search::{AcademicSource, Scripted};
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let find = |_: &str| {
+            let mut library = Scripted::new(AcademicSource::ArXiv, Some(vec![]));
+            library.asked = asked.clone();
+            Some(Box::new(library) as Box<dyn AcademicSearchProvider>)
+        };
+        for (given, results, years) in [
+            (
+                serde_json::json!({"query": "x", "providers": ["a"]}),
+                10,
+                None,
+            ),
+            (
+                serde_json::json!({"query": "x", "providers": ["a"], "max_results": 7,
+                    "year_range": {"min": 2020}}),
+                7,
+                Some((2020, 2100)),
+            ),
+        ] {
+            dispatch_with("search_papers", &args(given), &find).unwrap();
+            let config = asked.lock().unwrap().pop().unwrap();
+            assert_eq!((config.max_results, config.year_range), (results, years));
+        }
+        let review = args(
+            serde_json::json!({"topic": "x", "providers": ["a"], "depth": "quick",
+            "year_range": {"min": 2019, "max": 2021}}),
+        );
+        dispatch_with("literature_review", &review, &find).unwrap();
+        let config = asked.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (config.max_results, config.year_range),
+            (20, Some((2019, 2021)))
+        );
+    }
+
+    #[test]
+    fn a_review_has_the_style_and_the_format_asked_for() {
+        let review = |extra: serde_json::Value| {
+            let mut given = args(extra);
+            given.insert("topic".into(), "things".into());
+            given.insert("providers".into(), serde_json::json!(["arxiv"]));
+            dispatch_with("literature_review", &given, &find)
+        };
+        let plain = review(serde_json::json!({})).unwrap();
+        assert!(plain["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("## Introduction"));
+        assert!(plain["bibtex"].as_str().unwrap().contains("One Thing"));
+        let table = review(serde_json::json!({
+            "style": "comparative", "format": "mla", "max_papers": 1, "citation_graph": true
+        }))
+        .unwrap();
+        let text = table["markdown"].as_str().unwrap();
+        assert!(text.contains("| Paper | Year |"), "{text}");
+        assert!(text.contains("\"One Thing.\""), "{text}");
+        assert_eq!(
+            (&table["references"], &table["bibtex"]),
+            (&1.into(), &().into())
+        );
+        let cited = review(serde_json::json!({"citation_graph": true})).unwrap();
+        assert!(cited["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Citations between"));
+        for wrong in [
+            serde_json::json!({"style": "funny"}),
+            serde_json::json!({"max_papers": 0}),
+            serde_json::json!({"max_papers": 101}),
+            serde_json::json!({"citation_graph": "yes"}),
+            serde_json::json!({"year_range": {"min": 2024, "max": 2020}}),
+            serde_json::json!({"year_range": 2020}),
+        ] {
+            assert!(review(wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_paper_is_looked_up_by_its_identifier() {
+        let get = |id: &str| {
+            let given = args(serde_json::json!({"paper_id": id, "provider": "arxiv"}));
+            dispatch_with("get_paper_metadata", &given, &find).unwrap()
+        };
+        // Not the first one that a search for "2" finds.
+        assert_eq!(get("2")["title"], "Another Thing");
+        assert_eq!(get("9")["found"], false);
+    }
+
+    #[test]
+    fn what_a_tool_does_not_have_is_refused() {
+        for (tool, given, named) in [
+            (
+                "import_bibtex",
+                serde_json::json!({"file_path": "a.bib"}),
+                "file_path",
+            ),
+            (
+                "export_bibtex",
+                serde_json::json!({"output_path": "a.bib"}),
+                "output_path",
+            ),
+            (
+                "export_bibtex",
+                serde_json::json!({"papers": [{"year": 2020}]}),
+                "title",
+            ),
+        ] {
+            let err = dispatch_tool(tool, &args(given)).unwrap_err();
+            assert!(err.contains(named), "{tool}: {err}");
+        }
     }
 
     #[test]

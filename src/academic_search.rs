@@ -1827,8 +1827,22 @@ impl AcademicSearchEngine {
     }
 
     /// Search across all providers and deduplicate by DOI.
+    ///
+    /// A provider that fails is left out in silence. With
+    /// [`Self::search_reporting`] you know which one, and why.
     pub fn search_all(&self, query: &str, config: &AcademicSearchConfig) -> Vec<AcademicPaper> {
+        self.search_reporting(query, config).0
+    }
+
+    /// Like [`Self::search_all`], and also the providers that did not answer: a
+    /// search with no papers and one that never happened are not the same.
+    pub fn search_reporting(
+        &self,
+        query: &str,
+        config: &AcademicSearchConfig,
+    ) -> (Vec<AcademicPaper>, Vec<(String, AcademicSearchError)>) {
         let mut all_papers = Vec::new();
+        let mut failed = Vec::new();
         let mut seen_dois = std::collections::HashSet::new();
 
         for provider in &self.providers {
@@ -1844,14 +1858,20 @@ impl AcademicSearchEngine {
                         all_papers.push(paper);
                     }
                 }
-                Err(_) => {
-                    // Log error but continue with other providers
-                    continue;
-                }
+                Err(AcademicSearchError::NoResults) => {}
+                Err(e) => failed.push((provider.name().to_string(), e)),
             }
         }
 
-        all_papers
+        (all_papers, failed)
+    }
+
+    pub(crate) fn provider_for(
+        &self,
+        source: AcademicSource,
+    ) -> Option<&dyn AcademicSearchProvider> {
+        let found = self.providers.iter().find(|p| p.source() == source)?;
+        Some(found.as_ref())
     }
 
     /// Get list of available provider names.
@@ -1885,6 +1905,69 @@ fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
         None
     } else {
         Some(text)
+    }
+}
+
+/// A provider that answers what it is told, for the tests of whoever searches.
+#[cfg(test)]
+pub(crate) struct Scripted {
+    pub source: AcademicSource,
+    /// `None`: it is down.
+    pub papers: Option<Vec<AcademicPaper>>,
+    /// Who cites whom, by identifier.
+    pub cites: Vec<(&'static str, &'static str)>,
+    /// What it was asked for.
+    pub asked: std::sync::Arc<std::sync::Mutex<Vec<AcademicSearchConfig>>>,
+}
+
+#[cfg(test)]
+impl Scripted {
+    pub fn new(source: AcademicSource, papers: Option<Vec<AcademicPaper>>) -> Self {
+        Self {
+            source,
+            papers,
+            cites: Vec::new(),
+            asked: Default::default(),
+        }
+    }
+
+    fn all(&self) -> Result<Vec<AcademicPaper>, AcademicSearchError> {
+        let down = || AcademicSearchError::Network("down".to_string());
+        self.papers.clone().ok_or_else(down)
+    }
+}
+
+#[cfg(test)]
+impl AcademicSearchProvider for Scripted {
+    fn search_papers(
+        &self,
+        _query: &str,
+        config: &AcademicSearchConfig,
+    ) -> Result<Vec<AcademicPaper>, AcademicSearchError> {
+        self.asked.lock().unwrap().push(config.clone());
+        self.all()
+    }
+
+    fn get_paper(&self, id: &str) -> Result<AcademicPaper, AcademicSearchError> {
+        let found = self.all()?.into_iter().find(|p| p.id == id);
+        found.ok_or(AcademicSearchError::NoResults)
+    }
+
+    fn get_citations(&self, _id: &str) -> Result<Vec<AcademicPaper>, AcademicSearchError> {
+        Ok(Vec::new())
+    }
+
+    fn get_references(&self, id: &str) -> Result<Vec<AcademicPaper>, AcademicSearchError> {
+        let cited = |p: &AcademicPaper| self.cites.contains(&(id, p.id.as_str()));
+        Ok(self.all()?.into_iter().filter(cited).collect())
+    }
+
+    fn name(&self) -> &str {
+        self.source.display_name()
+    }
+
+    fn source(&self) -> AcademicSource {
+        self.source
     }
 }
 

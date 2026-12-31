@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use super::academic_search::{AcademicPaper, AcademicSearchConfig, AcademicSearchEngine};
+use super::academic_search::{
+    AcademicPaper, AcademicSearchConfig, AcademicSearchEngine, AcademicSearchError,
+};
 use super::bibtex::{BibEntry, BibGenerator};
 
 // =============================================================================
@@ -21,7 +23,7 @@ pub enum SearchDepth {
     Quick,
     /// Standard search — multi-provider, max 50 papers
     Standard,
-    /// Deep search — citation graph traversal, max 100 papers
+    /// Deep search — max 100 papers
     Deep,
 }
 
@@ -155,7 +157,8 @@ pub struct LiteratureReviewConfig {
     pub search_depth: SearchDepth,
     /// Synthesis style
     pub synthesis_style: SynthesisStyle,
-    /// Whether to include citation graph analysis
+    /// Whether to say which of the papers cite each other. It is one more
+    /// request for each paper, and arXiv and PubMed do not give it.
     pub include_citation_graph: bool,
     /// Bibliography output format
     pub bibliography_format: BibliographyFormat,
@@ -335,7 +338,17 @@ impl LiteratureReviewPipeline {
     }
 
     /// Execute the literature review pipeline.
+    ///
+    /// If a source does not answer, the review has a section that says so.
     pub fn execute(&self, query: &str) -> LiteratureReview {
+        self.execute_reporting(query).0
+    }
+
+    /// Like [`Self::execute`], and also the sources that did not answer.
+    pub fn execute_reporting(
+        &self,
+        query: &str,
+    ) -> (LiteratureReview, Vec<(String, AcademicSearchError)>) {
         // Step 1: Search for papers
         let search_config = AcademicSearchConfig {
             max_results: self.config.search_depth.max_papers(),
@@ -344,7 +357,7 @@ impl LiteratureReviewPipeline {
             ..Default::default()
         };
 
-        let all_papers = self.engine.search_all(query, &search_config);
+        let (all_papers, failed) = self.engine.search_reporting(query, &search_config);
         let papers_found = all_papers.len();
 
         // Step 2: Filter and rank papers
@@ -356,14 +369,27 @@ impl LiteratureReviewPipeline {
         let categories = self.categorize_papers(&papers);
 
         // Step 4: Generate sections based on synthesis style
-        let sections = self.generate_sections(&papers, &categories);
+        let mut sections = self.generate_sections(&papers, &categories);
+        if self.config.include_citation_graph && papers.len() > 1 {
+            sections.push(self.citations_between(&papers));
+        }
+        if !failed.is_empty() {
+            let why: Vec<String> = failed
+                .iter()
+                .map(|(who, e)| format!("- {who}: {e}"))
+                .collect();
+            sections.push(ReviewSection::new(
+                "Sources that did not answer",
+                &why.join("\n"),
+            ));
+        }
 
         // Step 5: Generate bibliography
         let bibliography = self.generate_bibliography(&papers);
         let bibtex = BibGenerator::from_papers(&papers);
 
         // Step 6: Build review
-        LiteratureReview {
+        let review = LiteratureReview {
             title: format!("Literature Review: {}", query),
             sections,
             bibliography,
@@ -372,7 +398,50 @@ impl LiteratureReviewPipeline {
             papers_included,
             papers,
             synthesis_style: self.config.synthesis_style,
+        };
+        (review, failed)
+    }
+
+    /// Which of the papers cite each other, asking the source of each one.
+    fn citations_between(&self, papers: &[AcademicPaper]) -> ReviewSection {
+        let same = |a: &AcademicPaper, b: &AcademicPaper| match (&a.doi, &b.doi) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => (a.source == b.source && a.id == b.id) || a.title.eq_ignore_ascii_case(&b.title),
+        };
+        let mut lines = Vec::new();
+        let mut asked = 0;
+        // A source that does not give references, or asks for a rest, is not
+        // asked again.
+        let mut silent = Vec::new();
+        for paper in papers {
+            if silent.contains(&paper.source) {
+                continue;
+            }
+            let Some(provider) = self.engine.provider_for(paper.source) else {
+                continue;
+            };
+            match provider.get_references(&paper.id) {
+                Ok(references) => {
+                    asked += 1;
+                    let cited = papers
+                        .iter()
+                        .filter(|p| references.iter().any(|r| same(p, r)));
+                    lines.extend(cited.map(|p| format!("- {} cites {}", paper.title, p.title)));
+                }
+                Err(
+                    AcademicSearchError::ProviderUnavailable(_) | AcademicSearchError::RateLimit(_),
+                ) => silent.push(paper.source),
+                Err(_) => {}
+            }
         }
+        lines.insert(
+            0,
+            format!(
+                "References known for {asked} of the {} papers.\n",
+                papers.len()
+            ),
+        );
+        ReviewSection::new("Citations between these papers", &lines.join("\n"))
     }
 
     /// Filter and rank papers by relevance and quality signals.
@@ -497,15 +566,17 @@ impl LiteratureReviewPipeline {
         sorted_cats.sort_by_key(|e| std::cmp::Reverse(e.1.len()));
 
         for (cat, indices) in &sorted_cats {
-            let avg_cit = if indices.is_empty() {
-                0
-            } else {
-                let total: u32 = indices
-                    .iter()
-                    .map(|&i| papers[i].citation_count.unwrap_or(0))
-                    .sum();
-                total / indices.len() as u32
-            };
+            // Only of the papers whose source gives the count.
+            let counts: Vec<u64> = indices
+                .iter()
+                .filter_map(|&i| papers[i].citation_count.map(u64::from))
+                .collect();
+            let avg_cit = counts
+                .iter()
+                .sum::<u64>()
+                .checked_div(counts.len() as u64)
+                .map(|n| n.to_string())
+                .unwrap_or_default();
             stats.push_str(&format!("| {} | {} | {} |\n", cat, indices.len(), avg_cit));
         }
         sections.push(ReviewSection::new("Distribution", &stats));
@@ -547,7 +618,10 @@ impl LiteratureReviewPipeline {
                 "| {} | {} | {} | {} |\n",
                 paper.title,
                 paper.year.map(|y| y.to_string()).unwrap_or_default(),
-                paper.citation_count.unwrap_or(0),
+                paper
+                    .citation_count
+                    .map(|c| c.to_string())
+                    .unwrap_or_default(),
                 paper.source.display_name(),
             ));
         }
@@ -565,7 +639,7 @@ impl LiteratureReviewPipeline {
         let mut sections = Vec::new();
 
         let overview = format!(
-            "This review surveys {} papers covering the state of the art.",
+            "{} papers, the most cited first. What each one says is in its abstract.",
             papers.len()
         );
         sections.push(ReviewSection::new("Introduction", &overview));
@@ -581,13 +655,13 @@ impl LiteratureReviewPipeline {
                 let p = &papers[i];
                 let year_str = p.year.map(|y| format!(" ({})", y)).unwrap_or_default();
                 content.push_str(&format!(
-                    "{}{} studied {}. ",
+                    "- {}{}: {}\n",
                     p.authors
                         .first()
                         .map(|a| a.name.as_str())
                         .unwrap_or("Unknown"),
                     year_str,
-                    p.title.to_lowercase(),
+                    p.title,
                 ));
                 ids.push(p.id.clone());
             }
@@ -860,6 +934,62 @@ mod tests {
         assert_eq!(review.papers_found, 0);
         assert_eq!(review.papers_included, 0);
         assert!(!review.sections.is_empty()); // Still has overview section
+    }
+
+    #[test]
+    fn a_review_says_who_cites_whom_and_which_source_was_down() {
+        use super::super::academic_search::Scripted;
+        let mut papers = sample_papers();
+        for paper in &mut papers {
+            paper.source = AcademicSource::OpenAlex;
+        }
+        papers[2].citation_count = None;
+        let mut library = Scripted::new(AcademicSource::OpenAlex, Some(papers));
+        library.cites = vec![("2", "1")];
+        let mut engine = AcademicSearchEngine::new();
+        engine.add_provider(Box::new(library));
+        engine.add_provider(Box::new(Scripted::new(AcademicSource::PubMed, None)));
+
+        let config = LiteratureReviewConfig::default().with_include_citation_graph(true);
+        let pipeline = LiteratureReviewPipeline::new(engine, config);
+        let (review, failed) = pipeline.execute_reporting("transformers");
+        let text = review.to_markdown();
+        assert_eq!(failed.len(), 1);
+        assert!(text.contains("- PubMed: Network error: down"), "{text}");
+        assert!(
+            text.contains("References known for 3 of the 3 papers."),
+            "{text}"
+        );
+        let citations: Vec<&str> = text.lines().filter(|l| l.contains(" cites ")).collect();
+        assert_eq!(
+            citations,
+            ["- BERT: Pre-training of Deep Bidirectional Transformers cites Attention Is All You Need"]
+        );
+        // Nobody read the papers: the review does not say what they did.
+        assert!(
+            text.contains("- Vaswani (2017): Attention Is All You Need"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_count_nobody_gave_is_not_zero() {
+        let mut papers = sample_papers();
+        papers[1].citation_count = None;
+        papers[2].citation_count = None;
+        let pipeline = LiteratureReviewPipeline::with_engine(AcademicSearchEngine::new());
+        let categories = pipeline.categorize_papers(&papers);
+        let by_category = &pipeline.generate_systematic(&papers, &categories)[1].content;
+        assert!(
+            by_category.contains("| Computer Science | 3 | 50000 |"),
+            "{by_category}"
+        );
+        assert!(
+            by_category.contains("| Linguistics | 1 |  |"),
+            "{by_category}"
+        );
+        let table = &pipeline.generate_comparative(&papers, &categories)[1].content;
+        assert!(table.contains("| 2020 |  | Semantic Scholar |"), "{table}");
     }
 
     #[test]

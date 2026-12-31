@@ -850,8 +850,8 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
             );
     }
 
-    // MCP endpoint for Docker container tools (behind containers + tools)
-    #[cfg(all(feature = "containers", feature = "tools"))]
+    // MCP endpoint, with every tool the build has
+    #[cfg(feature = "tools")]
     {
         app = app.route("/mcp", post(mcp_handler));
     }
@@ -2192,35 +2192,23 @@ async fn a2a_handler(
 }
 
 // ============================================================================
-// MCP Docker Handler (containers + tools)
+// MCP Handler (tools)
 // ============================================================================
 
-#[cfg(all(feature = "containers", feature = "tools"))]
-async fn mcp_handler(State(state): State<AppState>, body: String) -> impl IntoResponse {
-    match &state.mcp_server {
-        Some(server) => {
-            let guard = match server.read() {
-                Ok(g) => g,
-                Err(_) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        r#"{"error":"MCP server lock poisoned"}"#.to_string(),
-                    );
-                }
-            };
-            let response = guard.handle_message(&body);
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/json")],
-                response,
-            )
-        }
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_TYPE, "application/json")],
-            r#"{"error":"MCP Docker tools not enabled (Docker unavailable)"}"#.to_string(),
-        ),
+/// `POST /mcp`: a message of the protocol. A tool may take minutes (a search in
+/// five places), so it runs off the threads of the runtime.
+#[cfg(feature = "tools")]
+async fn mcp_handler(State(state): State<AppState>, body: String) -> Response {
+    let Some(server) = state.mcp_server.clone() else {
+        return AppError::ServiceUnavailable("MCP server not enabled".into()).into_response();
+    };
+    let answer = tokio::task::spawn_blocking(move || {
+        let server = server.read().unwrap_or_else(|e| e.into_inner());
+        server.handle_message(&body)
+    });
+    match answer.await {
+        Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
+        Err(e) => AppError::Internal(e.to_string()).into_response(),
     }
 }
 
@@ -2403,65 +2391,50 @@ async fn faithfulness_handler(Json(body): Json<serde_json::Value>) -> Json<serde
     }))
 }
 
-/// POST /api/v1/research/search — Search academic papers.
+/// POST /api/v1/research/search — Search academic papers. It takes what the
+/// `search_papers` tool takes, and answers what it answers.
 #[cfg(feature = "research")]
-async fn research_search_handler(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    let query = body
-        .get("query")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let max_results = body
-        .get("max_results")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(10) as usize;
-    let providers: Vec<String> = body
-        .get("providers")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["arxiv".into(), "semantic_scholar".into()]);
-
-    Json(serde_json::json!({
-        "status": "accepted",
-        "query": query,
-        "max_results": max_results,
-        "providers": providers,
-        "message": "Academic search requires async provider execution",
-    }))
+async fn research_search_handler(
+    Json(body): Json<std::collections::HashMap<String, serde_json::Value>>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let search = move || crate::mcp_research_tools::dispatch_tool("search_papers", &body);
+    tokio::task::spawn_blocking(search)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .map(Json)
+        .map_err(AppError::UnprocessableEntity)
 }
 
 /// POST /api/v1/research/bibtex/import — Import BibTeX file.
 #[cfg(feature = "research")]
-async fn bibtex_import_handler(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
+async fn bibtex_import_handler(
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
     let bibtex = body
         .get("bibtex")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
 
     match crate::bibtex::BibParser::parse(bibtex) {
-        Ok(entries) => Json(serde_json::json!({
+        Ok(entries) => Ok(Json(serde_json::json!({
             "status": "ok",
             "entries_parsed": entries.len(),
-        })),
-        Err(e) => Json(serde_json::json!({
-            "status": "error",
-            "error": e.to_string(),
-        })),
+        }))),
+        Err(e) => Err(AppError::UnprocessableEntity(e.to_string())),
     }
 }
 
 /// POST /api/v1/research/bibtex/export — Export citations as BibTeX.
 #[cfg(feature = "research")]
-async fn bibtex_export_handler(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    let entries: Vec<crate::bibtex::BibEntry> = body
+async fn bibtex_export_handler(
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let entries: Option<Vec<crate::bibtex::BibEntry>> = body
         .get("entries")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| {
+                .map(|v| {
                     let entry_type = crate::bibtex::BibEntryType::from_str_loose(
                         v.get("entry_type")
                             .and_then(|s| s.as_str())
@@ -2481,12 +2454,15 @@ async fn bibtex_export_handler(Json(body): Json<serde_json::Value>) -> Json<serd
                 .collect()
         })
         .unwrap_or_default();
+    let entries = entries.ok_or_else(|| {
+        AppError::UnprocessableEntity("each of the 'entries' needs a 'cite_key'".into())
+    })?;
 
     let output = crate::bibtex::BibGenerator::generate(&entries);
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "bibtex": output,
         "entries_count": entries.len(),
-    }))
+    })))
 }
 
 // ============================================================================
@@ -2785,25 +2761,7 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
     // ── Research tools ──────────────────────────────────────────────
     #[cfg(feature = "research")]
     {
-        let registry = crate::mcp_research_tools::ResearchToolRegistry::new();
-        for tool_def in registry.tools() {
-            let name = tool_def.name.clone();
-            mcp.register_tool(
-                crate::mcp_protocol::McpTool {
-                    name: tool_def.name.clone(),
-                    description: tool_def.description.clone(),
-                    input_schema: tool_def.input_schema.clone(),
-                    annotations: None,
-                },
-                move |_args| {
-                    Ok(serde_json::json!({
-                        "status": "accepted",
-                        "tool": name,
-                        "message": "Research tool invocation requires async provider execution"
-                    }))
-                },
-            );
-        }
+        crate::mcp_protocol::research_tools::register_research_tools(&mut mcp);
         tool_count += 6;
         log::info!("MCP: +6 Research tools");
     }
@@ -2845,23 +2803,36 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
         mcp.register_tool(
             McpTool {
                 name: "verify_claims".into(),
-                description: "Verify claims in text using Chain-of-Verification pipeline".into(),
+                description: "Compare each claim of a text with the reference texts you give, \
+                              word by word: which are supported, contradicted or not found. \
+                              No model takes part"
+                    .into(),
                 input_schema: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "text": {"type": "string", "description": "Text containing claims to verify"}
+                        "text": {"type": "string", "description": "Text containing claims to verify"},
+                        "context": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Reference texts to check them against"
+                        }
                     },
-                    "required": ["text"]
+                    "required": ["text", "context"]
                 }),
                 annotations: None,
             },
             |args| {
-                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let sentences: Vec<&str> = text.split('.').filter(|s| !s.trim().is_empty()).collect();
-                Ok(serde_json::json!({
-                    "claims_found": sentences.len(),
-                    "status": "requires_llm_for_full_verification"
-                }))
+                let text = args.get("text").and_then(|v| v.as_str());
+                let context: Option<Vec<&str>> = args
+                    .get("context")
+                    .and_then(|v| v.as_array())
+                    .and_then(|list| list.iter().map(|v| v.as_str()).collect());
+                match (text, context) {
+                    (Some(text), Some(context)) if !context.is_empty() => {
+                        verify_claims(text, &context)
+                    }
+                    _ => Err("verify_claims needs 'text' and a list of texts in 'context'".into()),
+                }
             },
         );
 
@@ -2902,6 +2873,46 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
 
     log::info!("MCP unified server: {} total tools registered", tool_count);
     Arc::new(std::sync::RwLock::new(mcp))
+}
+
+/// The `verify_claims` tool: every claim, compared with every text.
+#[cfg(all(feature = "tools", feature = "eval"))]
+fn verify_claims(text: &str, context: &[&str]) -> Result<serde_json::Value, String> {
+    use crate::chain_of_verification::{
+        ChainOfVerification, ClaimVerificationStatus as Status, CoVeConfig, VerificationContext,
+        VerificationSource,
+    };
+    let config = CoVeConfig::default()
+        .with_verification_source(VerificationSource::Both)
+        .with_max_claims_to_verify(usize::MAX);
+    let context: Vec<VerificationContext> = context
+        .iter()
+        .enumerate()
+        .map(|(n, content)| VerificationContext {
+            source_id: n.to_string(),
+            source_type: "context".to_string(),
+            content: content.to_string(),
+            reliability: 1.0,
+        })
+        .collect();
+    let checked = ChainOfVerification::new(config).verify(text, &context);
+    if checked.verified_claims.is_empty() {
+        return Err("no claim to check in the text (it only knows them in English)".into());
+    }
+    let claims: Vec<serde_json::Value> = checked
+        .verified_claims
+        .iter()
+        .map(|claim| {
+            let status = match claim.status {
+                Status::Supported => "supported",
+                Status::Contradicted => "contradicted",
+                Status::PartiallySupported => "partially_supported",
+                _ => "not_found",
+            };
+            serde_json::json!({ "claim": claim.claim, "status": status })
+        })
+        .collect();
+    Ok(serde_json::json!({ "method": "words", "claims": claims }))
 }
 
 /// Initialize enrichment subsystems (guardrails, budget manager).
@@ -4271,6 +4282,56 @@ mod tests {
             resolution,
             crate::virtual_model::ModelResolution::PassThrough { .. }
         ));
+    }
+
+    #[cfg(all(feature = "tools", feature = "research"))]
+    #[tokio::test]
+    async fn the_mcp_of_the_server_does_the_research_work_and_not_a_promise_of_it() {
+        let ask = |tool: &str, args: serde_json::Value| {
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}});
+            let state = build_app_state(ServerConfig::default(), AiAssistant::new());
+            async move {
+                let answer = mcp_handler(State(state), body.to_string()).await;
+                let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+                String::from_utf8(bytes.unwrap().to_vec()).unwrap()
+            }
+        };
+        let said = ask(
+            "import_bibtex",
+            serde_json::json!({"bibtex": "@article{key2024, title = {Test}}"}),
+        );
+        assert!(said.await.contains("key2024"));
+        let said = ask("search_papers", serde_json::json!({"providers": ["x"]})).await;
+        assert!(said.contains("query"), "{said}");
+
+        // By REST it is the same tool: what it does not accept, it says.
+        let body = [("providers".to_string(), serde_json::json!(["x"]))].into();
+        let refused = research_search_handler(Json(body)).await;
+        assert!(matches!(refused, Err(AppError::UnprocessableEntity(_))));
+        let body = serde_json::json!({"entries": [{"entry_type": "article"}]});
+        assert!(bibtex_export_handler(Json(body)).await.is_err());
+    }
+
+    #[cfg(all(feature = "tools", feature = "eval"))]
+    #[test]
+    fn verify_claims_says_what_each_text_supports() {
+        let reference = "The tower is made of iron and was finished in 1889.";
+        let text = "The tower is made of iron and was finished in 1889. \
+                    The bridge is a wooden building with seven red doors.";
+        let answer = verify_claims(text, &["Nothing about it.", reference]).unwrap();
+        let status: Vec<&str> = answer["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["status"].as_str())
+            .collect();
+        assert_eq!(status, ["supported", "not_found"]);
+        // More claims than the pipeline looks at when a model does the work.
+        let many = "The tower is made of iron and was finished in 1889. ".repeat(12);
+        let answer = verify_claims(&many, &[reference]).unwrap();
+        assert_eq!(answer["claims"].as_array().unwrap().len(), 12);
+        assert!(verify_claims("Hm.", &[reference]).is_err());
     }
 
     #[tokio::test]

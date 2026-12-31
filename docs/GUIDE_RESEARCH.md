@@ -568,10 +568,11 @@ research tools. `AgentOrchestrator` records who has which task and runs none of 
 
 ## 11. Server and API Integration
 
-**What**: Two REST endpoints for BibTeX, in the axum server (`server-axum`).
+**What**: Three REST endpoints, in the axum server (`server-axum`).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
+| `POST` | `/api/v1/research/search` | What the `search_papers` tool does, with the same parameters: `query`, `providers`, `max_results`, `year_range` |
 | `POST` | `/api/v1/research/bibtex/import` | Parses the text in `bibtex` and says how many entries it has. It stores nothing |
 | `POST` | `/api/v1/research/bibtex/export` | Turns the `entries` you send into BibTeX |
 
@@ -581,9 +582,8 @@ curl -X POST http://localhost:8090/api/v1/research/bibtex/import \
   -d '{"bibtex": "@article{vaswani2017, title={Attention Is All You Need}, year={2017}}"}'
 ```
 
-There is also `/api/v1/research/search`, which **answers "accepted" and searches
-nothing** today. To search or to build a review from another program, use
-`ai_mcp_server` or call `ai_cli research`.
+`failed` in the answer of a search says which sources did not answer, and why. If none
+did, it is an error, not an empty list. A parameter that is not there is an error too.
 
 ---
 
@@ -603,12 +603,12 @@ switching to a terminal.
 | `search_papers` | Search academic APIs with query, provider, and filter parameters |
 | `get_paper_metadata` | Retrieve detailed metadata for a specific paper by ID |
 | `import_bibtex` | Parse BibTeX text and return how many entries it has and their keys. It stores nothing |
-| `export_bibtex` | Export citations as BibTeX |
-| `literature_review` | Search and assemble a review |
+| `export_bibtex` | Write as BibTeX the papers you send, or those a query finds |
+| `literature_review` | Search and put the papers in order: by category, tables, who cites whom, bibliography. No model reads them |
 | `extract_paper_metadata` | Extract metadata from the text of a paper |
 
-`ai_mcp_server` registers the six when it is built with `research`. Over HTTP, the
-research tools of the axum server answer "accepted" without doing the work. Confirm with:
+`ai_mcp_server` registers the six when it is built with `research`. The axum
+server has them too, in `POST /mcp`. Confirm with:
 
 ```bash
 ai_mcp_server --list-tools

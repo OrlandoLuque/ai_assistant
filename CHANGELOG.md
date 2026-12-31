@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v566 (2026-12-31) - V682: buscar articulos por el servidor contestaba «accepted» y no buscaba (0.2.649)
+
+`import_bibtex` contaba y no guardaba, y una fuente caida parecia una busqueda sin resultados.
+
+### Que cambia
+
+- Las herramientas de investigacion hacen lo que declaran, por MCP y por REST, y un parametro que no conocen es un error.
+- Se dice que fuente no ha contestado.
+- La resena no escribe de cada articulo una frase que nadie ha comprobado: autor, ano y titulo.
+
+### Lo que NO es
+
+Contra dobles: no se ha preguntado a los servicios.
+
+**Verificacion:** 11 mutaciones (`research_tools`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v565 (2026-12-31) - V681: `ai_proxy` no hacia caso de `bind`, de los pesos ni de donde guardar lo gastado (0.2.648)
 
 Se leian de la configuracion y se olvidaban.

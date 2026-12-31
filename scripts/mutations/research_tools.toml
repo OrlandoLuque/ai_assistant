@@ -1,0 +1,106 @@
+# Las herramientas de investigacion hacen lo que su esquema dice, y una fuente caida no es "no hay articulos".
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/research_tools.toml
+
+features = "full,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/academic_search.rs"
+filter = "mcp_research_tools"
+invariant = "se dice quien no ha contestado"
+before = '''Err(e) => failed.push((provider.name().to_string(), e)),'''
+after = '''Err(_) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_research_tools.rs"
+filter = "mcp_research_tools"
+invariant = "sin ninguna fuente hay un error"
+before = '''    if failed.len() < sources {'''
+after = '''    if failed.len() <= sources {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_research_tools.rs"
+filter = "mcp_research_tools"
+invariant = "un parametro que no esta se rechaza"
+before = '''args.keys().find(|k| !known.contains_key(*k))'''
+after = '''args.keys().find(|k| false && !known.contains_key(*k))'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/mcp_research_tools.rs"
+filter = "mcp_research_tools"
+invariant = "la ficha es la del identificador"
+before = '''match provider(name, find)?.get_paper(id) {'''
+after = '''match provider(name, find)?.search_papers(id, &AcademicSearchConfig::default()).map(|mut p| p.remove(0)) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/mcp_research_tools.rs"
+filter = "mcp_research_tools"
+invariant = "los anos llegan a la busqueda"
+before = '''    config.year_range = years(args)?;
+    let engine'''
+after = '''    let engine'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/mcp_research_tools.rs"
+filter = "mcp_research_tools"
+invariant = "el estilo pedido es el que sale"
+before = '''                config.synthesis_style = style;'''
+after = '''                let _ = style;'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/literature_review.rs"
+filter = "literature_review"
+invariant = "la revision dice que fuente fallo"
+before = '''        if !failed.is_empty() {'''
+after = '''        if false && !failed.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/literature_review.rs"
+filter = "literature_review"
+invariant = "se cuenta quien cita a quien"
+before = '''references.iter().any(|r| same(p, r))'''
+after = '''references.iter().any(|r| !same(p, r))'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/chain_of_verification.rs"
+filter = "chain_of_verification"
+invariant = "lo que no se comprueba se cuenta"
+before = '''        let claims_skipped = claims.len() - verified_claims.len();'''
+after = '''        let claims_skipped = claims.len().saturating_sub(claims_to_verify);'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/server_axum.rs"
+filter = "verify_claims_says"
+invariant = "se miran todas las afirmaciones"
+before = '''        .with_max_claims_to_verify(usize::MAX);'''
+after = '''        .with_max_claims_to_verify(10);'''
+occurrences = 1
+
+[[mutation]]
+id = "M11"
+file = "src/server_axum.rs"
+filter = "the_mcp_of_the_server"
+invariant = "el servidor tiene las de verdad"
+before = '''        crate::mcp_protocol::research_tools::register_research_tools(&mut mcp);'''
+after = ''''''
+occurrences = 1

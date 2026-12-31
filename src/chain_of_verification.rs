@@ -263,7 +263,6 @@ impl ChainOfVerification {
 
         // Step 2: Cap claims to verify
         let claims_to_verify = claims.len().min(self.config.max_claims_to_verify);
-        let claims_skipped = claims.len().saturating_sub(claims_to_verify);
 
         // Step 3: Verify each claim
         let mut verified_claims = Vec::new();
@@ -273,12 +272,15 @@ impl ChainOfVerification {
             let verification_question = self.generate_verification_question(claim);
             let result = self.verify_claim(claim, &verification_question, context);
             verified_claims.push(result);
-            // Each verification counts as one logical "call" for budget tracking
-            llm_calls_used += 1;
-            if llm_calls_used >= self.config.max_llm_calls {
-                break;
+            // Without a model there are no calls to count or to limit.
+            if self.llm_fn.is_some() {
+                llm_calls_used += 1;
+                if llm_calls_used >= self.config.max_llm_calls {
+                    break;
+                }
             }
         }
+        let claims_skipped = claims.len() - verified_claims.len();
 
         // Step 4: Apply corrections
         let corrections_made = verified_claims
@@ -678,6 +680,18 @@ mod tests {
             content: content.to_string(),
             reliability: 0.7,
         }
+    }
+
+    #[test]
+    fn a_claim_left_out_of_the_budget_is_counted_as_skipped() {
+        let text = "The tower is made of iron. ".repeat(8);
+        let config = CoVeConfig::default().with_max_llm_calls(3);
+        let words = ChainOfVerification::new(config.clone()).verify(&text, &[]);
+        assert_eq!((words.verified_claims.len(), words.claims_skipped), (8, 0));
+        assert_eq!(words.llm_calls_used, 0);
+        let model = ChainOfVerification::new(config).with_llm_verifier(|_| None);
+        let model = model.verify(&text, &[]);
+        assert_eq!((model.verified_claims.len(), model.claims_skipped), (3, 5));
     }
 
     #[test]
