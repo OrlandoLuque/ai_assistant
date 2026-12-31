@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v536 (2026-12-31) - V652: no comprobar el certificado obligaba a saltarse el puerto de red (0.2.619)
+
+Los dos conectores de casa montaban su propio cliente.
+
+### Que cambia
+
+- Es una opcion del puerto.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v535 (2026-12-31) - V651: quedaban nueve sitios hablando con la red por su cuenta (0.2.618)
 
 Entre ellos la vectorizacion de RAG, que se saltaba los huecos de un vector.

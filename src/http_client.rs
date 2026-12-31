@@ -634,7 +634,7 @@ impl UreqClient {
     ///
     /// La configuracion se aplica **sobre el agente compartido**, no creando uno
     /// nuevo: ver [`SHARED_AGENT`].
-    fn prepare(request: &HttpRequest) -> Result<ureq::http::Request<Vec<u8>>> {
+    fn prepare(request: &HttpRequest, verify: bool) -> Result<ureq::http::Request<Vec<u8>>> {
         let mut builder = ureq::http::Request::builder()
             .method(request.method.as_str())
             .uri(&request.url);
@@ -668,14 +668,50 @@ impl UreqClient {
         if let Some(max) = request.max_redirects {
             config = config.max_redirects(max);
         }
+        if !verify {
+            let tls = ureq::tls::TlsConfig::builder().disable_verification(true);
+            config = config.tls_config(tls.build());
+        }
         Ok(config.build())
     }
 }
 
 impl HttpClient for UreqClient {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
-        let mut response = SHARED_AGENT
-            .run(Self::prepare(request)?)
+        Self::send_by(&SHARED_AGENT, request, true)
+    }
+
+    fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
+        Self::open_by(&SHARED_AGENT, request, true)
+    }
+}
+
+/// [`UreqClient`] without checking who answers: any certificate will do, and
+/// anyone on the way can pass for the server and read what it is sent.
+///
+/// For a device at home with a certificate of its own, and only when whoever
+/// configures it says so. Its connections are its own: one that was opened
+/// without checking is never lent to who does check.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnverifiedTlsClient;
+
+static UNVERIFIED_AGENT: std::sync::LazyLock<ureq::Agent> =
+    std::sync::LazyLock::new(ureq::Agent::new_with_defaults);
+
+impl HttpClient for UnverifiedTlsClient {
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
+        UreqClient::send_by(&UNVERIFIED_AGENT, request, false)
+    }
+
+    fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
+        UreqClient::open_by(&UNVERIFIED_AGENT, request, false)
+    }
+}
+
+impl UreqClient {
+    fn send_by(agent: &ureq::Agent, request: &HttpRequest, verify: bool) -> Result<HttpResponse> {
+        let mut response = agent
+            .run(Self::prepare(request, verify)?)
             .with_context(|| format!("{} {}", request.method.as_str(), request.url))?;
 
         let status = response.status().as_u16();
@@ -708,9 +744,9 @@ impl HttpClient for UreqClient {
         })
     }
 
-    fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
-        let response = SHARED_AGENT
-            .run(Self::prepare(request)?)
+    fn open_by(agent: &ureq::Agent, request: &HttpRequest, verify: bool) -> Result<HttpStream> {
+        let response = agent
+            .run(Self::prepare(request, verify)?)
             .with_context(|| format!("{} {} (streaming)", request.method.as_str(), request.url))?;
         let status = response.status().as_u16();
         let headers = response

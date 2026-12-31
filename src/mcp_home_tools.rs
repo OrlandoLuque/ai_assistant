@@ -6,6 +6,7 @@
 //! Covers: lights, switches, sensors, climate/HVAC, scenes, automations,
 //! covers (blinds/shutters), media players, fans, locks, and any custom domain.
 
+use crate::http_client::{HttpClient, HttpRequest, UnverifiedTlsClient, UreqClient};
 use crate::mcp_protocol::server::McpServer;
 use crate::mcp_protocol::types::{McpTool, McpToolAnnotation};
 use serde::{Deserialize, Serialize};
@@ -117,52 +118,31 @@ impl HomeAssistantBackend {
     }
 
     fn get(&self, path: &str) -> Result<serde_json::Value, String> {
-        let url = format!("{}{}", self.base_url, path);
-        // Validate URL to prevent SSRF
-        if url.contains("169.254.") || url.contains("metadata.google") {
-            return Err("Blocked: potential SSRF target".into());
-        }
-        let mut response = ureq::get(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(self.timeout_secs)))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .disable_verification(!self.verify_ssl)
-                    .build(),
-            )
-            .build()
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Content-Type", "application/json")
-            .call()
-            .map_err(|e| format!("HTTP GET error: {}", e))?;
-        response
-            .body_mut()
-            .read_json::<serde_json::Value>()
-            .map_err(|e| format!("JSON parse error: {}", e))
+        self.send(HttpRequest::get(format!("{}{}", self.base_url, path)))
     }
 
     fn post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let url = format!("{}{}", self.base_url, path);
-        if url.contains("169.254.") || url.contains("metadata.google") {
+        let request = HttpRequest::post_json(format!("{}{}", self.base_url, path), body);
+        self.send(request.map_err(|e| format!("JSON error: {e:#}"))?)
+    }
+
+    fn send(&self, request: HttpRequest) -> Result<serde_json::Value, String> {
+        // Validate URL to prevent SSRF
+        if request.url.contains("169.254.") || request.url.contains("metadata.google") {
             return Err("Blocked: potential SSRF target".into());
         }
-        let mut response = ureq::post(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(self.timeout_secs)))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .disable_verification(!self.verify_ssl)
-                    .build(),
-            )
-            .build()
-            .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Content-Type", "application/json")
-            .send_json(body.clone())
-            .map_err(|e| format!("HTTP POST error: {}", e))?;
-        response
-            .body_mut()
-            .read_json::<serde_json::Value>()
-            .map_err(|e| format!("JSON parse error: {}", e))
+        let request = request
+            .header("Authorization", format!("Bearer {}", self.token))
+            .timeout(std::time::Duration::from_secs(self.timeout_secs));
+        let client: &dyn HttpClient = match self.verify_ssl {
+            true => &UreqClient,
+            false => &UnverifiedTlsClient,
+        };
+        let read = client.send(&request).and_then(|response| {
+            response.error_for_status()?;
+            response.json()
+        });
+        read.map_err(|e| format!("HTTP {} error: {e:#}", request.method.as_str()))
     }
 
     fn parse_state(item: &serde_json::Value) -> DeviceState {

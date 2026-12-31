@@ -166,10 +166,8 @@ invariant = "el agente es compartido, que es donde vive el pool: tres peticiones
 # una `http::Request` con un agente y ejecutarla con OTRO es un error segun su
 # propia documentacion (`agent.rs:300`), y no salto nada. Anclada ahora donde de
 # verdad decide: el `run`.
-before = """        let mut response = SHARED_AGENT
-            .run(Self::prepare(request)?)"""
-after = """        let mut response = ureq::Agent::new_with_defaults()
-            .run(Self::prepare(request)?)"""
+before = """        Self::send_by(&SHARED_AGENT, request, true)"""
+after = """        Self::send_by(&ureq::Agent::new_with_defaults(), request, true)"""
 occurrences = 1
 
 # ===========================================================================

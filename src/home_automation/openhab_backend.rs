@@ -3,7 +3,10 @@
 //! API reference: https://www.openhab.org/docs/configuration/restdocs.html
 
 use super::backend::{validate_backend_url, validate_entity_id, DeviceState, HomeBackend};
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::http_client::{UnverifiedTlsClient, UreqClient};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 /// OpenHAB backend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,31 +53,33 @@ impl OpenHabBackend {
         Ok(Self { config })
     }
 
+    /// Sends it with the token, the timeout and the verification that were
+    /// configured. An answer that is not a 2xx is an error with what it says.
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+        let mut request = request
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(self.config.timeout_secs));
+        if let Some(ref token) = self.config.api_token {
+            request = request.header("Authorization", format!("Bearer {}", token));
+        }
+        let client: &dyn HttpClient = match self.config.verify_ssl {
+            true => &UreqClient,
+            false => &UnverifiedTlsClient,
+        };
+        let sent = client.send(&request).and_then(|response| {
+            response.error_for_status()?;
+            Ok(response)
+        });
+        let verb = request.method.as_str();
+        sent.map_err(|e| format!("OpenHAB {verb} error: {e:#}"))
+    }
+
     fn get(&self, path: &str) -> Result<serde_json::Value, String> {
         let url = format!("{}{}", self.config.base_url.trim_end_matches('/'), path);
         validate_backend_url(&url)?;
-        let mut req = ureq::get(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(
-                self.config.timeout_secs,
-            )))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .disable_verification(!self.config.verify_ssl)
-                    .build(),
-            )
-            .build()
-            .header("Accept", "application/json");
-        if let Some(ref token) = self.config.api_token {
-            req = req.header("Authorization", &format!("Bearer {}", token));
-        }
-        let mut response = req
-            .call()
-            .map_err(|e| format!("OpenHAB GET error: {}", e))?;
-        response
-            .body_mut()
-            .read_json::<serde_json::Value>()
-            .map_err(|e| format!("JSON parse error: {}", e))
+        self.send(HttpRequest::get(&url))?
+            .json()
+            .map_err(|e| format!("JSON parse error: {e:#}"))
     }
 
     fn post_command(&self, item_name: &str, command: &str) -> Result<serde_json::Value, String> {
@@ -84,24 +89,10 @@ impl OpenHabBackend {
             item_name
         );
         validate_backend_url(&url)?;
-        let mut req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(
-                self.config.timeout_secs,
-            )))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .disable_verification(!self.config.verify_ssl)
-                    .build(),
-            )
-            .build()
+        let request = HttpRequest::new(HttpMethod::Post, &url)
             .header("Content-Type", "text/plain")
-            .header("Accept", "application/json");
-        if let Some(ref token) = self.config.api_token {
-            req = req.header("Authorization", &format!("Bearer {}", token));
-        }
-        req.send(command)
-            .map_err(|e| format!("OpenHAB POST error: {}", e))?;
+            .body(command.as_bytes().to_vec());
+        self.send(request)?;
         Ok(serde_json::json!({"command_sent": command, "item": item_name}))
     }
 
