@@ -9550,7 +9550,9 @@ let response = assistant.send_message_with_approval(
 assert!(response.is_err());
 
 // --- MCP client integration ---
-// Connect to a remote MCP server and discover its tools
+// Connect to a remote MCP server. The agents made from then on with `create_agent`
+// have its tools, if `mcp_servers` of their policy names the URL (or has "*"), and
+// `call_mcp_tool` calls them from your program
 assistant.connect_mcp_server("http://localhost:3000/mcp");
 let tools = assistant.list_mcp_tools("http://localhost:3000/mcp");
 // tools: Vec<ToolInfo> — name, description, input schema for each

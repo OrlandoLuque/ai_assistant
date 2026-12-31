@@ -1,0 +1,42 @@
+# Las herramientas de un servidor MCP conectado, y quien puede usarlas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_of_the_assistant.toml
+
+features = "full"
+filter = "assistant::"
+
+[[mutation]]
+id = "M1"
+file = "src/assistant/integrations.rs"
+invariant = "la politica decide que servidores"
+before = '''if !named || !profile.policy.can_use_mcp(&server.url) {'''
+after = '''if !named {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/integrations.rs"
+invariant = "un numero llega como numero"
+before = '''if param.param_type == ParamType::String {'''
+after = '''if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/assistant/integrations.rs"
+invariant = "un fallo de la herramienta es un error"
+before = '''            .into_text()
+            .map_err(|e| AiError::Other(format!("the MCP tool '{name}' failed: {e}")))'''
+after = '''            .into_text()
+            .or_else(Ok)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/mcp_client.rs"
+invariant = "lo que falla se dice"
+before = '''        if self.is_error {
+            Err(text)'''
+after = '''        if false {
+            Err(text)'''
+occurrences = 1

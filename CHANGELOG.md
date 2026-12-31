@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v570 (2026-12-31) - V686: conectar un servidor MCP no traia sus herramientas (0.2.653)
+
+`connect_mcp_server` miraba que contestara y lo escribia en el contexto.
+
+### Que cambia
+
+- Las trae para los agentes que se crean despues, si su politica las deja, y para `call_mcp_tool`.
+- `Manual` en el grafo no elige a nadie: `conflict_candidates` da los candidatos.
+
+**Verificacion:** 4 mutaciones (`mcp_of_the_assistant`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v569 (2026-12-31) - V685: `generate_with_grammar` no enviaba la gramatica (0.2.652)
 
 Comprobaba despues solo los textos fijos.

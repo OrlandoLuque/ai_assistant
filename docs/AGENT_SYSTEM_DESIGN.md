@@ -7776,7 +7776,8 @@ El metodo `send_message_with_approval()` extiende el flujo de conversacion norma
 
 ```
 AiAssistant::connect_mcp_server(url: &str) -> Result<()>
-AiAssistant::list_mcp_tools(url: &str) -> Result<Vec<McpToolInfo>>
+AiAssistant::call_mcp_tool(name: &str, arguments: &HashMap<String, Value>) -> Result<String>
+AiAssistant::list_mcp_tools(url: &str) -> Vec<String>
        │
        ▼
 ┌──────────────────────────────────────┐
@@ -7788,14 +7789,14 @@ AiAssistant::list_mcp_tools(url: &str) -> Result<Vec<McpToolInfo>>
 │                                      │
 │  3. list_mcp_tools():                │
 │     → Query tools/list endpoint      │
-│     → Return tool names + schemas    │
+│     → Return tool names              │
 │                                      │
-│  4. Tools available for tool_call    │
-│     in subsequent LLM interactions   │
+│  4. Tools available for the agents   │
+│     of create_agent() afterwards     │
 └──────────────────────────────────────┘
 ```
 
-`connect_mcp_server()` establece conexion con un servidor MCP remoto (Model Context Protocol). `list_mcp_tools()` consulta las herramientas disponibles en ese servidor. Una vez conectado, las herramientas MCP remotas pueden ser invocadas por el LLM durante la generacion de respuestas, extendiendo las capacidades del agente sin codigo adicional.
+`connect_mcp_server()` establece conexion con un servidor MCP remoto (Model Context Protocol). `list_mcp_tools()` consulta las herramientas disponibles en ese servidor. Una vez conectado, las herramientas remotas las tienen los agentes que se creen despues con `create_agent()`, si `mcp_servers` de su politica nombra la URL (o tiene `*`): cada llamada pasa por su sandbox. Una herramienta remota no sustituye a otra con el mismo nombre. Las respuestas a un mensaje normal no llaman herramientas.
 
 ### 46.4 Distillation Integration
 

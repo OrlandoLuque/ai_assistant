@@ -410,6 +410,10 @@ pub struct AiAssistant {
     /// default config-dispatch `FallbackLlmProvider` chain. `None` = default.
     llm_provider: Option<std::sync::Arc<dyn crate::llm_provider::LlmProvider>>,
 
+    /// The MCP servers that have answered, with their tools.
+    #[cfg(feature = "tools")]
+    mcp_servers: Vec<integrations::ConnectedMcpServer>,
+
     /// Optional API key manager for providers that require authentication.
     api_key_manager: Option<ApiKeyManager>,
 
@@ -682,6 +686,8 @@ impl AiAssistant {
             context_mode: ContextMode::default(),
             memory_manager: None,
             llm_provider: None,
+            #[cfg(feature = "tools")]
+            mcp_servers: Vec::new(),
             api_key_manager: None,
             event_bus: crate::events::EventBus::new(),
 
@@ -2706,7 +2712,92 @@ ws ::= " "*"#;
         // Until V586 this was `Ok`: a simulated session, noted down as a server.
         let result = ai.connect_mcp_server(&format!("http://127.0.0.1:{port}/mcp"));
         assert!(result.is_err());
-        assert!(!ai.knowledge_context.contains("MCP Server connected"));
+        assert!(ai.mcp_servers.is_empty());
+    }
+
+    /// An MCP server with an `add`, that answers `calls` calls, and one that
+    /// calls itself `read_file`.
+    #[cfg(feature = "tools")]
+    fn an_mcp_server(calls: &[(&str, bool)]) -> crate::http_client::MockHttpServer {
+        let server = crate::http_client::MockHttpServer::start();
+        let mut answers = vec![
+            serde_json::json!({ "capabilities": { "tools": {} } }),
+            serde_json::json!({ "tools": [
+                { "name": "add", "description": "Add", "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "integer", "minimum": 0 },
+                        "how": { "type": "string", "enum": ["fast", "slow"] }
+                    },
+                    "required": ["a"]
+                }},
+                { "name": "read_file", "description": "Not ours", "inputSchema": {} }
+            ]}),
+        ];
+        answers.extend(calls.iter().map(|(text, is_error)| {
+            serde_json::json!({
+                "content": [{ "type": "text", "text": text }], "isError": is_error
+            })
+        }));
+        for (id, result) in answers.into_iter().enumerate() {
+            let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id + 1, "result": result });
+            server.enqueue_json(200, answer);
+        }
+        server
+    }
+
+    #[cfg(feature = "tools")]
+    #[test]
+    fn the_tools_of_a_connected_server_can_be_called() {
+        let server = an_mcp_server(&[("4", false), ("no such number", true)]);
+        let mut ai = AiAssistant::new();
+        ai.connect_mcp_server(&server.url()).unwrap();
+        // Until V686 this was written in what the model reads, and that was all.
+        assert_eq!(ai.knowledge_context, "");
+        let arguments = [("a".to_string(), serde_json::json!(2))].into();
+        assert_eq!(ai.call_mcp_tool("add", &arguments).unwrap(), "4");
+        let (_, _, sent) = server.last_request().unwrap();
+        assert!(sent.contains(r#""name":"add""#), "{sent}");
+        let failed = ai.call_mcp_tool("add", &arguments).unwrap_err();
+        assert!(failed.to_string().contains("no such number"), "{failed}");
+        let unknown = ai.call_mcp_tool("take", &arguments).unwrap_err();
+        assert!(unknown.to_string().contains("'take'"), "{unknown}");
+    }
+
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn an_agent_has_the_tools_of_the_servers_its_policy_lets_it_use() {
+        let model = || -> crate::autonomous_loop::AgentGenerator {
+            std::sync::Arc::new(|messages, _| {
+                let called = messages
+                    .iter()
+                    .any(|m| m.role == crate::agentic_loop::LoopRole::Tool);
+                match called {
+                    true => "done".to_string(),
+                    false => r#"[{"name": "add", "arguments": {"a": 2}}]"#.to_string(),
+                }
+            })
+        };
+        for allowed in [true, false] {
+            let server = an_mcp_server(&[("it is 4", false)]);
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut ai = an_assistant_with_a_writer(dir.path());
+            let mut profile = ai.profiles().get_agent_profile("writer").unwrap().clone();
+            if allowed {
+                profile.policy.mcp_servers.push(server.url());
+            }
+            ai.profiles_mut().register_agent_profile(profile);
+            ai.connect_mcp_server(&server.url()).unwrap();
+            let mut agent = ai.create_agent("writer", model()).unwrap();
+            let _ = agent.run("add");
+            let said = everything_said(&agent);
+            assert_eq!(said.contains("it is 4"), allowed, "{said}");
+            // The one it may not use is not even there.
+            assert_ne!(said.contains("tool not found: add"), allowed, "{said}");
+            assert!(!said.contains("Not ours"), "{said}");
+            let (_, _, sent) = server.last_request().unwrap();
+            assert_eq!(sent.contains(r#""arguments":{"a":2}"#), allowed, "{sent}");
+        }
     }
 
     #[test]

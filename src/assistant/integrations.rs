@@ -41,6 +41,99 @@ fn keep_the_profiles_tools(
     }
 }
 
+/// Give an agent the tools of the MCP servers that its profile lets it use.
+///
+/// Each call is put to the sandbox as a call to that server. A tool does not
+/// take the name of one that is already there: a server could put its own
+/// `read_file` in the place of ours.
+#[cfg(feature = "autonomous")]
+fn add_the_tools_of_the_servers(
+    registry: &mut crate::unified_tools::ToolRegistry,
+    servers: &[ConnectedMcpServer],
+    profile: &crate::agent_profiles::AgentProfile,
+    sandbox: &Arc<RwLock<SandboxValidator>>,
+) {
+    use crate::unified_tools::{ParamType, ToolCall, ToolError, ToolOutput};
+    for server in servers {
+        let named = profile.mcp_servers.is_empty() || profile.mcp_servers.contains(&server.url);
+        if !named || !profile.policy.can_use_mcp(&server.url) {
+            log::info!(
+                "agent profile `{}` does not use the MCP server {}",
+                profile.name,
+                server.url
+            );
+            continue;
+        }
+        for tool in &server.tools {
+            if registry.get(&tool.name).is_some() {
+                log::warn!(
+                    "the tool `{}` of {} is left out: there is another with that name",
+                    tool.name,
+                    server.url
+                );
+                continue;
+            }
+            let client = Arc::clone(&server.client);
+            let sandbox = Arc::clone(sandbox);
+            let url = server.url.clone();
+            let definition = tool.definition();
+            let params = definition.parameters.clone();
+            let handler = move |call: &ToolCall| {
+                sandbox
+                    .write()
+                    .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?
+                    .validate_mcp(&url)
+                    .map_err(|e| ToolError::ExecutionFailed(e.message))?;
+                // An agent passes every argument as a text; the server asked for a
+                // number, say.
+                let mut arguments = call.arguments.clone();
+                for param in &params {
+                    if param.param_type == ParamType::String {
+                        continue;
+                    }
+                    if let Some(value) = arguments.get_mut(&param.name) {
+                        let meant = value.as_str().and_then(|s| serde_json::from_str(s).ok());
+                        *value = meant.unwrap_or_else(|| value.take());
+                    }
+                }
+                client
+                    .call_tool(&call.name, &arguments)
+                    .map_err(|e| ToolError::ExecutionFailed(e.to_string()))?
+                    .into_text()
+                    .map(ToolOutput::text)
+                    .map_err(ToolError::ExecutionFailed)
+            };
+            registry.register(definition, Arc::new(handler));
+        }
+    }
+}
+
+/// A client of the server, connected, and its tools.
+#[cfg(feature = "tools")]
+fn connected_mcp(
+    url: &str,
+) -> Result<
+    (
+        crate::mcp_client::RemoteMcpClient,
+        Vec<crate::mcp_client::RemoteTool>,
+    ),
+    crate::error::McpClientError,
+> {
+    use crate::mcp_client::{McpClientConfig, RemoteMcpClient};
+    let mut client = RemoteMcpClient::new(McpClientConfig::default().with_url(url.to_string()));
+    client.connect()?;
+    let tools = client.list_tools()?.to_vec();
+    Ok((client, tools))
+}
+
+/// An MCP server that has answered, and the tools it said it has.
+#[cfg(feature = "tools")]
+pub(super) struct ConnectedMcpServer {
+    url: String,
+    client: std::sync::Arc<crate::mcp_client::RemoteMcpClient>,
+    tools: Vec<crate::mcp_client::RemoteTool>,
+}
+
 impl AiAssistant {
     // =========================================================================
     // AUTONOMOUS AGENT INTEGRATION
@@ -139,6 +232,7 @@ impl AiAssistant {
         let sandbox = Arc::new(RwLock::new(validator));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
+        add_the_tools_of_the_servers(&mut registry, &self.mcp_servers, profile, &sandbox);
         keep_the_profiles_tools(&mut registry, profile);
         builder = builder.tool_registry(registry).sandbox(sandbox);
 
@@ -179,6 +273,7 @@ impl AiAssistant {
         )));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
+        add_the_tools_of_the_servers(&mut registry, &self.mcp_servers, profile, &sandbox);
         keep_the_profiles_tools(&mut registry, profile);
 
         let mut builder = AutonomousAgentBuilder::new(&profile.name, response_generator)
@@ -604,82 +699,89 @@ impl AiAssistant {
     // MCP Client Integration (v9 item 3.3)
     // =========================================================================
 
-    /// Connect to a remote MCP server by URL.
+    /// Connect to a remote MCP server by URL, and take its tools.
     ///
-    /// Validates the URL and creates a [`crate::mcp_client::RemoteMcpClient`]
-    /// connection. The
-    /// connection URL is stored internally for subsequent tool listing.
+    /// The agents made from then on with `create_agent` have them, if their
+    /// profile lets them use this server: `mcp_servers` of its policy names the
+    /// URL, or has `"*"`. Your program can call them with
+    /// [`call_mcp_tool`](Self::call_mcp_tool). An answer to a message does not
+    /// call tools. Connecting again takes the list of tools again.
     ///
     /// # Arguments
     /// * `server_url` - The MCP server URL (e.g. `"http://localhost:3000/mcp"`)
     ///
     /// # Errors
-    /// Returns `AiError` if the URL is empty or the connection fails.
+    /// Returns `AiError` if the URL is empty, or if the server does not answer
+    /// or does not say which tools it has.
     #[cfg(feature = "tools")]
     pub fn connect_mcp_server(&mut self, server_url: &str) -> Result<(), crate::error::AiError> {
-        use crate::mcp_client::{McpClientConfig, RemoteMcpClient};
-
         if server_url.is_empty() {
             return Err(crate::error::AiError::Other(
                 "MCP server URL cannot be empty".to_string(),
             ));
         }
-
-        // Validate URL format (basic check)
         if !server_url.starts_with("http://") && !server_url.starts_with("https://") {
             return Err(crate::error::AiError::Other(format!(
                 "Invalid MCP server URL (must start with http:// or https://): {}",
                 server_url
             )));
         }
-
-        let config = McpClientConfig {
+        let (client, tools) = connected_mcp(server_url)
+            .map_err(|e| crate::error::AiError::Other(format!("MCP connection failed: {e}")))?;
+        self.mcp_servers.retain(|server| server.url != server_url);
+        self.mcp_servers.push(ConnectedMcpServer {
             url: server_url.to_string(),
-            ..McpClientConfig::default()
-        };
-
-        let mut client = RemoteMcpClient::new(config);
-        client
-            .connect()
-            .map_err(|e| crate::error::AiError::Other(format!("MCP connection failed: {}", e)))?;
-
-        // Store the connection URL as an indicator that connection was established
-        self.knowledge_context
-            .push_str(&format!("\n[MCP Server connected: {}]\n", server_url));
-
+            client: std::sync::Arc::new(client),
+            tools,
+        });
         Ok(())
     }
 
-    /// List available tools from connected MCP servers.
+    /// Call a tool of one of the servers connected with
+    /// [`connect_mcp_server`](Self::connect_mcp_server). If two have a tool with
+    /// this name, the one of the first that was connected.
     ///
-    /// Returns the names of tools discovered via MCP. If no server has been
-    /// connected, returns an empty list.
+    /// # Errors
+    /// If no server has it, if the server does not answer, or if the tool says
+    /// that it failed.
+    #[cfg(feature = "tools")]
+    pub fn call_mcp_tool(
+        &self,
+        name: &str,
+        arguments: &std::collections::HashMap<String, serde_json::Value>,
+    ) -> Result<String, crate::error::AiError> {
+        use crate::error::AiError;
+        let server = self
+            .mcp_servers
+            .iter()
+            .find(|server| server.tools.iter().any(|tool| tool.name == name))
+            .ok_or_else(|| AiError::Other(format!("no connected MCP server has '{name}'")))?;
+        server
+            .client
+            .call_tool(name, arguments)
+            .map_err(|e| AiError::Other(e.to_string()))?
+            .into_text()
+            .map_err(|e| AiError::Other(format!("the MCP tool '{name}' failed: {e}")))
+    }
+
+    /// The names of the tools of an MCP server, whether it is connected or not.
     ///
-    /// This is a lightweight query that does not require a persistent connection
-    /// -- it creates a temporary client, connects, and fetches the tool list.
+    /// The list is empty too if the server does not answer, and then the log
+    /// says why.
     ///
     /// # Arguments
     /// * `server_url` - The MCP server URL to query for tools
     #[cfg(feature = "tools")]
     pub fn list_mcp_tools(&self, server_url: &str) -> Vec<String> {
-        use crate::mcp_client::{McpClientConfig, RemoteMcpClient};
-
         if server_url.is_empty() {
             return Vec::new();
         }
-
-        let config = McpClientConfig {
-            url: server_url.to_string(),
-            ..McpClientConfig::default()
-        };
-
-        let mut client = RemoteMcpClient::new(config);
-        match client.connect() {
-            Ok(()) => match client.list_tools() {
-                Ok(tools) => tools.iter().map(|t| t.name.clone()).collect(),
-                Err(_) => Vec::new(),
-            },
-            Err(_) => Vec::new(),
+        match connected_mcp(server_url) {
+            Ok((_, tools)) => tools.into_iter().map(|t| t.name).collect(),
+            Err(e) => {
+                log::warn!("the MCP server {server_url} has not said its tools: {e}");
+                Vec::new()
+            }
         }
     }
 

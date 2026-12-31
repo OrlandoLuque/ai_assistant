@@ -2422,7 +2422,7 @@ Two sources can disagree about the same thing. The one who decides can take the 
 
 `resolve_conflict` takes the policy each time you call it: `LastWriteWins`, `HighestConfidence`, `Merge` (one entity with the sources of all) or `Manual`. A question of health or money deserves a person: compare the candidates before choosing.
 
-**In this crate**: `Manual` gives back the oldest and marks nothing, so if you want to ask, ask before calling it. The policy written in the settings of a layer is not read yet.
+**In this crate**: `Manual` chooses nobody: with several candidates it gives `None`, and `conflict_candidates` gives them all, so that you can ask. The policy written in the settings of a layer is not read yet.
 
 **Feature flag**: `rag`
 
@@ -3250,7 +3250,7 @@ Some settings can change without starting again, and others cannot. `ConfigWatch
 
 `AiAssistant` has shortcuts to modules that also work on their own: `collect_trajectory()` and `export_training_data()` to keep examples, and `send_message_with_approval()` to ask before giving an answer.
 
-**In this crate**: two do less than their name says. `connect_mcp_server()` checks that the server answers and writes it in the context, and does not bring its tools. `generate_with_grammar()` does not send the grammar to the model: it checks the answer afterwards, and only its fixed texts.
+**In this crate**: `connect_mcp_server()` brings the tools of the server for the agents made afterwards with `create_agent`, if their policy lets them use it, and for `call_mcp_tool()`. An answer to a message does not call them.
 
 **Feature flag**: varies per integration (constrained-decoding, hitl, distillation)
 

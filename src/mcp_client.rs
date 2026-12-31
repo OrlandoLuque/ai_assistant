@@ -132,6 +132,92 @@ pub struct RemoteTool {
     pub annotations: Option<RemoteToolAnnotations>,
 }
 
+#[cfg(feature = "autonomous")]
+impl RemoteTool {
+    /// The tool as the agents of this crate see it.
+    pub(crate) fn definition(&self) -> crate::unified_tools::ToolDef {
+        let schema = &self.input_schema;
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str())
+            .collect();
+        let mut definition =
+            crate::unified_tools::ToolDef::new(&self.name, &self.description).with_category("mcp");
+        for (name, property) in schema["properties"].as_object().into_iter().flatten() {
+            let mut param = param_of(name, property);
+            param.required = required.contains(&name.as_str());
+            definition = definition.with_param(param);
+        }
+        definition
+    }
+}
+
+/// What a [`ParamSchema`](crate::unified_tools::ParamSchema) has no place for goes
+/// in its description, for the model to read.
+#[cfg(feature = "autonomous")]
+fn param_of(name: &str, schema: &serde_json::Value) -> crate::unified_tools::ParamSchema {
+    use crate::unified_tools::{ParamSchema, ParamType};
+    let types: Vec<&str> = match &schema["type"] {
+        serde_json::Value::Array(all) => all.iter().filter_map(|t| t.as_str()).collect(),
+        one => one.as_str().into_iter().collect(),
+    };
+    let known = types.iter().find_map(|t| match *t {
+        "string" => Some(ParamType::String),
+        "number" => Some(ParamType::Number),
+        "integer" => Some(ParamType::Integer),
+        "boolean" => Some(ParamType::Boolean),
+        "array" => Some(ParamType::Array),
+        "object" => Some(ParamType::Object),
+        _ => None,
+    });
+    let param_type = known.unwrap_or(ParamType::String);
+    let mut description = schema["description"].as_str().unwrap_or("").to_string();
+    if known.is_none() || param_type == ParamType::Object {
+        description = format!("{description} JSON Schema: {schema}")
+            .trim()
+            .to_string();
+    }
+    let mut param = ParamSchema::string(name, description);
+    param.param_type = param_type;
+    param.default = schema.get("default").cloned();
+    param.minimum = schema["minimum"].as_f64();
+    param.maximum = schema["maximum"].as_f64();
+    param.enum_values = schema["enum"].as_array().and_then(|all| {
+        let texts = all.iter().map(|v| v.as_str().map(String::from));
+        texts.collect()
+    });
+    let items = schema.get("items").filter(|items| items.is_object());
+    param.items = items.map(|items| Box::new(param_of("item", items)));
+    param
+}
+
+impl ToolCallResult {
+    /// The text of the result, or an error with it if the tool says it failed.
+    pub(crate) fn into_text(self) -> Result<String, String> {
+        let parts: Vec<String> = self
+            .content
+            .into_iter()
+            .map(|part| match part {
+                ToolResultContent::Text { text } => text,
+                ToolResultContent::Image { mime_type, .. } => {
+                    format!("[an image, {mime_type}, not shown]")
+                }
+                ToolResultContent::Resource { uri, text, .. } => {
+                    text.unwrap_or_else(|| format!("[resource {uri}]"))
+                }
+            })
+            .collect();
+        let text = parts.join("\n");
+        if self.is_error {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+}
+
 /// Behavioural annotations for a remote tool (MCP 2025-03-26 spec).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteToolAnnotations {

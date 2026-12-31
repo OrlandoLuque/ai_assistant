@@ -1216,7 +1216,8 @@ pub enum ConflictPolicy {
     HighestConfidence,
     /// Merge attributes from both entities
     Merge,
-    /// Require manual resolution
+    /// Nobody is chosen: a person has to. See
+    /// [`MultiLayerGraph::conflict_candidates`]
     Manual,
 }
 
@@ -1789,6 +1790,10 @@ impl MultiLayerGraph {
     /// Resolve a conflict for an entity within a specific layer.
     /// When multiple entries exist for the same entity, use the given policy
     /// to pick or merge the result.
+    ///
+    /// `None` if there is no such entity, and also with
+    /// [`ConflictPolicy::Manual`] if there are several: ask with those of
+    /// [`conflict_candidates`](Self::conflict_candidates).
     pub fn resolve_conflict(
         &self,
         entity_name: &str,
@@ -1839,12 +1844,16 @@ impl MultiLayerGraph {
                 }
                 Some(merged)
             }
-            ConflictPolicy::Manual => {
-                // For manual resolution, return the earliest candidate (by timestamp)
-                // as a placeholder; the caller should present all options to the user
-                candidates.iter().min_by_key(|e| e.timestamp).cloned()
-            }
+            ConflictPolicy::Manual => None,
         }
+    }
+
+    /// All the entries that a layer has for an entity, the oldest first: with
+    /// more than one, there is something to resolve.
+    pub fn conflict_candidates(&self, entity_name: &str, layer: &GraphLayer) -> Vec<LayeredEntity> {
+        let mut candidates = self.find_entities_in_layer(entity_name, layer);
+        candidates.sort_by_key(|entity| entity.timestamp);
+        candidates
     }
 
     /// Find all entities matching a name in a specific layer
@@ -3104,10 +3113,12 @@ mod tests {
             ttl_seconds: None,
         });
 
+        // Until V686 this gave the oldest one, as if somebody had chosen it.
         let result = mlg.resolve_conflict("Ship", &GraphLayer::Session, &ConflictPolicy::Manual);
-        assert!(result.is_some());
-        // Manual returns the first candidate
-        assert_eq!(result.expect("manual").source, "first");
+        assert!(result.is_none());
+        let to_choose = mlg.conflict_candidates("ship", &GraphLayer::Session);
+        let sources: Vec<&str> = to_choose.iter().map(|e| e.source.as_str()).collect();
+        assert_eq!(sources, ["first", "second"]);
     }
 
     #[test]
