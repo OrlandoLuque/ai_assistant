@@ -496,6 +496,10 @@ impl JournalSession {
 
         // Determine which messages to keep
         let keep_start = message_entries.len().saturating_sub(keep_recent);
+        if keep_start == 0 {
+            // Every message stays: there is nothing that a summary stands for
+            return Ok(0);
+        }
         let kept_messages = &message_entries[keep_start..];
 
         // Build compacted journal: metadata + summary + recent messages
@@ -1134,5 +1138,17 @@ mod tests {
         let result = recover_session(&path);
         // Empty file — normal load returns error, text strategies find nothing
         assert!(!result.recovered);
+    }
+
+    #[test]
+    fn compacting_a_journal_with_nothing_to_remove_leaves_it_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = JournalSession::new(dir.path().join("short.jsonl"));
+        let messages = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        for message in &messages {
+            journal.append_message(message).unwrap();
+        }
+        assert_eq!(journal.compact("A greeting", 5).unwrap(), 0);
+        assert_eq!(journal.load().unwrap().len(), 2);
     }
 }

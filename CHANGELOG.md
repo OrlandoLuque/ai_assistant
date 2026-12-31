@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v596 (2026-12-31) - V712: guardar y borrar hacian algo distinto de lo que decian (0.2.679)
+
+Fallos sueltos del mismo tamano en lo que se guarda.
+
+### Que cambia
+
+- Una entidad rechazada por repetida ya no desaloja a otra.
+- `a.json` y `a.toml` tienen una suma de comprobacion cada uno; las guardadas con el nombre de antes se siguen leyendo.
+- Compactar un diario del que no sobra nada lo deja como estaba.
+- El grafo de conocimiento corta por letras y no por bytes, y borrar en la base de vectores distribuida dice que paso.
+
+**Verificacion:** 3 mutaciones (`save_and_remove`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v595 (2026-12-31) - V711: dos estrategias de reintento no paraban nunca (0.2.678)
 
 `max_retries` solo valia para la normal: con `WaitForReset` o con `AskUser`, un proveedor que contesta 429 siempre se quedaba preguntando.

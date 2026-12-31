@@ -1627,6 +1627,10 @@ impl<V: VectorDb> VectorDb for DistributedVectorDb<V> {
         self.local.delete(id)
     }
 
+    fn delete_detailed(&mut self, id: &str) -> AiResult<DeleteOutcome> {
+        self.local.delete_detailed(id)
+    }
+
     fn count(&self) -> usize {
         self.local.count()
     }

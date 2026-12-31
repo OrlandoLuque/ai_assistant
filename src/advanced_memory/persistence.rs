@@ -147,13 +147,22 @@ impl AutoPersistenceConfig {
         hash
     }
 
-    /// Save data with a checksum sidecar file (.checksum).
+    /// The file of the checksum of `path`: its whole name and `.checksum`, so that
+    /// `a.json` and `a.toml` do not share one.
+    fn checksum_path(path: &std::path::Path) -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".checksum");
+        name.into()
+    }
+
+    /// Save data with its checksum in another file: `memory.json` has it in
+    /// `memory.json.checksum`.
     pub fn save_with_checksum(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
         let checksum = Self::compute_checksum(data);
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, data).map_err(|e| format!("Write error: {}", e))?;
         std::fs::rename(&tmp, path).map_err(|e| format!("Rename error: {}", e))?;
-        let checksum_path = path.with_extension("checksum");
+        let checksum_path = Self::checksum_path(path);
         std::fs::write(&checksum_path, checksum.to_string())
             .map_err(|e| format!("Checksum write error: {}", e))?;
         Ok(())
@@ -164,7 +173,11 @@ impl AutoPersistenceConfig {
     /// saved with one is read with `std::fs::read`.
     pub fn load_with_checksum(path: &std::path::Path) -> Result<Vec<u8>, String> {
         let data = std::fs::read(path).map_err(|e| format!("Read error: {}", e))?;
-        let checksum_path = path.with_extension("checksum");
+        let mut checksum_path = Self::checksum_path(path);
+        let old_name = path.with_extension("checksum");
+        if !checksum_path.exists() && old_name.exists() {
+            checksum_path = old_name;
+        }
         let stored = std::fs::read_to_string(&checksum_path)
             .map_err(|e| format!("Checksum read error: {}: {}", checksum_path.display(), e))?;
         let stored_checksum: u64 = stored

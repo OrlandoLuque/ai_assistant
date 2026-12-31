@@ -1,0 +1,37 @@
+# Guardar y borrar dicen lo que han hecho.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/save_and_remove.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_memory/entity.rs"
+invariant = "una entidad rechazada no desaloja a nadie"
+before = '''        // Only now: a record that is refused takes nobody's place
+        self.evict_if_needed();
+'''
+after = ''''''
+occurrences = 1
+filter = "an_entity_that_is_refused"
+
+[[mutation]]
+id = "M2"
+file = "src/advanced_memory/persistence.rs"
+invariant = "cada fichero con su suma"
+before = '''        let mut name = path.as_os_str().to_owned();
+        name.push(".checksum");
+        name.into()'''
+after = '''        path.with_extension("checksum")'''
+occurrences = 1
+filter = "two_files_that_differ"
+
+[[mutation]]
+id = "M3"
+file = "src/advanced_memory/persistence.rs"
+invariant = "las de antes se leen"
+before = '''if !checksum_path.exists() && old_name.exists() {'''
+after = '''if false && old_name.exists() {'''
+occurrences = 1
+filter = "two_files_that_differ"

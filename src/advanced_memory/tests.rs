@@ -497,6 +497,20 @@ fn test_entity_duplicate_detection() {
 }
 
 #[test]
+fn an_entity_that_is_refused_takes_nobodys_place() {
+    let mut store = EntityStore::with_max(2);
+    for (id, name) in [("e1", "Rust"), ("e2", "Python")] {
+        store.add(make_entity(id, name, "language")).unwrap();
+    }
+    store
+        .add(make_entity("e3", "rust", "language"))
+        .unwrap_err();
+    assert_eq!(store.len(), 2);
+    store.add(make_entity("e4", "Zig", "language")).unwrap();
+    assert_eq!(store.len(), 2);
+}
+
+#[test]
 fn test_entity_find_by_name() {
     let mut store = EntityStore::new();
     store
@@ -3467,14 +3481,35 @@ fn test_load_with_checksum_corrupted() {
 }
 
 #[test]
+fn two_files_that_differ_in_the_extension_have_a_checksum_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let (json, toml) = (dir.path().join("a.json"), dir.path().join("a.toml"));
+    AutoPersistenceConfig::save_with_checksum(&json, b"one").unwrap();
+    AutoPersistenceConfig::save_with_checksum(&toml, b"two").unwrap();
+    assert_eq!(
+        AutoPersistenceConfig::load_with_checksum(&json).unwrap(),
+        b"one"
+    );
+    // One saved before, with the old name
+    let old = dir.path().join("old.json");
+    std::fs::write(&old, b"three").unwrap();
+    let sum = AutoPersistenceConfig::compute_checksum(b"three").to_string();
+    std::fs::write(dir.path().join("old.checksum"), sum).unwrap();
+    assert_eq!(
+        AutoPersistenceConfig::load_with_checksum(&old).unwrap(),
+        b"three"
+    );
+}
+
+#[test]
 fn test_load_without_checksum_file() {
     let dir = std::env::temp_dir().join(format!("test_no_checksum_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("no_checksum.json");
     std::fs::write(&path, b"some data").unwrap();
-    // Until V688 it came back as if it had been verified.
+    // Nothing to verify it with is not the same as verified.
     let error = AutoPersistenceConfig::load_with_checksum(&path).unwrap_err();
-    assert!(error.contains("no_checksum.checksum"), "{error}");
+    assert!(error.contains("no_checksum.json.checksum"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

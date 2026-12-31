@@ -563,7 +563,7 @@ Only include proper nouns and specific named entities, not generic terms."#;
         if let Some(start) = text.find('{') {
             let mut depth = 0;
             let mut end = start;
-            for (i, c) in text[start..].chars().enumerate() {
+            for (i, c) in text[start..].char_indices() {
                 match c {
                     '{' => depth += 1,
                     '}' => {
@@ -585,7 +585,7 @@ Only include proper nouns and specific named entities, not generic terms."#;
         if let Some(start) = text.find('[') {
             let mut depth = 0;
             let mut end = start;
-            for (i, c) in text[start..].chars().enumerate() {
+            for (i, c) in text[start..].char_indices() {
                 match c {
                     '[' => depth += 1,
                     ']' => {

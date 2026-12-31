@@ -129,7 +129,6 @@ impl EntityStore {
     /// Add an entity record. Evicts least-mentioned entity if at capacity.
     /// Returns an error if an entity with the same normalized name already exists.
     pub fn add(&mut self, record: EntityRecord) -> Result<(), AiError> {
-        self.evict_if_needed();
         let normalized = record.name.to_lowercase();
         if let Some(existing_id) = self.name_index.get(&normalized) {
             return Err(AiError::AdvancedMemory(
@@ -139,6 +138,8 @@ impl EntityStore {
                 },
             ));
         }
+        // Only now: a record that is refused takes nobody's place
+        self.evict_if_needed();
         let id = record.id.clone();
         self.name_index.insert(normalized, id.clone());
         self.entities.insert(id, record);

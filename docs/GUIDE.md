@@ -9723,8 +9723,8 @@ let path = dir.join("assistant_backup.json");
 AutoPersistenceConfig::save_with_checksum(&path, json.as_bytes())?;
 // This creates two files:
 //   assistant_backup.json      — the JSON data
-//   assistant_backup.checksum  — FNV-1a hash (the extension is replaced)
-assert!(dir.join("assistant_backup.checksum").exists());
+//   assistant_backup.json.checksum  — its FNV-1a hash
+assert!(dir.join("assistant_backup.json.checksum").exists());
 
 // Load with integrity verification
 let verified = AutoPersistenceConfig::load_with_checksum(&path)?;
@@ -9734,7 +9734,7 @@ assert_eq!(verified, json.as_bytes());
 std::fs::write(&path, b"corrupted")?;
 assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
 // ...and so is one without its .checksum file: nothing would have been verified.
-std::fs::remove_file(dir.join("assistant_backup.checksum"))?;
+std::fs::remove_file(dir.join("assistant_backup.json.checksum"))?;
 assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
 
 std::fs::remove_dir_all(&dir)?;
