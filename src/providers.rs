@@ -1312,7 +1312,8 @@ fn kobold_response(
 /// The non-streaming path unmasks its whole response at the end; streaming has
 /// no single "end", so we relay each `AiResponse` through an intermediate
 /// channel and unmask the text of `Chunk` / `Complete` / `Cancelled` before it
-/// reaches the caller. When `pii_map` is empty (all local providers) there is
+/// reaches the caller. A chunk that ends in what may be the start of a marker waits
+/// for the next one, so that a marker cut in two is restored too. When `pii_map` is empty (all local providers) there is
 /// nothing to unmask, so the caller's own sender is returned unchanged.
 pub(crate) fn pii_unmask_relay(
     tx: &Sender<AiResponse>,
@@ -1326,19 +1327,50 @@ pub(crate) fn pii_unmask_relay(
     let map = pii_map.clone();
     let handle = std::thread::spawn(move || {
         use crate::pii_tokenizer::PiiTokenizer;
+        let mut waiting = String::new();
         for msg in inner_rx {
+            if !matches!(msg, AiResponse::Chunk(_)) && !waiting.is_empty() {
+                let rest = PiiTokenizer::unmask(&std::mem::take(&mut waiting), &map);
+                if out.send(AiResponse::Chunk(rest)).is_err() {
+                    return;
+                }
+            }
             let unmasked = match msg {
-                AiResponse::Chunk(t) => AiResponse::Chunk(PiiTokenizer::unmask(&t, &map)),
+                AiResponse::Chunk(t) => {
+                    waiting.push_str(&t);
+                    let open = start_of_a_cut_marker(&waiting, &map);
+                    let held = waiting.split_off(open);
+                    let whole = std::mem::replace(&mut waiting, held);
+                    if whole.is_empty() {
+                        continue;
+                    }
+                    AiResponse::Chunk(PiiTokenizer::unmask(&whole, &map))
+                }
                 AiResponse::Complete(t) => AiResponse::Complete(PiiTokenizer::unmask(&t, &map)),
                 AiResponse::Cancelled(t) => AiResponse::Cancelled(PiiTokenizer::unmask(&t, &map)),
                 other => other,
             };
             if out.send(unmasked).is_err() {
-                break;
+                return;
             }
+        }
+        if !waiting.is_empty() {
+            let _ = out.send(AiResponse::Chunk(PiiTokenizer::unmask(&waiting, &map)));
         }
     });
     (inner_tx, Some(handle))
+}
+
+/// Where the end of `text` may be the start of a marker of `map`, or its length.
+fn start_of_a_cut_marker(text: &str, map: &crate::pii_tokenizer::PiiTokenMap) -> usize {
+    text.char_indices()
+        .map(|(at, _)| at)
+        .find(|at| {
+            let end = &text[*at..];
+            map.keys()
+                .any(|m| m.len() > end.len() && m.starts_with(end))
+        })
+        .unwrap_or(text.len())
 }
 
 /// Generate response with streaming - routes to appropriate provider
@@ -3206,6 +3238,30 @@ mod pii_stream_relay_tests {
             }
             other => panic!("expected Complete, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_marker_cut_in_two_chunks_is_restored() {
+        let mut tok = crate::pii_tokenizer::PiiTokenizer::with_default();
+        let (masked, map) = tok.mask("escribe a real.person@example.com y [ya]");
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (dispatch_tx, relay) = pii_unmask_relay(&out_tx, &map);
+        for letter in masked.chars() {
+            dispatch_tx
+                .send(AiResponse::Chunk(letter.to_string()))
+                .unwrap();
+        }
+        dispatch_tx.send(AiResponse::Chunk(" [".into())).unwrap();
+        drop((dispatch_tx, out_tx));
+        relay.unwrap().join().unwrap();
+        let seen: String = out_rx
+            .iter()
+            .map(|r| match r {
+                AiResponse::Chunk(t) => t,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(seen, "escribe a real.person@example.com y [ya] [");
     }
 
     #[test]

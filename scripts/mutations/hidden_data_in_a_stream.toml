@@ -1,0 +1,26 @@
+# Un marcador partido entre dos trozos se restaura.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/hidden_data_in_a_stream.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/providers.rs"
+invariant = "espera al siguiente"
+before = '''                    let open = start_of_a_cut_marker(&waiting, &map);'''
+after = '''                    let open = waiting.len();'''
+occurrences = 1
+filter = "a_marker_cut_in_two"
+
+[[mutation]]
+id = "M2"
+file = "src/providers.rs"
+invariant = "y lo que queda sale"
+before = '''        if !waiting.is_empty() {
+            let _ = out.send('''
+after = '''        if false {
+            let _ = out.send('''
+occurrences = 1
+filter = "a_marker_cut_in_two"

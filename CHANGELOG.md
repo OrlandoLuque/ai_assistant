@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v609 (2026-12-31) - V725: un dato oculto partido entre dos trozos llegaba sin restaurar (0.2.692)
+
+Al transmitir se restauraba cada trozo por su cuenta.
+
+### Que cambia
+
+- Lo que puede ser el principio de una marca espera al trozo siguiente.
+
+**Verificacion:** 2 mutaciones (`hidden_data_in_a_stream`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v608 (2026-12-31) - V724: unir dos grafos borraba lo que no estaba en los dos (0.2.691)
 
 `Union` hacia lo mismo que quedarse con el otro.
