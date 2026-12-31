@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v551 (2026-12-31) - V667: un campo de configuracion que nadie lee podia entrar sin que nadie lo notara (0.2.634)
+
+Es la clase de defecto que mas ha salido. A mano no se acaba.
+
+### Que cambia
+
+- Una puerta los busca, con autoprueba. Los conocidos estan en una lista con su motivo, que solo puede encoger.
+
+### Lo que NO es
+
+Va por el nombre del campo: uno que se llame igual que otro que si se lee pasa.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v550 (2026-12-31) - V666: se podia pedir que se buscaran pasaportes y no se buscaba ninguno (0.2.633)
 
 Cinco tipos de dato personal no tenian patron. Y al reves: «danza» era un ataque, y «skill», violencia.

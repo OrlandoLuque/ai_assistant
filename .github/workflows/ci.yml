@@ -438,6 +438,11 @@ jobs:
         run: python3 scripts/check_duplicate_types.py --self-test
       - name: Run duplicate-type ratchet
         run: python3 scripts/check_duplicate_types.py
+      # A setting that nothing reads compiles, and changes nothing.
+      - name: Self-test the config-field gate
+        run: python3 scripts/check_config_fields.py --self-test
+      - name: No new configuration field that nothing reads
+        run: python3 scripts/check_config_fields.py
 
   config-constructible:
     name: Configs buildable from outside
