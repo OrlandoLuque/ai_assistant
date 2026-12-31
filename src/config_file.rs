@@ -1107,6 +1107,20 @@ impl ConfigFile {
             .into());
         }
 
+        #[cfg(feature = "eval")]
+        for gate in &self.quality_gates {
+            use crate::quality_gates::QualityGate;
+            let read = serde_json::to_value(gate).and_then(serde_json::from_value::<QualityGate>);
+            if let Err(e) = read {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("quality_gates.{}", gate.name),
+                    value: format!("{} {} {}", gate.metric, gate.threshold, gate.action),
+                    expected: e.to_string(),
+                }
+                .into());
+            }
+        }
+
         #[cfg(feature = "research")]
         {
             let unknown = |field: &str, value: &str, expected: &str| {

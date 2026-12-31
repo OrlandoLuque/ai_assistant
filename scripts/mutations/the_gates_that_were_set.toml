@@ -1,0 +1,24 @@
+# Comprueban las puertas de la configuracion.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_gates_that_were_set.toml
+
+features = "full,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server_axum.rs"
+invariant = "la ruta usa las del servidor"
+before = '''of_the_server.or(assistant.quality_gate_runner.as_ref())'''
+after = '''None.or(assistant.quality_gate_runner.as_ref()).or(of_the_server.filter(|_| false))'''
+occurrences = 1
+filter = "the_gates_of_the_configuration"
+
+[[mutation]]
+id = "M2"
+file = "src/quality_gates.rs"
+invariant = "un umbral va de 0 a 1"
+before = '''if (0.0..=1.0).contains(&threshold) {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_gates_of_the_configuration"

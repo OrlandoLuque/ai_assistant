@@ -2581,7 +2581,8 @@ async fn quality_check_handler(
         .unwrap_or_default();
 
     let assistant = state.assistant.lock().await;
-    if let Some(ref runner) = assistant.quality_gate_runner {
+    let of_the_server = state.quality_gate_runner.as_deref();
+    if let Some(runner) = of_the_server.or(assistant.quality_gate_runner.as_ref()) {
         let scores = crate::quality_gates::QualityScores {
             faithfulness: body.get("faithfulness").and_then(|v| v.as_f64()),
             confidence: body.get("confidence").and_then(|v| v.as_f64()),
@@ -2619,7 +2620,7 @@ async fn verify_config_handler(
     // in `assistant/mod.rs` for the measurement and for whose decision the fix
     // is.
     let has_ah = assistant.anti_hallucination_config.is_some();
-    let has_qg = assistant.quality_gate_runner.is_some();
+    let has_qg = state.quality_gate_runner.is_some() || assistant.quality_gate_runner.is_some();
     Ok(Json(serde_json::json!({
         "anti_hallucination_enabled": has_ah,
         "quality_gates_enabled": has_qg,
@@ -2890,6 +2891,11 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
     #[cfg(feature = "tools")]
     let tools_config = Arc::new(Mutex::new(assistant.config.clone()));
 
+    #[cfg(feature = "eval")]
+    let quality_gate_runner = Some(config.enrichment.quality_gates.clone())
+        .filter(|gates| !gates.is_empty())
+        .map(|gates| Arc::new(crate::quality_gates::QualityGateRunner::new(gates)));
+
     AppState {
         assistant: Arc::new(tokio::sync::Mutex::new(assistant)),
         guardrail_pipeline: config.guardrail_pipeline.clone(),
@@ -2902,7 +2908,11 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
         #[cfg(feature = "server-cluster")]
         cluster: None,
         #[cfg(feature = "tools")]
-        mcp_server: Some(build_unified_mcp_server(tools_config.clone())),
+        mcp_server: Some(build_unified_mcp_server(
+            tools_config.clone(),
+            #[cfg(feature = "eval")]
+            quality_gate_runner.clone(),
+        )),
         #[cfg(feature = "tools")]
         tools_config,
         #[cfg(feature = "distributed-network")]
@@ -2910,7 +2920,7 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
             crate::distributed_log::LogCollector::new(mesh_node_id(), Default::default()),
         ))),
         #[cfg(feature = "eval")]
-        quality_gate_runner: None,
+        quality_gate_runner,
     }
 }
 
@@ -2928,6 +2938,7 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
 #[cfg(feature = "tools")]
 fn build_unified_mcp_server(
     config: Arc<Mutex<crate::AiConfig>>,
+    #[cfg(feature = "eval")] gates: Option<Arc<crate::quality_gates::QualityGateRunner>>,
 ) -> Arc<std::sync::RwLock<crate::mcp_protocol::McpServer>> {
     let mut mcp = crate::mcp_protocol::McpServer::new("ai_assistant", env!("CARGO_PKG_VERSION"));
 
@@ -3125,19 +3136,25 @@ fn build_unified_mcp_server(
                     "properties": {
                         "faithfulness": {"type": "number"},
                         "confidence": {"type": "number"},
-                        "grounding_ratio": {"type": "number"}
+                        "grounding_ratio": {"type": "number"},
+                        "consistency_score": {"type": "number"},
+                        "citation_coverage": {"type": "number"}
                     }
                 }),
                 annotations: None,
             },
-            |args| {
-                let runner = crate::quality_gates::QualityGateRunner::production_defaults();
+            move |args| {
+                let usual = crate::quality_gates::QualityGateRunner::production_defaults;
+                let usual = gates.is_none().then(usual);
+                let Some(runner) = gates.as_deref().or(usual.as_ref()) else {
+                    return Err("there are no quality gates".into());
+                };
                 let scores = crate::quality_gates::QualityScores {
                     faithfulness: args.get("faithfulness").and_then(|v| v.as_f64()),
                     confidence: args.get("confidence").and_then(|v| v.as_f64()),
                     grounding_ratio: args.get("grounding_ratio").and_then(|v| v.as_f64()),
-                    consistency_score: None,
-                    citation_coverage: None,
+                    consistency_score: args.get("consistency_score").and_then(|v| v.as_f64()),
+                    citation_coverage: args.get("citation_coverage").and_then(|v| v.as_f64()),
                 };
                 let result = runner.run(&scores);
                 Ok(serde_json::json!({
@@ -5133,5 +5150,43 @@ mod tests {
 
         let info = state.model_registry.get_published("llama3:8b").unwrap();
         assert_eq!(info.display_name, Some("My Llama".to_string()));
+    }
+
+    #[cfg(feature = "eval")]
+    #[tokio::test]
+    async fn the_gates_of_the_configuration_are_the_ones_that_check() {
+        let gates = r#"{"enrichment": {"quality_gates": [
+            {"name": "ours", "metric": "citation_coverage", "threshold": 0.9, "action": "fail"}
+        ]}}"#;
+        let scores = serde_json::json!({ "citation_coverage": 0.5, "confidence": 0.0 });
+        for (config, passed) in [("{}", None), (gates, Some(false))] {
+            let config: ServerConfig = serde_json::from_str(config).unwrap();
+            let state = AxumServer::new(config).state();
+            let mcp = state.mcp_server.clone();
+            let shown = verify_config_handler(State(state.clone())).await.unwrap().0;
+            assert_eq!(shown["quality_gates_enabled"], passed.is_some());
+            let said = quality_check_handler(State(state), Json(scores.clone())).await;
+            assert_eq!(said.ok().map(|said| said.0["passed"] == true), passed);
+            let ask = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "run_quality_gates", "arguments": scores } });
+            let said = mcp
+                .unwrap()
+                .read()
+                .unwrap()
+                .handle_message(&ask.to_string());
+            // Without ours, the usual ones ask for confidence and not for citations
+            let name = if passed.is_some() {
+                "ours"
+            } else {
+                "min-confidence"
+            };
+            assert!(format!("{said:?}").contains(name), "{said:?}");
+        }
+        for wrong in [
+            r#"{"name": "x", "metric": "beauty", "threshold": 0.5}"#,
+            r#"{"name": "x", "metric": "confidence", "threshold": 5}"#,
+        ] {
+            assert!(serde_json::from_str::<crate::quality_gates::QualityGate>(wrong).is_err());
+        }
     }
 }

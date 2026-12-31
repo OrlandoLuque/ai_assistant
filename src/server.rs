@@ -764,6 +764,13 @@ pub struct EnrichmentConfig {
     /// Adaptive thinking / chain-of-thought configuration.
     #[serde(default)]
     pub thinking: ThinkingEnrichmentConfig,
+    /// The gates of `/api/v1/verify/quality-check` and of the MCP tool
+    /// `run_quality_gates`, which compare the scores that they are given. Without
+    /// any, the route answers that there are none and the tool uses
+    /// [`QualityGateRunner::production_defaults`](crate::quality_gates::QualityGateRunner::production_defaults).
+    #[cfg(feature = "eval")]
+    #[serde(default)]
+    pub quality_gates: Vec<crate::quality_gates::QualityGate>,
 }
 
 // ── Default helper functions ─────────────────────────────────────────
@@ -1237,6 +1244,8 @@ impl Default for EnrichmentConfig {
             model_selection: ModelSelectionEnrichmentConfig::default(),
             cost: CostEnrichmentConfig::default(),
             thinking: ThinkingEnrichmentConfig::default(),
+            #[cfg(feature = "eval")]
+            quality_gates: Vec::new(),
         }
     }
 }
@@ -8694,6 +8703,8 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
                 enabled: true,
                 ..Default::default()
             },
+            #[cfg(feature = "eval")]
+            quality_gates: Vec::new(),
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: EnrichmentConfig = serde_json::from_str(&json).unwrap();

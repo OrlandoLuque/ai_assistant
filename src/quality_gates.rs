@@ -11,8 +11,11 @@
 // Core Types
 // =============================================================================
 
+use serde::{Deserialize, Serialize};
+
 /// Quality metric to evaluate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum QualityMetric {
     /// Faithfulness score (0.0 - 1.0)
@@ -58,12 +61,14 @@ impl std::fmt::Display for QualityMetric {
 }
 
 /// Action to take when a gate fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum GateAction {
     /// Block the output — return an error
     Fail,
     /// Add a warning but allow the output
+    #[default]
     Warn,
     /// Log the failure but pass silently
     Log,
@@ -91,16 +96,30 @@ impl std::fmt::Display for GateAction {
     }
 }
 
+fn from_zero_to_one<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+    let threshold = f64::deserialize(from)?;
+    if (0.0..=1.0).contains(&threshold) {
+        Ok(threshold)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "the threshold of a gate goes from 0 to 1, not {threshold}"
+        )))
+    }
+}
+
 /// A single quality gate: metric + threshold + action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QualityGate {
     /// Gate name
     pub name: String,
     /// Which metric to check
     pub metric: QualityMetric,
     /// Minimum acceptable value (0.0 - 1.0)
+    #[serde(deserialize_with = "from_zero_to_one")]
     pub threshold: f64,
     /// Action when the metric falls below threshold
+    #[serde(default)]
     pub action: GateAction,
 }
 

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v645 (2026-12-31) - V761: `/api/v1/verify/quality-check` contestaba 503 siempre (0.2.728)
+
+No habia opcion que pusiera las puertas de calidad en el servidor.
+
+### Que cambia
+
+- `enrichment.quality_gates` las pone, y las usan la ruta y la herramienta `run_quality_gates`.
+- Una medida, una accion o un umbral que no existen son un error al leer el fichero, tambien en `ConfigFile`.
+
+### Lo que NO es
+
+Las puertas comparan las notas que se les dan. No las calculan.
+
+**Verificacion:** 2 mutaciones (`the_gates_that_were_set`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v644 (2026-12-31) - V760: los servidores no hacian caso a `top_p`, `top_k`, `stop` ni `seed` del cliente (0.2.727)
 
 Los leian de la peticion y contestaban con los suyos. De un modelo virtual tampoco llegaban `top_k`, la penalizacion ni las paradas.
