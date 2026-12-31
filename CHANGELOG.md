@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v548 (2026-12-31) - V664: las claves de hoy pasaban al registro sin tapar (0.2.631)
+
+Las de OpenAI y Anthropic llevan guiones y el patron no los admitia. Tampoco se tapaba `"api_key": "..."` en JSON, ni `redis://:clave@`, ni una clave EC u OpenSSH.
+
+### Que cambia
+
+- Se tapan, y las de GitHub, AWS, Google, Slack, Groq y Hugging Face.
+- Un patron propio que no compila retiene el texto entero.
+- `PiiTokenizer` en modo paranoico repetia marcadores y perdia el segundo dato.
+
+### Lo que NO es
+
+Una clave de un proveedor que no esta en la lista solo se tapa si algo al lado dice que lo es.
+
+**Verificacion:** 13 mutaciones (`log_redaction`, `pii_tokenizer`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v547 (2026-12-31) - V663: una condicion de acceso que nadie comprobaba dejaba pasar (0.2.630)
 
 `AccessCondition::Custom` daba permiso siempre, y dos roles que heredaban uno del otro agotaban la pila.

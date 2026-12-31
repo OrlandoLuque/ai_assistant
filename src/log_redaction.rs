@@ -15,7 +15,7 @@
 //! assert!(safe.contains("***"));
 //! ```
 
-use regex::Regex;
+use regex::{NoExpand, Regex};
 use std::sync::OnceLock;
 
 /// Configuration for log redaction behavior.
@@ -24,17 +24,21 @@ use std::sync::OnceLock;
 pub struct RedactionConfig {
     /// Whether redaction is enabled. Default: true.
     pub enabled: bool,
-    /// Redact API key patterns (sk-*, key-*, api_key=*). Default: true.
+    /// Redact API keys: those of known providers by their shape (`sk-`, `ghp_`,
+    /// `AKIA`, `AIza`, JWT...), and whatever follows `api_key`, `password`,
+    /// `secret` or `token`, in a URL, in a header or in JSON. Default: true.
     pub redact_api_keys: bool,
     /// Redact Bearer/Basic auth tokens. Default: true.
     pub redact_auth_tokens: bool,
     /// Redact passwords in URLs (://user:pass@host). Default: true.
     pub redact_url_passwords: bool,
-    /// Redact PEM-encoded keys/certificates. Default: true.
+    /// Redact PEM-encoded keys, of any kind and even if the block was cut short.
+    /// Certificates are public and stay. Default: true.
     pub redact_pem_blocks: bool,
     /// Redact email addresses. Default: false (usually not sensitive in logs).
     pub redact_emails: bool,
-    /// Custom patterns to redact (compiled regexes).
+    /// Custom patterns to redact (regular expressions). If one does not compile
+    /// the whole text is withheld: see [`check`](Self::check).
     pub custom_patterns: Vec<String>,
     /// Replacement text for redacted content. Default: "***REDACTED***".
     pub replacement: String,
@@ -50,6 +54,20 @@ with_setters!(RedactionConfig {
     with_custom_patterns -> custom_patterns: Vec<String>,
     with_replacement -> replacement: String,
 });
+
+impl RedactionConfig {
+    /// Which custom pattern does not compile, and why.
+    pub fn check(&self) -> Result<(), String> {
+        self.compiled().map(|_| ())
+    }
+
+    fn compiled(&self) -> Result<Vec<Regex>, String> {
+        self.custom_patterns
+            .iter()
+            .map(|p| Regex::new(p).map_err(|e| format!("the pattern `{p}` does not compile: {e}")))
+            .collect()
+    }
+}
 
 impl Default for RedactionConfig {
     fn default() -> Self {
@@ -73,7 +91,7 @@ impl Default for RedactionConfig {
 struct RedactionPatterns {
     api_keys: Vec<Regex>,
     auth_tokens: Vec<Regex>,
-    url_passwords: Regex,
+    url_passwords: Vec<Regex>,
     pem_blocks: Regex,
     emails: Regex,
 }
@@ -83,8 +101,21 @@ fn patterns() -> &'static RedactionPatterns {
     PATTERNS.get_or_init(|| {
         RedactionPatterns {
             api_keys: vec![
-                // OpenAI-style: sk-...
-                Regex::new(r"(?i)\bsk-[a-zA-Z0-9]{20,}").expect("valid regex"),
+                // OpenAI, Anthropic, OpenRouter, DeepSeek: sk-..., sk-proj-..., sk-ant-...
+                // With a digit in it or in one piece: `sk-learn-contributors` is not one.
+                Regex::new(r"(?i)\bsk-(?:[a-zA-Z_-]*[0-9][a-zA-Z0-9_-]{8,}|[a-zA-Z0-9]{20,})").expect("valid regex"),
+                // GitHub, Hugging Face, Groq, AWS, Google, Slack
+                Regex::new(
+                    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[abeoprs]-[A-Za-z0-9-]{10,})",
+                )
+                .expect("valid regex"),
+                // JWT: two parts of base64url JSON and a signature
+                Regex::new(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*").expect("valid regex"),
+                // "password": "VALUE", also inside a string of JSON
+                Regex::new(r#"(?i)((?:api[_-]?key|secret|token|password|passwd|pwd)\\?["']?\s*[=:]\s*\\?")(?:[^"\\]|\\.)*"#).expect("valid regex"),
+                Regex::new(r#"(?i)((?:api[_-]?key|secret|token|password|passwd|pwd)["']?\s*[=:]\s*')[^']*"#).expect("valid regex"),
+                // ...?key=VALUE, as Gemini wants it
+                Regex::new(r"(?i)([?&]key=)[^\s&]+").expect("valid regex"),
                 // Generic key-...
                 Regex::new(r"(?i)\bkey-[a-zA-Z0-9]{10,}").expect("valid regex"),
                 // api_key=VALUE or api-key=VALUE in query strings or headers
@@ -102,11 +133,15 @@ fn patterns() -> &'static RedactionPatterns {
                 // Authorization: ...
                 Regex::new(r"(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)[^\s]+").expect("valid regex"),
             ],
-            // ://user:password@host
-            url_passwords: Regex::new(r"(://[^:@\s]+:)[^@\s]+(@)").expect("valid regex"),
+            // ://user:password@host, with no user (redis) and with an `@` in the
+            // password; the second one, with a `/` in it.
+            url_passwords: vec![
+                Regex::new(r"(://[^:@\s/]*:)[^\s/]*(@)").expect("valid regex"),
+                Regex::new(r"(://[^:@\s]*:)[^@\s]+(@)").expect("valid regex"),
+            ],
             // PEM blocks
             pem_blocks: Regex::new(
-                r"-----BEGIN\s+(?:RSA\s+)?(?:PRIVATE|PUBLIC)\s+KEY-----[\s\S]*?-----END\s+(?:RSA\s+)?(?:PRIVATE|PUBLIC)\s+KEY-----"
+                r"-----BEGIN [A-Z0-9 ]*(?:PRIVATE|PUBLIC) KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*KEY(?: BLOCK)?-----|\z)"
             ).expect("valid regex"),
             // Emails (from pii_detection.rs pattern)
             emails: Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").expect("valid regex"),
@@ -134,6 +169,11 @@ pub fn redact_with_config(text: &str, config: &RedactionConfig) -> String {
     if !config.enabled || text.is_empty() {
         return text.to_string();
     }
+    let custom_patterns = match config.compiled() {
+        Ok(patterns) => patterns,
+        // What it had to hide cannot be told from the rest.
+        Err(why) => return format!("[text withheld: {why}]"),
+    };
 
     let p = patterns();
     let mut result = text.to_string();
@@ -157,7 +197,7 @@ pub fn redact_with_config(text: &str, config: &RedactionConfig) -> String {
                     .to_string();
             } else {
                 result = pattern
-                    .replace_all(&result, replacement.as_str())
+                    .replace_all(&result, NoExpand(replacement))
                     .to_string();
             }
         }
@@ -174,26 +214,27 @@ pub fn redact_with_config(text: &str, config: &RedactionConfig) -> String {
     }
 
     if config.redact_url_passwords {
-        result = p
-            .url_passwords
-            .replace_all(&result, |caps: &regex::Captures| {
-                format!("{}***{}", &caps[1], &caps[2])
-            })
-            .to_string();
+        for pattern in &p.url_passwords {
+            result = pattern
+                .replace_all(&result, |caps: &regex::Captures| {
+                    format!("{}***{}", &caps[1], &caps[2])
+                })
+                .to_string();
+        }
     }
 
     if config.redact_emails {
         result = p
             .emails
-            .replace_all(&result, replacement.as_str())
+            .replace_all(&result, NoExpand(replacement))
             .to_string();
     }
 
     // Custom patterns
-    for custom in &config.custom_patterns {
-        if let Ok(re) = Regex::new(custom) {
-            result = re.replace_all(&result, replacement.as_str()).to_string();
-        }
+    for pattern in &custom_patterns {
+        result = pattern
+            .replace_all(&result, NoExpand(replacement))
+            .to_string();
     }
 
     result
@@ -214,7 +255,7 @@ pub fn contains_sensitive(text: &str) -> bool {
             return true;
         }
     }
-    if p.url_passwords.is_match(text) || p.pem_blocks.is_match(text) {
+    if p.url_passwords.iter().any(|re| re.is_match(text)) || p.pem_blocks.is_match(text) {
         return true;
     }
     false
@@ -332,6 +373,91 @@ mod tests {
         let result = redact(text);
         assert!(!result.contains("sk-abc123456789012345678901234567890"));
         assert!(result.contains("***REDACTED***"));
+    }
+
+    /// The secret is put together here so that no scanner takes this file for a leak.
+    #[test]
+    fn the_keys_people_really_have_are_redacted() {
+        let secret = "a1B2".repeat(10);
+        let upper = "A1B2".repeat(4);
+        for shown in [
+            format!("sk-proj-{secret}"),
+            format!("sk-ant-api03-{secret}"),
+            format!("ghp_{secret}"),
+            format!("github_pat_{secret}"),
+            format!("hf_{secret}"),
+            format!("gsk_{secret}"),
+            format!("AKIA{upper}"),
+            format!("AIza{secret}"),
+            format!("xoxb-{secret}"),
+            format!("eyJ{secret}.eyJ{secret}.{secret}"),
+        ] {
+            let line = redact(&format!("sent with {shown} today"));
+            assert_eq!(line, "sent with ***REDACTED*** today", "{shown}");
+            assert!(contains_sensitive(&shown), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_redacted_wherever_it_is_written() {
+        for (line, left) in [
+            (
+                r#"{"api_key": "hun ter2", "model": "x"}"#,
+                r#""model": "x""#,
+            ),
+            (r#"{"body":"{\"password\":\"hunter2\"}"}"#, "body"),
+            ("{'token': 'hunter2'}", "'token'"),
+            ("GET /v1/models?key=hunter2&alt=sse", "&alt=sse"),
+            ("redis://:hunter2@cache:6379", "@cache:6379"),
+            ("amqp://bob:hun@hunter2@mq/x", "@mq/x"),
+            ("pg://bob:hun/hunter2@db/x", "@db/x"),
+            (
+                "-----BEGIN EC PRIVATE KEY-----\nhunter2\n-----END EC PRIVATE KEY-----ok",
+                "ok",
+            ),
+            ("-----BEGIN OPENSSH PRIVATE KEY-----\nhunter2", ""),
+        ] {
+            let shown = redact(line);
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("ter2"),
+                "{shown}"
+            );
+            assert!(shown.contains(left), "{shown}");
+            assert!(contains_sensitive(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_secret_stays() {
+        for line in [
+            "installed sk-learn-contributors-extra",
+            "max_tokens: 4096",
+            "GET http://127.0.0.1:8090/health",
+        ] {
+            assert_eq!(redact(line), line);
+        }
+    }
+
+    #[test]
+    fn a_custom_pattern_that_does_not_compile_withholds_the_text() {
+        let config = RedactionConfig::default().with_custom_patterns(vec!["session=[".to_string()]);
+        assert!(config.check().unwrap_err().contains("session=["));
+        let shown = redact_with_config("session=hunter2", &config);
+        assert!(
+            shown.contains("withheld") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert!(RedactionConfig::default().check().is_ok());
+    }
+
+    #[test]
+    fn a_dollar_in_the_replacement_is_a_dollar() {
+        let config = RedactionConfig::default()
+            .with_replacement("$0".to_string())
+            .with_redact_emails(true)
+            .with_custom_patterns(vec!["id-[0-9]+".to_string()]);
+        let shown = redact_with_config("id-77 from bob@example.com", &config);
+        assert_eq!(shown, "$0 from $0");
     }
 
     #[test]

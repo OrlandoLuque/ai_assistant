@@ -1,0 +1,59 @@
+# Cada dato tiene su marcador, y con el mapa vuelve entero.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/pii_tokenizer.toml
+
+features = "full"
+filter = "pii_tokenizer"
+
+[[mutation]]
+id = "M1"
+file = "src/pii_tokenizer.rs"
+invariant = "el ruido no repite un marcador"
+before = '''            *cnt += 1 + noise;
+            let placeholder = format!("[{cat}{cnt}]");'''
+after = '''            *cnt += 1;
+            let placeholder = format!("[{cat}{}]", *cnt + noise);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/pii_tokenizer.rs"
+invariant = "un marcador que ya estaba en el texto no se da"
+before = '''            if !text.contains(&placeholder) {'''
+after = '''            if !text.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/pii_tokenizer.rs"
+invariant = "un marcador dentro de un valor tambien vuelve"
+before = '''        for _ in 0..token_map.len() {'''
+after = '''        for _ in 0..1 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/pii_tokenizer.rs"
+invariant = "un nombre entre signos es un nombre"
+before = '''        word.trim_matches(|c: char| !c.is_alphanumeric())'''
+after = '''        word.trim_end_matches(|c: char| !c.is_alphanumeric())'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/pii_tokenizer.rs"
+invariant = "un patron que no compila se rechaza"
+before = '''            regex::Regex::new(pattern)
+                .map_err(|e| format!("the pattern `{pattern}` does not compile: {e}"))?;
+'''
+after = '''            let _ = pattern;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/pii_tokenizer.rs"
+invariant = "sin nivel no se tapa nada"
+before = '''        if self.config.level == TokenizerPrivacyLevel::None {'''
+after = '''        if self.config.level == TokenizerPrivacyLevel::Paranoid {'''
+occurrences = 1

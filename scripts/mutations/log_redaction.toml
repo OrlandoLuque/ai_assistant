@@ -1,0 +1,68 @@
+# Lo que se dijo que se tapaba no llega al registro.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/log_redaction.toml
+
+features = "full"
+filter = "log_redaction"
+
+[[mutation]]
+id = "M1"
+file = "src/log_redaction.rs"
+invariant = "las claves con guiones son claves"
+before = '''(?:[a-zA-Z_-]*[0-9][a-zA-Z0-9_-]{8,}|[a-zA-Z0-9]{20,})'''
+after = '''[a-zA-Z0-9]{20,}'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/log_redaction.rs"
+invariant = "una clave de redis sin usuario se tapa"
+before = '''                Regex::new(r"(://[^:@\s/]*:)[^\s/]*(@)").expect("valid regex"),
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/log_redaction.rs"
+invariant = "una PEM cortada se tapa hasta el final"
+before = '''KEY(?: BLOCK)?-----|\z)'''
+after = '''KEY(?: BLOCK)?-----)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/log_redaction.rs"
+invariant = "cualquier clase de clave PEM"
+before = '''-----BEGIN [A-Z0-9 ]*(?:PRIVATE'''
+after = '''-----BEGIN (?:RSA )?(?:PRIVATE'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/log_redaction.rs"
+invariant = "un patron propio que no compila retiene el texto"
+before = '''        Err(why) => return format!("[text withheld: {why}]"),'''
+after = '''        Err(_) => Vec::new(),'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/log_redaction.rs"
+invariant = "el reemplazo es literal en los patrones propios"
+before = '''    for pattern in &custom_patterns {
+        result = pattern
+            .replace_all(&result, NoExpand(replacement))'''
+after = '''    for pattern in &custom_patterns {
+        result = pattern
+            .replace_all(&result, replacement.as_str())'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/log_redaction.rs"
+invariant = "la clave en la direccion de Gemini se tapa"
+before = '''                Regex::new(r"(?i)([?&]key=)[^\s&]+").expect("valid regex"),
+'''
+after = ''''''
+occurrences = 1

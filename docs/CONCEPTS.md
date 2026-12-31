@@ -4388,7 +4388,7 @@ Credits backed by real GPU work (no creation from nothing). 5% transaction fee f
 
 ## 252. PiiTokenizer — Reversible PII Masking
 
-Standalone crate module (not GPU-sharing specific). Detects PII via regex patterns (email, phone, names, addresses, dates, credit cards) and replaces with numbered placeholders: "Alfredo" → "[nombre1]", "alfredo@mail.com" → "[email1]". Token map kept locally, never sent over network. After LLM processes masked prompt and returns response with placeholders, unmask() restores real values. Four privacy levels: None, Tokenize (default), Aggressive, Paranoid. Reusable across GPU sharing, server endpoints, MCP tools, voice pipeline.
+Standalone crate module (not GPU-sharing specific). Detects PII via regex patterns (emails, phones, credit cards, capitalised words that look like names, and with Aggressive dates and numbers; not street addresses or cities, which need a pattern of your own) and replaces with numbered placeholders: "Alfredo" → "[nombre1]", "alfredo@mail.com" → "[email1]". Token map kept locally, never sent over network. After LLM processes masked prompt and returns response with placeholders, unmask() restores real values. Four privacy levels: None, Tokenize (default), Aggressive, Paranoid. Reusable across GPU sharing, server endpoints, MCP tools, voice pipeline.
 
 ## 253. Creative Voice Effects
 
