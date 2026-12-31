@@ -82,7 +82,10 @@ impl std::error::Error for IntegrityResult {}
 pub struct IntegrityConfig {
     /// Expected SHA256 hash (hex string, 64 chars)
     pub expected_hash: Option<String>,
-    /// Embedded public key for signature verification (PEM format)
+    /// Public key of a signature (PEM format). **This crate does not verify
+    /// signatures**: with a key here the check fails with
+    /// [`IntegrityResult::SignatureInvalid`], and not with a "valid" that
+    /// nobody checked.
     pub public_key_pem: Option<String>,
     /// Whether to abort on failure
     pub abort_on_failure: bool,
@@ -114,7 +117,8 @@ impl IntegrityConfig {
         }
     }
 
-    /// Set the public key for signature verification
+    /// Set the public key of a signature. The check will fail: see
+    /// [`public_key_pem`](Self::public_key_pem).
     pub fn with_public_key(mut self, pem: impl Into<String>) -> Self {
         self.public_key_pem = Some(pem.into());
         self
@@ -188,6 +192,13 @@ impl IntegrityChecker {
 
     /// Perform integrity verification
     pub fn verify(&self) -> IntegrityResult {
+        if self.config.public_key_pem.is_some() {
+            log::error!(
+                "integrity: a signature was asked for, and this crate does not verify them"
+            );
+            return IntegrityResult::SignatureInvalid;
+        }
+
         // Skip in debug builds
         #[cfg(debug_assertions)]
         {
@@ -388,6 +399,14 @@ mod tests {
         assert_eq!(config.expected_hash, Some("abc123".to_string()));
         assert!(!config.abort_on_failure);
         assert_eq!(config.binary_path, Some("/some/path".to_string()));
+    }
+
+    #[test]
+    fn a_signature_that_nobody_checks_is_not_valid() {
+        let config = IntegrityConfig::with_hash("abc123").with_public_key("a key");
+        let result = IntegrityChecker::new(config).verify();
+        assert_eq!(result, IntegrityResult::SignatureInvalid);
+        assert!(!result.is_valid());
     }
 
     #[test]

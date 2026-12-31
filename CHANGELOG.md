@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v504 (2026-12-31) - V620: `IntegrityConfig` admitia una clave publica y decia «valido» sin comprobar ninguna firma (0.2.587)
+
+Quien la ponia creia que el binario se verificaba con ella.
+
+### Que cambia
+
+- Con una clave configurada y sin nada que la use, el resultado es `SignatureInvalid`, que lo dice, y no un «valido».
+
+### Lo que NO es
+
+No se ha implementado la firma del binario: se ha dejado de afirmar que se comprueba.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v503 (2026-12-31) - V619: los dos conectores de domotica no hacian caso de `verify_ssl` (0.2.586)
 
 El campo existia en los dos y ninguno lo leia: con `false`, una casa con su propio certificado no conectaba.
