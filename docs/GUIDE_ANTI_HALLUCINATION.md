@@ -602,9 +602,18 @@ cargo run --bin ai_assistant_standalone --features "full,server-axum" -- --port 
 | `POST` | `/api/v1/verify/quality-check` | Run the quality gates on the scores **you send** |
 | `GET` | `/api/v1/verify/config` | Whether there are gates and a configuration |
 
-`quality-check` answers 503 (`Quality gates not configured`) unless the assistant of
-the server has a `quality_gate_runner`, and `ai_assistant_standalone` has no option
-that sets one.
+The gates are those of `enrichment.quality_gates` in the configuration of the server.
+Without any, `quality-check` answers 503 (`Quality gates not configured`):
+
+```json
+{
+  "enrichment": {
+    "quality_gates": [
+      { "name": "faithfulness", "metric": "faithfulness", "threshold": 0.7, "action": "fail" }
+    ]
+  }
+}
+```
 
 ### Example: POST /api/v1/verify/faithfulness
 
@@ -640,7 +649,7 @@ The same server registers three MCP tools, also with `eval`:
 |------|-------------|
 | `check_faithfulness` | The same comparison of words as the route |
 | `verify_claims` | Compares each claim of `text` with the texts in `context`, word by word: `supported`, `partially_supported`, `contradicted` or `not_found`. No model takes part |
-| `run_quality_gates` | The default gates on the scores you send |
+| `run_quality_gates` | The gates of the configuration, or the default ones, on the scores you send |
 
 To verify them with a model, `ai_cli verify --cove` or the pipeline of section 7 in your program.
 
@@ -649,8 +658,10 @@ To verify them with a model, `ai_cli verify --cove` or the pipeline of section 7
 ## 12. TOML Configuration
 
 `ConfigFile` reads and checks an `[anti_hallucination]` section and a list of
-`[[quality_gates]]`, and **nothing applies them**: neither the servers nor `AiAssistant`
-look at them. Your program has to build the configuration out of what was read.
+`[[quality_gates]]`, and **nothing applies them**: `AiAssistant` does not look at them,
+and the server has its own (section 11). Your program has to build the configuration out
+of what was read. A gate with a metric, an action or a threshold that does not exist is
+an error of `validate()`.
 
 ```toml
 [anti_hallucination]

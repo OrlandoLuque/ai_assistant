@@ -1174,7 +1174,7 @@ Not all queries deserve the same computational effort. Asking "hello" should pro
 **What gets adjusted**:
 1. **Temperature**: decreases with depth (creative for chat, precise for reasoning)
 2. **max_tokens**: a suggestion for your program; it is not applied
-3. **RAG tier**: a suggestion for your program; it is not applied
+3. **RAG tier**: a suggestion. `rag_tiers::tier_for_thinking` weighs it with the tier you chose, and your program gives the result to the pipeline
 4. **System prompt**: CoT instructions injected for Complex/Expert queries
 5. **Model profile**: a suggestion for your program; it is not applied
 
@@ -2628,7 +2628,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `distributed`
 
-**In this crate**: `QuorumConfig` works out the numbers, a node can wait for a write quorum, and what could not be delivered when copies are made again is kept for later (hinted handoff). A read gives the first value that arrives and does not compare versions. Read repair is not implemented: there is a type for it and no code that repairs.
+**In this crate**: `QuorumConfig` works out the numbers, a node can wait for a write quorum, and what could not be delivered when copies are made again is kept for later (hinted handoff). A read with a quorum gives the newest value of those that answer, and is an error if too few do. Read repair is not implemented: there is a type for it and no code that repairs.
 
 ---
 
@@ -3086,7 +3086,7 @@ A chain of reasoning can fall apart at the third step and nobody notices until t
 
 A plan rarely survives the first contact with reality. When a step fails there are three ways out: repeat it with something changed, plan again from there, or add a step that fixes it.
 
-**In this crate**: you choose the way when you create the loop, and it is always the same. The limit of tries is not applied yet.
+**In this crate**: you choose the way when you create the loop, and it is always the same, up to `max_iterations` times.
 
 **Feature flag**: `autonomous`
 
@@ -3198,7 +3198,7 @@ When a server closes, it should stop taking new requests and finish the ones it 
 
 What is in memory is lost when the program ends. The memory stores are saved as JSON in a temporary file that is renamed at the end, so a cut halfway does not spoil the one there was. `rotate_snapshots` keeps the last ones and deletes the rest.
 
-**In this crate**: your program calls the save. `AutoPersistenceConfig` has fields for saving every so often and on closing, and nothing reads them yet.
+**In this crate**: your program calls the save. `AutoPersistenceConfig` has fields for saving every so often and on closing, and only your program can read them: nothing here saves by itself.
 
 **Feature flag**: `full` (advanced-memory)
 
@@ -4359,7 +4359,7 @@ A rule says what to do when something happens outside: send a prompt to the mode
 
 Many devices at home talk through a message broker (MQTT). `MqttHomeBackend` knows how three of them name their topics (Zigbee2MQTT, Tasmota, Home Assistant), checks that a name cannot escape from its topic and limits the commands.
 
-**In this crate**: it does not connect to the broker yet. A command is checked and not sent, though the answer says it was.
+**In this crate**: it connects to the broker with MQTT 3.1.1 and without TLS, and publishes the commands. If the broker does not answer, it is an error.
 
 ## 229. OpenHAB Home Backend
 
@@ -4395,7 +4395,7 @@ What arrives from a sensor or a web page is text of a stranger. An event never r
 
 A document can share the words of a question and be about something else. `topic_matcher` compares topics by the words they have in common, and finds where the scores drop to cut there; it also writes the prompts to ask a model, and reads its answers.
 
-**In this crate**: your program calls these functions. The options with the same names in `RagFeatures` do nothing yet.
+**In this crate**: your program calls these functions, and `TopicMatcher::rank` puts them together as its configuration says. No RAG pipeline uses it, and the options with the same names in `RagFeatures` do nothing yet.
 
 ## 236. Audio Effect Chain & Speaker Verification
 
@@ -4481,7 +4481,7 @@ Lending the graphics card when you are not using it, and getting time on others 
 
 Credits earned by working and spent by asking for work. `CreditManager` keeps the balances, and `CollusionDetector` looks for groups that only work for each other in the data you give it.
 
-**In this crate**: the fees and the grants are numbers in the configuration that nothing applies yet, and the test of the graphics card believes what the other machine says.
+**In this crate**: `GpuSharingNode` applies the fee and the limits of its configuration when your program calls it, and the test of the graphics card believes what the other machine says.
 
 ## 252. PiiTokenizer — Reversible PII Masking
 

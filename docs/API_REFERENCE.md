@@ -475,6 +475,7 @@ OpenAI-compatible chat completion. Supports both streaming and non-streaming.
   ],
   "temperature": 0.7,
   "max_tokens": 1024,
+  "stop": ["END"],
   "stream": false
 }
 ```
@@ -485,6 +486,10 @@ OpenAI-compatible chat completion. Supports both streaming and non-streaming.
 | `messages` | array | Yes | Array of `{role, content}` message objects |
 | `temperature` | float | No | Generation temperature (0.0-2.0) |
 | `max_tokens` | integer | No | Maximum tokens to generate |
+| `top_p` | float | No | Nucleus sampling (0.0-1.0) |
+| `stop` | string or array | No | Where to stop writing |
+| `seed` | integer | No | Asks for the same random choices each time. It does not promise the same answer: that depends on the server |
+| `top_k`, `repeat_penalty` | number | No | Not of OpenAI; for the models that take them |
 | `stream` | boolean | No | Enable SSE streaming (default: false) |
 
 **Response (non-streaming)**: `200 OK`
@@ -708,7 +713,7 @@ curl -X POST http://localhost:8090/api/generate   -d '{"model":"llama3","prompt"
 
 ## Conversations and Models
 
-The OpenAI-compatible and Ollama routes keep nothing between requests: the conversation is the one in `messages`, and `model`, `temperature` and `max_tokens` (in Ollama's, `options.temperature` and `options.num_predict`) hold for that request. Without `model` it is the one selected in the server; a name that the backend does not have is the backend's error.
+The OpenAI-compatible and Ollama routes keep nothing between requests: the conversation is the one in `messages`, and `model`, `temperature`, `max_tokens`, `top_p`, `top_k`, `repeat_penalty`, `seed` and `stop` (in Ollama's, inside `options`, with `num_predict` for the limit) hold for that request. Without `model` it is the one selected in the server; a name that the backend does not have is the backend's error.
 
 `/chat`, `/chat/stream` and `/ws` are one conversation, the one of the server's assistant, shared by all who write in it. They are for one user.
 

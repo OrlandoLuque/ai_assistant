@@ -2441,7 +2441,7 @@ assistant.set_adaptive_thinking(config);
 
 ### RAG Tier Priority
 
-When adaptive thinking suggests a RAG tier but the user has also set one explicitly, the `rag_tier_priority` field is where you say which should win: `Adaptive` (the default), `Explicit` or `Highest`. **Nothing applies it yet**: the field is stored and serialised, and adaptive thinking changes the temperature and the chain-of-thought text, not the RAG tier.
+When adaptive thinking suggests a RAG tier but the user has also set one explicitly, the `rag_tier_priority` field is where you say which should win: `Adaptive` (the default), `Explicit` or `Highest`. `rag_tiers::tier_for_thinking` applies it and gives the tier that wins; building the pipeline with it is up to your program, because adaptive thinking changes the temperature and the chain-of-thought text and not the pipeline.
 
 ```rust
 use ai_assistant::adaptive_thinking::{AdaptiveThinkingConfig, RagTierPriority};
@@ -4848,7 +4848,7 @@ println!("Agreement: {:.0}%", result.agreement * 100.0);
 
 ## 70. Prompt Optimizer
 
-**What**: A/B tests prompt templates and learns from feedback to automatically select the most effective variant, with configurable exploration vs. exploitation balance. The choice depends on the feedback of each template, not on the query. `max_active_variants` and `auto_generate` are settings nothing reads yet.
+**What**: A/B tests prompt templates and learns from feedback to automatically select the most effective variant, with configurable exploration vs. exploitation balance. The choice depends on the feedback of each template, not on the query. Up to `max_active_variants` compete at once and the others wait for one to be retired; with `auto_generate`, each variant brings a shorter one.
 
 ### Registering Variants and Selecting
 
@@ -7082,7 +7082,7 @@ assert!(prompt.ends_with(user_input));
 
 **What**: `ContextBudgetConfig` centralizes all allocator settings — per-source base scores, scoring mode, token limits, compression thresholds, and overflow strategy. `ScoringMode` controls how context source priorities adapt to user intent: `Static` (fixed scores), `Heuristic` (intent-based boosts, zero cost), `LlmEnhanced` and `Hybrid`. The last two are meant to ask a model for the weights; today both apply the same heuristic as `Heuristic` and no model is called.
 
-**Why**: Previously, all allocator parameters were hardcoded. Now they're configurable per assistant, enabling fine-tuned context composition for different use cases. (`RagFeatures` carries a `context_scoring_mode` with per-tier presets, but nothing reads it: choosing a RAG tier does not change the assistant's scoring mode.)
+**Why**: Previously, all allocator parameters were hardcoded. Now they're configurable per assistant, enabling fine-tuned context composition for different use cases. (`RagFeatures` carries a `context_scoring_mode` with per-tier presets, and nothing takes it by itself: `ContextBudgetConfig::with_scoring_mode_of(&features)` does.)
 
 ```rust
 use ai_assistant::{AiAssistant, ContextBudgetConfig, ScoringMode};
