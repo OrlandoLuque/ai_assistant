@@ -215,20 +215,14 @@ fn launch_chrome(port: u16) -> Result<(std::process::Child, String), BrowserErro
 // WebSocket + CDP communication
 // ============================================================================
 
-/// Generate pseudo-random bytes (not cryptographic, just for WS masking key).
+/// Random bytes, for the handshake key and the masks of the WebSocket frames
+/// (RFC 6455 asks for masks that cannot be guessed).
 fn random_bytes(n: usize) -> Vec<u8> {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut bytes = Vec::with_capacity(n);
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut hasher = DefaultHasher::new();
-    for i in 0..n {
-        (seed + i as u128).hash(&mut hasher);
-        bytes.push((hasher.finish() & 0xFF) as u8);
+    let mut bytes = Vec::with_capacity(n + 16);
+    while bytes.len() < n {
+        bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
     }
+    bytes.truncate(n);
     bytes
 }
 
@@ -315,18 +309,7 @@ fn ws_send(stream: &mut std::net::TcpStream, data: &str) -> Result<(), BrowserEr
     let mut frame = Vec::new();
     frame.push(0x81); // FIN + text opcode
 
-    let mask_key: [u8; 4] = {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        [
-            (t & 0xFF) as u8,
-            ((t >> 8) & 0xFF) as u8,
-            ((t >> 16) & 0xFF) as u8,
-            ((t >> 24) & 0xFF) as u8,
-        ]
-    };
+    let mask_key = random_bytes(4);
 
     if len < 126 {
         frame.push((len as u8) | 0x80); // mask bit set

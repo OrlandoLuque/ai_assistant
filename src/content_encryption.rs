@@ -202,25 +202,11 @@ impl ContentEncryptor {
         // Without aes-gcm, crypto uses XOR fallback (not secure regardless of nonce quality)
         #[cfg(not(feature = "aes-gcm"))]
         {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            use std::time::{SystemTime, UNIX_EPOCH};
-
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-
-            let mut nonce = Vec::with_capacity(size);
-            for i in 0..size {
-                let mut hasher = DefaultHasher::new();
-                timestamp.hash(&mut hasher);
-                (i as u64).hash(&mut hasher);
-                std::thread::current().id().hash(&mut hasher);
-                let stack_var = 0u8;
-                (&stack_var as *const u8 as u64).hash(&mut hasher);
-                nonce.push(hasher.finish() as u8);
+            let mut nonce = Vec::with_capacity(size + 16);
+            while nonce.len() < size {
+                nonce.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
             }
+            nonce.truncate(size);
             nonce
         }
     }

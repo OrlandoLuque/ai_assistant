@@ -244,10 +244,7 @@ impl ContainerSandbox {
         let name = format!(
             "ai_sandbox_{}_{}",
             lang_abbrev,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
+            crate::unique_name::tag_at(crate::unique_name::now_nanos())
         );
 
         let mut opts = CreateOptions::default();
@@ -391,10 +388,7 @@ pub fn sandbox_container_name(language: &Language) -> String {
     format!(
         "ai_sandbox_{}_{}",
         lang_abbrev,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
+        crate::unique_name::tag_at(crate::unique_name::now_nanos())
     )
 }
 

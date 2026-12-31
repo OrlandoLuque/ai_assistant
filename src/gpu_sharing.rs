@@ -637,11 +637,7 @@ impl GpuBenchmarkChallenge {
         // Time limit: generous but bounded
         let time_limit_ms = 10_000; // 10 seconds
 
-        // Nonce from system time
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(42);
+        let nonce = uuid::Uuid::new_v4().as_u64_pair().0;
 
         Self {
             matrix_size,

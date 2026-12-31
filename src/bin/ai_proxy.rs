@@ -135,18 +135,7 @@ impl Default for ServedByConfig {
         // Random per-process salt so opaque IDs don't trivially
         // correlate across proxy restarts unless `served_by_salt` is
         // pinned in config.
-        let salt: u128 = {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let pid = std::process::id() as u128;
-            // Mix nanos + pid + a fresh hash of stack address bits
-            // (Box allocation diversifies across runs).
-            let local = Box::new(0u64);
-            let local_addr = (&*local as *const u64) as u128;
-            now ^ pid.rotate_left(17) ^ local_addr.rotate_left(31)
-        };
+        let salt = uuid::Uuid::new_v4().as_u128();
         Self {
             expose_addr: true,
             salt: format!("{salt:032x}"),

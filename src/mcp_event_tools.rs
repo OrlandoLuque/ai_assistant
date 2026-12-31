@@ -10,18 +10,7 @@ use crate::mcp_protocol::types::{McpTool, McpToolAnnotation};
 use std::sync::{Arc, Mutex};
 
 fn new_uuid() -> String {
-    use std::time::SystemTime;
-    let d = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!(
-        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
-        (d.as_nanos() & 0xFFFF_FFFF) as u32,
-        ((d.as_nanos() >> 32) & 0xFFFF) as u16,
-        ((d.as_nanos() >> 48) & 0x0FFF) as u16,
-        (0x8000 | ((d.as_nanos() >> 60) & 0x3FFF)) as u16,
-        (d.as_nanos() >> 74) ^ (d.subsec_nanos() as u128),
-    )
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// Register all 5 event management MCP tools.
@@ -320,6 +309,12 @@ fn parse_filters(filters_val: Option<&serde_json::Value>) -> Vec<EventFilter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_made_in_one_tick_have_their_own_ids() {
+        let ids: std::collections::HashSet<String> = (0..1000).map(|_| new_uuid()).collect();
+        assert_eq!(ids.len(), 1000);
+    }
 
     #[test]
     fn test_parse_filters_empty() {

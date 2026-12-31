@@ -576,12 +576,7 @@ impl WorkingMemory {
 
 /// Generate a unique memory ID
 fn generate_memory_id() -> String {
-    use std::time::SystemTime;
-    let timestamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("mem_{:x}", timestamp)
+    format!("mem_{}", uuid::Uuid::new_v4().simple())
 }
 
 /// Memory manager combining long-term and working memory
@@ -1077,6 +1072,13 @@ impl ReferenceResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memories_made_in_one_tick_have_their_own_ids() {
+        let ids: std::collections::HashSet<String> =
+            (0..1000).map(|_| generate_memory_id()).collect();
+        assert_eq!(ids.len(), 1000);
+    }
 
     #[test]
     fn test_memory_creation() {

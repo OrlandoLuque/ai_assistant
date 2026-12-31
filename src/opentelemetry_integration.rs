@@ -748,12 +748,11 @@ pub fn create_tool_span(tracer: &OtelTracer, tool_name: &str) -> AiSpan {
 // ============================================================================
 
 fn generate_span_id() -> String {
-    // Generate a 16-byte hex span ID using system time + counter
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let nanos = now.as_nanos();
-    format!("{:016x}", nanos & 0xFFFFFFFFFFFFFFFF)
+    // Eight random bytes. Until V634 it was the clock, and two spans started in
+    // the same tick were the same span.
+    let mut id = uuid::Uuid::new_v4().simple().to_string();
+    id.truncate(16);
+    id
 }
 
 // ============================================================================
@@ -2417,6 +2416,14 @@ impl PrometheusMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spans_started_in_one_tick_have_their_own_ids() {
+        let ids: std::collections::HashSet<String> =
+            (0..1000).map(|_| generate_span_id()).collect();
+        assert_eq!(ids.len(), 1000);
+        assert!(ids.iter().all(|id| id.len() == 16));
+    }
 
     #[test]
     fn histogram_from_empty_no_panic() {

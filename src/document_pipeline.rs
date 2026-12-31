@@ -552,10 +552,7 @@ impl DocumentPipeline {
 
         let name = format!(
             "ai_doc_pipeline_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
+            crate::unique_name::tag_at(crate::unique_name::now_nanos())
         );
 
         let mut opts = CreateOptions::default();
