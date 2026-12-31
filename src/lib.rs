@@ -191,9 +191,7 @@ macro_rules! with_setters {
                 $(#[$fattr])*
                 #[doc = concat!("Sets `", stringify!($field), "` and returns `self`.")]
                 #[doc = ""]
-                #[doc = concat!("Chainable setter for [`", stringify!($ty), "`], which is")]
-                #[doc = "`#[non_exhaustive]` and therefore cannot be built with a struct"]
-                #[doc = "literal from another crate."]
+                #[doc = concat!("Chainable: start from `", stringify!($ty), "::default()`.")]
                 #[must_use]
                 pub fn $setter(mut self, value: $fty) -> Self {
                     self.$field = value;

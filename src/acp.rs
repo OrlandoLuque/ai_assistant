@@ -41,6 +41,16 @@ pub struct AcpServerConfig {
     pub slo_min_chunks_per_sec: f64,
 }
 
+with_setters!(AcpServerConfig {
+    with_max_frame_bytes -> max_frame_bytes: usize,
+    with_max_sessions -> max_sessions: usize,
+    with_session_idle -> session_idle: Duration,
+    with_prompt_timeout -> prompt_timeout: Duration,
+    with_slo_handshake -> slo_handshake: Duration,
+    with_slo_first_chunk -> slo_first_chunk: Duration,
+    with_slo_min_chunks_per_sec -> slo_min_chunks_per_sec: f64,
+});
+
 impl Default for AcpServerConfig {
     fn default() -> Self {
         Self {

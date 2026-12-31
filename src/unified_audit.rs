@@ -355,6 +355,12 @@ pub struct UnifiedAuditConfig {
     pub redactor: Option<Redactor>,
 }
 
+with_setters!(UnifiedAuditConfig {
+    with_min_severity -> min_severity: Option<AuditSeverity>,
+    with_allowed_subsystems -> allowed_subsystems: Vec<String>,
+    with_redactor -> redactor: Option<Redactor>,
+});
+
 /// The bus itself. Cheap to clone (`Arc` inside).
 pub struct UnifiedAuditBus {
     inner: Arc<BusInner>,

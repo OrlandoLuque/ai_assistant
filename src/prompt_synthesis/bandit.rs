@@ -31,6 +31,13 @@ pub struct FragmentBanditConfig {
     pub frozen: bool,
 }
 
+with_setters!(FragmentBanditConfig {
+    with_prior_alpha -> prior_alpha: f32,
+    with_prior_beta -> prior_beta: f32,
+    with_ucb_c -> ucb_c: f32,
+    with_frozen -> frozen: bool,
+});
+
 impl Default for FragmentBanditConfig {
     fn default() -> Self {
         Self {

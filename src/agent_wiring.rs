@@ -514,6 +514,15 @@ pub struct AgentCreateOptions {
     pub iteration_hook: Option<IterationHook>,
 }
 
+with_setters!(AgentCreateOptions {
+    with_cancellation_token -> cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    with_mailbox -> mailbox: Option<mpsc::Receiver<crate::autonomous_loop::InterAgentMessage>>,
+    with_no_egress -> no_egress: bool,
+    with_adversary_inspector -> adversary_inspector: bool,
+    with_approval_handler -> approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
+    with_iteration_hook -> iteration_hook: Option<IterationHook>,
+});
+
 /// Create an AutonomousAgent from an AgentDefinition.
 ///
 /// Validates the definition (rejects if any Error-severity issues found),

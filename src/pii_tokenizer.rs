@@ -74,6 +74,11 @@ pub struct TokenizerConfig {
     pub custom_patterns: Vec<(String, PiiCategory)>,
 }
 
+with_setters!(TokenizerConfig {
+    with_level -> level: TokenizerPrivacyLevel,
+    with_custom_patterns -> custom_patterns: Vec<(String, PiiCategory)>,
+});
+
 impl Default for TokenizerConfig {
     fn default() -> Self {
         Self {

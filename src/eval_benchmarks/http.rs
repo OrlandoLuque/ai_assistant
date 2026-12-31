@@ -45,6 +45,14 @@ pub struct DownloadOptions {
     pub user_agent: String,
 }
 
+with_setters!(DownloadOptions {
+    with_timeout -> timeout: Duration,
+    with_stall_timeout -> stall_timeout: Duration,
+    with_expected_size -> expected_size: Option<u64>,
+    with_max_bytes -> max_bytes: u64,
+    with_user_agent -> user_agent: String,
+});
+
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {

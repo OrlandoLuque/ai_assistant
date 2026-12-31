@@ -112,6 +112,15 @@ pub struct RecipeConfig {
     pub allow_shell: bool,
 }
 
+with_setters!(RecipeConfig {
+    with_max_file_size -> max_file_size: u64,
+    with_follow_symlinks -> follow_symlinks: bool,
+    with_max_per_root -> max_per_root: usize,
+    with_max_recipe_depth -> max_recipe_depth: usize,
+    with_max_steps -> max_steps: usize,
+    with_allow_shell -> allow_shell: bool,
+});
+
 impl Default for RecipeConfig {
     fn default() -> Self {
         Self {

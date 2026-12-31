@@ -559,6 +559,10 @@ pub struct TaskDecompositionConfig {
     pub llm_enhanced: bool,
 }
 
+with_setters!(TaskDecompositionConfig {
+    with_llm_enhanced -> llm_enhanced: bool,
+});
+
 impl Default for TaskDecompositionConfig {
     fn default() -> Self {
         Self {

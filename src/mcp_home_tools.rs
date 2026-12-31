@@ -807,6 +807,10 @@ pub struct HomeCommandConfig {
     pub llm_enhanced: bool,
 }
 
+with_setters!(HomeCommandConfig {
+    with_llm_enhanced -> llm_enhanced: bool,
+});
+
 impl Default for HomeCommandConfig {
     fn default() -> Self {
         Self {

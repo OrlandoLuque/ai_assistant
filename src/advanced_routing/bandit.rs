@@ -72,6 +72,14 @@ pub struct RewardPolicy {
     pub cost_ref: f64,
 }
 
+with_setters!(RewardPolicy {
+    with_quality_weight -> quality_weight: f64,
+    with_latency_weight -> latency_weight: f64,
+    with_cost_weight -> cost_weight: f64,
+    with_latency_ref_ms -> latency_ref_ms: f64,
+    with_cost_ref -> cost_ref: f64,
+});
+
 impl Default for RewardPolicy {
     fn default() -> Self {
         Self {

@@ -3028,6 +3028,10 @@ pub struct SynthesisConfig {
     pub llm_enhanced: bool,
 }
 
+with_setters!(SynthesisConfig {
+    with_llm_enhanced -> llm_enhanced: bool,
+});
+
 impl Default for SynthesisConfig {
     fn default() -> Self {
         Self {

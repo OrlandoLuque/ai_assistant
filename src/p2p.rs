@@ -113,6 +113,23 @@ pub struct P2PConfig {
     pub enable_mdns: bool,
 }
 
+with_setters!(P2PConfig {
+    with_enabled -> enabled: bool,
+    with_peer_data_trust -> peer_data_trust: PeerDataTrust,
+    with_store_peer_data_locally -> store_peer_data_locally: bool,
+    with_stun_servers -> stun_servers: Vec<String>,
+    with_turn_servers -> turn_servers: Vec<TurnConfig>,
+    with_enable_upnp -> enable_upnp: bool,
+    with_enable_nat_pmp -> enable_nat_pmp: bool,
+    with_listen_port -> listen_port: u16,
+    with_require_auth -> require_auth: bool,
+    with_max_peers -> max_peers: usize,
+    with_rate_limit_per_minute -> rate_limit_per_minute: usize,
+    with_min_reputation -> min_reputation: f32,
+    with_bootstrap_nodes -> bootstrap_nodes: Vec<String>,
+    with_enable_mdns -> enable_mdns: bool,
+});
+
 impl Default for P2PConfig {
     fn default() -> Self {
         Self {

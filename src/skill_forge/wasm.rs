@@ -38,6 +38,14 @@ pub struct WasmRunConfig {
     pub max_output_bytes: usize,
 }
 
+with_setters!(WasmRunConfig {
+    with_max_fuel -> max_fuel: u64,
+    with_max_memory_bytes -> max_memory_bytes: usize,
+    with_wall_timeout -> wall_timeout: Duration,
+    with_max_input_bytes -> max_input_bytes: usize,
+    with_max_output_bytes -> max_output_bytes: usize,
+});
+
 impl Default for WasmRunConfig {
     fn default() -> Self {
         Self {

@@ -92,6 +92,13 @@ pub struct IntentClusterManagerConfig {
     pub shrink_idle_count: u64,
 }
 
+with_setters!(IntentClusterManagerConfig {
+    with_grow_threshold -> grow_threshold: f32,
+    with_max_clusters -> max_clusters: usize,
+    with_min_clusters -> min_clusters: usize,
+    with_shrink_idle_count -> shrink_idle_count: u64,
+});
+
 impl Default for IntentClusterManagerConfig {
     fn default() -> Self {
         Self {

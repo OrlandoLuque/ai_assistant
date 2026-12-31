@@ -59,6 +59,12 @@ pub struct ModelsDevConfig {
     pub max_payload_bytes: u64,
 }
 
+with_setters!(ModelsDevConfig {
+    with_cache_path -> cache_path: Option<PathBuf>,
+    with_cache_ttl -> cache_ttl: Duration,
+    with_max_payload_bytes -> max_payload_bytes: u64,
+});
+
 impl Default for ModelsDevConfig {
     fn default() -> Self {
         Self {

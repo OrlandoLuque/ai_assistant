@@ -84,6 +84,16 @@ pub struct GenerationParams {
     pub return_full_text: Option<bool>,
 }
 
+with_setters!(GenerationParams {
+    with_max_new_tokens -> max_new_tokens: Option<usize>,
+    with_temperature -> temperature: Option<f64>,
+    with_top_p -> top_p: Option<f64>,
+    with_top_k -> top_k: Option<usize>,
+    with_repetition_penalty -> repetition_penalty: Option<f64>,
+    with_do_sample -> do_sample: Option<bool>,
+    with_return_full_text -> return_full_text: Option<bool>,
+});
+
 impl Default for GenerationParams {
     fn default() -> Self {
         Self {

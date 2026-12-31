@@ -55,6 +55,13 @@ pub struct LlmEnhancementConfig {
     pub min_heuristic_confidence: f32,
 }
 
+with_setters!(LlmEnhancementConfig {
+    with_enabled -> enabled: bool,
+    with_max_calls -> max_calls: usize,
+    with_timeout_ms -> timeout_ms: u64,
+    with_min_heuristic_confidence -> min_heuristic_confidence: f32,
+});
+
 impl Default for LlmEnhancementConfig {
     fn default() -> Self {
         Self {

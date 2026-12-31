@@ -68,6 +68,22 @@ pub struct GpuSharingConfig {
     pub network: GpuNetworkConfig,
 }
 
+with_setters!(GpuSharingConfig {
+    with_enabled -> enabled: bool,
+    with_mode -> mode: SharingMode,
+    with_max_concurrent_provide -> max_concurrent_provide: usize,
+    with_max_concurrent_request -> max_concurrent_request: usize,
+    with_stake_amount -> stake_amount: f64,
+    with_credit_maturity_secs -> credit_maturity_secs: u64,
+    with_challenge_interval_hours -> challenge_interval_hours: u64,
+    with_privacy_level -> privacy_level: String,
+    with_auditor_verify_percent -> auditor_verify_percent: u32,
+    with_transaction_fee_percent -> transaction_fee_percent: f64,
+    with_routing -> routing: RoutingConfig,
+    with_pricing -> pricing: PricingConfig,
+    with_network -> network: GpuNetworkConfig,
+});
+
 impl Default for GpuSharingConfig {
     fn default() -> Self {
         Self {

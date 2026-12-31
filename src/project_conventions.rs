@@ -56,6 +56,13 @@ pub struct ConventionsConfig {
     pub merge_notice: MergeNotice,
 }
 
+with_setters!(ConventionsConfig {
+    with_max_file_size -> max_file_size: u64,
+    with_follow_symlinks -> follow_symlinks: bool,
+    with_require_trust_prompt -> require_trust_prompt: bool,
+    with_merge_notice -> merge_notice: MergeNotice,
+});
+
 impl Default for ConventionsConfig {
     fn default() -> Self {
         Self {

@@ -48,6 +48,13 @@ pub struct RewardPolicyConfig {
     pub w_user: f32,
 }
 
+with_setters!(RewardPolicyConfig {
+    with_w_success -> w_success: f32,
+    with_w_latency -> w_latency: f32,
+    with_w_faithfulness -> w_faithfulness: f32,
+    with_w_user -> w_user: f32,
+});
+
 impl Default for RewardPolicyConfig {
     fn default() -> Self {
         Self {

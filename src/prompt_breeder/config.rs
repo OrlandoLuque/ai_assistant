@@ -437,6 +437,11 @@ pub struct RetryPolicy {
     pub backoff: Backoff,
 }
 
+with_setters!(RetryPolicy {
+    with_max_retries -> max_retries: u32,
+    with_backoff -> backoff: Backoff,
+});
+
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {

@@ -45,6 +45,11 @@ pub struct FeedbackDispatcherConfig {
     pub drop_confidential: bool,
 }
 
+with_setters!(FeedbackDispatcherConfig {
+    with_minimum_sources -> minimum_sources: usize,
+    with_drop_confidential -> drop_confidential: bool,
+});
+
 impl Default for FeedbackDispatcherConfig {
     fn default() -> Self {
         Self {

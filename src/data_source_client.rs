@@ -85,6 +85,12 @@ pub struct RateLimitPolicy {
     pub min_delay_ms: u64,
 }
 
+with_setters!(RateLimitPolicy {
+    with_max_requests -> max_requests: usize,
+    with_window_ms -> window_ms: u64,
+    with_min_delay_ms -> min_delay_ms: u64,
+});
+
 impl Default for RateLimitPolicy {
     fn default() -> Self {
         Self {

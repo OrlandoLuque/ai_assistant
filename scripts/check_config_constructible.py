@@ -89,6 +89,11 @@ import re
 import sys
 
 NL = chr(10)
+# A configuration is one by its name too. Until V633 only the `#[non_exhaustive]`
+# ones were looked at, because those cannot be built with a literal; the other 55
+# with a `Default` were not even listed, so the same crate asked for
+# `Config::default().with_x(..)` here and for a literal there.
+CONFIG_NAMES = ("Config", "Options", "Settings", "Policy", "Params", "Limits")
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 BASELINE = ROOT / "scripts" / "config_constructible_baseline.toml"
@@ -221,7 +226,11 @@ def scan(src=None):
     joined = NL.join(params)
     rows = []
     for name, (rel, attrs, body, generics) in sorted(decls.items()):
-        if "non_exhaustive" not in attrs:
+        closed = "non_exhaustive" in attrs
+        has_default = (bool(re.search(r"derive\([^)]*\bDefault\b", attrs))
+                       or "Default" in traits.get(name, set()))
+        # Without a `Default` a literal with every field is the way to build it.
+        if not closed and not (name.endswith(CONFIG_NAMES) and has_default):
             continue
         own = NL.join(impls.get(name, []))
         # Sin lineas de comentario: un `/// ... pub algo: ...` en la documentacion
@@ -236,8 +245,6 @@ def scan(src=None):
         new_args = any(a.strip() not in ("", "&self", "self", "&mut self")
                        for _, a in news)
         producers = producers_of(own, name)
-        has_default = (bool(re.search(r"derive\([^)]*\bDefault\b", attrs))
-                       or "Default" in traits.get(name, set()))
         builder = (name + "Builder") in decls
         is_input = bool(re.search(
             r"(?:[:<(&,]|\bimpl Into<)\s*&?(?:mut )?(?:'\w+ )?" + name + r"\b",
@@ -326,7 +333,8 @@ def main():
     counts = {}
     for r in rows:
         counts[r["class"]] = counts.get(r["class"], 0) + 1
-    print("`#[non_exhaustive] pub struct` en src/ (sin src/bin): %d" % len(rows))
+    print("`#[non_exhaustive] pub struct` y configuraciones con `Default` en src/"
+          " (sin src/bin): %d" % len(rows))
     for cls in ("SETTERS", "BUILDER", "NEW", "OUTPUT", "PARTIAL", "MISSING",
                 "NO_SEED"):
         print("   %-15s %d" % (cls, counts.get(cls, 0)))
@@ -450,6 +458,16 @@ SELF_TEST = {
         }
         pub fn takes_detected(_c: Detected) {}
     ''',
+    "open_config.rs": '''
+        #[derive(Default)]
+        pub struct OpenConfig { pub a: usize }
+        pub fn takes_open(_c: OpenConfig) {}
+        #[derive(Default)]
+        pub struct NotOne { pub a: usize }
+        pub fn takes_other(_c: NotOne) {}
+        pub struct NoDefaultConfig { pub a: usize }
+        pub fn takes_no_default(_c: NoDefaultConfig) {}
+    ''',
     "arrow_type.rs": '''
         #[non_exhaustive]
         #[derive(Default)]
@@ -476,6 +494,7 @@ def self_test():
         "Good": "SETTERS",       # cobertura completa
         "Half": "PARTIAL",       # el campo `grew` no tiene setter
         "Locked": "MISSING",     # Default y nada mas
+        "OpenConfig": "MISSING",  # sin non_exhaustive, y por su nombre
         "Nested": "SETTERS",     # `impl` indentado dentro de un modulo
         "Report": "OUTPUT",      # nadie lo toma como argumento
         "Cb": "SETTERS",         # un tipo con `->` dentro

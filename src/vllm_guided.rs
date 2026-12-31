@@ -28,6 +28,12 @@ pub struct VLlmGuidedOptions {
     pub guided_choice: Option<Vec<String>>,
 }
 
+with_setters!(VLlmGuidedOptions {
+    with_guided_json -> guided_json: Option<serde_json::Value>,
+    with_guided_regex -> guided_regex: Option<String>,
+    with_guided_choice -> guided_choice: Option<Vec<String>>,
+});
+
 impl VLlmGuidedOptions {
     /// Returns true if any guided-decoding option is set.
     pub fn is_active(&self) -> bool {

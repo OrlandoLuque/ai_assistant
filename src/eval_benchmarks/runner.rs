@@ -67,6 +67,12 @@ pub struct RunOptions {
     pub max_consecutive_errors: usize,
 }
 
+with_setters!(RunOptions {
+    with_limit -> limit: Option<usize>,
+    with_correctness_threshold -> correctness_threshold: f64,
+    with_max_consecutive_errors -> max_consecutive_errors: usize,
+});
+
 impl Default for RunOptions {
     fn default() -> Self {
         Self {

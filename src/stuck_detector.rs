@@ -181,6 +181,15 @@ pub struct StuckDetectorConfig {
     pub similarity_threshold: f64,
 }
 
+with_setters!(StuckDetectorConfig {
+    with_window -> window: usize,
+    with_repetition_threshold -> repetition_threshold: usize,
+    with_action_loop_threshold -> action_loop_threshold: usize,
+    with_retry_threshold -> retry_threshold: usize,
+    with_no_progress_threshold -> no_progress_threshold: usize,
+    with_similarity_threshold -> similarity_threshold: f64,
+});
+
 impl Default for StuckDetectorConfig {
     fn default() -> Self {
         Self {

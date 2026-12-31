@@ -60,6 +60,12 @@ pub struct SlashCommandConfig {
     pub max_per_root: usize,
 }
 
+with_setters!(SlashCommandConfig {
+    with_max_file_size -> max_file_size: u64,
+    with_follow_symlinks -> follow_symlinks: bool,
+    with_max_per_root -> max_per_root: usize,
+});
+
 impl Default for SlashCommandConfig {
     fn default() -> Self {
         Self {

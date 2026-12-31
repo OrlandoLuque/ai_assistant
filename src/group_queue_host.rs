@@ -135,6 +135,13 @@ pub struct HostConfig {
     pub heartbeat_timeout: Duration,
 }
 
+with_setters!(HostConfig {
+    with_bind_addr -> bind_addr: SocketAddr,
+    with_slot_count -> slot_count: u8,
+    with_preset -> preset: HostPreset,
+    with_heartbeat_timeout -> heartbeat_timeout: Duration,
+});
+
 impl Default for HostConfig {
     fn default() -> Self {
         Self {

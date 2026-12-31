@@ -57,6 +57,15 @@ pub struct RuntimeConfig {
     pub protocol: ProtocolConfig,
 }
 
+with_setters!(RuntimeConfig {
+    with_enabled -> enabled: bool,
+    with_my_slot -> my_slot: SlotId,
+    with_capture_mode -> capture_mode: CaptureMode,
+    with_interrupt_policy -> interrupt_policy: InterruptPolicy,
+    with_resume_strategy -> resume_strategy: ResumeStrategy,
+    with_protocol -> protocol: ProtocolConfig,
+});
+
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {

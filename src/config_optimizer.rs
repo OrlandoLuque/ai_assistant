@@ -122,6 +122,17 @@ pub struct OptimizerConfig {
     pub goal: OptimizationGoal,
 }
 
+with_setters!(OptimizerConfig {
+    with_decay_factor -> decay_factor: f64,
+    with_max_evaluations -> max_evaluations: usize,
+    with_max_llm_calls_per_round -> max_llm_calls_per_round: usize,
+    with_benchmark_timeout_secs -> benchmark_timeout_secs: u64,
+    with_sliding_window_size -> sliding_window_size: usize,
+    with_ablation_top_k -> ablation_top_k: usize,
+    with_samples_before_cache -> samples_before_cache: usize,
+    with_goal -> goal: OptimizationGoal,
+});
+
 impl Default for OptimizerConfig {
     fn default() -> Self {
         Self {

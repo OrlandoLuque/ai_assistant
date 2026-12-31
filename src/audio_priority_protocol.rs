@@ -123,6 +123,32 @@ pub struct ProtocolConfig {
     pub fade_samples: usize,
 }
 
+with_setters!(ProtocolConfig {
+    with_base_freq_hz -> base_freq_hz: f32,
+    with_freq_step_hz -> freq_step_hz: f32,
+    with_slot_count -> slot_count: u8,
+    with_override_freq_hz -> override_freq_hz: f32,
+    with_sample_rate -> sample_rate: u32,
+    with_window_size -> window_size: usize,
+    with_active_amplitude -> active_amplitude: f32,
+    with_idle_amplitude -> idle_amplitude: f32,
+    with_override_amplitude -> override_amplitude: f32,
+    with_heartbeat_ms -> heartbeat_ms: u64,
+    with_idle_interval_ms -> idle_interval_ms: u64,
+    with_active_timeout_ms -> active_timeout_ms: u64,
+    with_idle_timeout_ms -> idle_timeout_ms: u64,
+    with_silence_timeout_ms -> silence_timeout_ms: u64,
+    with_min_message_ms -> min_message_ms: u64,
+    with_max_message_ms -> max_message_ms: u64,
+    with_max_queue -> max_queue: usize,
+    with_resume_offset_ms -> resume_offset_ms: u64,
+    with_jitter_max_ms -> jitter_max_ms: u64,
+    with_csma_wait_ms -> csma_wait_ms: u64,
+    with_detection_snr_db -> detection_snr_db: f32,
+    with_detection_confirm_windows -> detection_confirm_windows: u8,
+    with_fade_samples -> fade_samples: usize,
+});
+
 impl Default for ProtocolConfig {
     fn default() -> Self {
         Self {

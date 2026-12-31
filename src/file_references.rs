@@ -69,6 +69,14 @@ pub struct FileRefConfig {
     pub follow_symlinks: bool,
 }
 
+with_setters!(FileRefConfig {
+    with_project_root -> project_root: PathBuf,
+    with_max_file_size -> max_file_size: u64,
+    with_max_total_expanded -> max_total_expanded: u64,
+    with_max_refs_per_message -> max_refs_per_message: usize,
+    with_follow_symlinks -> follow_symlinks: bool,
+});
+
 impl Default for FileRefConfig {
     fn default() -> Self {
         Self {

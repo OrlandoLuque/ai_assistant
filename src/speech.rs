@@ -141,6 +141,13 @@ pub struct SynthesisOptions {
     pub sample_rate: Option<u32>,
 }
 
+with_setters!(SynthesisOptions {
+    with_voice -> voice: Option<String>,
+    with_format -> format: AudioFormat,
+    with_speed -> speed: f64,
+    with_sample_rate -> sample_rate: Option<u32>,
+});
+
 impl Default for SynthesisOptions {
     fn default() -> Self {
         Self {

@@ -103,6 +103,21 @@ pub struct LayerLoadConfig {
     pub env_overrides: HashMap<String, String>,
 }
 
+with_setters!(LayerLoadConfig {
+    with_system_files -> system_files: Vec<PathBuf>,
+    with_user_file -> user_file: Option<PathBuf>,
+    with_machine_file -> machine_file: Option<PathBuf>,
+    with_project_root -> project_root: Option<PathBuf>,
+    with_project_filenames -> project_filenames: Vec<String>,
+    with_max_ancestor_walk -> max_ancestor_walk: usize,
+    with_env_prefix -> env_prefix: String,
+    with_follow_symlinks -> follow_symlinks: bool,
+    with_max_layer_size -> max_layer_size: u64,
+    with_array_strategy -> array_strategy: ArrayMergeStrategy,
+    with_read_process_env -> read_process_env: bool,
+    with_env_overrides -> env_overrides: HashMap<String, String>,
+});
+
 impl Default for LayerLoadConfig {
     fn default() -> Self {
         Self {

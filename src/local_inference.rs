@@ -189,6 +189,13 @@ pub struct GenParams {
     pub stop: Vec<String>,
 }
 
+with_setters!(GenParams {
+    with_max_tokens -> max_tokens: u32,
+    with_temperature -> temperature: f32,
+    with_top_p -> top_p: f32,
+    with_stop -> stop: Vec<String>,
+});
+
 impl Default for GenParams {
     fn default() -> Self {
         Self {

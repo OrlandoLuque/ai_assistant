@@ -81,6 +81,18 @@ pub struct ExportOptions {
     pub redact_sensitive: bool,
 }
 
+with_setters!(ExportOptions {
+    with_format -> format: ExportFormat,
+    with_include_metadata -> include_metadata: bool,
+    with_include_timestamps -> include_timestamps: bool,
+    with_pretty_print -> pretty_print: bool,
+    with_date_from -> date_from: Option<DateTime<Utc>>,
+    with_date_to -> date_to: Option<DateTime<Utc>>,
+    with_max_items -> max_items: Option<usize>,
+    with_include_system_messages -> include_system_messages: bool,
+    with_redact_sensitive -> redact_sensitive: bool,
+});
+
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
@@ -538,6 +550,12 @@ pub struct ImportOptions {
     /// Validate before import
     pub validate: bool,
 }
+
+with_setters!(ImportOptions {
+    with_merge -> merge: bool,
+    with_skip_duplicates -> skip_duplicates: bool,
+    with_validate -> validate: bool,
+});
 
 impl Default for ImportOptions {
     fn default() -> Self {

@@ -518,6 +518,10 @@ pub struct IntentClassifierConfig {
     pub llm_enhanced: bool,
 }
 
+with_setters!(IntentClassifierConfig {
+    with_llm_enhanced -> llm_enhanced: bool,
+});
+
 impl Default for IntentClassifierConfig {
     fn default() -> Self {
         Self {

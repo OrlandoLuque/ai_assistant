@@ -255,6 +255,21 @@ pub struct CreateOptions {
     pub agent_id: Option<String>,
 }
 
+with_setters!(CreateOptions {
+    with_memory_limit -> memory_limit: Option<u64>,
+    with_cpu_quota -> cpu_quota: Option<i64>,
+    with_network_mode -> network_mode: Option<NetworkMode>,
+    with_env_vars -> env_vars: Vec<(String, String)>,
+    with_ports -> ports: Vec<(u16, u16)>,
+    with_bind_mounts -> bind_mounts: Vec<(String, String)>,
+    with_working_dir -> working_dir: Option<String>,
+    with_entrypoint -> entrypoint: Option<Vec<String>>,
+    with_cmd -> cmd: Option<Vec<String>>,
+    with_labels -> labels: HashMap<String, String>,
+    with_session_id -> session_id: Option<String>,
+    with_agent_id -> agent_id: Option<String>,
+});
+
 // =============================================================================
 // Execution result
 // =============================================================================

@@ -62,6 +62,12 @@ pub struct VisionLimits {
     pub max_dimension: u32,
 }
 
+with_setters!(VisionLimits {
+    with_max_decoded_pixels -> max_decoded_pixels: u64,
+    with_max_encoded_bytes -> max_encoded_bytes: usize,
+    with_max_dimension -> max_dimension: u32,
+});
+
 impl Default for VisionLimits {
     fn default() -> Self {
         Self {

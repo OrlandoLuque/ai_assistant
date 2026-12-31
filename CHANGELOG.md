@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v517 (2026-12-31) - V633: la puerta de las configuraciones no veia las que no son `non_exhaustive` (0.2.600)
+
+Solo miraba esas, y las demas se quedaban sin metodos `with_` sin que nadie lo notara.
+
+### Que cambia
+
+- La puerta mira tambien por el nombre, y las que faltaban los tienen.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v516 (2026-12-31) - V632: el limite de tokens llegaba a unos proveedores y a otros no (0.2.599)
 
 Y `top_p` no se podia pedir.
