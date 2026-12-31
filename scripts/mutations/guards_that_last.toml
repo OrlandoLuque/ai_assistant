@@ -1,0 +1,22 @@
+# Los filtros de un modelo virtual son los mismos mientras no cambien sus ajustes.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/guards_that_last.toml
+
+features = "full,server-axum"
+filter = "a_virtual_model_has_its_own_guards"
+
+[[mutation]]
+id = "M1"
+file = "src/virtual_model.rs"
+invariant = "se guardan"
+before = '''        if kept.0 != settings {'''
+after = '''        if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/virtual_model.rs"
+invariant = "con otros ajustes son otros"
+before = '''        if kept.0 != settings {'''
+after = '''        if kept.0.is_null() {'''
+occurrences = 1

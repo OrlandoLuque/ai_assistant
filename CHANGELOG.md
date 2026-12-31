@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v588 (2026-12-31) - V704: el limite de peticiones de un modelo virtual no llegaba nunca (0.2.671)
+
+Sus filtros se construian en cada peticion, y el que cuenta empezaba de cero.
+
+### Que cambia
+
+- Se guardan mientras no cambien sus ajustes.
+
+**Verificacion:** 2 mutaciones (`guards_that_last`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v587 (2026-12-31) - V703: las trazas del servidor se podian pedir y no las guardaba nadie (0.2.670)
 
 `AppState::log_collector` era siempre `None`, asi que `/v1/logs/traces` contestaba 503 siempre.

@@ -141,7 +141,15 @@ pub struct ModelRegistry {
     virtual_models: DashMap<String, VirtualModel>,
     /// Physical model publish status (name → PublishedModel).
     published_models: DashMap<String, PublishedModel>,
+    /// The guards of each virtual model, with the settings they were made from.
+    #[cfg(feature = "server-axum")]
+    guards: DashMap<String, (serde_json::Value, Option<Guards>)>,
 }
+
+/// The guards in use, shared by the requests they look at.
+#[cfg(feature = "server-axum")]
+pub(crate) type Guards =
+    std::sync::Arc<std::sync::Mutex<crate::guardrail_pipeline::GuardrailPipeline>>;
 
 impl ModelRegistry {
     /// Create an empty registry.
@@ -149,6 +157,8 @@ impl ModelRegistry {
         Self {
             virtual_models: DashMap::new(),
             published_models: DashMap::new(),
+            #[cfg(feature = "server-axum")]
+            guards: DashMap::new(),
         }
     }
 
@@ -178,12 +188,31 @@ impl ModelRegistry {
 
     /// Unregister a virtual model. Returns true if it existed.
     pub fn unregister_virtual(&self, name: &str) -> bool {
+        #[cfg(feature = "server-axum")]
+        self.guards.remove(name);
         self.virtual_models.remove(name).is_some()
     }
 
     /// Get a virtual model by name.
     pub fn get_virtual(&self, name: &str) -> Option<VirtualModel> {
         self.virtual_models.get(name).map(|v| v.clone())
+    }
+
+    /// The guards of a virtual model, made with `build` the first time and when its
+    /// settings change. They are kept because one of them counts: a limit of
+    /// requests made again in each request is never reached.
+    #[cfg(feature = "server-axum")]
+    pub(crate) fn guards_of(
+        &self,
+        model: &VirtualModel,
+        build: impl FnOnce() -> Option<Guards>,
+    ) -> Option<Guards> {
+        let settings = serde_json::to_value(&model.enrichment).unwrap_or_default();
+        let mut kept = self.guards.entry(model.name.clone()).or_default();
+        if kept.0 != settings {
+            *kept = (settings, build());
+        }
+        kept.1.clone()
     }
 
     /// List all virtual models (including unpublished).

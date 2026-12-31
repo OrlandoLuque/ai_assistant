@@ -1489,8 +1489,11 @@ async fn openai_completions_handler(
     let mut config = config;
     if let crate::virtual_model::ModelResolution::Virtual(ref vmodel) = resolution {
         config.enrichment = vmodel.enrichment.clone();
-        config.guardrail_pipeline = None;
-        config = init_guardrail_pipeline(config);
+        config.guardrail_pipeline = state.model_registry.guards_of(vmodel, || {
+            let mut own = config.clone();
+            own.guardrail_pipeline = None;
+            init_guardrail_pipeline(own).guardrail_pipeline
+        });
     }
 
     // -- Input guardrails --
@@ -3387,6 +3390,12 @@ mod tests {
             tags: Vec::new(),
         };
         state.model_registry.register_virtual(model).unwrap();
+        let counted = state.model_registry.get_virtual("careful").unwrap();
+        let kept = || {
+            state
+                .model_registry
+                .guards_of(&counted, || panic!("made again"))
+        };
         for (name, expected) in [("careful", 400), ("other", 200)] {
             let request = serde_json::from_value(serde_json::json!({
                 "model": name,
@@ -3396,6 +3405,11 @@ mod tests {
             let answer = openai_completions_handler(State(state.clone()), Json(request)).await;
             assert_eq!(answer.into_response().status(), expected, "{name}");
         }
+        // The same guards for the next request, so that what they count counts.
+        assert!(Arc::ptr_eq(&kept().unwrap(), &kept().unwrap()));
+        let mut changed = counted.clone();
+        changed.enrichment.enable_guardrails = false;
+        assert!(state.model_registry.guards_of(&changed, || None).is_none());
     }
 
     #[test]
