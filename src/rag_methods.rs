@@ -1544,13 +1544,14 @@ impl GraphRagRetriever {
 }
 
 // ----------------------------------------------------------------------------
-// RAPTOR Retriever Types (skeleton)
+// RAPTOR
 // ----------------------------------------------------------------------------
 
-/// A summary node in the RAPTOR tree
+/// A node of a [`RaptorTree`]: a chunk, or a summary of other nodes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RaptorNode {
     pub id: String,
+    /// 0 for a chunk; for a summary, one more than the highest it summarises.
     pub level: usize,
     pub content: String,
     pub children: Vec<String>,
@@ -1561,9 +1562,10 @@ pub struct RaptorNode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RaptorConfig {
-    /// Maximum levels in the hierarchy
+    /// Levels of summaries to build, at most, above the chunks.
     pub max_levels: usize,
-    /// Chunks per summary
+    /// How many nodes go in each summary: at least two. The model reads them
+    /// whole, so together they have to fit in its context.
     pub chunks_per_summary: usize,
     /// Summary length in tokens
     pub summary_length: usize,
@@ -1585,7 +1587,151 @@ impl Default for RaptorConfig {
     }
 }
 
-/// RAPTOR retriever (skeleton for hierarchical summarization)
+/// The chunks of a corpus, the summaries of groups of them, the summaries of
+/// groups of those, and so on. Built with [`RaptorRetriever::build`].
+///
+/// It is searched at all levels at once, so that a question about a detail
+/// finds the chunk and one about the whole finds a summary.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RaptorTree {
+    nodes: Vec<RaptorNode>,
+}
+
+impl RaptorTree {
+    /// All the nodes, the chunks first and each level after the one below.
+    pub fn nodes(&self) -> &[RaptorNode] {
+        &self.nodes
+    }
+
+    /// The highest level it has: 0 if it has no summaries.
+    pub fn height(&self) -> usize {
+        self.nodes.iter().map(|n| n.level).max().unwrap_or(0)
+    }
+
+    /// A node by its id.
+    pub fn node(&self, id: &str) -> Option<&RaptorNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Whether these are the chunks it was built from, in any order. The tree
+    /// does not follow the corpus: when this is false, build another.
+    pub fn is_built_from(&self, chunks: &[(String, String)]) -> bool {
+        let chunks: HashSet<(&str, &str)> = chunks
+            .iter()
+            .map(|(id, content)| (id.as_str(), content.as_str()))
+            .collect();
+        let leaves: HashSet<(&str, &str)> = self
+            .nodes
+            .iter()
+            .filter(|n| n.level == 0)
+            .map(|n| (n.id.as_str(), n.content.as_str()))
+            .collect();
+        chunks == leaves
+    }
+
+    /// Write it to a file as JSON, with its texts and its embeddings.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        let path = path.as_ref();
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let body = serde_json::to_vec(self).map_err(|e| failed(&e))?;
+        // Whole or not at all: building it again costs a call per summary.
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(format!(".{}.partial", uuid::Uuid::new_v4()));
+        std::fs::write(&partial, body)
+            .and_then(|()| std::fs::rename(&partial, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&partial);
+                failed(&e)
+            })
+    }
+
+    /// Read one that [`save`](Self::save) wrote.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let failed = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let body = std::fs::read(path).map_err(|e| failed(&e))?;
+        serde_json::from_slice(&body).map_err(|e| failed(&e))
+    }
+
+    /// The nodes that answer `query` best, of any level, with a score from 0
+    /// to 1. Between equals, the most specific.
+    ///
+    /// With the embedding of the query the score is the cosine, and it is an
+    /// error if the tree was built without embeddings or with another model's.
+    /// Without it, it is how much of the query the node mentions, where a word
+    /// counts for more the fewer nodes have it.
+    pub fn search(
+        &self,
+        query: &str,
+        embedding: Option<&[f32]>,
+        limit: usize,
+    ) -> Result<Vec<(&RaptorNode, f32)>, String> {
+        let mut scored: Vec<(&RaptorNode, f32)> = match embedding {
+            Some(asked) => self
+                .nodes
+                .iter()
+                .map(|node| match &node.embedding {
+                    Some(own) if own.len() == asked.len() => Ok((node, cosine(own, asked))),
+                    Some(own) => Err(format!(
+                        "the tree has embeddings of {} dimensions and the query of {}",
+                        own.len(),
+                        asked.len()
+                    )),
+                    None => Err("the tree was built without embeddings".to_string()),
+                })
+                .collect::<Result<_, _>>()?,
+            None => self.by_words(query),
+        };
+        scored.retain(|(_, score)| *score > 0.0);
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.level.cmp(&b.0.level)));
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    fn by_words(&self, query: &str) -> Vec<(&RaptorNode, f32)> {
+        let nodes: Vec<(&RaptorNode, HashSet<String>)> =
+            self.nodes.iter().map(|n| (n, words(&n.content))).collect();
+        let weights: Vec<(String, f32)> = words(query)
+            .into_iter()
+            .map(|word| {
+                let with = nodes.iter().filter(|(_, own)| own.contains(&word)).count();
+                let weight = (1.0 + nodes.len() as f32 / (1.0 + with as f32)).ln();
+                (word, weight)
+            })
+            .collect();
+        let total: f32 = weights.iter().map(|(_, weight)| weight).sum();
+        nodes
+            .into_iter()
+            .map(|(node, own)| {
+                let found = weights.iter().filter(|(word, _)| own.contains(word));
+                let found: f32 = found.map(|(_, weight)| weight).sum();
+                (node, if total > 0.0 { found / total } else { 0.0 })
+            })
+            .collect()
+    }
+}
+
+/// The different words of a text, in lowercase.
+fn words(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norms = norm(a) * norm(b);
+    if norms > 0.0 {
+        (dot / norms).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Builds a [`RaptorTree`], asking a model for the summaries.
 #[derive(Debug)]
 pub struct RaptorRetriever {
     config: RaptorConfig,
@@ -1596,7 +1742,85 @@ impl RaptorRetriever {
         Self { config }
     }
 
-    /// Build a summary for a group of chunks
+    /// Build the tree of some chunks, given as (id, text).
+    ///
+    /// Each level puts the nodes of the one below in groups of
+    /// `chunks_per_summary` and asks `llm` for a summary of each, until there
+    /// is one node or `max_levels` levels: about `n / (chunks_per_summary - 1)`
+    /// calls for `n` chunks. With `embeddings`, a group is a node and the ones
+    /// most like it, wherever they are; without, the ones that come next, which
+    /// is right when the order is that of a document. A node left alone goes up
+    /// to the next level as it is, without a summary of its own.
+    ///
+    /// This is not the clustering of the RAPTOR paper (Gaussian mixtures, where
+    /// a chunk may be in several groups): here each node is in one.
+    ///
+    /// If a summary fails, so does this: a tree with a piece missing would
+    /// answer as if the corpus did not have it.
+    pub fn build(
+        &self,
+        chunks: &[(String, String)],
+        llm: &dyn LlmGenerate,
+        embeddings: Option<&dyn EmbeddingGenerate>,
+    ) -> Result<MethodResult<RaptorTree>, String> {
+        let start = Instant::now();
+        let size = self.config.chunks_per_summary;
+        if size < 2 {
+            return Err(format!(
+                "chunks_per_summary is {size}, and has to be 2 or more"
+            ));
+        }
+        let embed = |text: &str| embeddings.map(|e| e.embed(text)).transpose();
+
+        let mut seen = HashSet::new();
+        let mut nodes = Vec::new();
+        for (id, content) in chunks {
+            if !seen.insert(id) {
+                return Err(format!("there are two chunks called '{id}'"));
+            }
+            nodes.push(RaptorNode {
+                id: id.clone(),
+                level: 0,
+                content: content.clone(),
+                children: Vec::new(),
+                embedding: embed(content)?,
+            });
+        }
+
+        // The nodes to summarise next, by their position.
+        let mut top: Vec<usize> = (0..nodes.len()).collect();
+        for level in 1..=self.config.max_levels {
+            if top.len() < 2 {
+                break;
+            }
+            let mut above = Vec::new();
+            for group in groups(&nodes, &top, size) {
+                if let [alone] = group[..] {
+                    above.push(alone);
+                    continue;
+                }
+                let texts: Vec<&str> = group.iter().map(|&n| nodes[n].content.as_str()).collect();
+                let summary = self.summarize_group(&texts, llm)?.result;
+                let mut id = format!("raptor-{level}-{}", above.len());
+                while seen.contains(&id) {
+                    id.push('+');
+                }
+                above.push(nodes.len());
+                nodes.push(RaptorNode {
+                    id,
+                    level,
+                    children: group.iter().map(|&n| nodes[n].id.clone()).collect(),
+                    embedding: embed(&summary)?,
+                    content: summary,
+                });
+            }
+            top = above;
+        }
+        Ok(MethodResult::new(RaptorTree { nodes }, start.elapsed()))
+    }
+
+    /// Build a summary for a group of chunks. The model is shown all of them,
+    /// whole. An empty answer is an error.
     pub fn summarize_group(
         &self,
         chunks: &[&str],
@@ -1610,16 +1834,37 @@ impl RaptorRetriever {
             "Summarize the following text passages, preserving key facts and details:\n\n\
              {}\n\n\
              Summary:",
-            truncate(&combined, 2000)
+            combined
         );
 
         let summary = llm.generate(&prompt, self.config.summary_length)?;
+        if summary.trim().is_empty() {
+            return Err("the model wrote an empty summary".to_string());
+        }
 
         Ok(MethodResult::new(
             summary.trim().to_string(),
             start.elapsed(),
         ))
     }
+}
+
+/// Split `top`, positions in `nodes`, in groups of up to `size`.
+fn groups(nodes: &[RaptorNode], top: &[usize], size: usize) -> Vec<Vec<usize>> {
+    let mut left = top.to_vec();
+    let mut groups = Vec::new();
+    while !left.is_empty() {
+        let first = left[0];
+        if let Some(own) = &nodes[first].embedding {
+            let near = |n: &usize| nodes[*n].embedding.as_ref().map_or(0.0, |e| cosine(own, e));
+            // Stable: between equals, the one that comes first.
+            left[1..].sort_by(|a, b| near(b).total_cmp(&near(a)));
+        }
+        let rest = left.split_off(size.min(left.len()));
+        groups.push(std::mem::replace(&mut left, rest));
+        left.sort_unstable();
+    }
+    groups
 }
 
 // ============================================================================
@@ -3179,6 +3424,125 @@ mod tests {
         assert!(result.is_ok());
         let method_result = result.expect("summarize_group should succeed");
         assert!(method_result.result.contains("Aurora MR"));
+    }
+
+    /// Writes, as the summary, the first word of each passage it is shown.
+    struct FirstWords;
+    impl LlmGenerate for FirstWords {
+        fn generate(&self, prompt: &str, _: usize) -> Result<String, String> {
+            let passages = prompt.split("\n\n").filter(|p| p.starts_with('#'));
+            let firsts = passages.filter_map(|p| p.split_whitespace().next());
+            Ok(firsts.collect::<Vec<_>>().join(""))
+        }
+        fn model_name(&self) -> &str {
+            "first-words"
+        }
+    }
+
+    /// One dimension per letter that matters.
+    struct Letters;
+    impl EmbeddingGenerate for Letters {
+        fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+            let count = |c: char| text.matches(c).count() as f32;
+            Ok(vec![count('x'), count('y'), count('#')])
+        }
+        fn dimension(&self) -> usize {
+            3
+        }
+    }
+
+    fn corpus(texts: &[&str]) -> Vec<(String, String)> {
+        let numbered = texts.iter().enumerate();
+        numbered
+            .map(|(i, t)| (format!("c{i}"), t.to_string()))
+            .collect()
+    }
+
+    fn pairs(max_levels: usize) -> RaptorRetriever {
+        RaptorRetriever::new(RaptorConfig {
+            max_levels,
+            chunks_per_summary: 2,
+            summary_length: 50,
+        })
+    }
+
+    #[test]
+    fn a_raptor_tree_reaches_one_root_that_covers_every_chunk() {
+        let chunks = corpus(&["#a one", "#b two", "#c three", "#d four", "#e five"]);
+        let tree = pairs(9).build(&chunks, &FirstWords, None).unwrap().result;
+        let shape: Vec<(usize, &str)> = tree.nodes()[5..]
+            .iter()
+            .map(|n| (n.level, n.content.as_str()))
+            .collect();
+        // The fifth chunk is alone twice, and goes up as it is.
+        assert_eq!(
+            shape,
+            [(1, "#a#b"), (1, "#c#d"), (2, "#a#b#c#d"), (3, "#a#b#c#d#e")]
+        );
+        assert_eq!(tree.height(), 3);
+        let root = tree.nodes().last().unwrap();
+        assert_eq!(root.children[1], "c4");
+        assert_eq!(tree.node(&root.children[0]).unwrap().level, 2);
+
+        let low = pairs(1).build(&chunks, &FirstWords, None).unwrap().result;
+        assert_eq!(low.height(), 1);
+        assert!(tree.is_built_from(&chunks) && !tree.is_built_from(&chunks[1..]));
+    }
+
+    #[test]
+    fn a_raptor_group_is_of_the_alike_when_there_are_embeddings() {
+        let chunks = corpus(&["#1 xx", "#2 yy", "#3 xx", "#4 yy"]);
+        let tree = pairs(1)
+            .build(&chunks, &FirstWords, Some(&Letters))
+            .unwrap()
+            .result;
+        assert_eq!(tree.nodes()[4].children, ["c0", "c2"]);
+        assert_eq!(tree.nodes()[5].children, ["c1", "c3"]);
+        assert!(
+            tree.search("", Some(&[1.0, 0.0]), 1).is_err(),
+            "another model"
+        );
+        let best = tree.search("", Some(&[0.0, 1.0, 0.0]), 1).unwrap();
+        assert_eq!(best[0].0.id, "c1");
+    }
+
+    #[test]
+    fn a_raptor_tree_is_searched_at_every_level() {
+        let chunks = corpus(&["#red the apple", "#green the pear", "#blue the sky"]);
+        let retriever = pairs(9);
+        let tree = retriever.build(&chunks, &FirstWords, None).unwrap().result;
+        let best = |query: &str| {
+            let found = tree.search(query, None, 1).unwrap();
+            found.first().map(|(n, score)| (n.level, *score))
+        };
+        assert_eq!(best("apple"), Some((0, 1.0)));
+        assert_eq!(best("red green blue"), Some((2, 1.0)));
+        assert_eq!(best("nothing"), None);
+        assert!(tree.search("x", Some(&[1.0]), 1).is_err(), "no embeddings");
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("tree.json");
+        tree.save(&path).unwrap();
+        let again = RaptorTree::load(&path).unwrap();
+        assert_eq!(again.nodes().len(), tree.nodes().len());
+        assert!(again.is_built_from(&chunks));
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_raptor_tree_is_whole_or_it_is_not() {
+        let chunks = corpus(&["#a", "#b"]);
+        let mute = ConfigurableMockLlm::new("  ");
+        assert!(pairs(1).build(&chunks, &mute, None).is_err());
+        let twice = vec![chunks[0].clone(), chunks[0].clone()];
+        assert!(pairs(1).build(&twice, &FirstWords, None).is_err());
+        let config = RaptorConfig::default().with_chunks_per_summary(1);
+        let alone = RaptorRetriever::new(config);
+        assert!(alone.build(&chunks, &FirstWords, None).is_err());
+        // The model sees the end of a long group too.
+        let long = corpus(&[&format!("#a {}", "z".repeat(5000)), "#b"]);
+        let tree = pairs(1).build(&long, &FirstWords, None).unwrap().result;
+        assert_eq!(tree.nodes()[2].content, "#a#b");
     }
 
     #[test]

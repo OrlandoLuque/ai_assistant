@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v501 (2026-12-31) - V617: RAPTOR estaba en la configuracion, en el README y en ningun otro sitio (0.2.584)
+
+Habia una funcion que resumia un grupo de trozos cortandolos a 2.000 caracteres. Nadie
+construia el arbol, y `RagFeatures::raptor` no lo leia nadie, aunque el nivel `Full` lo
+enciende y las estadisticas lo daban por ejecutado.
+
+### Que cambia
+
+- `RaptorRetriever::build` hace el arbol: agrupa, resume cada grupo con el modelo y repite
+  hasta la raiz. Con embeddings junta los parecidos; sin ellos, los seguidos. Si un resumen
+  falla, falla todo: a un arbol le faltaria un trozo sin que se notara.
+- `RaptorTree` se guarda, se carga, dice si es de unos trozos dados y busca en todos los
+  niveles a la vez.
+- `RagPipeline::set_raptor_tree` lo suma a la busqueda. Sin arbol, `check_requirements` lo
+  pide y `features_executed` no lo nombra.
+
+### Lo que NO es
+
+No es la agrupacion del articulo, con mezclas gaussianas y trozos en varios grupos. Y no hay
+actualizacion parcial: si cambia el corpus se construye otro.
+
+La portada decia 580K lineas y hay 591K: pasaba del 1 % que tolera su puerta, asi que se corrige
+aqui. Las demas cifras publicas se actualizan al cerrar la sesion.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v500 (2026-12-31) - V616: la ejecucion durable no guardaba nada hasta terminar (0.2.583)
 
 `DurableExecutor` escribia sus puntos de control al acabar y en memoria: si el proceso moria,

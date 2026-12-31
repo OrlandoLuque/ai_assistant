@@ -3169,12 +3169,43 @@ assert_eq!(tool_calls[0].arguments["query"], "Rust 2024");
 #[test]
 #[rustfmt::skip]
 fn the_guides_91_raptor_hierarchical_retrieval_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::RaptorConfig;
+use ai_assistant::{LlmGenerate, RaptorConfig, RaptorRetriever, RaptorTree};
+
+// Stand-in for the model that writes the summaries
+struct Model;
+impl LlmGenerate for Model {
+    fn generate(&self, _prompt: &str, _max_tokens: usize) -> Result<String, String> {
+        Ok("Ships of several sizes, from fighters to haulers.".to_string())
+    }
+    fn model_name(&self) -> &str {
+        "my-model"
+    }
+}
+
+// The chunks of the corpus, as (id, text)
+let chunks = vec![
+    ("aurora".to_string(), "The Aurora is a small starter ship.".to_string()),
+    ("hull".to_string(), "The Hull C carries 4608 SCU.".to_string()),
+    ("sabre".to_string(), "The Sabre is a stealth fighter.".to_string()),
+];
 
 let config = RaptorConfig::default()
-    .with_max_levels(3)          // Hierarchy depth (how many summary levels to build)
-    .with_chunks_per_summary(5)  // Number of chunks grouped per summary node
-    .with_summary_length(200);   // Summary token budget per node
+    .with_max_levels(3)          // Levels of summaries, at most, above the chunks
+    .with_chunks_per_summary(5)  // Nodes in each summary: they have to fit in the model's context
+    .with_summary_length(200);   // Token limit of each summary
+// `None`: no embeddings. The groups are of consecutive chunks and the search is by words.
+let tree = RaptorRetriever::new(config).build(&chunks, &Model, None)?.result;
+
+let path = std::env::temp_dir().join("guide-raptor-tree.json");
+tree.save(&path)?;
+let tree = RaptorTree::load(&path)?;
+assert!(tree.is_built_from(&chunks)); // if the corpus changed, build it again
+
+// Every level at once: a detail finds its chunk, and the whole finds a summary
+let (node, _score) = tree.search("How much does the Hull carry?", None, 1)?[0];
+assert_eq!((node.level, node.id.as_str()), (0, "hull"));
+let (node, _score) = tree.search("sizes of ships", None, 1)?[0];
+assert_eq!(node.level, 1);
     #[allow(unreachable_code)]
     Ok(())
 }

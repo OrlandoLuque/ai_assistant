@@ -4,12 +4,12 @@
 
 # ai_assistant
 
-A comprehensive Rust library for LLM integration — local and cloud. 19 providers, 5-tier RAG, multi-agent orchestration, autonomous agents, distributed computing, anti-hallucination pipeline, academic research APIs, and 49+ MCP tools. Single crate, zero-runtime, 580K lines across 582 source files.
+A comprehensive Rust library for LLM integration — local and cloud. 19 providers, 5-tier RAG, multi-agent orchestration, autonomous agents, distributed computing, anti-hallucination pipeline, academic research APIs, and 49+ MCP tools. Single crate, zero-runtime, 591K lines across 582 source files.
 
 ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
 ![Tests](https://img.shields.io/badge/tests-9400-brightgreen)
-![LOC](https://img.shields.io/badge/LOC-580K-blue)
+![LOC](https://img.shields.io/badge/LOC-591K-blue)
 ![Gates](https://img.shields.io/badge/CI%20gates-17-blue)
 
 > **Status: not production-validated. Single author. Use at your own risk.**
@@ -129,7 +129,7 @@ The table below is a selection, not the inventory.
 - **Adaptive thinking**: Automatic reasoning depth adjustment (5 levels: Trivial to Expert)
 
 ### RAG & Knowledge (`rag` feature)
-- **5-tier RAG**: Self-RAG, CRAG, Graph RAG, auto-selection, 28 configurable features (RAPTOR in progress)
+- **5-tier RAG**: Self-RAG, CRAG, Graph RAG, RAPTOR, auto-selection, 28 configurable features
 - **FreshContext mode**: Alternative context composition — maximizes token budget for knowledge retrieval (~54% more tokens)
 - **MCP knowledge tools**: 4 MCP tools for knowledge access (search_knowledge, query_graph, list_sources, get_entity)
 - **7 vector DB backends**: InMemory, Qdrant, LanceDB, Pinecone, Chroma, Milvus, pgvector
@@ -243,7 +243,7 @@ The table below is a selection, not the inventory.
 - **9,400 tests** under the feature set CI runs. `--features full` on its own builds 7,575 of
   them and the eight-feature minimum 5,412, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
-- **582 source files**, 580K lines. This line used to claim the whole tree was complete, with
+- **582 source files**, 591K lines. This line used to claim the whole tree was complete, with
   nothing half-finished in it, and that was false — capability built and never connected is the
   recurring defect class here. The honest version is that it gets hunted in documented sweeps
   and then gated: `docs/CAPABILITIES.md` marks what is `hecho` / `parcial` / `no`, and

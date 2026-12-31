@@ -6593,12 +6593,6 @@ graph LR
 
 ## 91. RAPTOR -- Hierarchical Retrieval
 
-> **Status: not implemented.** What follows is the RAPTOR design. The crate ships `RaptorConfig`
-> and a `RaptorRetriever` with one method, `summarize_group`, which asks a model to summarise a
-> group of chunks. Nothing builds the tree, stores its levels or retrieves from it;
-> `RagFeatures.raptor` is a flag the RAG pipeline does not read; and of the three settings
-> below only `summary_length` is used.
-
 **What**: RAPTOR (Recursive Abstractive Processing for Tree-Organized Retrieval) organizes documents into a multi-level summary tree. Instead of searching only raw chunks, RAPTOR builds a hierarchy where each level summarizes groups of chunks from the level below, creating a tree that supports both fine-grained and broad-scope retrieval.
 
 **Why**: Standard flat-chunk retrieval struggles with questions that require synthesizing information across many chunks. A user asking "What are the main themes of this book?" cannot be answered by any single chunk. RAPTOR solves this by pre-computing summaries at multiple granularity levels, so broad questions match high-level summaries while specific questions still find answers in the original chunks.
@@ -6619,18 +6613,53 @@ Level 2:         [global summary of all]
 
 When querying, RAPTOR matches at any level -- specific questions like "What is the price of the Aurora?" find answers at level 0, while broad questions like "What are the main ship categories?" match higher-level summaries. This provides both precision and breadth in a single retrieval system.
 
-**Configuration**:
+**Building a tree, saving it and searching it**:
 
 ```rust
-use ai_assistant::RaptorConfig;
+use ai_assistant::{LlmGenerate, RaptorConfig, RaptorRetriever, RaptorTree};
+
+// Stand-in for the model that writes the summaries
+struct Model;
+impl LlmGenerate for Model {
+    fn generate(&self, _prompt: &str, _max_tokens: usize) -> Result<String, String> {
+        Ok("Ships of several sizes, from fighters to haulers.".to_string())
+    }
+    fn model_name(&self) -> &str {
+        "my-model"
+    }
+}
+
+// The chunks of the corpus, as (id, text)
+let chunks = vec![
+    ("aurora".to_string(), "The Aurora is a small starter ship.".to_string()),
+    ("hull".to_string(), "The Hull C carries 4608 SCU.".to_string()),
+    ("sabre".to_string(), "The Sabre is a stealth fighter.".to_string()),
+];
 
 let config = RaptorConfig::default()
-    .with_max_levels(3)          // Hierarchy depth (how many summary levels to build)
-    .with_chunks_per_summary(5)  // Number of chunks grouped per summary node
-    .with_summary_length(200);   // Summary token budget per node
+    .with_max_levels(3)          // Levels of summaries, at most, above the chunks
+    .with_chunks_per_summary(5)  // Nodes in each summary: they have to fit in the model's context
+    .with_summary_length(200);   // Token limit of each summary
+// `None`: no embeddings. The groups are of consecutive chunks and the search is by words.
+let tree = RaptorRetriever::new(config).build(&chunks, &Model, None)?.result;
+
+let path = std::env::temp_dir().join("guide-raptor-tree.json");
+tree.save(&path)?;
+let tree = RaptorTree::load(&path)?;
+assert!(tree.is_built_from(&chunks)); // if the corpus changed, build it again
+
+// Every level at once: a detail finds its chunk, and the whole finds a summary
+let (node, _score) = tree.search("How much does the Hull carry?", None, 1)?[0];
+assert_eq!((node.level, node.id.as_str()), (0, "hull"));
+let (node, _score) = tree.search("sizes of ships", None, 1)?[0];
+assert_eq!(node.level, 1);
 ```
 
-**How it is meant to fit into the RAG pipeline**: `RagTier::Full` sets the `raptor` flag of `RagFeatures`, and it can be set explicitly; today the pipeline does not act on it (see the status note above). It works alongside other strategies like Self-RAG and CRAG (see Section 7 for the full RAG tier system). The summary generation requires LLM calls during indexing, so it trades indexing time for better retrieval quality at query time.
+- **With embeddings** (an `EmbeddingGenerate` in the last argument of `build`), a group is a node and the ones most like it, and `search` takes the embedding of the query. This is not the clustering of the RAPTOR paper, which uses Gaussian mixtures and lets a chunk be in several groups.
+- **It costs a model call per summary**, about one for every `chunks_per_summary - 1` chunks, once. If one fails, `build` fails.
+- **The tree does not follow the corpus.** There is no incremental update: when `is_built_from` says no, build it again.
+
+**In the RAG pipeline**: turn on `RagFeatures.raptor` (`RagTier::Full` does) and give the pipeline the tree with `RagPipeline::set_raptor_tree(Arc::new(tree))`. Its results join the others with their own score and `raptor_level` in their metadata. Without a tree the feature does nothing: `check_requirements` lists it as missing, and `features_executed` does not name it.
 
 **Feature flag**: `rag`
 

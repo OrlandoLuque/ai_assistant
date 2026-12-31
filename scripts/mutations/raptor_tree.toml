@@ -1,0 +1,50 @@
+# El arbol de resumenes es entero y se busca entero.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/raptor_tree.toml
+
+features = "full"
+filter = "raptor"
+
+[[mutation]]
+id = "M1"
+file = "src/rag_methods.rs"
+filter = "raptor"
+invariant = "se agrupan los parecidos"
+before = '''            left[1..].sort_by(|a, b| near(b).total_cmp(&near(a)));'''
+after = '''            left[1..].sort_by(|a, b| near(a).total_cmp(&near(b)));'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/rag_methods.rs"
+filter = "raptor"
+invariant = "un resumen vacio es un error"
+before = '''        if summary.trim().is_empty() {
+            return Err("the model wrote an empty summary".to_string());
+        }
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/rag_pipeline.rs"
+filter = "rag_pipeline"
+invariant = "sin arbol falta el requisito"
+before = '''                RagRequirement::PreprocessedCorpus => self.raptor.is_some(),'''
+after = '''                RagRequirement::PreprocessedCorpus => true,'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/rag_pipeline.rs"
+filter = "a_question_about_the_whole"
+invariant = "lo encontrado entra en el resultado"
+before = '''                            all_chunks.extend(found);
+                        }
+                        Err(e) if self.config.continue_on_error => {
+                            debug.log_warning("raptor", &e);'''
+after = '''                        }
+                        Err(e) if self.config.continue_on_error => {
+                            debug.log_warning("raptor", &e);'''
+occurrences = 1

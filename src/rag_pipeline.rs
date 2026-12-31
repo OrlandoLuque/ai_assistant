@@ -534,6 +534,7 @@ pub struct RagPipeline {
     config: RagPipelineConfig,
     debug_logger: Arc<RagDebugLogger>,
     stats: RagStats,
+    raptor: Option<Arc<crate::rag_methods::RaptorTree>>,
 }
 
 /// How many chunks are ever put in front of a model for ranking.
@@ -544,6 +545,40 @@ pub struct RagPipeline {
 /// and the chunks past the cap are the least relevant ones by definition --
 /// they arrive already ordered by the fusion.
 const MAX_CHUNKS_TO_RERANK: usize = 20;
+
+/// Search a tree of summaries by embedding if it was built with them and
+/// there is a model to embed the query, and by words if not.
+///
+/// The chunks carry no `keyword_score` nor `semantic_score`: they are not of
+/// either ranking, and the fusion leaves them with their own score.
+fn raptor_search(
+    tree: &crate::rag_methods::RaptorTree,
+    query: &str,
+    embeddings: Option<&dyn EmbeddingCallback>,
+    limit: usize,
+) -> Result<Vec<RetrievedChunk>, String> {
+    let embedded = tree.nodes().first().is_some_and(|n| n.embedding.is_some());
+    let embedding = embeddings
+        .filter(|_| embedded)
+        .map(|e| e.embed(query))
+        .transpose()?;
+    let found = tree.search(query, embedding.as_deref(), limit)?;
+    Ok(found
+        .into_iter()
+        .map(|(node, score)| RetrievedChunk {
+            chunk_id: node.id.clone(),
+            content: node.content.clone(),
+            source: "raptor".to_string(),
+            section: None,
+            score,
+            keyword_score: None,
+            semantic_score: None,
+            token_count: estimate_tokens(&node.content),
+            position: None,
+            metadata: HashMap::from([("raptor_level".to_string(), node.level.to_string())]),
+        })
+        .collect())
+}
 
 /// The result of asking a model to reorder chunks.
 ///
@@ -583,6 +618,7 @@ impl RagPipeline {
             config,
             debug_logger: Arc::new(RagDebugLogger::new(debug_config)),
             stats: RagStats::default(),
+            raptor: None,
         }
     }
 
@@ -592,7 +628,17 @@ impl RagPipeline {
             config,
             debug_logger: logger,
             stats: RagStats::default(),
+            raptor: None,
         }
+    }
+
+    /// Search this tree of summaries too, when the `raptor` feature is on.
+    ///
+    /// Without a tree that feature does nothing: it is logged, and it is in
+    /// [`check_requirements`](Self::check_requirements) and not in the
+    /// `features_executed` of a result.
+    pub fn set_raptor_tree(&mut self, tree: Arc<crate::rag_methods::RaptorTree>) {
+        self.raptor = Some(tree);
     }
 
     /// Get the configuration
@@ -625,8 +671,8 @@ impl RagPipeline {
                 RagRequirement::EmbeddingModel => has_embeddings,
                 RagRequirement::GraphDatabase => has_graph,
                 RagRequirement::CrossEncoderModel => has_cross_encoder,
+                RagRequirement::PreprocessedCorpus => self.raptor.is_some(),
                 // These are data requirements, assume met if not checked
-                RagRequirement::PreprocessedCorpus => true,
                 RagRequirement::VisionModel => true,
                 RagRequirement::SynonymDictionary => true,
                 RagRequirement::DocumentHierarchy => true,
@@ -742,6 +788,7 @@ impl RagPipeline {
         stats.features_executed = features
             .enabled_features()
             .iter()
+            .filter(|name| **name != "raptor" || self.raptor.is_some())
             .map(|s| s.to_string())
             .collect();
 
@@ -1036,6 +1083,38 @@ impl RagPipeline {
                         Err(e) => return Err(RagPipelineError::RetrievalError(e)),
                     }
                 }
+            }
+        }
+
+        // The tree of summaries. The question as it was asked, and not its
+        // variants: they are to find chunks that say it with other words.
+        if features.raptor {
+            match (&self.raptor, queries.first()) {
+                (Some(tree), Some(query)) => {
+                    let start = Instant::now();
+                    match raptor_search(tree, query, embeddings, limit) {
+                        Ok(found) => {
+                            let level = |c: &RetrievedChunk| {
+                                c.metadata.get("raptor_level").and_then(|l| l.parse().ok())
+                            };
+                            let levels: Vec<usize> = found.iter().filter_map(level).collect();
+                            let leaves = levels.iter().filter(|l| **l == 0).count();
+                            debug.log_step(RagDebugStep::RaptorRetrieval {
+                                level: levels.iter().copied().max().unwrap_or(0),
+                                summaries_retrieved: levels.len() - leaves,
+                                leaf_chunks_retrieved: leaves,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                            });
+                            all_chunks.extend(found);
+                        }
+                        Err(e) if self.config.continue_on_error => {
+                            debug.log_warning("raptor", &e);
+                        }
+                        Err(e) => return Err(RagPipelineError::RetrievalError(e)),
+                    }
+                }
+                (None, _) => debug.log_warning("raptor", "no tree: see set_raptor_tree"),
+                (_, None) => {}
             }
         }
 
@@ -2649,6 +2728,64 @@ mod tests {
             missing.is_empty(),
             "Fast tier should have no missing requirements"
         );
+    }
+
+    #[test]
+    fn a_question_about_the_whole_finds_a_summary() {
+        struct Chunks;
+        impl RetrievalCallback for Chunks {
+            fn keyword_search(&self, _: &str, _: usize) -> Result<Vec<RetrievedChunk>, String> {
+                Ok(vec![])
+            }
+            fn semantic_search(&self, _: &[f32], _: usize) -> Result<Vec<RetrievedChunk>, String> {
+                Ok(vec![])
+            }
+            fn get_chunk(&self, _: &str) -> Result<Option<RetrievedChunk>, String> {
+                Ok(None)
+            }
+        }
+        struct Summary;
+        impl crate::rag_methods::LlmGenerate for Summary {
+            fn generate(&self, _: &str, _: usize) -> Result<String, String> {
+                Ok("ships of several kinds".to_string())
+            }
+            fn model_name(&self) -> &str {
+                "summary"
+            }
+        }
+        let features = RagFeatures {
+            raptor: true,
+            fts_search: true,
+            ..RagFeatures::none()
+        };
+        let mut pipeline = RagPipeline::new(RagTierConfig::with_features(features));
+        let missing = |p: &RagPipeline| {
+            let missing = p.check_requirements(true, true, true);
+            missing.contains(&RagRequirement::PreprocessedCorpus)
+        };
+        let ran = |r: &RagPipelineResult| r.stats.features_executed.contains(&"raptor".to_string());
+        assert!(missing(&pipeline));
+        let without = pipeline
+            .process("kinds of ships", &MockLlm, None, &Chunks, None)
+            .unwrap();
+        assert!(without.chunks.is_empty() && !ran(&without));
+
+        let chunks = [("a", "the Aurora is small"), ("b", "the Hull is a hauler")]
+            .map(|(id, text)| (id.to_string(), text.to_string()));
+        let tree = crate::rag_methods::RaptorRetriever::new(Default::default())
+            .build(&chunks, &Summary, None)
+            .unwrap();
+        pipeline.set_raptor_tree(Arc::new(tree.result));
+        assert!(!missing(&pipeline));
+        let with = pipeline
+            .process("kinds of ships", &MockLlm, None, &Chunks, None)
+            .unwrap();
+        assert_eq!(with.chunks[0].metadata["raptor_level"], "1");
+        assert!(with.context.contains("several kinds") && ran(&with));
+        let detail = pipeline
+            .process("Aurora", &MockLlm, None, &Chunks, None)
+            .unwrap();
+        assert_eq!(detail.chunks[0].chunk_id, "a");
     }
 
     #[test]

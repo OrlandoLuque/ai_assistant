@@ -3298,7 +3298,6 @@ mod flags_that_govern_nothing {
         "memory_augmented",
         "multi_layer_graph",
         "multimodal",
-        "raptor",
         "self_query_filter",
         "semantic_dedup_fusion",
         "topic_matching",

@@ -2048,6 +2048,7 @@ pub use rag_methods::{
     RaptorConfig,
     RaptorNode,
     RaptorRetriever,
+    RaptorTree,
     Relationship,
     RetrievalStrategy,
     RrfConfig,
