@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v599 (2026-12-31) - V715: el `/mcp` del servidor axum cambiaba una configuracion que no usaba nadie (0.2.682)
+
+Sus herramientas trabajaban sobre una copia con los valores de fabrica, y decian que el cambio estaba hecho.
+
+### Que cambia
+
+- Leen la configuracion del servidor, que se cambia con `POST /config`, y las de evaluacion preguntan a su modelo.
+- `eval.create_dataset` recibe los problemas: antes se los inventaba.
+- Una herramienta sin descripcion, que el protocolo permite, ya no impide conectar el servidor que la tiene.
+
+**Verificacion:** 2 mutaciones (`mcp_that_only_reads`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v598 (2026-12-31) - V714: dos agentes podian recibir la misma tarea (0.2.681)
 
 `assign_task` no miraba si ya la hacia alguien.

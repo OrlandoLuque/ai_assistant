@@ -1,0 +1,24 @@
+# El MCP del servidor axum ensena su configuracion y no la cambia.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_that_only_reads.toml
+
+features = "full,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server_axum.rs"
+invariant = "solo lee"
+before = '''register_config_tools(&mut mcp, config.clone(), false);'''
+after = '''register_config_tools(&mut mcp, config.clone(), true);'''
+occurrences = 1
+filter = "the_mcp_of_the_server_shows"
+
+[[mutation]]
+id = "M2"
+file = "src/server_axum.rs"
+invariant = "y lo de ahora"
+before = '''        *seen = ass.config.clone();'''
+after = '''        let _ = &mut *seen;'''
+occurrences = 1
+filter = "the_mcp_of_the_server_shows"

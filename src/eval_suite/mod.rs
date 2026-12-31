@@ -65,6 +65,38 @@ pub use config_search::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// A problem as `eval.create_dataset` receives it.
+#[cfg(feature = "tools")]
+fn problem_from(id: &str, given: &serde_json::Value) -> Result<BenchmarkProblem, String> {
+    let text = |key: &str| {
+        let value = given.get(key)?;
+        let text = value.as_str().map(str::to_string);
+        text.or_else(|| value.as_f64().map(|n| n.to_string()))
+            .filter(|text| !text.trim().is_empty())
+    };
+    let question = text("question").ok_or(format!("{id}: \"question\" is missing"))?;
+    let answer = text("answer").ok_or(format!("{id}: \"answer\" is missing"))?;
+    if let Some(options) = given.get("options") {
+        let options: Vec<&str> = options
+            .as_array()
+            .map(|options| options.iter().filter_map(|o| o.as_str()).collect())
+            .unwrap_or_default();
+        if options.len() < 2 {
+            return Err(format!("{id}: \"options\" needs two texts or more"));
+        }
+        let letter = answer.trim().to_uppercase();
+        let place = ('A'..='Z').position(|c| letter == c.to_string());
+        if !place.is_some_and(|place| place < options.len()) {
+            return Err(format!("{id}: \"{answer}\" is not the letter of an option"));
+        }
+        return Ok(make_mc_problem(id, &question, options, &letter));
+    }
+    let number = answer.trim().parse().map_err(|_| {
+        format!("{id}: without \"options\" the answer is a number, not \"{answer}\"")
+    })?;
+    Ok(make_numeric_problem(id, &question, number, 1e-6))
+}
+
 /// Register MCP tools for benchmark evaluation.
 ///
 /// Provides 6 MCP tools for running benchmarks, comparing model results,
@@ -123,7 +155,7 @@ pub fn register_eval_tools(
     server.register_tool(
         McpTool::new(
             "eval.create_dataset",
-            "Create an inline benchmark dataset with custom problems",
+            "Create a benchmark dataset with the problems you give",
         )
         .with_property("name", "string", "Dataset name", true)
         .with_property(
@@ -133,25 +165,26 @@ pub fn register_eval_tools(
             false,
         )
         .with_property(
-            "num_problems",
-            "number",
-            "Number of sample multiple-choice problems to generate (default 5)",
-            false,
+            "problems",
+            "array",
+            "The problems, each {\"question\", \"answer\", \"options\"}: with options (\"A) ...\", \"B) ...\") the answer is a letter; without them, a number",
+            true,
         ),
         move |args| {
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing required parameter: name")?;
-            let num = args
-                .get("num_problems")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(5) as usize;
+            let given = args
+                .get("problems")
+                .and_then(|v| v.as_array())
+                .filter(|problems| !problems.is_empty())
+                .ok_or("Missing required parameter: problems, with at least one")?;
 
             let suite_type = match args
                 .get("suite_type")
                 .and_then(|v| v.as_str())
-                .unwrap_or("mmlu")
+                .unwrap_or("custom")
             {
                 "humaneval" => BenchmarkSuiteType::HumanEval,
                 "mbpp" => BenchmarkSuiteType::Mbpp,
@@ -161,16 +194,11 @@ pub fn register_eval_tools(
                 other => BenchmarkSuiteType::Custom(other.to_string()),
             };
 
-            // Generate sample problems
-            let mut problems = Vec::new();
-            for i in 0..num {
-                problems.push(make_mc_problem(
-                    &format!("{}-{}", name, i + 1),
-                    &format!("Sample question {} for {}", i + 1, name),
-                    vec!["A) Option A", "B) Option B", "C) Option C", "D) Option D"],
-                    "A",
-                ));
-            }
+            let problems = given
+                .iter()
+                .enumerate()
+                .map(|(i, problem)| problem_from(&format!("{}-{}", name, i + 1), problem))
+                .collect::<Result<Vec<_>, String>>()?;
 
             let dataset = BenchmarkDataset::from_problems(name, suite_type, problems);
             let problem_count = dataset.len();
@@ -485,6 +513,12 @@ mod tests {
         resp.result.unwrap_or_default()
     }
 
+    fn some_problems(count: usize) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|i| serde_json::json!({ "question": format!("{i} + 1?"), "answer": i + 1 }))
+            .collect()
+    }
+
     fn extract_eval_text(result: &serde_json::Value) -> serde_json::Value {
         if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
             if let Some(first) = content.first() {
@@ -515,7 +549,7 @@ mod tests {
             "eval.create_dataset",
             serde_json::json!({
                 "name": "test-ds",
-                "num_problems": 3,
+                "problems": some_problems(3),
             }),
         );
         let data = extract_eval_text(&result);
@@ -533,7 +567,7 @@ mod tests {
             "eval.create_dataset",
             serde_json::json!({
                 "name": "bench-1",
-                "num_problems": 3,
+                "problems": some_problems(3),
             }),
         );
         // Run benchmark
@@ -557,7 +591,7 @@ mod tests {
         call_eval_tool(
             &server,
             "eval.create_dataset",
-            serde_json::json!({"name": "ds-get", "num_problems": 2}),
+            serde_json::json!({"name": "ds-get", "problems": some_problems(2)}),
         );
         let run_result = call_eval_tool(
             &server,
@@ -599,7 +633,7 @@ mod tests {
         call_eval_tool(
             &server,
             "eval.create_dataset",
-            serde_json::json!({"name": "ds-cmp", "num_problems": 3}),
+            serde_json::json!({"name": "ds-cmp", "problems": some_problems(3)}),
         );
         let r1 = extract_eval_text(&call_eval_tool(
             &server,
@@ -635,7 +669,7 @@ mod tests {
         call_eval_tool(
             &server,
             "eval.create_dataset",
-            serde_json::json!({"name": "ds-rpt", "num_problems": 2}),
+            serde_json::json!({"name": "ds-rpt", "problems": some_problems(2)}),
         );
         let r1 = extract_eval_text(&call_eval_tool(
             &server,
@@ -665,7 +699,7 @@ mod tests {
         call_eval_tool(
             &server,
             "eval.create_dataset",
-            serde_json::json!({"name": "ds-cfg", "num_problems": 2}),
+            serde_json::json!({"name": "ds-cfg", "problems": some_problems(2)}),
         );
 
         // First run with model-a

@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex};
 
 /// Register MCP tools for runtime routing management on the given server.
 ///
+/// They work on the `pipeline` they are given. The one of the `/mcp` of the axum server
+/// is only for its clients: the chat of that server does not route with it.
+///
 /// Tools registered:
 /// - `routing.get_stats` — Bandit statistics (arms, pulls, rewards per task type)
 /// - `routing.add_arm` — Add a model arm (global or per-task)

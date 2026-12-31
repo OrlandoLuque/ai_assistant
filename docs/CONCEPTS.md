@@ -3869,7 +3869,7 @@ There is no single tokenizer that gives every provider's identifiers.
 
 **Configuration tools** (`register_config_tools`): `config.get`, `config.set`, `config.list_providers`, `config.validate`, `config.get_provider_url` and `config.can_write`. Writing is refused unless you allow it, and no tool reads or changes an API key.
 
-**Evaluation tools** (`register_eval_tools`, with your call to the model): `eval.list_suites`, `eval.create_dataset`, `eval.run`, `eval.get_result`, `eval.compare` and `eval.report`. The datasets created over MCP have placeholder questions: they test the wiring, not a model.
+**Evaluation tools** (`register_eval_tools`, with your call to the model): `eval.list_suites`, `eval.create_dataset`, `eval.run`, `eval.get_result`, `eval.compare` and `eval.report`. `eval.create_dataset` takes the problems: a question, its options if it has them, and the right answer.
 
 **Related concepts**: [79. MCP v2 Streamable HTTP](#79-mcp-v2-streamable-http-transport), [95. MCP Elicitation](#95-mcp-elicitation), [167. Benchmark Suite Ecosystem](#167-benchmark-suite-ecosystem)
 

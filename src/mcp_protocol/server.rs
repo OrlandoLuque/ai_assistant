@@ -51,6 +51,11 @@ impl McpServer {
         });
     }
 
+    #[cfg(feature = "server-axum")]
+    pub(crate) fn tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
     /// Register a resource
     pub fn register_resource<F>(&mut self, resource: McpResource, handler: F)
     where

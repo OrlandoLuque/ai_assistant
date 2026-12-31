@@ -10583,7 +10583,7 @@ Twelve MCP tools to look at the configuration and to run an evaluation from a cl
 | Tool | Description |
 |------|-------------|
 | `eval.list_suites` | The kinds of suite the crate knows, with a description |
-| `eval.create_dataset` | Creates a dataset of **placeholder** questions (`Sample question 1`, always answered by A). It tests the wiring, not a model |
+| `eval.create_dataset` | Creates a dataset with the problems you give: `question`, `answer` and, if it is multiple choice, `options` |
 | `eval.run` | Runs the model over a dataset created before |
 | `eval.get_result` | The result of a run |
 | `eval.compare` | Compares two or more runs |

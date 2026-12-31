@@ -202,6 +202,8 @@ pub struct McpPaginationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpTool {
     pub name: String,
+    /// Optional in the protocol: empty if the server gives none.
+    #[serde(default)]
     pub description: String,
     #[serde(rename = "inputSchema")]
     pub input_schema: serde_json::Value,

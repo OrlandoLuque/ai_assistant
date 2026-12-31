@@ -80,6 +80,9 @@ pub struct AppState {
     pub budget_manager: Option<Arc<Mutex<crate::cost::BudgetManager>>>,
     /// Model registry for virtual models and publish control.
     pub model_registry: Arc<crate::virtual_model::ModelRegistry>,
+    /// The configuration that the tools of `/mcp` see. `POST /config` changes both.
+    #[cfg(feature = "tools")]
+    pub(crate) tools_config: Arc<Mutex<crate::AiConfig>>,
     /// Optional cluster manager (behind `server-cluster` feature).
     #[cfg(feature = "server-cluster")]
     pub cluster: Option<Arc<crate::cluster::ClusterManager>>,
@@ -1355,6 +1358,11 @@ async fn set_config_handler(
         ass.config.temperature = temp as f32;
     }
 
+    #[cfg(feature = "tools")]
+    {
+        let mut seen = state.tools_config.lock().unwrap_or_else(|e| e.into_inner());
+        *seen = ass.config.clone();
+    }
     drop(ass);
     Ok(Json(serde_json::json!({"status": "updated"})))
 }
@@ -2851,6 +2859,9 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
         .as_ref()
         .map(|rl| Arc::new(AxumRateLimiter::new(rl.requests_per_minute, 60)));
 
+    #[cfg(feature = "tools")]
+    let tools_config = Arc::new(Mutex::new(assistant.config.clone()));
+
     AppState {
         assistant: Arc::new(tokio::sync::Mutex::new(assistant)),
         guardrail_pipeline: config.guardrail_pipeline.clone(),
@@ -2863,7 +2874,9 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
         #[cfg(feature = "server-cluster")]
         cluster: None,
         #[cfg(feature = "tools")]
-        mcp_server: Some(build_unified_mcp_server()),
+        mcp_server: Some(build_unified_mcp_server(tools_config.clone())),
+        #[cfg(feature = "tools")]
+        tools_config,
         #[cfg(feature = "distributed-network")]
         log_collector: Some(Arc::new(tokio::sync::Mutex::new(
             crate::distributed_log::LogCollector::new(mesh_node_id(), Default::default()),
@@ -2885,9 +2898,10 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
 /// - Configuration file tools (feature: tools)
 /// - Eval suite tools (feature: eval-suite)
 #[cfg(feature = "tools")]
-fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpServer>> {
+fn build_unified_mcp_server(
+    config: Arc<Mutex<crate::AiConfig>>,
+) -> Arc<std::sync::RwLock<crate::mcp_protocol::McpServer>> {
     let mut mcp = crate::mcp_protocol::McpServer::new("ai_assistant", env!("CARGO_PKG_VERSION"));
-    let mut tool_count = 0u32;
 
     // ── Docker/Container tools ──────────────────────────────────────
     #[cfg(all(feature = "containers", feature = "tools"))]
@@ -2897,8 +2911,7 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
             if let Ok(executor) = ContainerExecutor::new(ContainerConfig::default()) {
                 let exec_arc = std::sync::Arc::new(std::sync::RwLock::new(executor));
                 crate::mcp_docker_tools::register_mcp_docker_tools(&mut mcp, exec_arc);
-                tool_count += 8;
-                log::info!("MCP: +8 Docker tools");
+                log::info!("MCP: Docker tools");
             }
         }
     }
@@ -2910,16 +2923,14 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
         let verifier = Box::new(MfccSpeakerVerifier::new());
         let gate = std::sync::Arc::new(std::sync::Mutex::new(SpeakerGate::new(verifier, 0.65)));
         crate::mcp_voice_tools::register_voice_tools(&mut mcp, gate);
-        tool_count += 5;
-        log::info!("MCP: +5 Voice speaker tools");
+        log::info!("MCP: Voice speaker tools");
 
         // Voice cloning tools (ElevenLabs/XTTS)
         if let Ok(provider) = crate::speech::ElevenLabsCloneProvider::from_env() {
             let clone_arc: std::sync::Arc<std::sync::Mutex<dyn crate::speech::VoiceCloneProvider>> =
                 std::sync::Arc::new(std::sync::Mutex::new(provider));
             crate::mcp_voice_tools::register_voice_clone_tools(&mut mcp, clone_arc);
-            tool_count += 3;
-            log::info!("MCP: +3 Voice cloning tools (ElevenLabs)");
+            log::info!("MCP: Voice cloning tools (ElevenLabs)");
         }
     }
 
@@ -2933,8 +2944,7 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
                 crate::mcp_home_tools::HomeAssistantBackend::new(&ha_config),
             ));
         crate::mcp_home_tools::register_home_tools(&mut mcp, ha_backend);
-        tool_count += 10;
-        log::info!("MCP: +10 Home automation tools");
+        log::info!("MCP: Home automation tools");
     }
 
     // Note: Agent management tools (mcp_agent_tools) require an AgentPool
@@ -2952,8 +2962,7 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
         if let Ok(store) = crate::mcp_task_tools::UserTaskStore::open(&task_db) {
             let store_arc = std::sync::Arc::new(std::sync::Mutex::new(store));
             crate::mcp_task_tools::register_task_tools(&mut mcp, store_arc);
-            tool_count += 7;
-            log::info!("MCP: +7 Task management tools");
+            log::info!("MCP: Task management tools");
         }
     }
 
@@ -2963,8 +2972,7 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
             crate::event_source::EventSourceManager::new(),
         ));
         crate::mcp_event_tools::register_event_tools(&mut mcp, manager);
-        tool_count += 5;
-        log::info!("MCP: +5 Event subscription tools");
+        log::info!("MCP: Event subscription tools");
     }
 
     // ── Routing configuration tools ─────────────────────────────────
@@ -2975,16 +2983,14 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
             crate::advanced_routing::RoutingPipeline::new(bandit_config, pipeline_config),
         ));
         crate::advanced_routing::register_routing_tools(&mut mcp, pipeline);
-        tool_count += 11;
-        log::info!("MCP: +11 Routing configuration tools");
+        log::info!("MCP: Routing configuration tools");
     }
 
     // ── Configuration tools ─────────────────────────────────────────
     {
-        let config = std::sync::Arc::new(std::sync::Mutex::new(crate::AiConfig::default()));
-        crate::config_file::register_config_tools(&mut mcp, config, true);
-        tool_count += 4;
-        log::info!("MCP: +4 Configuration tools");
+        // To read: what changes the configuration of a server is `POST /config`
+        crate::config_file::register_config_tools(&mut mcp, config.clone(), false);
+        log::info!("MCP: Configuration tools");
     }
 
     // ── Eval suite tools ────────────────────────────────────────────
@@ -2992,26 +2998,23 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
     {
         // `register_eval_tools` takes a generator closure `Fn(&str) ->
         // Result<String, String>` that produces a model response for an
-        // eval prompt. Wire it to the configured provider (default config,
-        // consistent with the other MCP backends registered here).
+        // eval prompt: here, the model of the server.
         let generator: std::sync::Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync> =
-            std::sync::Arc::new(|prompt: &str| {
-                let config = crate::AiConfig::default();
+            std::sync::Arc::new(move |prompt: &str| {
+                let config = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let messages = [crate::ChatMessage::user(prompt)];
                 crate::providers::generate_response(&config, &messages, "")
                     .map_err(|e| e.to_string())
             });
         crate::eval_suite::register_eval_tools(&mut mcp, generator);
-        tool_count += 3;
-        log::info!("MCP: +3 Eval suite tools");
+        log::info!("MCP: Eval suite tools");
     }
 
     // ── Research tools ──────────────────────────────────────────────
     #[cfg(feature = "research")]
     {
         crate::mcp_protocol::research_tools::register_research_tools(&mut mcp);
-        tool_count += 6;
-        log::info!("MCP: +6 Research tools");
+        log::info!("MCP: Research tools");
     }
 
     // ── Verification tools ─────────────────────────────────────────
@@ -3115,11 +3118,10 @@ fn build_unified_mcp_server() -> Arc<std::sync::RwLock<crate::mcp_protocol::McpS
             },
         );
 
-        tool_count += 3;
-        log::info!("MCP: +3 Verification tools");
+        log::info!("MCP: Verification tools");
     }
 
-    log::info!("MCP unified server: {} total tools registered", tool_count);
+    log::info!("MCP unified server: {} tools", mcp.tool_count());
     Arc::new(std::sync::RwLock::new(mcp))
 }
 
@@ -4752,6 +4754,33 @@ mod tests {
         assert!(matches!(refused, Err(AppError::UnprocessableEntity(_))));
         let body = serde_json::json!({"entries": [{"entry_type": "article"}]});
         assert!(bibtex_export_handler(Json(body)).await.is_err());
+    }
+
+    #[cfg(feature = "tools")]
+    #[tokio::test]
+    async fn the_mcp_of_the_server_shows_its_configuration_and_does_not_change_it() {
+        let mut assistant = AiAssistant::new();
+        assistant.config.selected_model = "one".to_string();
+        let state = build_app_state(ServerConfig::default(), assistant);
+        let ask = |tool: &str, args: serde_json::Value| {
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": tool, "arguments": args}});
+            let state = state.clone();
+            async move {
+                let answer = mcp_handler(State(state), body.to_string()).await;
+                let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+                String::from_utf8(bytes.unwrap().to_vec()).unwrap()
+            }
+        };
+        let get = || ask("config.get", serde_json::json!({}));
+        assert!(get().await.contains("one"));
+        let set = serde_json::json!({"field": "model", "value": "two"});
+        assert!(ask("config.set", set).await.contains("disabled"));
+        let update = Json(serde_json::json!({"model": "three"}));
+        let _ = set_config_handler(State(state.clone()), update)
+            .await
+            .unwrap();
+        assert!(get().await.contains("three"));
     }
 
     #[cfg(all(feature = "tools", feature = "eval"))]
