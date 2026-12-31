@@ -573,6 +573,7 @@ impl AutonomousAgent {
         }
 
         // Main loop
+        let mut under_way = false;
         loop {
             if self.iteration >= self.config.max_iterations {
                 self.state = AgentState::Failed("Max iterations reached".into());
@@ -590,9 +591,22 @@ impl AutonomousAgent {
                 return Err(reason);
             }
 
-            // Check cancellation token
-            if let Some(ref token) = self.cancellation_token {
-                if token.load(Ordering::Relaxed) {
+            // A row that was under way and is now blocked is a pause. One that
+            // was blocked from the start waits for another task: not for us to
+            // decide.
+            let row = self.row_status();
+            under_way |= row == Some(crate::task_planning::StepStatus::InProgress);
+            if under_way {
+                while self.row_status() == Some(crate::task_planning::StepStatus::Blocked)
+                    && !self.told_to_stop()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+
+            // Check cancellation: the token, or the row of the board
+            {
+                if self.told_to_stop() {
                     self.state = AgentState::Failed("Cancelled".into());
                     let elapsed = now_millis() - self.start_time;
                     return Ok(AgentResult {
@@ -1356,6 +1370,48 @@ impl AutonomousAgent {
     /// Get current iteration count.
     pub fn iteration(&self) -> usize {
         self.iteration
+    }
+
+    /// Follow this row of a shared board from the next run on: the agent
+    /// writes its progress there, stops if the row is cancelled and waits while
+    /// it is paused.
+    pub fn follow_task(&mut self, board: Arc<RwLock<TaskBoard>>, task_id: impl Into<String>) {
+        self.task_board = Some(board);
+        self.current_task_id = Some(task_id.into());
+    }
+
+    /// Ask through this manager, if the agent has none of its own: its
+    /// questions, and the approvals its policy wants.
+    pub fn ask_through(&mut self, manager: &Arc<InteractionManager>) {
+        if self.interaction.is_some() {
+            return;
+        }
+        self.interaction = Some(Arc::clone(manager));
+        let approval = Arc::new(crate::user_interaction::InteractionApproval::new(
+            Arc::clone(manager),
+            self.config.name.clone(),
+        ));
+        if let Ok(mut sandbox) = self.sandbox.write() {
+            if !sandbox.has_approval_handler() {
+                sandbox.set_approval_handler(approval);
+            }
+        }
+    }
+
+    /// The status of its row on the board, if it follows one.
+    fn row_status(&self) -> Option<crate::task_planning::StepStatus> {
+        let (board, id) = (self.task_board.as_ref()?, self.current_task_id.as_ref()?);
+        let board = board.read().unwrap_or_else(|e| e.into_inner());
+        board.plan().find_step(id).map(|step| step.status.clone())
+    }
+
+    /// Whether somebody asked it to stop, by any of the three ways there are.
+    fn told_to_stop(&self) -> bool {
+        self.cancellation_token
+            .as_ref()
+            .is_some_and(|token| token.load(Ordering::Relaxed))
+            || self.control.as_ref().is_some_and(|c| c.is_cancelled())
+            || self.row_status() == Some(crate::task_planning::StepStatus::Skipped)
     }
 
     /// The tools called in this run so far, in order.

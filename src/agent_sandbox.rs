@@ -97,6 +97,11 @@ impl SandboxValidator {
         }
     }
 
+    /// Whether there is somebody to ask.
+    pub fn has_approval_handler(&self) -> bool {
+        self.approval_handler.is_some()
+    }
+
     /// Set the approval handler.
     pub fn set_approval_handler(&mut self, handler: Arc<dyn ApprovalHandler>) {
         self.approval_handler = Some(handler);

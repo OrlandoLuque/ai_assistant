@@ -3923,8 +3923,9 @@ let architect = AutonomousAgent::builder("architect", model.clone()).build();
 let developer = AutonomousAgent::builder("developer", model.clone()).build();
 let reviewer = AutonomousAgent::builder("reviewer", model.clone()).build();
 
-// `None`: the session's own interaction manager approves automatically. The agents do
-// not use it: give each one its own with `.interaction(..)` on its builder.
+// `None`: nobody answers for the user, and what needs approval is refused. Give a
+// `UserInteractionHandler` and the agents ask it, except those built with a manager of
+// their own.
 let mut session = MultiAgentSession::new("Build a web app", OrchestrationStrategy::BestFit, None);
 session.add_agent(architect, AgentRole::Analyst);
 session.add_agent(developer, AgentRole::Executor);
@@ -3933,7 +3934,7 @@ let output = session.run_agent("developer", "Write the login endpoint")?;
 assert_eq!(output, "The login endpoint is written.");
 ```
 
-The session is built directly: `AiAssistant` has no method that creates one (this section showed a `create_multi_agent_session` that never existed). The agents do not talk to each other through it. `run_agent` runs one agent on one description and adds a row to the board; it does not mark the orchestrator's task as done, so `summary().progress` does not move on its own.
+The session is built directly: `AiAssistant` has no method that creates one (this section showed a `create_multi_agent_session` that never existed). The agents do not talk to each other through it. `run_agent` runs one agent on a description of yours, with a row on the board. `add_task` and `run_tasks` go through the orchestrator: they respect dependencies and priority, and move `summary().progress`.
 
 ### Distributed Agents
 
@@ -12766,8 +12767,12 @@ let fixer = AutonomousAgent::builder("fixer", generator.clone())
 
 session.add_agent(reviewer, AgentRole::Reviewer);
 session.add_agent(fixer, AgentRole::Executor);
-// The session has a TaskBoard and an InteractionManager of its own. It does
-// not hand them to the agents: give each agent its own when you build it.
+session.add_task(ai_assistant::AgentTask::new("review", "Review src/auth.rs"));
+// Assigns what waits and runs it, one task after another. Each agent writes its progress
+// on the session's TaskBoard, and pausing or cancelling the row there pauses or stops it.
+for (task, outcome) in session.run_tasks() {
+    println!("{task}: {outcome:?}");
+}
 ```
 
 ---

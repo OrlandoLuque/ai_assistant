@@ -2221,8 +2221,9 @@ let architect = AutonomousAgent::builder("architect", model.clone()).build();
 let developer = AutonomousAgent::builder("developer", model.clone()).build();
 let reviewer = AutonomousAgent::builder("reviewer", model.clone()).build();
 
-// `None`: the session's own interaction manager approves automatically. The agents do
-// not use it: give each one its own with `.interaction(..)` on its builder.
+// `None`: nobody answers for the user, and what needs approval is refused. Give a
+// `UserInteractionHandler` and the agents ask it, except those built with a manager of
+// their own.
 let mut session = MultiAgentSession::new("Build a web app", OrchestrationStrategy::BestFit, None);
 session.add_agent(architect, AgentRole::Analyst);
 session.add_agent(developer, AgentRole::Executor);
@@ -5707,8 +5708,12 @@ let fixer = AutonomousAgent::builder("fixer", generator.clone())
 
 session.add_agent(reviewer, AgentRole::Reviewer);
 session.add_agent(fixer, AgentRole::Executor);
-// The session has a TaskBoard and an InteractionManager of its own. It does
-// not hand them to the agents: give each agent its own when you build it.
+session.add_task(ai_assistant::AgentTask::new("review", "Review src/auth.rs"));
+// Assigns what waits and runs it, one task after another. Each agent writes its progress
+// on the session's TaskBoard, and pausing or cancelling the row there pauses or stops it.
+for (task, outcome) in session.run_tasks() {
+    println!("{task}: {outcome:?}");
+}
     #[allow(unreachable_code)]
     Ok(())
 }

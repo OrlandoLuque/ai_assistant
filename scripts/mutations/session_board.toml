@@ -1,0 +1,15 @@
+# Cancelar la fila para al agente.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/session_board.toml
+
+features = "full"
+filter = "agent"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+filter = "agent"
+invariant = "la fila cancelada para"
+before = '''            || self.row_status() == Some(crate::task_planning::StepStatus::Skipped)'''
+after = '''            || self.row_status().is_some_and(|_| false)'''
+occurrences = 1

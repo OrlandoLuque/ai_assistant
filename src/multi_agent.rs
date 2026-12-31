@@ -687,8 +687,10 @@ use crate::user_interaction::{AutoApproveHandler, InteractionManager, UserIntera
 /// A live multi-agent execution session combining:
 /// - An `AgentOrchestrator` for task/agent management
 /// - Multiple `AutonomousAgent`s for actual execution
-/// - A shared `TaskBoard` for live progress tracking
-/// - An `InteractionManager` for agent↔user communication
+/// - A shared `TaskBoard` for live progress tracking: a running agent writes its
+///   progress there, and pausing or cancelling its row pauses or stops it
+/// - An `InteractionManager` for agent↔user communication, which the agents use
+///   if the session was given a handler and they have no manager of their own
 /// - A `CommandProcessor` for interpreting user commands during execution
 #[cfg(feature = "autonomous")]
 pub struct MultiAgentSession {
@@ -700,6 +702,11 @@ pub struct MultiAgentSession {
     task_board: Arc<RwLock<TaskBoard>>,
     /// Shared interaction manager for all agents.
     interaction: Arc<InteractionManager>,
+    /// Whether there is a person behind `interaction`: a session without a
+    /// handler does not answer for one.
+    attended: bool,
+    /// The row of the board of each task of the orchestrator.
+    rows: HashMap<String, String>,
     /// Name of this session.
     name: String,
 }
@@ -736,11 +743,16 @@ pub struct MultiAgentSessionSummary {
 #[cfg(feature = "autonomous")]
 impl MultiAgentSession {
     /// Create a new multi-agent session.
+    ///
+    /// `handler` is who answers the agents: their questions, and the approvals
+    /// their policies want. With `None` there is nobody, and an agent without
+    /// a manager of its own gets no for an answer.
     pub fn new(
         name: impl Into<String>,
         strategy: OrchestrationStrategy,
         handler: Option<Arc<dyn UserInteractionHandler>>,
     ) -> Self {
+        let attended = handler.is_some();
         let handler: Arc<dyn UserInteractionHandler> = handler.unwrap_or_else(|| {
             Arc::new(AutoApproveHandler::new()) as Arc<dyn UserInteractionHandler>
         });
@@ -753,29 +765,43 @@ impl MultiAgentSession {
             agents: HashMap::new(),
             task_board,
             interaction,
+            attended,
+            rows: HashMap::new(),
             name: session_name,
         }
     }
 
     /// Add an autonomous agent to the session.
-    pub fn add_agent(&mut self, agent: AutonomousAgent, role: AgentRole) {
+    pub fn add_agent(&mut self, mut agent: AutonomousAgent, role: AgentRole) {
+        if self.attended {
+            agent.ask_through(&self.interaction);
+        }
         let name = agent.config().name.clone();
         let multi_agent = Agent::new(&name, &name, role);
         self.orchestrator.register_agent(multi_agent);
         self.agents.insert(name, agent);
     }
 
-    /// Add a task to the session.
+    /// Add a task to the session. [`run_tasks`](Self::run_tasks) runs it.
     pub fn add_task(&mut self, task: AgentTask) {
-        // Also add to task board
-        if let Ok(mut board) = self.task_board.write() {
-            let _ = board.execute_command(BoardCommand::AddTask {
-                title: task.description.clone(),
-                description: format!("Task {} (priority {})", task.id, task.priority),
-                priority: StepPriority::Medium,
-            });
-        }
+        let row = self.add_row(
+            task.description.clone(),
+            format!("Task {} (priority {})", task.id, task.priority),
+        );
+        self.rows.insert(task.id.clone(), row);
         self.orchestrator.add_task(task);
+    }
+
+    /// Put a row on the board and return its id.
+    fn add_row(&self, title: String, description: String) -> String {
+        let mut board = self.task_board.write().unwrap_or_else(|e| e.into_inner());
+        let _ = board.execute_command(BoardCommand::AddTask {
+            title,
+            description,
+            priority: StepPriority::Medium,
+        });
+        let added = board.plan().steps.last();
+        added.map(|step| step.id.clone()).unwrap_or_default()
     }
 
     /// Auto-assign tasks to idle agents using the orchestrator's strategy.
@@ -783,28 +809,101 @@ impl MultiAgentSession {
         self.orchestrator.auto_assign_tasks()
     }
 
-    /// Run a specific agent on its assigned task. Returns the agent's result.
+    /// Assign the tasks that wait and run them, one after another, until none
+    /// can be assigned. Each result is the task's id and what came of it.
+    ///
+    /// A task that depends on another runs after it. One whose agent fails is
+    /// marked as failed, and its agent gets no more work; what depends on it,
+    /// or finds no agent, stays pending, and `summary()` counts it.
+    pub fn run_tasks(&mut self) -> Vec<(String, Result<String, String>)> {
+        let mut results = Vec::new();
+        loop {
+            let assigned = self.auto_assign();
+            if assigned.is_empty() {
+                return results;
+            }
+            for (task_id, agent_name) in assigned {
+                let description = self
+                    .orchestrator
+                    .get_task(&task_id)
+                    .map(|task| task.description.clone())
+                    .unwrap_or_default();
+                let row = self.rows.get(&task_id).cloned().unwrap_or_default();
+                let result = self.run_on_row(&agent_name, &description, &row);
+                let _ = match &result {
+                    Ok(output) => self.orchestrator.complete_task(&task_id, output),
+                    Err(error) => self.orchestrator.fail_task(&task_id, error),
+                };
+                results.push((task_id, result));
+            }
+        }
+    }
+
+    /// Run a specific agent on a description of your own, which gets a row on
+    /// the board. The tasks of the session are for
+    /// [`run_tasks`](Self::run_tasks).
     pub fn run_agent(
         &mut self,
         agent_name: &str,
         task_description: &str,
     ) -> Result<String, String> {
-        // Update board progress
-        if let Ok(mut board) = self.task_board.write() {
-            let _ = board.execute_command(BoardCommand::AddTask {
-                title: format!("[{}] {}", agent_name, task_description),
-                description: String::new(),
-                priority: StepPriority::Medium,
-            });
+        if !self.agents.contains_key(agent_name) {
+            return Err(format!("Agent '{}' not found", agent_name));
         }
+        let row = self.add_row(
+            format!("[{}] {}", agent_name, task_description),
+            String::new(),
+        );
+        self.run_on_row(agent_name, task_description, &row)
+    }
 
+    /// Run an agent while its row says so: started, and then done, or
+    /// cancelled with a note that says why it failed.
+    fn run_on_row(
+        &mut self,
+        agent_name: &str,
+        description: &str,
+        row: &str,
+    ) -> Result<String, String> {
         let agent = self
             .agents
             .get_mut(agent_name)
             .ok_or_else(|| format!("Agent '{}' not found", agent_name))?;
-
-        let result = agent.run(task_description)?;
-        Ok(result.output)
+        let board = Arc::clone(&self.task_board);
+        let tell = |command: BoardCommand| {
+            let mut board = board.write().unwrap_or_else(|e| e.into_inner());
+            let _ = board.execute_command(command);
+        };
+        let cancelled = || {
+            let board = board.read().unwrap_or_else(|e| e.into_inner());
+            let step = board.plan().find_step(row);
+            step.is_some_and(|s| s.status == crate::task_planning::StepStatus::Skipped)
+        };
+        let id = row.to_string();
+        if cancelled() {
+            return Err("the task was cancelled".to_string());
+        }
+        tell(BoardCommand::AssignToAgent {
+            task_id: id.clone(),
+            agent_name: agent_name.to_string(),
+        });
+        tell(BoardCommand::StartTask { id: id.clone() });
+        agent.follow_task(Arc::clone(&self.task_board), row);
+        let result = agent.run(description).map(|result| result.output);
+        if cancelled() {
+            return Err("the task was cancelled".to_string());
+        }
+        match &result {
+            Ok(_) => tell(BoardCommand::CompleteTask { id }),
+            Err(error) => {
+                tell(BoardCommand::AddNote {
+                    task_id: id.clone(),
+                    note: format!("Failed: {error}"),
+                });
+                tell(BoardCommand::CancelTask { id });
+            }
+        }
+        result
     }
 
     /// Process a user command during session execution (pause, resume, cancel, status, etc.).
@@ -4709,6 +4808,98 @@ mod tests {
             session.add_task(AgentTask::new("task-1", "Do something"));
             let status = session.orchestrator.get_status();
             assert_eq!(status.total_tasks, 1);
+        }
+
+        /// An agent that says who it is and what it was asked.
+        fn echoing(name: &str) -> crate::autonomous_loop::AutonomousAgent {
+            let me = name.to_string();
+            let model: crate::autonomous_loop::AgentGenerator =
+                Arc::new(move |messages: &[LoopMessage], _| {
+                    format!("{me}: {}", messages.last().map_or("", |m| &m.content))
+                });
+            AutonomousAgentBuilder::new(name, model).build()
+        }
+
+        #[test]
+        fn the_tasks_of_a_session_run_in_order_and_the_board_says_so() {
+            let mut session = MultiAgentSession::new("s", OrchestrationStrategy::Sequential, None);
+            session.add_agent(echoing("worker"), AgentRole::Executor);
+            let mut second = AgentTask::new("second", "test it");
+            second.dependencies.push("first".to_string());
+            second.priority = 9;
+            session.add_task(second);
+            session.add_task(AgentTask::new("first", "write it"));
+            let results = session.run_tasks();
+            assert_eq!(
+                results,
+                [
+                    ("first".to_string(), Ok("worker: write it".to_string())),
+                    ("second".to_string(), Ok("worker: test it".to_string())),
+                ]
+            );
+            assert_eq!(session.summary().progress, 1.0);
+            let board = session.task_board().read().unwrap().summary();
+            assert_eq!((board.total_tasks, board.completed), (2, 2));
+        }
+
+        #[test]
+        fn cancelling_the_row_of_a_running_agent_stops_it() {
+            let mut session = MultiAgentSession::new("s", OrchestrationStrategy::Sequential, None);
+            let board = Arc::clone(session.task_board());
+            let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&turns);
+            let model: crate::autonomous_loop::AgentGenerator =
+                Arc::new(move |_: &[LoopMessage], _| {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut board = board.write().unwrap();
+                    board.execute_command(BoardCommand::CancelAll).unwrap();
+                    r#"[{"name": "no_such_tool", "arguments": {}}]"#.to_string()
+                });
+            session.add_agent(
+                AutonomousAgentBuilder::new("a", model)
+                    .max_iterations(5)
+                    .build(),
+                AgentRole::Executor,
+            );
+            let error = session.run_agent("a", "go on for ever").unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+            assert_eq!(turns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn an_agent_asks_the_person_of_the_session_and_nobody_answers_for_one() {
+            struct Person;
+            impl UserInteractionHandler for Person {
+                fn ask_user(
+                    &self,
+                    _: &str,
+                    _: crate::user_interaction::UserQuery,
+                ) -> crate::user_interaction::UserResponse {
+                    crate::user_interaction::UserResponse::Text("blue".to_string())
+                }
+                fn notify_user(&self, _: &str, _: &str, _: crate::user_interaction::NotifyLevel) {}
+                fn show_progress(&self, _: &str, _: &str, _: f64) {}
+            }
+            let asks = || {
+                let model: crate::autonomous_loop::AgentGenerator =
+                    Arc::new(|messages: &[LoopMessage], _| {
+                        let last = messages.last().map_or("", |m| m.content.as_str());
+                        if last == "blue" {
+                            return "it is blue".to_string();
+                        }
+                        r#"[{"name": "ask_user", "arguments": {"question": "colour?"}}]"#
+                            .to_string()
+                    });
+                AutonomousAgentBuilder::new("a", model).build()
+            };
+            let run = |handler: Option<Arc<dyn UserInteractionHandler>>| {
+                let mut session =
+                    MultiAgentSession::new("s", OrchestrationStrategy::Sequential, handler);
+                session.add_agent(asks(), AgentRole::Executor);
+                session.run_agent("a", "paint")
+            };
+            assert_eq!(run(Some(Arc::new(Person))).unwrap(), "it is blue");
+            assert!(run(None).unwrap_err().contains("interaction manager"));
         }
 
         #[test]

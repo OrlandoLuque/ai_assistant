@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v497 (2026-12-31) - V613: una sesion de varios agentes tenia un tablero que ninguno miraba (0.2.580)
+
+`MultiAgentSession` guardaba un tablero de tareas y un canal para preguntar a la persona, y
+sus agentes corrian sin ninguno de los dos.
+
+### Que cambia
+
+- Cada agente tiene su fila, con lo que va haciendo. Pausar o cancelar la fila pausa o para
+  al agente.
+- `run_tasks` hace las tareas pendientes del tablero.
+- Las preguntas y las aprobaciones de todos llegan al gestor de la sesion, si se le dio uno.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v496 (2026-12-31) - V612: la cola de prioridad de AgentPool no la atendia nadie (0.2.579)
 
 Se podian encolar tareas y ajustar umbrales, y nada las sacaba: `active_statuses` era siempre
