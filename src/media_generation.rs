@@ -12,10 +12,10 @@
 mod inner {
     use std::collections::HashMap;
     use std::fmt;
-    use std::io::Read as IoRead;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::error::{AiError, MediaGenerationError};
+    use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
     // -- SSRF protection helper --------------------------------------------------
 
@@ -35,6 +35,77 @@ mod inner {
             }
             None => true,
         }
+    }
+
+    // -- What every provider does with an answer ---------------------------------
+
+    fn failed(provider: &str, reason: String) -> AiError {
+        let provider = provider.to_string();
+        MediaGenerationError::GenerationFailed { provider, reason }.into()
+    }
+
+    /// Asks a provider for its JSON. A refusal is told apart by its status, and
+    /// keeps the reason the provider gives.
+    fn ask(
+        client: &dyn HttpClient,
+        request: HttpRequest,
+        provider: &str,
+    ) -> Result<serde_json::Value, AiError> {
+        // An image comes inside of the JSON, a third bigger than it is.
+        let request = request.max_body_bytes(100_000_000);
+        let response = client
+            .send(&request)
+            .map_err(|e| failed(provider, format!("transport error: {e:#}")))?;
+        if response.is_success() {
+            let json = response.json();
+            return json.map_err(|e| failed(provider, format!("failed to parse response: {e:#}")));
+        }
+
+        let text = String::from_utf8_lossy(&response.body).into_owned();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let said = [&json["error"]["message"], &json["message"], &json["detail"]];
+        let reason = said.into_iter().find_map(|said| said.as_str());
+        let reason = reason.map_or(text, String::from);
+        let code = response.status;
+        Err(match code {
+            401 | 403 => MediaGenerationError::ProviderUnavailable {
+                provider: provider.to_string(),
+                reason: format!("authentication failed (HTTP {code}): {reason}"),
+            }
+            .into(),
+            429 => failed(provider, format!("rate limited (HTTP 429): {reason}")),
+            400 => {
+                let lower = format!("{} {}", json["error"]["code"], reason).to_lowercase();
+                if lower.contains("content_policy") || lower.contains("safety") {
+                    MediaGenerationError::ContentPolicyViolation { reason }.into()
+                } else {
+                    MediaGenerationError::InvalidParams {
+                        param: "request".to_string(),
+                        reason: format!("bad request (HTTP 400): {reason}"),
+                    }
+                    .into()
+                }
+            }
+            _ => failed(provider, format!("HTTP {code}: {reason}")),
+        })
+    }
+
+    /// Brings an image from the address a provider gave, unless it is, or
+    /// redirects to, an internal one. More than 50 MB is an error, and not the
+    /// first 50 of them.
+    fn fetch_image(client: &dyn HttpClient, url: &str, provider: &str) -> Result<Vec<u8>, AiError> {
+        let check = |url: &str| match is_safe_url(url) {
+            true => Ok(()),
+            false => Err(anyhow::anyhow!(
+                "SSRF blocked: image URL points to a private/internal address"
+            )),
+        };
+        let request = HttpRequest::get(url)
+            .timeout(std::time::Duration::from_secs(60))
+            .max_body_bytes(50_000_000);
+        crate::ssrf::send_checked(client, request, &check)
+            .and_then(|response| response.error_for_status().map(|()| response.body))
+            .map_err(|e| failed(provider, format!("failed to download image: {e:#}")))
     }
 
     // -- Base64 decode helper (no external crate dependency) -------------------
@@ -410,146 +481,48 @@ mod inner {
                 "response_format": "b64_json"
             });
 
-            let response = ureq::post(&self.endpoint)
-                .header("Authorization", &format!("Bearer {}", self.api_key))
-                .header("Content-Type", "application/json")
-                .config()
-                .timeout_global(Some(std::time::Duration::from_secs(120)))
-                .build()
-                .send_json(&body);
+            let request = HttpRequest::post_json(&self.endpoint, &body)
+                .map_err(|e| failed(self.provider_name(), e.to_string()))?
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .timeout(std::time::Duration::from_secs(120));
+            let json = ask(&UreqClient, request, self.provider_name())?;
 
-            match response {
-                Ok(mut resp) if resp.status().is_success() => {
-                    let json: serde_json::Value = resp.body_mut().read_json().map_err(|e| {
-                        MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("failed to parse response: {}", e),
-                        }
-                    })?;
-
-                    let data = json["data"]
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: "no images in response".to_string(),
-                        })?;
-
-                    let revised_prompt = data["revised_prompt"].as_str().map(|s| s.to_string());
-
-                    let image_bytes = if let Some(b64) = data["b64_json"].as_str() {
-                        base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("base64 decode failed: {}", e),
-                        })?
-                    } else if let Some(url) = data["url"].as_str() {
-                        // SSRF protection: reject private/internal URLs
-                        if !is_safe_url(url) {
-                            return Err(MediaGenerationError::GenerationFailed {
-                                provider: self.provider_name().to_string(),
-                                reason:
-                                    "SSRF blocked: image URL points to a private/internal address"
-                                        .to_string(),
-                            }
-                            .into());
-                        }
-                        // Fetch image from URL
-                        let img_resp = ureq::get(url)
-                            .config()
-                            .timeout_global(Some(std::time::Duration::from_secs(60)))
-                            .http_status_as_error(false)
-                            .build()
-                            .call()
-                            .map_err(|e| MediaGenerationError::GenerationFailed {
-                                provider: self.provider_name().to_string(),
-                                reason: format!("failed to download image: {}", e),
-                            })?;
-                        let mut bytes = Vec::new();
-                        img_resp
-                            .into_body()
-                            .into_reader()
-                            .take(50_000_000) // 50MB limit
-                            .read_to_end(&mut bytes)
-                            .map_err(|e| MediaGenerationError::GenerationFailed {
-                                provider: self.provider_name().to_string(),
-                                reason: format!("failed to read image bytes: {}", e),
-                            })?;
-                        bytes
-                    } else {
-                        return Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: "response contains neither b64_json nor url".to_string(),
-                        }
-                        .into());
-                    };
-
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
-
-                    Ok(GeneratedImage {
-                        bytes: image_bytes,
-                        format: ImageFormat::Png,
-                        width: config.width,
-                        height: config.height,
-                        revised_prompt,
-                        seed: config.seed,
-                        generation_time_ms: elapsed_ms,
-                    })
-                }
-                // La peticion va con `http_status_as_error(false)`, asi que en
-                // ureq 3 el no-2xx llega aqui como `Ok` con el cuerpo intacto ---
-                // que es donde el proveedor explica por que rechazo la generacion.
-                // `Error::StatusCode` no lo lleva.
-                Ok(mut resp) => {
-                    let code = resp.status().as_u16();
-                    let body_text = resp.body_mut().read_to_string().unwrap_or_default();
-                    let reason =
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body_text) {
-                            json["error"]["message"]
-                                .as_str()
-                                .unwrap_or(&body_text)
-                                .to_string()
-                        } else {
-                            body_text
-                        };
-                    if code == 429 {
-                        Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("rate limited (HTTP 429): {}", reason),
-                        }
-                        .into())
-                    } else if code == 401 {
-                        Err(MediaGenerationError::ProviderUnavailable {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("authentication failed (HTTP 401): {}", reason),
-                        }
-                        .into())
-                    } else if code == 400 {
-                        // Check for content policy violations
-                        if reason.to_lowercase().contains("content_policy")
-                            || reason.to_lowercase().contains("safety")
-                        {
-                            Err(MediaGenerationError::ContentPolicyViolation { reason }.into())
-                        } else {
-                            Err(MediaGenerationError::InvalidParams {
-                                param: "request".to_string(),
-                                reason: format!("bad request (HTTP 400): {}", reason),
-                            }
-                            .into())
-                        }
-                    } else {
-                        Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("HTTP {}: {}", code, reason),
-                        }
-                        .into())
-                    }
-                }
-                Err(e) => Err(MediaGenerationError::GenerationFailed {
+            let data = json["data"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| MediaGenerationError::GenerationFailed {
                     provider: self.provider_name().to_string(),
-                    reason: format!("transport error: {}", e),
+                    reason: "no images in response".to_string(),
+                })?;
+
+            let revised_prompt = data["revised_prompt"].as_str().map(|s| s.to_string());
+
+            let image_bytes = if let Some(b64) = data["b64_json"].as_str() {
+                base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
+                    provider: self.provider_name().to_string(),
+                    reason: format!("base64 decode failed: {}", e),
+                })?
+            } else if let Some(url) = data["url"].as_str() {
+                fetch_image(&UreqClient, url, self.provider_name())?
+            } else {
+                return Err(MediaGenerationError::GenerationFailed {
+                    provider: self.provider_name().to_string(),
+                    reason: "response contains neither b64_json nor url".to_string(),
                 }
-                .into()),
-            }
+                .into());
+            };
+
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+
+            Ok(GeneratedImage {
+                bytes: image_bytes,
+                format: ImageFormat::Png,
+                width: config.width,
+                height: config.height,
+                revised_prompt,
+                seed: config.seed,
+                generation_time_ms: elapsed_ms,
+            })
         }
 
         fn provider_name(&self) -> &str {
@@ -656,107 +629,54 @@ mod inner {
             // Store aspect_ratio in metadata (not sent to API v1 but logged)
             let _aspect = aspect_ratio;
 
-            let response = ureq::post(&url)
-                .header("Authorization", &format!("Bearer {}", self.api_key))
-                .header("Content-Type", "application/json")
+            let request = HttpRequest::post_json(&url, &body)
+                .map_err(|e| failed(self.provider_name(), e.to_string()))?
+                .header("Authorization", format!("Bearer {}", self.api_key))
                 .header("Accept", "application/json")
-                .config()
-                .timeout_global(Some(std::time::Duration::from_secs(120)))
-                .http_status_as_error(false)
-                .build()
-                .send_json(&body);
+                .timeout(std::time::Duration::from_secs(120));
+            let json = ask(&UreqClient, request, self.provider_name())?;
 
-            match response {
-                Ok(mut resp) if resp.status().is_success() => {
-                    let json: serde_json::Value = resp.body_mut().read_json().map_err(|e| {
-                        MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("failed to parse response: {}", e),
-                        }
-                    })?;
-
-                    let artifacts = json["artifacts"]
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: "no artifacts in response".to_string(),
-                        })?;
-
-                    let finish_reason = artifacts["finishReason"].as_str().unwrap_or("");
-                    if finish_reason == "CONTENT_FILTERED" {
-                        return Err(MediaGenerationError::ContentPolicyViolation {
-                            reason: "content was filtered by Stability AI safety system"
-                                .to_string(),
-                        }
-                        .into());
-                    }
-
-                    let b64 = artifacts["base64"].as_str().ok_or_else(|| {
-                        MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: "no base64 data in artifact".to_string(),
-                        }
-                    })?;
-
-                    let image_bytes =
-                        base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("base64 decode failed: {}", e),
-                        })?;
-
-                    let seed_used = artifacts["seed"].as_u64();
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
-
-                    Ok(GeneratedImage {
-                        bytes: image_bytes,
-                        format: ImageFormat::Png,
-                        width: config.width,
-                        height: config.height,
-                        revised_prompt: None,
-                        seed: seed_used.or(config.seed),
-                        generation_time_ms: elapsed_ms,
-                    })
-                }
-                // La peticion va con `http_status_as_error(false)`, asi que en
-                // ureq 3 el no-2xx llega aqui como `Ok` con el cuerpo intacto ---
-                // que es donde el proveedor explica por que rechazo la generacion.
-                // `Error::StatusCode` no lo lleva.
-                Ok(mut resp) => {
-                    let code = resp.status().as_u16();
-                    let body_text = resp.body_mut().read_to_string().unwrap_or_default();
-                    let reason =
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body_text) {
-                            json["message"].as_str().unwrap_or(&body_text).to_string()
-                        } else {
-                            body_text
-                        };
-                    if code == 401 || code == 403 {
-                        Err(MediaGenerationError::ProviderUnavailable {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("authentication failed (HTTP {}): {}", code, reason),
-                        }
-                        .into())
-                    } else if code == 429 {
-                        Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("rate limited (HTTP 429): {}", reason),
-                        }
-                        .into())
-                    } else {
-                        Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("HTTP {}: {}", code, reason),
-                        }
-                        .into())
-                    }
-                }
-                Err(e) => Err(MediaGenerationError::GenerationFailed {
+            let artifacts = json["artifacts"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| MediaGenerationError::GenerationFailed {
                     provider: self.provider_name().to_string(),
-                    reason: format!("transport error: {}", e),
+                    reason: "no artifacts in response".to_string(),
+                })?;
+
+            let finish_reason = artifacts["finishReason"].as_str().unwrap_or("");
+            if finish_reason == "CONTENT_FILTERED" {
+                return Err(MediaGenerationError::ContentPolicyViolation {
+                    reason: "content was filtered by Stability AI safety system".to_string(),
                 }
-                .into()),
+                .into());
             }
+
+            let b64 = artifacts["base64"].as_str().ok_or_else(|| {
+                MediaGenerationError::GenerationFailed {
+                    provider: self.provider_name().to_string(),
+                    reason: "no base64 data in artifact".to_string(),
+                }
+            })?;
+
+            let image_bytes =
+                base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
+                    provider: self.provider_name().to_string(),
+                    reason: format!("base64 decode failed: {}", e),
+                })?;
+
+            let seed_used = artifacts["seed"].as_u64();
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+
+            Ok(GeneratedImage {
+                bytes: image_bytes,
+                format: ImageFormat::Png,
+                width: config.width,
+                height: config.height,
+                revised_prompt: None,
+                seed: seed_used.or(config.seed),
+                generation_time_ms: elapsed_ms,
+            })
         }
 
         fn provider_name(&self) -> &str {
@@ -958,52 +878,10 @@ mod inner {
                 "input": input
             });
 
-            let response = ureq::post(&self.endpoint)
-                .header("Authorization", &format!("Bearer {}", self.api_token))
-                .header("Content-Type", "application/json")
-                .config()
-                .timeout_global(Some(std::time::Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .build()
-                .send_json(&body);
-
-            match response {
-                Ok(mut resp) if resp.status().is_success() => {
-                    resp.body_mut().read_json().map_err(|e| {
-                        MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("failed to parse prediction response: {}", e),
-                        }
-                        .into()
-                    })
-                }
-                // La peticion va con `http_status_as_error(false)`, asi que en
-                // ureq 3 el no-2xx llega aqui como `Ok` con el cuerpo intacto ---
-                // que es donde el proveedor explica por que rechazo la generacion.
-                // `Error::StatusCode` no lo lleva.
-                Ok(mut resp) => {
-                    let code = resp.status().as_u16();
-                    let body_text = resp.body_mut().read_to_string().unwrap_or_default();
-                    if code == 401 || code == 403 {
-                        Err(MediaGenerationError::ProviderUnavailable {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("authentication failed (HTTP {}): {}", code, body_text),
-                        }
-                        .into())
-                    } else {
-                        Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("HTTP {}: {}", code, body_text),
-                        }
-                        .into())
-                    }
-                }
-                Err(e) => Err(MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: format!("transport error: {}", e),
-                }
-                .into()),
-            }
+            let request = HttpRequest::post_json(&self.endpoint, &body)
+                .map_err(|e| failed(self.provider_name(), e.to_string()))?
+                .header("Authorization", format!("Bearer {}", self.api_token));
+            ask(&UreqClient, request, self.provider_name())
         }
 
         /// Poll the prediction until it reaches a terminal state.
@@ -1013,47 +891,19 @@ mod inner {
                     std::thread::sleep(std::time::Duration::from_millis(self.poll_interval_ms));
                 }
 
-                let response = ureq::get(prediction_url)
-                    .header("Authorization", &format!("Bearer {}", self.api_token))
-                    .config()
-                    .timeout_global(Some(std::time::Duration::from_secs(30)))
-                    .build()
-                    .call();
+                let request = HttpRequest::get(prediction_url)
+                    .header("Authorization", format!("Bearer {}", self.api_token));
+                let json = ask(&UreqClient, request, self.provider_name())?;
 
-                match response {
-                    Ok(mut resp) => {
-                        let json: serde_json::Value = resp.body_mut().read_json().map_err(|e| {
-                            MediaGenerationError::GenerationFailed {
-                                provider: self.provider_name().to_string(),
-                                reason: format!("failed to parse poll response: {}", e),
-                            }
-                        })?;
-
-                        let status = json["status"].as_str().unwrap_or("");
-                        match status {
-                            "succeeded" => return Ok(json),
-                            "failed" | "canceled" => {
-                                let error_msg = json["error"]
-                                    .as_str()
-                                    .unwrap_or("unknown error")
-                                    .to_string();
-                                return Err(MediaGenerationError::GenerationFailed {
-                                    provider: self.provider_name().to_string(),
-                                    reason: format!("prediction {}: {}", status, error_msg),
-                                }
-                                .into());
-                            }
-                            // "starting", "processing" — continue polling
-                            _ => continue,
-                        }
+                match json["status"].as_str().unwrap_or("") {
+                    "succeeded" => return Ok(json),
+                    status @ ("failed" | "canceled") => {
+                        let said = json["error"].as_str().unwrap_or("unknown error");
+                        let reason = format!("prediction {status}: {said}");
+                        return Err(failed(self.provider_name(), reason));
                     }
-                    Err(e) => {
-                        return Err(MediaGenerationError::GenerationFailed {
-                            provider: self.provider_name().to_string(),
-                            reason: format!("poll request failed: {}", e),
-                        }
-                        .into());
-                    }
+                    // "starting", "processing" — continue polling
+                    _ => continue,
                 }
             }
 
@@ -1124,36 +974,7 @@ mod inner {
                     reason: "no output URL in prediction result".to_string(),
                 })?;
 
-            // SSRF protection: reject private/internal URLs
-            if !is_safe_url(output_url) {
-                return Err(MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "SSRF blocked: output URL points to a private/internal address"
-                        .to_string(),
-                }
-                .into());
-            }
-
-            let img_resp = ureq::get(output_url)
-                .config()
-                .timeout_global(Some(std::time::Duration::from_secs(60)))
-                .build()
-                .call()
-                .map_err(|e| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: format!("failed to download output image: {}", e),
-                })?;
-
-            let mut image_bytes = Vec::new();
-            img_resp
-                .into_body()
-                .into_reader()
-                .take(50_000_000) // 50MB limit
-                .read_to_end(&mut image_bytes)
-                .map_err(|e| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: format!("failed to read image bytes: {}", e),
-                })?;
+            let image_bytes = fetch_image(&UreqClient, output_url, self.provider_name())?;
 
             let elapsed_ms = start.elapsed().as_millis() as u64;
 
@@ -2263,6 +2084,43 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::http_client::{CannedHttpClient, MockHttpServer};
+
+        #[test]
+        fn a_refusal_from_dall_e_is_told_apart_from_a_broken_network() {
+            let server = MockHttpServer::start();
+            let dall_e = DallEProvider::new("k").with_endpoint(server.url());
+            let ask = |status, body: &str| {
+                server.enqueue_text(status, body);
+                dall_e.generate_image("a cat", &ImageGenConfig::default())
+            };
+            let refused = ask(401, r#"{"error":{"message":"wrong key"}}"#).unwrap_err();
+            assert!(matches!(
+                refused,
+                AiError::MediaGeneration(MediaGenerationError::ProviderUnavailable { reason, .. })
+                    if reason.contains("wrong key")
+            ));
+            let policy = r#"{"error":{"code":"content_policy_violation","message":"no"}}"#;
+            assert!(matches!(
+                ask(400, policy).unwrap_err(),
+                AiError::MediaGeneration(MediaGenerationError::ContentPolicyViolation { .. })
+            ));
+            let image = ask(200, r#"{"data":[{"b64_json":"aGk="}]}"#).unwrap();
+            assert_eq!(image.bytes, b"hi");
+            assert!(ask(200, r#"{"data":[]}"#).is_err());
+        }
+
+        #[test]
+        fn an_image_comes_whole_or_not_at_all() {
+            let fetch = |client: &CannedHttpClient, url: &str| fetch_image(client, url, "p");
+            let fine = CannedHttpClient::new(200, "png");
+            assert_eq!(fetch(&fine, "https://cdn.test/a.png").unwrap(), b"png");
+            assert_eq!(fine.seen().max_body_bytes, 50_000_000);
+            assert!(fetch(&fine, "http://169.254.169.254/a.png").is_err());
+            assert_eq!(fine.calls(), 1, "it was not asked");
+            let gone = CannedHttpClient::new(404, "<html>gone</html>");
+            assert!(fetch(&gone, "https://cdn.test/a.png").is_err());
+        }
 
         /// The video-analysis example of `docs/GUIDE.md` section 121, as code
         /// that runs. That example called `VideoAnalyzer::new(VideoConfig { .. })`

@@ -1,0 +1,38 @@
+# La generacion de imagenes detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/media_port.toml
+
+features = "full,media-generation"
+filter = "media_generation"
+
+[[mutation]]
+id = "M1"
+file = "src/media_generation.rs"
+invariant = "un 401 es de credenciales"
+before = '''            401 | 403 => MediaGenerationError'''
+after = '''            403 => MediaGenerationError'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/media_generation.rs"
+invariant = "la politica se reconoce por su codigo"
+before = '''let lower = format!("{} {}", json["error"]["code"], reason).to_lowercase();'''
+after = '''let lower = reason.to_lowercase();'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/media_generation.rs"
+invariant = "una pagina de error no es una imagen"
+before = '''.and_then(|response| response.error_for_status().map(|()| response.body))'''
+after = '''.map(|response| response.body)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/media_generation.rs"
+invariant = "una direccion interna no se visita"
+before = '''        let check = |url: &str| match is_safe_url(url) {'''
+after = '''        let check = |url: &str| match is_safe_url(url) || true {'''
+occurrences = 1
