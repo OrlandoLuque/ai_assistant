@@ -49,11 +49,14 @@ pub struct BatchConfig {
     pub max_retries: usize,
     /// Retry delay
     pub retry_delay: Duration,
-    /// Overall timeout for batch
+    /// Limit for the whole batch. The requests it does not reach are failures
+    /// that say so.
     pub batch_timeout: Option<Duration>,
-    /// Individual request timeout
+    /// Limit for each call to the generator. A call that passes it is a failure
+    /// and is not retried: a closure cannot be stopped, and it still goes on.
     pub request_timeout: Duration,
-    /// Continue on error
+    /// Go on after a request that failed. If not, the ones that had not
+    /// started are failures that say so.
     pub continue_on_error: bool,
 }
 
@@ -247,6 +250,32 @@ impl BatchStats {
 /// Progress callback type
 pub type ProgressCallback = Box<dyn Fn(&BatchStats) + Send + Sync>;
 
+/// Run the generator with a time limit.
+///
+/// `Err(None)` is that it did not answer in time.
+fn call_in_time<F>(
+    generator: &Arc<F>,
+    request: &BatchRequest,
+    limit: Duration,
+) -> Result<String, Option<String>>
+where
+    F: Fn(&BatchRequest) -> Result<String, String> + Send + Sync + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (generator, request) = (generator.clone(), request.clone());
+    thread::spawn(move || {
+        // If nobody waits any more, there is nobody to tell.
+        let _ = tx.send(generator(&request));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(answer) => answer.map_err(Some),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(None),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(Some("the generator panicked".to_string()))
+        }
+    }
+}
+
 /// Batch processor
 pub struct BatchProcessor {
     config: BatchConfig,
@@ -305,6 +334,15 @@ impl BatchProcessor {
         let (tx, rx) = std::sync::mpsc::channel::<BatchRequest>();
         let rx = Arc::new(Mutex::new(rx));
         let request_count = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let batch_start = Instant::now();
+        let batch_timeout = self.config.batch_timeout;
+        // What is left of the batch; without a limit, all the time there is.
+        let left = move || {
+            batch_timeout.map_or(Duration::MAX, |limit| {
+                limit.saturating_sub(batch_start.elapsed())
+            })
+        };
 
         // Spawn worker threads
         let mut handles = Vec::new();
@@ -314,6 +352,7 @@ impl BatchProcessor {
             let results = results.clone();
             let stats = self.stats.clone();
             let cancelled = self.cancelled.clone();
+            let stopped = stopped.clone();
             let config = self.config.clone();
             let progress = progress.clone();
 
@@ -324,16 +363,30 @@ impl BatchProcessor {
                         rx.recv().ok()
                     };
                     let Some(request) = request else { break };
-                    if cancelled.load(Ordering::SeqCst) {
-                        break;
-                    }
-
                     let start = Instant::now();
                     let mut retries = 0;
                     let mut last_error;
 
                     let result = loop {
-                        match generator(&request) {
+                        let not_done = if cancelled.load(Ordering::SeqCst) {
+                            Some("the batch was cancelled")
+                        } else if stopped.load(Ordering::SeqCst) {
+                            Some("the batch stopped at the first failure")
+                        } else if left().is_zero() {
+                            Some("the batch ran out of time")
+                        } else {
+                            None
+                        };
+                        if let Some(why) = not_done {
+                            break BatchResult::failure(
+                                request.id.clone(),
+                                why.to_string(),
+                                start.elapsed(),
+                                retries,
+                            );
+                        }
+                        let limit = config.request_timeout.min(left());
+                        match call_in_time(&generator, &request, limit) {
                             Ok(response) => {
                                 break BatchResult::success(
                                     request.id.clone(),
@@ -342,7 +395,15 @@ impl BatchProcessor {
                                     retries,
                                 );
                             }
-                            Err(e) => {
+                            Err(None) => {
+                                break BatchResult::failure(
+                                    request.id.clone(),
+                                    format!("no answer in {} ms", limit.as_millis()),
+                                    start.elapsed(),
+                                    retries,
+                                );
+                            }
+                            Err(Some(e)) => {
                                 last_error = e;
                                 retries += 1;
 
@@ -355,10 +416,14 @@ impl BatchProcessor {
                                     );
                                 }
 
-                                thread::sleep(config.retry_delay);
+                                thread::sleep(config.retry_delay.min(left()));
                             }
                         }
                     };
+
+                    if !result.success && !config.continue_on_error {
+                        stopped.store(true, Ordering::SeqCst);
+                    }
 
                     // Update stats
                     {
@@ -400,15 +465,12 @@ impl BatchProcessor {
 
         // Send requests with delay
         for request in requests {
-            if self.cancelled.load(Ordering::SeqCst) {
-                break;
-            }
-
             tx.send(request).ok();
             request_count.fetch_add(1, Ordering::SeqCst);
 
-            if !self.config.request_delay.is_zero() {
-                thread::sleep(self.config.request_delay);
+            // Nothing to space out once no more calls are made.
+            if !self.cancelled.load(Ordering::SeqCst) {
+                thread::sleep(self.config.request_delay.min(left()));
             }
         }
 
@@ -436,7 +498,8 @@ impl BatchProcessor {
         }
     }
 
-    /// Cancel ongoing batch processing
+    /// Cancel ongoing batch processing. The requests that had not started are
+    /// failures that say so.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
@@ -621,6 +684,93 @@ mod tests {
         assert_eq!(results.stats.total, 3);
         assert_eq!(results.stats.successful, 3);
         assert_eq!(results.stats.failed, 0);
+    }
+
+    fn quick() -> BatchConfig {
+        BatchConfig::default()
+            .with_request_delay(Duration::ZERO)
+            .with_retry_delay(Duration::ZERO)
+    }
+
+    fn requests(ids: &[&str]) -> Vec<BatchRequest> {
+        ids.iter().map(|id| BatchRequest::new(*id, *id)).collect()
+    }
+
+    #[test]
+    fn a_request_that_does_not_answer_is_a_failure_and_not_a_wait() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let config = quick().with_request_timeout(Duration::from_millis(100));
+        let done = BatchProcessor::new(config).process(requests(&["hangs", "works"]), move |r| {
+            if r.id == "hangs" {
+                count.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_secs(5));
+            }
+            Ok(r.id.clone())
+        });
+        assert!(done.stats.total_duration < Duration::from_secs(4));
+        assert!(done.get("works").unwrap().success);
+        let error = done.get("hangs").unwrap().error.clone().unwrap();
+        assert_eq!(error, "no answer in 100 ms");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "it still runs: no second one"
+        );
+    }
+
+    #[test]
+    fn what_the_batch_has_no_time_for_is_in_the_results() {
+        let config = quick()
+            .with_max_concurrent(1)
+            .with_batch_timeout(Some(Duration::from_millis(200)));
+        let done = BatchProcessor::new(config).process(requests(&["a", "b", "c"]), |r| {
+            if r.id != "a" {
+                thread::sleep(Duration::from_secs(5));
+            }
+            Ok(r.id.clone())
+        });
+        assert_eq!(done.results.len(), 3);
+        assert!(done.get("a").unwrap().success);
+        assert!(done
+            .get("b")
+            .unwrap()
+            .error
+            .as_ref()
+            .unwrap()
+            .starts_with("no answer"));
+        let c = done.get("c").unwrap().error.clone();
+        assert_eq!(c.as_deref(), Some("the batch ran out of time"));
+    }
+
+    #[test]
+    fn without_continue_on_error_the_first_failure_is_the_last_call() {
+        for (go_on, called) in [(true, 3), (false, 1)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let count = calls.clone();
+            let config = quick()
+                .with_max_concurrent(1)
+                .with_max_retries(0)
+                .with_continue_on_error(go_on);
+            let done = BatchProcessor::new(config).process(requests(&["a", "b", "c"]), move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err("no".to_string())
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), called);
+            assert_eq!(done.failed().len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_generator_that_panics_is_one_failure() {
+        let done = BatchProcessor::new(quick().with_max_retries(0)).process(
+            requests(&["bad", "good"]),
+            |r| {
+                assert_eq!(r.id, "good", "on purpose");
+                Ok(String::new())
+            },
+        );
+        assert_eq!((done.successful().len(), done.failed().len()), (1, 1));
     }
 
     #[test]

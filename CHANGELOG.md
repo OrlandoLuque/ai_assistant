@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v515 (2026-12-31) - V631: las peticiones de un lote que se quedaba sin tiempo desaparecian del resultado (0.2.598)
+
+Se pedian diez y volvian siete, sin decir nada de las otras.
+
+### Que cambia
+
+- Los dos limites de tiempo se aplican y todas las peticiones estan en el resultado.
+- Sin `continue_on_error` no se llama a nadie despues del primer fallo. Un generador que entra en panico es un fallo suyo y no del lote.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v514 (2026-12-31) - V630: la politica de red no miraba los rangos que se le daban (0.2.597)
 
 Se podian escribir y no bloqueaban nada.
