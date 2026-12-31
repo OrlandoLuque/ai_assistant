@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct WatcherConfig {
-    /// Polling interval for checking file changes.
+    /// How often you want to call [`KnowledgeWatcher::poll`]: this type has no clock.
     pub poll_interval: Duration,
-    /// Whether to auto-reindex on change or just notify.
+    /// Whether [`KnowledgeWatcher::poll_and_reindex`] indexes what has changed again,
+    /// or only says it.
     pub auto_reindex: bool,
     /// File extensions to watch (empty = all).
     pub watch_extensions: Vec<String>,
@@ -79,11 +80,35 @@ pub enum WatchEvent {
     Deleted(PathBuf),
 }
 
+impl WatchEvent {
+    /// The file that it is about.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Modified(path) | Self::Created(path) | Self::Deleted(path) => path,
+        }
+    }
+}
+
+/// What [`KnowledgeWatcher::poll_and_reindex`] found and did.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct WatchReport {
+    /// All the changes.
+    pub events: Vec<WatchEvent>,
+    /// The files that have been indexed again, or taken away.
+    pub reindexed: Vec<PathBuf>,
+    /// The files that could not be, and why. They are still stale, and are tried
+    /// again the next time, unless they were deleted.
+    pub failed: Vec<(PathBuf, String)>,
+}
+
 /// Watches indexed knowledge sources for changes and triggers re-indexing.
 pub struct KnowledgeWatcher {
     config: WatcherConfig,
     /// Tracked files: path → state.
     tracked: HashMap<PathBuf, WatchedFile>,
+    /// The folders where new files are looked for.
+    folders: Vec<PathBuf>,
     /// Pending events to process.
     pending_events: Vec<WatchEvent>,
 }
@@ -94,17 +119,55 @@ impl KnowledgeWatcher {
         Self {
             config,
             tracked: HashMap::new(),
+            folders: Vec::new(),
             pending_events: Vec::new(),
         }
     }
 
-    /// Register a file or directory to watch.
+    /// Register a file or directory to watch. In a directory, the files that appear
+    /// later are watched too; the ones of its subdirectories are not.
     pub fn watch(&mut self, path: &Path) {
         if path.is_file() {
             self.track_file(path);
         } else if path.is_dir() {
             self.track_directory(path);
+            if !self.folders.iter().any(|f| f == path) {
+                self.folders.push(path.to_path_buf());
+            }
         }
+    }
+
+    /// Check all tracked files and, with `auto_reindex`, call `reindex` for each one
+    /// that has changed, is new or is no longer there, and for the ones that could
+    /// not be indexed the last time.
+    pub fn poll_and_reindex<F>(&mut self, mut reindex: F) -> WatchReport
+    where
+        F: FnMut(&WatchEvent) -> Result<(), String>,
+    {
+        let stale: Vec<PathBuf> = self.stale_files().iter().map(|p| p.to_path_buf()).collect();
+        let events = self.poll();
+        let mut report = WatchReport {
+            events: events.clone(),
+            ..Default::default()
+        };
+        if !self.config.auto_reindex {
+            return report;
+        }
+        self.pending_events.clear();
+        let known = |path: &PathBuf| events.iter().any(|e| e.path() == path.as_path());
+        let again = stale.into_iter().filter(|path| !known(path));
+        let again: Vec<WatchEvent> = again.map(WatchEvent::Modified).collect();
+        for event in events.iter().chain(&again) {
+            let path = event.path().to_path_buf();
+            match reindex(event) {
+                Ok(()) => {
+                    self.mark_indexed(&path);
+                    report.reindexed.push(path);
+                }
+                Err(e) => report.failed.push((path, e)),
+            }
+        }
+        report
     }
 
     /// Check all tracked files for changes. Returns events for changed files.
@@ -134,6 +197,8 @@ impl KnowledgeWatcher {
                         if let Some(entry) = self.tracked.get_mut(path) {
                             entry.last_modified = modified;
                             entry.last_size = size;
+                            // Whatever its date says
+                            entry.last_indexed = SystemTime::UNIX_EPOCH;
                         }
                     }
                 }
@@ -141,7 +206,16 @@ impl KnowledgeWatcher {
         }
 
         // Check for new files in tracked directories
-        // (directories themselves are tracked via their contained files)
+        for folder in self.folders.clone() {
+            let before: std::collections::HashSet<PathBuf> = self.tracked.keys().cloned().collect();
+            self.track_directory(&folder);
+            for (path, entry) in &mut self.tracked {
+                if !before.contains(path) {
+                    entry.last_indexed = SystemTime::UNIX_EPOCH;
+                    events.push(WatchEvent::Created(path.clone()));
+                }
+            }
+        }
 
         self.pending_events.extend(events.clone());
         events
@@ -227,7 +301,7 @@ impl KnowledgeWatcher {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() {
+                if path.is_file() && !self.tracked.contains_key(&path) {
                     self.track_file(&path);
                 }
             }
@@ -371,5 +445,40 @@ mod tests {
         let watcher = KnowledgeWatcher::new(config);
         assert!(!watcher.should_watch(Path::new("/tmp/secret/doc.md")));
         assert!(watcher.should_watch(Path::new("/tmp/public/doc.md")));
+    }
+
+    #[test]
+    fn a_new_file_is_indexed_if_the_configuration_says_so() {
+        for auto in [true, false] {
+            let dir = test_dir();
+            std::fs::write(dir.join("a.md"), "a").unwrap();
+            let config = WatcherConfig::default().with_auto_reindex(auto);
+            let mut watcher = KnowledgeWatcher::new(config);
+            watcher.watch(&dir);
+            std::fs::write(dir.join("b.md"), "b").unwrap();
+            let mut asked = 0;
+            let report = watcher.poll_and_reindex(|event| {
+                asked += 1;
+                assert!(matches!(event, WatchEvent::Created(_)));
+                Err("busy".to_string())
+            });
+            assert_eq!((report.events.len(), asked), (1, usize::from(auto)));
+            assert_eq!(report.failed.len(), usize::from(auto));
+
+            // It is tried again, and then it is done
+            let report = watcher.poll_and_reindex(|_| Ok(()));
+            assert!(report.events.is_empty());
+            let done: Vec<PathBuf> = auto.then(|| dir.join("b.md")).into_iter().collect();
+            assert_eq!(report.reindexed, done);
+            assert_eq!(watcher.stale_files().is_empty(), auto);
+            assert!(
+                watcher
+                    .poll_and_reindex(|_| Err(String::new()))
+                    .failed
+                    .len()
+                    < 2
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

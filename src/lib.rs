@@ -735,7 +735,7 @@ pub use config_security::{
     IntegrityResult as ConfigIntegrityResult, LockAuditEntry, SecurityAlert, SecurityAlertManager,
     UnlockRequirement,
 };
-pub use knowledge_watcher::{KnowledgeWatcher, WatchEvent, WatcherConfig};
+pub use knowledge_watcher::{KnowledgeWatcher, WatchEvent, WatchReport, WatcherConfig};
 pub use learning_control::{LearningFreezeConfig, LearningSubsystem};
 pub use network_policy::{NetworkPolicy, PolicyDecision};
 pub use semantic_dedup::{DedupResult, SemanticDedupConfig, SemanticDeduplicator, SimilarGroup};

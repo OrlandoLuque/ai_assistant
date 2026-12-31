@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v632 (2026-12-31) - V748: el almacen no guardaba al cerrar y el vigilante no indexaba (0.2.715)
+
+`persist_on_shutdown`, `restore_on_startup` y `auto_reindex` no hacian nada.
+
+### Que cambia
+
+- Se guarda al cerrar y se recupera al empezar.
+- Una carpeta escrita por otra version se deja como esta y es un error.
+- El vigilante indexa lo nuevo, y dice que hizo.
+
+**Verificacion:** 3 mutaciones (`keep_and_watch`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v631 (2026-12-31) - V747: las conexiones, la cola y el almacen de una corriente no esperaban (0.2.714)
 
 Los plazos, el reparto entre usuarios y el maximo de patrones se leian y no se aplicaban.

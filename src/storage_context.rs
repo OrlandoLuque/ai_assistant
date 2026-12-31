@@ -13,6 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 
 /// Configuration for the storage context.
@@ -21,13 +24,16 @@ use serde::{Deserialize, Serialize};
 pub struct StorageConfig {
     /// Root directory for all persisted data.
     pub data_dir: PathBuf,
-    /// Auto-save interval in seconds (0 = manual only).
+    /// How often [`StorageContext::save_if_due`] saves, in seconds (0 = never: only
+    /// [`StorageContext::drain_writes`] does).
     pub auto_save_interval_secs: u64,
-    /// Whether to restore state on startup.
+    /// Whether [`StorageContext::restore_json`] reads what was saved.
     pub restore_on_startup: bool,
-    /// Whether to persist on shutdown (Drop).
+    /// Whether what has changes is saved when the context goes away, with the
+    /// function given to [`StorageContext::set_saver`].
     pub persist_on_shutdown: bool,
-    /// Schema version for migration support.
+    /// Version of what is saved. A folder of another version is neither read nor
+    /// written until [`StorageContext::adopt_schema`].
     pub schema_version: u32,
 }
 
@@ -118,7 +124,16 @@ pub enum Subsystem {
 pub struct StorageContext {
     config: StorageConfig,
     dirty: DirtyFlags,
+    last_save: Mutex<Instant>,
+    saver: Mutex<Option<Saver>>,
 }
+
+/// Saves the data of a subsystem.
+type Saver = Box<dyn FnMut(Subsystem) -> Result<(), String> + Send>;
+
+/// The file with the version of what is saved. It has no `.json`: it is of no
+/// subsystem.
+const SCHEMA_FILE: &str = "schema_version";
 
 impl StorageContext {
     /// Create a new storage context with the given configuration.
@@ -128,7 +143,85 @@ impl StorageContext {
         Self {
             config,
             dirty: DirtyFlags::default(),
+            last_save: Mutex::new(Instant::now()),
+            saver: Mutex::new(None),
         }
+    }
+
+    /// Give the function that saves a subsystem, for
+    /// [`save_if_due`](Self::save_if_due) and for when the context goes away.
+    pub fn set_saver<F>(&self, saver: F)
+    where
+        F: FnMut(Subsystem) -> Result<(), String> + Send + 'static,
+    {
+        *self.saver.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(saver));
+    }
+
+    /// Save what has changes if `auto_save_interval_secs` have passed since the last
+    /// time. Your program calls it now and then: there is no clock here. Returns
+    /// whether it was time.
+    pub fn save_if_due(&self) -> bool {
+        let interval = self.config.auto_save_interval_secs;
+        {
+            let mut last = self.last_save.lock().unwrap_or_else(|e| e.into_inner());
+            if interval == 0 || last.elapsed().as_secs() < interval {
+                return false;
+            }
+            *last = Instant::now();
+        }
+        self.save_with_saver()
+    }
+
+    fn save_with_saver(&self) -> bool {
+        let mut saver = self.saver.lock().unwrap_or_else(|e| e.into_inner());
+        match saver.as_mut() {
+            Some(saver) => self.drain_writes(saver),
+            None if self.dirty.any_dirty() => {
+                log::warn!("there are changes, and no function to save them");
+                return false;
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// The version of what the folder has. `None` if nothing says it: a new folder,
+    /// or one from before they said it.
+    pub fn stored_schema(&self) -> Option<u32> {
+        let text = std::fs::read_to_string(self.config.data_dir.join(SCHEMA_FILE)).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// Say that the folder has the version of the configuration: you have converted
+    /// what it had, or it does not matter.
+    pub fn adopt_schema(&self) -> Result<(), String> {
+        let path = self.config.data_dir.join(SCHEMA_FILE);
+        std::fs::write(&path, self.config.schema_version.to_string())
+            .map_err(|e| format!("Write {}: {e}", path.display()))
+    }
+
+    fn check_schema(&self) -> Result<Option<u32>, String> {
+        let stored = self.stored_schema();
+        match stored {
+            Some(stored) if stored != self.config.schema_version => Err(format!(
+                "{} has the version {stored} of the data, and this is the {}",
+                self.config.data_dir.display(),
+                self.config.schema_version
+            )),
+            _ => Ok(stored),
+        }
+    }
+
+    /// Like [`load_json`](Self::load_json), for when the program starts. `None` if
+    /// there is nothing saved or the configuration says that it is not restored.
+    pub fn restore_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        name: &str,
+    ) -> Result<Option<T>, String> {
+        if !self.config.restore_on_startup || !self.exists(name) {
+            return Ok(None);
+        }
+        self.load_json(name).map(Some)
     }
 
     /// Create with default configuration.
@@ -154,6 +247,9 @@ impl StorageContext {
     /// Save a serializable value to a JSON file in the data directory.
     /// Uses atomic write (temp file + rename) for crash safety.
     pub fn save_json<T: Serialize>(&self, name: &str, data: &T) -> Result<(), String> {
+        if self.check_schema()?.is_none() {
+            self.adopt_schema()?;
+        }
         let path = self.subsystem_path(name);
         let json =
             serde_json::to_string_pretty(data).map_err(|e| format!("Serialize {}: {}", name, e))?;
@@ -165,6 +261,7 @@ impl StorageContext {
 
     /// Load a deserializable value from a JSON file in the data directory.
     pub fn load_json<T: for<'de> Deserialize<'de>>(&self, name: &str) -> Result<T, String> {
+        self.check_schema()?;
         let path = self.subsystem_path(name);
         let data = std::fs::read_to_string(&path).map_err(|e| format!("Read {}: {}", name, e))?;
         serde_json::from_str(&data).map_err(|e| format!("Deserialize {}: {}", name, e))
@@ -175,7 +272,8 @@ impl StorageContext {
         self.subsystem_path(name).exists()
     }
 
-    /// Drain all dirty writes — flush every subsystem that has pending changes.
+    /// Drain all dirty writes — flush every subsystem that has pending changes. One
+    /// that cannot be saved still has them.
     /// Call this in error paths, shutdown handlers, and Drop.
     ///
     /// Takes closures for each subsystem's save logic since StorageContext
@@ -197,7 +295,8 @@ impl StorageContext {
         for sub in &subsystems {
             if self.dirty.take(*sub) {
                 if let Err(e) = save_fn(*sub) {
-                    eprintln!("[StorageContext] drain_writes error for {:?}: {}", sub, e);
+                    self.dirty.mark(*sub);
+                    log::error!("{sub:?} was not saved: {e}");
                 }
             }
         }
@@ -235,6 +334,14 @@ impl StorageContext {
             }
         }
         total
+    }
+}
+
+impl Drop for StorageContext {
+    fn drop(&mut self) {
+        if self.config.persist_on_shutdown {
+            self.save_with_saver();
+        }
     }
 }
 
@@ -367,5 +474,72 @@ mod tests {
         });
         let path = ctx.subsystem_path("bandit");
         assert_eq!(path, PathBuf::from("/tmp/test/bandit.json"));
+    }
+
+    #[test]
+    fn what_changed_is_saved_when_the_configuration_says() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig::default().with_data_dir(dir.path().to_path_buf());
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let context = |config: StorageConfig| {
+            let context = StorageContext::new(config);
+            let saved = Arc::clone(&saved);
+            context.set_saver(move |s| {
+                saved.lock().unwrap().push(s);
+                if s == Subsystem::Audit {
+                    return Err("full".to_string());
+                }
+                Ok(())
+            });
+            context.dirty().mark(Subsystem::Tiers);
+            context
+        };
+        let count = || std::mem::take(&mut *saved.lock().unwrap()).len();
+        drop(context(config.clone()));
+        assert_eq!(count(), 1);
+        drop(context(config.clone().with_persist_on_shutdown(false)));
+        assert_eq!(count(), 0);
+
+        let config = config.with_persist_on_shutdown(false);
+        for (seconds, waited, due) in [(0, 9, false), (5, 1, false), (5, 9, true)] {
+            let context = context(config.clone().with_auto_save_interval_secs(seconds));
+            let before = std::time::Duration::from_secs(waited);
+            if let Some(before) = Instant::now().checked_sub(before) {
+                *context.last_save.lock().unwrap() = before;
+                assert_eq!(context.save_if_due(), due);
+                assert_eq!(count(), usize::from(due));
+                assert!(!context.save_if_due());
+            }
+        }
+
+        // What could not be saved is not forgotten
+        let context = context(config);
+        context.dirty().mark(Subsystem::Audit);
+        assert!(context.save_with_saver());
+        assert!(context.dirty().take(Subsystem::Audit));
+        assert!(!context.dirty().any_dirty());
+    }
+
+    #[test]
+    fn a_folder_of_another_version_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig::default().with_data_dir(dir.path().to_path_buf());
+        let first = StorageContext::new(config.clone());
+        assert_eq!(first.restore_json::<u32>("n"), Ok(None));
+        first.save_json("n", &7u32).unwrap();
+        assert_eq!(first.restore_json("n"), Ok(Some(7u32)));
+        assert_eq!(first.list_persisted(), ["n"]);
+
+        let quiet = StorageContext::new(config.clone().with_restore_on_startup(false));
+        assert_eq!(quiet.restore_json::<u32>("n"), Ok(None));
+
+        let second = StorageContext::new(config.with_schema_version(2));
+        assert_eq!(second.stored_schema(), Some(1));
+        assert!(second.restore_json::<u32>("n").is_err());
+        assert!(second.save_json("n", &8u32).is_err());
+        assert_eq!(first.load_json("n"), Ok(7u32));
+        second.adopt_schema().unwrap();
+        assert_eq!(second.load_json("n"), Ok(7u32));
     }
 }

@@ -1,0 +1,33 @@
+# Guardar y vigilar, como se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/keep_and_watch.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/storage_context.rs"
+invariant = "otra version se respeta"
+before = '''Some(stored) if stored != self.config.schema_version'''
+after = '''Some(stored) if stored == 0 && self.config.schema_version == 0'''
+occurrences = 1
+filter = "a_folder_of_another"
+
+[[mutation]]
+id = "M2"
+file = "src/storage_context.rs"
+invariant = "al cerrar se guarda si se dice"
+before = '''if self.config.persist_on_shutdown {'''
+after = '''if false {'''
+occurrences = 1
+filter = "what_changed_is_saved"
+
+[[mutation]]
+id = "M3"
+file = "src/knowledge_watcher.rs"
+invariant = "indexar, si se dice"
+before = '''if !self.config.auto_reindex {'''
+after = '''if false {'''
+occurrences = 1
+filter = "a_new_file_is_indexed"
