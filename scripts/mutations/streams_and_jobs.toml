@@ -9,11 +9,10 @@ filter = ""
 id = "M1"
 file = "src/providers.rs"
 invariant = "el error de una linea"
-before = '''            refuse_error(&chunk)?;
-'''
-after = ''''''
-occurrences = 4
-filter = "an_error_in_the_middle"
+before = '''refuse_error(&chunk)?;'''
+after = '''let _: &serde_json::Value = &chunk;'''
+occurrences = 3
+filter = "an_error_"
 
 [[mutation]]
 id = "M2"

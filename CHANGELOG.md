@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v671 (2027-01-01) - V787: media respuesta de un modelo se daba por entera (0.2.754)
+
+Si la conexion se cortaba a medias, lo que habia llegado se daba por la respuesta. Y un 200 que traia un error, o que no traia ningun mensaje, era una respuesta vacia.
+
+### Que cambia
+
+- Las dos cosas son un error, en los proveedores y en los plugins de Ollama, LM Studio, text-generation-webui, Kobold.cpp, HuggingFace y los compatibles con OpenAI.
+- Se admite `data:` sin espacio detras.
+- Los plugins mandan a Ollama una ventana donde cabe la conversacion, y las imagenes de los mensajes.
+- Una herramienta cuyos argumentos no se pueden leer es un error: se pedia sin ellos. Los que vienen como objeto se leen tambien en `ToolRegistry::parse_tool_calls`.
+- Tiene que haber tantos embeddings como textos.
+- Kobold.cpp sin modelo cargado da una lista vacia y no un modelo `unknown`.
+- HuggingFace usa la temperatura y el tope de tokens de la configuracion, y cuenta las herramientas al modelo.
+
+### Lo que NO es
+
+Probado con un servidor de mentira. LM Studio, Kobold.cpp, text-generation-webui y HuggingFace no estan aqui. Kobold.cpp no dice como acaba, asi que su corte no se detecta.
+
+**Verificacion:** 6 mutaciones (`an_answer_that_is_one`): todas se notan. `streams_and_jobs` cambia con el codigo. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v670 (2027-01-01) - V786: de un Excel de verdad salian numeros en lugar de textos (0.2.753)
 
 Un XLSX guarda los textos aparte y en la celda pone su numero. El tipo de la celda no se leia nunca, asi que el texto era ese numero. Ninguna prueba leia un XLSX ni un PPTX.

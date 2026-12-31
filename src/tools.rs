@@ -355,8 +355,11 @@ impl ToolRegistry {
 
                     let arguments: HashMap<String, Value> = function
                         .get("arguments")
-                        .and_then(|a| a.as_str())
-                        .and_then(|s| serde_json::from_str(s).ok())
+                        .and_then(|arguments| match arguments {
+                            // Most write them as a text; Ollama, as the object itself
+                            Value::String(text) => serde_json::from_str(text).ok(),
+                            object => serde_json::from_value(object.clone()).ok(),
+                        })
                         .unwrap_or_default();
 
                     calls.push(ToolCall {

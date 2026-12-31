@@ -263,7 +263,7 @@ pub fn build_system_prompt_with_notes(
 /// in a `content` array of parts, Ollama's `/api/chat` in an `images` list of
 /// base64 strings beside a plain `content`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WireFormat {
+pub(crate) enum WireFormat {
     OpenAi,
     Ollama,
 }
@@ -297,7 +297,7 @@ fn build_messages_array(
 }
 
 /// One message in `format`, with its images when it has any (V521).
-fn message_json(msg: &ChatMessage, format: WireFormat) -> serde_json::Value {
+pub(crate) fn message_json(msg: &ChatMessage, format: WireFormat) -> serde_json::Value {
     #[cfg(feature = "vision")]
     if !msg.images.is_empty() {
         return match format {
@@ -382,7 +382,7 @@ fn estimate_prompt_tokens(
 
 /// Build the Ollama `options` object (temperature + sized `num_ctx`) for a
 /// text chat request.
-fn ollama_chat_options(
+pub(crate) fn ollama_chat_options(
     config: &AiConfig,
     system_prompt: &str,
     conversation: &[ChatMessage],
@@ -563,13 +563,136 @@ pub(crate) fn apply_ollama_seed(options: &mut serde_json::Value, config: &AiConf
     }
 }
 
-/// A server that fails when it has already begun to answer says so in a line of the
-/// stream. What had arrived is not the answer.
-fn refuse_error(chunk: &serde_json::Value) -> Result<()> {
-    match chunk.get("error").filter(|error| !error.is_null()) {
-        Some(error) => anyhow::bail!("The model stopped in the middle of the answer: {error}"),
+/// A server can say that it failed inside an answer that is a 200, and in the middle of
+/// one that it had begun. What had arrived is not the answer.
+fn refuse_error(answer: &serde_json::Value) -> Result<()> {
+    match answer.get("error").filter(|error| !error.is_null()) {
+        Some(error) => anyhow::bail!("The server could not give the answer: {error}"),
         None => Ok(()),
     }
+}
+
+/// What the model says in an answer that comes in one piece: the `text` of what is at
+/// `message`. It can be nothing, as when it only asks for a tool; without the message
+/// this is not an answer, and it is not taken for an empty one.
+pub(crate) fn text_of_answer(
+    answer: &serde_json::Value,
+    message: &str,
+    text: &str,
+) -> Result<String> {
+    refuse_error(answer)?;
+    let Some(message) = answer.pointer(message).filter(|m| m.is_object()) else {
+        let start: String = answer.to_string().chars().take(200).collect();
+        anyhow::bail!("The server gave no answer of the model: {start}");
+    };
+    let text = message.get(text).and_then(|text| text.as_str());
+    Ok(text.unwrap_or("").to_string())
+}
+
+/// What a piece of an answer brings.
+struct Piece {
+    text: Option<String>,
+    /// Whether it is the last one, and whether it is because of the limit of tokens.
+    last: bool,
+    cut: bool,
+}
+
+/// Passes on what arrives in `body` as it arrives, each line read by `piece`. If the
+/// connection ends before the answer does, what had arrived is not the answer.
+fn relay(
+    body: impl std::io::Read,
+    tx: &Sender<AiResponse>,
+    cancel: Option<&CancellationToken>,
+    piece: impl Fn(&str) -> Result<Option<Piece>>,
+) -> Result<()> {
+    let mut whole = String::new();
+    let (mut ended, mut cut) = (false, false);
+    for line in std::io::BufReader::new(body).lines() {
+        if cancel.is_some_and(|cancel| cancel.is_cancelled()) {
+            let _ = tx.send(AiResponse::Cancelled(whole));
+            return Ok(());
+        }
+        let line = line.context("Failed to read streaming line")?;
+        let Some(piece) = piece(&line)? else { continue };
+        if let Some(text) = piece.text.filter(|text| !text.is_empty()) {
+            whole.push_str(&text);
+            let _ = tx.send(AiResponse::Chunk(text));
+        }
+        cut |= piece.cut;
+        ended = piece.last;
+        if ended {
+            break;
+        }
+    }
+    if !ended {
+        anyhow::bail!("The connection ended before the answer of the model did");
+    }
+    if cut {
+        let _ = tx.send(AiResponse::CutAtLimit);
+    }
+    let _ = tx.send(AiResponse::Complete(whole));
+    Ok(())
+}
+
+/// Passes on an answer of Ollama, which is a JSON in each line.
+pub(crate) fn relay_ollama(
+    body: impl std::io::Read,
+    tx: &Sender<AiResponse>,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    relay(body, tx, cancel, |line| {
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(None);
+        };
+        refuse_error(&chunk)?;
+        let text = chunk.pointer("/message/content").and_then(|c| c.as_str());
+        Ok(Some(Piece {
+            text: text.map(String::from),
+            last: chunk.get("done").and_then(|d| d.as_bool()) == Some(true),
+            cut: ollama_cut_at_limit(&chunk),
+        }))
+    })
+}
+
+/// The data of a line of server-sent events. The space after the colon is optional.
+pub(crate) fn event_data(line: &str) -> Option<&str> {
+    line.strip_prefix("data:").map(str::trim)
+}
+
+/// Passes on an answer of the servers that speak like OpenAI. It ends with the reason
+/// why it ended or with `[DONE]`, and there are servers that send only one of them.
+pub(crate) fn relay_openai(
+    body: impl std::io::Read,
+    tx: &Sender<AiResponse>,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    relay(body, tx, cancel, |line| {
+        let Some(data) = event_data(line) else {
+            // An error can come as it is, without being an event
+            if let Ok(chunk) = serde_json::from_str(line) {
+                refuse_error(&chunk)?;
+            }
+            return Ok(None);
+        };
+        if data == "[DONE]" {
+            return Ok(Some(Piece {
+                text: None,
+                last: true,
+                cut: false,
+            }));
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            return Ok(None);
+        };
+        refuse_error(&chunk)?;
+        let text = chunk.pointer("/choices/0/delta/content");
+        let reason = chunk.pointer("/choices/0/finish_reason");
+        Ok(Some(Piece {
+            text: text.and_then(|c| c.as_str()).map(String::from),
+            last: reason.is_some_and(|reason| !reason.is_null()),
+            cut: openai_cut_at_limit(&chunk),
+        }))
+    })
 }
 
 /// Generate streaming response using Ollama API
@@ -629,43 +752,7 @@ pub fn generate_ollama_streaming_with(
     })
     .context("Failed to send request to Ollama")?;
 
-    let reader = std::io::BufReader::new(response.body);
-    let mut full_response = String::new();
-    // Whether the engine stopped at its token limit (V527).
-    let mut cut = false;
-
-    for line in reader.lines() {
-        let line = line.context("Failed to read streaming line")?;
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&line) {
-            refuse_error(&chunk)?;
-            // Ollama format: {"message": {"content": "..."}, "done": false}
-            if let Some(content) = chunk
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                if !content.is_empty() {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-
-            if chunk.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
-                cut = ollama_cut_at_limit(&chunk);
-                break;
-            }
-        }
-    }
-
-    if cut {
-        let _ = tx.send(AiResponse::CutAtLimit);
-    }
-    let _ = tx.send(AiResponse::Complete(full_response));
-    Ok(())
+    relay_ollama(response.body, tx, None)
 }
 
 /// Did this OpenAI-style chunk end the reply at the token limit? (V527)
@@ -770,49 +857,7 @@ pub fn generate_openai_streaming_with(
     })
     .context("Failed to send request to LLM API")?;
 
-    let reader = std::io::BufReader::new(response.body);
-    let mut full_response = String::new();
-    // Whether the engine stopped at its token limit (V527).
-    let mut cut = false;
-
-    for line in reader.lines() {
-        let line = line.context("Failed to read streaming line")?;
-
-        // SSE format: lines start with "data: "
-        if !line.starts_with("data: ") {
-            continue;
-        }
-
-        let json_str = &line[6..]; // Skip "data: " prefix
-
-        if json_str == "[DONE]" {
-            break;
-        }
-
-        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(json_str) {
-            refuse_error(&chunk)?;
-            // OpenAI format: {"choices": [{"delta": {"content": "..."}}]}
-            if let Some(content) = chunk
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                if !content.is_empty() {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-            cut |= openai_cut_at_limit(&chunk);
-        }
-    }
-
-    if cut {
-        let _ = tx.send(AiResponse::CutAtLimit);
-    }
-    let _ = tx.send(AiResponse::Complete(full_response));
-    Ok(())
+    relay_openai(response.body, tx, None)
 }
 
 /// Generate non-streaming response using Ollama API
@@ -867,12 +912,7 @@ pub fn generate_ollama_response_with(
 
     let body: serde_json::Value = response.json()?;
 
-    let content = body
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let content = text_of_answer(&body, "/message", "content")?;
 
     Ok(content)
 }
@@ -1002,14 +1042,7 @@ fn openai_response(
 
     let body: serde_json::Value = response.json()?;
 
-    let content = body
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let content = text_of_answer(&body, "/choices/0/message", "content")?;
 
     Ok(content)
 }
@@ -1093,12 +1126,7 @@ pub fn generate_ollama_response_with_images_with(
     .context("Failed to send vision request to Ollama")?;
 
     let body: serde_json::Value = response.json()?;
-    let content = body
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let content = text_of_answer(&body, "/message", "content")?;
     Ok(content)
 }
 
@@ -1187,14 +1215,7 @@ pub fn generate_openai_compat_response_with_images_with(
     })?;
 
     let body: serde_json::Value = response.json()?;
-    let content = body
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let content = text_of_answer(&body, "/choices/0/message", "content")?;
     Ok(content)
 }
 
@@ -1331,12 +1352,7 @@ fn kobold_response(
     let body: serde_json::Value = response.json()?;
 
     // Kobold returns results in an array
-    let content = body
-        .get("results")
-        .and_then(|r| r.get(0))
-        .and_then(|r| r.get("text"))
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
+    let content = text_of_answer(&body, "/results/0", "text")?
         .trim()
         .to_string();
 
@@ -1661,48 +1677,7 @@ pub fn generate_ollama_streaming_cancellable_with(
     })
     .context("Failed to send request to Ollama")?;
 
-    let reader = std::io::BufReader::new(response.body);
-    let mut full_response = String::new();
-    // Whether the engine stopped at its token limit (V527).
-    let mut cut = false;
-
-    for line in reader.lines() {
-        // Check for cancellation before processing each chunk
-        if cancel_token.is_cancelled() {
-            let _ = tx.send(AiResponse::Cancelled(full_response.clone()));
-            return Ok(());
-        }
-
-        let line = line.context("Failed to read streaming line")?;
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&line) {
-            refuse_error(&chunk)?;
-            if let Some(content) = chunk
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                if !content.is_empty() {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-
-            if chunk.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
-                cut = ollama_cut_at_limit(&chunk);
-                break;
-            }
-        }
-    }
-
-    if cut {
-        let _ = tx.send(AiResponse::CutAtLimit);
-    }
-    let _ = tx.send(AiResponse::Complete(full_response));
-    Ok(())
+    relay_ollama(response.body, tx, Some(cancel_token))
 }
 
 /// Generate streaming response using OpenAI-compatible API with cancellation support
@@ -1790,65 +1765,7 @@ pub fn generate_openai_streaming_cancellable_with(
     })
     .context("Failed to send request to OpenAI-compatible API")?;
 
-    let reader = std::io::BufReader::new(response.body);
-    let mut full_response = String::new();
-    // Whether the engine stopped at its token limit (V527).
-    let mut cut = false;
-
-    for line in reader.lines() {
-        // Check for cancellation before processing each chunk
-        if cancel_token.is_cancelled() {
-            let _ = tx.send(AiResponse::Cancelled(full_response.clone()));
-            return Ok(());
-        }
-
-        let line = line.context("Failed to read streaming line")?;
-
-        // Skip empty lines and SSE prefix
-        if line.is_empty() || line == "data: [DONE]" {
-            continue;
-        }
-
-        let json_str = if line.starts_with("data: ") {
-            &line[6..]
-        } else {
-            &line
-        };
-
-        if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(json_str) {
-            refuse_error(&chunk)?;
-            if let Some(content) = chunk
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                if !content.is_empty() {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-
-            // Check for finish_reason
-            if let Some(finish) = chunk
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c| c.get("finish_reason"))
-            {
-                if !finish.is_null() {
-                    cut = openai_cut_at_limit(&chunk);
-                    break;
-                }
-            }
-        }
-    }
-
-    if cut {
-        let _ = tx.send(AiResponse::CutAtLimit);
-    }
-    let _ = tx.send(AiResponse::Complete(full_response));
-    Ok(())
+    relay_openai(response.body, tx, Some(cancel_token))
 }
 
 /// Generate response with streaming and cancellation support - routes to appropriate provider
@@ -5330,5 +5247,13 @@ mod images_on_the_wire_tests {
             drop(tx);
             assert!(!rx.iter().any(|r| matches!(r, AiResponse::Complete(_))));
         }
+    }
+
+    #[test]
+    fn an_error_that_comes_as_it_is_is_told_and_not_a_cut_connection() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let body = "data: {\"choices\":[]}\n\n{\"error\":\"out of memory\"}\n";
+        let error = relay_openai(body.as_bytes(), &tx, None).unwrap_err();
+        assert!(error.to_string().contains("out of memory"), "{error}");
     }
 }

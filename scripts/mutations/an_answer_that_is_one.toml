@@ -1,0 +1,51 @@
+# What the servers of models answer: an error or half an answer is not an answer.
+features = "full"
+filter = "provider"
+
+[[mutation]]
+id = "an-error-is-empty"
+file = "src/providers.rs"
+invariant = "an answer without the message of the model is an error"
+before = '''    let Some(message) = answer.pointer(message).filter(|m| m.is_object()) else {'''
+after = '''    let Some(message) = answer.pointer(message).or(Some(answer)) else {'''
+occurrences = 1
+
+[[mutation]]
+id = "half-an-answer-is-one"
+file = "src/providers.rs"
+invariant = "a connection that ends before the answer is an error"
+before = '''    if !ended {'''
+after = '''    if !ended && whole.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "the-space-is-needed"
+file = "src/providers.rs"
+invariant = "the space after data: is optional"
+before = '''line.strip_prefix("data:").map(str::trim)'''
+after = '''line.strip_prefix("data: ").map(str::trim)'''
+occurrences = 1
+
+[[mutation]]
+id = "arguments-that-cannot-be-read"
+file = "src/provider_plugins.rs"
+invariant = "a tool is not asked for without the arguments that came"
+before = '''        Some(Value::String(text)) => serde_json::from_str(text)?,'''
+after = '''        Some(Value::String(text)) => serde_json::from_str(text).unwrap_or_default(),'''
+occurrences = 1
+
+[[mutation]]
+id = "fewer-embeddings"
+file = "src/provider_plugins.rs"
+invariant = "there are as many embeddings as texts"
+before = '''        asked == given,'''
+after = '''        asked >= given,'''
+occurrences = 1
+
+[[mutation]]
+id = "the-window-of-the-last-ones"
+file = "src/provider_plugins.rs"
+invariant = "the window is for all the messages that are sent"
+before = '''    config.max_history_messages = messages.len();'''
+after = '''    config.max_history_messages = config.max_history_messages.min(messages.len());'''
+occurrences = 1

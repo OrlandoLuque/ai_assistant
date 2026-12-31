@@ -14,7 +14,77 @@ use crate::config::{AiConfig, AiProvider};
 use crate::http_client::{HttpClient, HttpMethod, HttpRequest, HttpResponse, UreqClient};
 use crate::messages::{AiResponse, ChatMessage};
 use crate::models::ModelInfo;
+use crate::providers::{
+    event_data, message_json, relay_ollama, relay_openai, text_of_answer, WireFormat,
+};
 use crate::tools::{ProviderCapabilities, ProviderPlugin, ToolCall, ToolDefinition};
+
+/// The options for Ollama, with a window where all the messages fit: the one that it
+/// takes by itself is small, and it leaves out what does not fit without saying so.
+fn options_for_all(config: &AiConfig, system_prompt: &str, messages: &[ChatMessage]) -> Value {
+    let mut config = config.clone();
+    config.max_history_messages = messages.len();
+    crate::providers::ollama_chat_options(&config, system_prompt, messages)
+}
+
+/// The tools that the message at `message` asks for.
+fn tool_calls_of(answer: &Value, message: &str, provider: &str) -> Result<Vec<ToolCall>> {
+    let calls = answer.pointer(message).and_then(|m| m.get("tool_calls"));
+    let calls = calls.and_then(|calls| calls.as_array());
+    let mut found = Vec::new();
+    for (i, call) in calls.into_iter().flatten().enumerate() {
+        let name = call
+            .pointer("/function/name")
+            .and_then(|name| name.as_str());
+        let name =
+            name.with_context(|| format!("The model asks for a tool without a name: {call}"))?;
+        let id = call.get("id").and_then(|id| id.as_str());
+        found.push(ToolCall {
+            name: name.to_string(),
+            arguments: arguments_of(call.pointer("/function/arguments"))
+                .with_context(|| format!("The arguments for the tool {name} cannot be read"))?,
+            id: id.map_or_else(|| format!("{provider}_call_{i}"), String::from),
+        });
+    }
+    Ok(found)
+}
+
+/// The arguments of a call, which some servers write as an object and others as a text
+/// that has one. With those that cannot be read the tool is not called without them.
+fn arguments_of(arguments: Option<&Value>) -> Result<HashMap<String, Value>> {
+    Ok(match arguments {
+        None | Some(Value::Null) => HashMap::new(),
+        Some(Value::String(text)) if text.trim().is_empty() => HashMap::new(),
+        Some(Value::String(text)) => serde_json::from_str(text)?,
+        Some(arguments) => serde_json::from_value(arguments.clone())?,
+    })
+}
+
+/// The numbers of an embedding.
+fn numbers(embedding: Option<&Value>) -> Result<Vec<f32>> {
+    let numbers = embedding
+        .and_then(|e| e.as_array())
+        .filter(|e| !e.is_empty());
+    let numbers = numbers.context("The server gave no embedding for a text")?;
+    let number = |n: &Value| n.as_f64().map(|n| n as f32);
+    let numbers: Option<Vec<f32>> = numbers.iter().map(number).collect();
+    numbers.context("The server gave an embedding that is not of numbers")
+}
+
+/// The embeddings of `texts`, that have to be as many: with one less, the ones that
+/// follow would be those of another text.
+fn one_for_each<'a>(
+    texts: &[&str],
+    found: impl Iterator<Item = Option<&'a Value>>,
+) -> Result<Vec<Vec<f32>>> {
+    let found = found.map(numbers).collect::<Result<Vec<_>>>()?;
+    let (asked, given) = (texts.len(), found.len());
+    anyhow::ensure!(
+        asked == given,
+        "{asked} texts were sent and {given} embeddings came"
+    );
+    Ok(found)
+}
 
 // ============================================================================
 // Ollama Provider
@@ -137,10 +207,7 @@ impl OllamaProvider {
 
         // Add conversation messages
         for msg in messages {
-            result.push(serde_json::json!({
-                "role": if msg.is_user() { "user" } else { "assistant" },
-                "content": msg.content
-            }));
+            result.push(message_json(msg, WireFormat::Ollama));
         }
 
         result
@@ -208,17 +275,14 @@ impl ProviderPlugin for OllamaProvider {
     ) -> Result<String> {
         let url = format!("{}/api/chat", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
+        let options = options_for_all(config, system_prompt, messages);
 
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "stream": false,
-            "options": {
-                "temperature": config.temperature,
-            }
+            "options": options,
         });
-        crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -226,13 +290,9 @@ impl ProviderPlugin for OllamaProvider {
         )?;
 
         let body: Value = resp.json()?;
-        let content = body
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
+        let content = text_of_answer(&body, "/message", "content")?;
 
-        Ok(content.to_string())
+        Ok(content)
     }
 
     fn generate_streaming(
@@ -244,52 +304,21 @@ impl ProviderPlugin for OllamaProvider {
     ) -> Result<()> {
         let url = format!("{}/api/chat", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
+        let options = options_for_all(config, system_prompt, messages);
 
-        let mut payload = serde_json::json!({
+        let payload = serde_json::json!({
             "model": config.selected_model,
             "messages": msgs,
             "stream": true,
-            "options": {
-                "temperature": config.temperature,
-            }
+            "options": options,
         });
-        crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
             "Failed to send streaming request to Ollama",
         )?;
 
-        let reader = std::io::BufReader::new(resp.body);
-        let mut full_response = String::new();
-
-        use std::io::BufRead;
-        for line in reader.lines() {
-            let line = line?;
-            if line.is_empty() {
-                continue;
-            }
-
-            if let Ok(json) = serde_json::from_str::<Value>(&line) {
-                if let Some(content) = json
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-
-                // Check if done
-                if json.get("done").and_then(|d| d.as_bool()).unwrap_or(false) {
-                    break;
-                }
-            }
-        }
-
-        let _ = tx.send(AiResponse::Complete(full_response));
-        Ok(())
+        relay_ollama(resp.body, tx, None)
     }
 
     fn generate_with_tools(
@@ -302,6 +331,7 @@ impl ProviderPlugin for OllamaProvider {
         let url = format!("{}/api/chat", self.base_url);
         let msgs = self.build_messages(messages, system_prompt);
 
+        let options = options_for_all(config, system_prompt, messages);
         // Build tool schemas in OpenAI-compatible format
         let tool_schemas: Vec<Value> = tools
             .iter()
@@ -317,13 +347,8 @@ impl ProviderPlugin for OllamaProvider {
             "model": config.selected_model,
             "messages": msgs,
             "stream": false,
-            "options": {
-                "temperature": config.temperature,
-            }
+            "options": options,
         });
-
-        crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         if !tool_schemas.is_empty() {
             payload["tools"] = Value::Array(tool_schemas);
@@ -337,47 +362,9 @@ impl ProviderPlugin for OllamaProvider {
         let body: Value = resp.json()?;
 
         // Extract content from message (Ollama puts it directly on message, not choices[0])
-        let content = body
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
+        let content = text_of_answer(&body, "/message", "content")?;
 
-        // Parse tool calls from Ollama response format
-        // Ollama returns tool_calls directly on message (no choices wrapper)
-        let tool_calls = if let Some(tc_array) = body
-            .get("message")
-            .and_then(|m| m.get("tool_calls"))
-            .and_then(|t| t.as_array())
-        {
-            tc_array
-                .iter()
-                .enumerate()
-                .filter_map(|(i, tc)| {
-                    let function = tc.get("function")?;
-                    let name = function.get("name")?.as_str()?.to_string();
-                    // Ollama returns arguments as an object directly, not a JSON string
-                    let arguments: HashMap<String, Value> =
-                        if let Some(args_obj) = function.get("arguments") {
-                            if let Some(s) = args_obj.as_str() {
-                                serde_json::from_str(s).unwrap_or_default()
-                            } else {
-                                serde_json::from_value(args_obj.clone()).unwrap_or_default()
-                            }
-                        } else {
-                            HashMap::new()
-                        };
-                    Some(ToolCall {
-                        name,
-                        arguments,
-                        id: format!("ollama_call_{}", i),
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let tool_calls = tool_calls_of(&body, "/message", "ollama")?;
 
         Ok((content, tool_calls))
     }
@@ -397,18 +384,7 @@ impl ProviderPlugin for OllamaProvider {
             )?;
 
             let body: Value = resp.json()?;
-            if let Some(embedding) = body
-                .get("embeddings")
-                .and_then(|e| e.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|e| e.as_array())
-            {
-                let vec: Vec<f32> = embedding
-                    .iter()
-                    .filter_map(|v| v.as_f64().map(|f| f as f32))
-                    .collect();
-                embeddings.push(vec);
-            }
+            embeddings.push(numbers(body.pointer("/embeddings/0"))?);
         }
 
         Ok(embeddings)
@@ -477,10 +453,7 @@ impl LmStudioProvider {
         }
 
         for msg in messages {
-            result.push(serde_json::json!({
-                "role": if msg.is_user() { "user" } else { "assistant" },
-                "content": msg.content
-            }));
+            result.push(message_json(msg, WireFormat::OpenAi));
         }
 
         result
@@ -554,16 +527,9 @@ impl ProviderPlugin for LmStudioProvider {
         )?;
 
         let body: Value = resp.json()?;
-        let content = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
+        let content = text_of_answer(&body, "/choices/0/message", "content")?;
 
-        Ok(content.to_string())
+        Ok(content)
     }
 
     fn generate_streaming(
@@ -589,40 +555,7 @@ impl ProviderPlugin for LmStudioProvider {
             "Failed to send streaming request to LM Studio",
         )?;
 
-        let reader = std::io::BufReader::new(resp.body);
-        let mut full_response = String::new();
-
-        use std::io::BufRead;
-        for line in reader.lines() {
-            let line = line?;
-
-            // SSE format: data: {...}
-            if !line.starts_with("data: ") {
-                continue;
-            }
-
-            let data = &line[6..];
-            if data == "[DONE]" {
-                break;
-            }
-
-            if let Ok(json) = serde_json::from_str::<Value>(data) {
-                if let Some(content) = json
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-        }
-
-        let _ = tx.send(AiResponse::Complete(full_response));
-        Ok(())
+        relay_openai(resp.body, tx, None)
     }
 }
 
@@ -688,10 +621,7 @@ impl TextGenWebUIProvider {
         }
 
         for msg in messages {
-            result.push(serde_json::json!({
-                "role": if msg.is_user() { "user" } else { "assistant" },
-                "content": msg.content
-            }));
+            result.push(message_json(msg, WireFormat::OpenAi));
         }
 
         result
@@ -765,16 +695,9 @@ impl ProviderPlugin for TextGenWebUIProvider {
         )?;
 
         let body: Value = resp.json()?;
-        let content = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
+        let content = text_of_answer(&body, "/choices/0/message", "content")?;
 
-        Ok(content.to_string())
+        Ok(content)
     }
 
     fn generate_streaming(
@@ -800,39 +723,7 @@ impl ProviderPlugin for TextGenWebUIProvider {
             "Failed to send streaming request to text-generation-webui",
         )?;
 
-        let reader = std::io::BufReader::new(resp.body);
-        let mut full_response = String::new();
-
-        use std::io::BufRead;
-        for line in reader.lines() {
-            let line = line?;
-
-            if !line.starts_with("data: ") {
-                continue;
-            }
-
-            let data = &line[6..];
-            if data == "[DONE]" {
-                break;
-            }
-
-            if let Ok(json) = serde_json::from_str::<Value>(data) {
-                if let Some(content) = json
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-        }
-
-        let _ = tx.send(AiResponse::Complete(full_response));
-        Ok(())
+        relay_openai(resp.body, tx, None)
     }
 }
 
@@ -1063,12 +954,11 @@ impl ProviderPlugin for KoboldCppProvider {
         )?;
 
         let body: Value = resp.json()?;
-        let model_name = body
-            .get("result")
-            .and_then(|r| r.as_str())
-            .unwrap_or("unknown");
-
-        Ok(vec![ModelInfo::new(model_name, AiProvider::KoboldCpp)])
+        // «Read Only» is what it says when it has none
+        let name = body.get("result").and_then(|r| r.as_str());
+        let name = name.filter(|name| !name.is_empty() && *name != "Read Only");
+        let model = name.map(|name| ModelInfo::new(name, AiProvider::KoboldCpp));
+        Ok(model.into_iter().collect())
     }
 
     fn generate(
@@ -1098,13 +988,7 @@ impl ProviderPlugin for KoboldCppProvider {
         )?;
 
         let body: Value = resp.json()?;
-        let content = body
-            .get("results")
-            .and_then(|r| r.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|r| r.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("");
+        let content = text_of_answer(&body, "/results/0", "text")?;
 
         Ok(content.trim().to_string())
     }
@@ -1142,13 +1026,8 @@ impl ProviderPlugin for KoboldCppProvider {
         use std::io::BufRead;
         for line in reader.lines() {
             let line = line?;
-
-            if !line.starts_with("data: ") {
-                continue;
-            }
-
-            let data = &line[6..];
-            if let Ok(json) = serde_json::from_str::<Value>(data) {
+            let json = event_data(&line).map(serde_json::from_str::<Value>);
+            if let Some(Ok(json)) = json {
                 if let Some(token) = json.get("token").and_then(|t| t.as_str()) {
                     full_response.push_str(token);
                     let _ = tx.send(AiResponse::Chunk(token.to_string()));
@@ -1253,10 +1132,7 @@ impl OpenAICompatibleProvider {
         }
 
         for msg in messages {
-            result.push(serde_json::json!({
-                "role": if msg.is_user() { "user" } else { "assistant" },
-                "content": msg.content
-            }));
+            result.push(message_json(msg, WireFormat::OpenAi));
         }
 
         result
@@ -1342,16 +1218,9 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let resp = send_expecting_2xx(&req.json(&payload)?, "Failed to send request")?;
 
         let body: Value = resp.json()?;
-        let content = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("");
+        let content = text_of_answer(&body, "/choices/0/message", "content")?;
 
-        Ok(content.to_string())
+        Ok(content)
     }
 
     fn generate_streaming(
@@ -1381,39 +1250,7 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let resp =
             send_streaming_expecting_2xx(&req.json(&payload)?, "Failed to send streaming request")?;
 
-        let reader = std::io::BufReader::new(resp.body);
-        let mut full_response = String::new();
-
-        use std::io::BufRead;
-        for line in reader.lines() {
-            let line = line?;
-
-            if !line.starts_with("data: ") {
-                continue;
-            }
-
-            let data = &line[6..];
-            if data == "[DONE]" {
-                break;
-            }
-
-            if let Ok(json) = serde_json::from_str::<Value>(data) {
-                if let Some(content) = json
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.get("content"))
-                    .and_then(|c| c.as_str())
-                {
-                    full_response.push_str(content);
-                    let _ = tx.send(AiResponse::Chunk(content.to_string()));
-                }
-            }
-        }
-
-        let _ = tx.send(AiResponse::Complete(full_response));
-        Ok(())
+        relay_openai(resp.body, tx, None)
     }
 
     fn generate_with_tools(
@@ -1459,24 +1296,9 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let body: Value = resp.json()?;
 
         // Extract content
-        let content = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_string();
+        let content = text_of_answer(&body, "/choices/0/message", "content")?;
 
-        // Extract tool calls
-        let tool_calls = body
-            .get("choices")
-            .and_then(|c| c.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|c| c.get("message"))
-            .map(|m| crate::tools::ToolRegistry::parse_tool_calls(m))
-            .unwrap_or_default();
+        let tool_calls = tool_calls_of(&body, "/choices/0/message", "openai")?;
 
         Ok((content, tool_calls))
     }
@@ -1498,23 +1320,12 @@ impl ProviderPlugin for OpenAICompatibleProvider {
         let resp = send_expecting_2xx_bare(&req.json(&payload)?)?;
         let body: Value = resp.json()?;
 
-        let embeddings = body
-            .get("data")
-            .and_then(|d| d.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.get("embedding").and_then(|e| e.as_array()).map(|emb| {
-                            emb.iter()
-                                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                                .collect()
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(embeddings)
+        let found = body.get("data").and_then(|d| d.as_array());
+        let found = found
+            .into_iter()
+            .flatten()
+            .map(|item| item.get("embedding"));
+        one_for_each(texts, found)
     }
 }
 
@@ -1817,7 +1628,7 @@ impl ProviderPlugin for HuggingFaceInferenceProvider {
 
     fn generate(
         &self,
-        _config: &AiConfig,
+        config: &AiConfig,
         messages: &[ChatMessage],
         system_prompt: &str,
     ) -> Result<String> {
@@ -1838,8 +1649,8 @@ impl ProviderPlugin for HuggingFaceInferenceProvider {
         let payload = serde_json::json!({
             "inputs": prompt,
             "parameters": {
-                "max_new_tokens": 1024,
-                "temperature": 0.7,
+                "max_new_tokens": config.max_reply_tokens.unwrap_or(1024),
+                "temperature": config.temperature,
                 "return_full_text": false
             }
         });
@@ -1853,13 +1664,7 @@ impl ProviderPlugin for HuggingFaceInferenceProvider {
         let body: Value = resp.json()?;
 
         // HF returns array of generated texts
-        let text = body
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|item| item.get("generated_text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string();
+        let text = text_of_answer(&body, "/0", "generated_text")?;
 
         self.available
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1884,10 +1689,13 @@ impl ProviderPlugin for HuggingFaceInferenceProvider {
         config: &AiConfig,
         messages: &[ChatMessage],
         system_prompt: &str,
-        _tools: &[ToolDefinition],
+        tools: &[ToolDefinition],
     ) -> Result<(String, Vec<ToolCall>)> {
-        let response = self.generate(config, messages, system_prompt)?;
-        Ok((response, Vec::new()))
+        // It does not take tools: they are told to the model, as to Kobold.cpp
+        let system_prompt = PromptToolFallback::build_tool_prompt(system_prompt, tools);
+        let response = self.generate(config, messages, &system_prompt)?;
+        let calls = PromptToolFallback::parse_tool_calls_from_text(&response);
+        Ok((response, calls))
     }
 
     fn generate_embeddings(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
@@ -1907,22 +1715,7 @@ impl ProviderPlugin for HuggingFaceInferenceProvider {
         let resp = send_expecting_2xx_bare(&req.json(&payload)?)?;
         let body: Value = resp.json()?;
 
-        let embeddings = body
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|emb| {
-                        emb.as_array().map(|e| {
-                            e.iter()
-                                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                                .collect()
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(embeddings)
+        one_for_each(texts, body.as_array().into_iter().flatten().map(Some))
     }
 }
 
@@ -3191,5 +2984,261 @@ And also:
         assert!(debug_str.contains("ProviderCapabilities"));
         assert!(debug_str.contains("streaming: true"));
         assert!(debug_str.contains("vision: false"));
+    }
+
+    use crate::http_client::MockHttpServer;
+
+    fn config() -> AiConfig {
+        let mut config = AiConfig::default();
+        config.selected_model = "a-model".to_string();
+        config.temperature = 0.25;
+        config
+    }
+
+    fn sent(server: &MockHttpServer) -> Value {
+        let (_, _, body) = server.last_request().expect("a request");
+        serde_json::from_str(&body).expect("a JSON")
+    }
+
+    fn weather() -> Vec<ToolDefinition> {
+        vec![ToolDefinition::new("weather", "Tells the weather")]
+    }
+
+    /// Each provider, with what its server answers when the model says «Hi».
+    fn each(server: &MockHttpServer) -> Vec<(Box<dyn ProviderPlugin>, Value)> {
+        let url = server.url();
+        let openai = serde_json::json!({"choices": [{"message": {"content": "Hi"}}]});
+        vec![
+            (
+                Box::new(OllamaProvider::new(&url)),
+                serde_json::json!({"message": {"content": "Hi"}, "done": true}),
+            ),
+            (Box::new(LmStudioProvider::new(&url)), openai.clone()),
+            (Box::new(TextGenWebUIProvider::new(&url)), openai.clone()),
+            (Box::new(OpenAICompatibleProvider::new("one", &url)), openai),
+            (
+                Box::new(KoboldCppProvider::new(&url)),
+                serde_json::json!({"results": [{"text": " Hi "}]}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn what_is_not_an_answer_is_not_an_empty_one() {
+        let server = MockHttpServer::start();
+        let messages = [ChatMessage::user("hello")];
+        for (provider, answer) in each(&server) {
+            let name = provider.name().to_string();
+            server.enqueue_json(200, answer);
+            assert_eq!(
+                provider.generate(&config(), &messages, "Be brief").unwrap(),
+                "Hi"
+            );
+            assert!(sent(&server).to_string().contains("Be brief"), "{name}");
+
+            for (body, why) in [
+                (
+                    serde_json::json!({"error": "out of memory"}),
+                    "out of memory",
+                ),
+                (serde_json::json!({"status": "loading"}), "loading"),
+            ] {
+                server.enqueue_json(200, body);
+                let error = provider.generate(&config(), &messages, "").unwrap_err();
+                assert!(format!("{error:#}").contains(why), "{name}: {error:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_is_passed_on_and_one_that_is_cut_is_an_error() {
+        let messages = [ChatMessage::user("hello")];
+        let event = |text: &str| {
+            format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n")
+        };
+        let openai = format!(
+            "{}{}",
+            event("Good "),
+            event("day").replace("data: ", "data:")
+        );
+        let ollama = "{\"message\":{\"content\":\"Good \"}}\n{\"message\":{\"content\":\"day\"}}\n";
+        let server = MockHttpServer::start();
+        for (provider, _) in each(&server) {
+            let name = provider.name().to_string();
+            let (start, end, error) = match name.as_str() {
+                "ollama" => (ollama, "{\"done\":true}\n", "{\"error\":\"full\"}\n"),
+                "kobold_cpp" => {
+                    server.enqueue_text(200, "event: message\ndata: {\"token\": \"Good\"}\n\n");
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    provider
+                        .generate_streaming(&config(), &messages, "", &tx)
+                        .unwrap();
+                    assert!(matches!(rx.iter().next(), Some(AiResponse::Chunk(c)) if c == "Good"));
+                    continue;
+                }
+                _ => (
+                    openai.as_str(),
+                    "data: [DONE]\n\n",
+                    "data: {\"error\":\"full\"}\n\n",
+                ),
+            };
+            let run = |body: String| {
+                server.enqueue_text(200, &body);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let result = provider.generate_streaming(&config(), &messages, "", &tx);
+                drop(tx);
+                (result, rx.into_iter().collect::<Vec<_>>())
+            };
+            let (result, got) = run(format!("{start}{end}"));
+            result.unwrap();
+            assert!(
+                matches!(&got[..], [
+                AiResponse::Chunk(a), AiResponse::Chunk(b), AiResponse::Complete(all),
+            ] if a == "Good " && b == "day" && all == "Good day"),
+                "{name}: {got:?}"
+            );
+
+            for (body, why) in [
+                (start.to_string(), "ended"),
+                (format!("{start}{error}"), "full"),
+            ] {
+                let (result, got) = run(body);
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains(why), "{name}: {error}");
+                assert!(
+                    !got.iter().any(|r| matches!(r, AiResponse::Complete(_))),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_is_not_asked_for_without_the_arguments_that_came() {
+        let server = MockHttpServer::start();
+        let messages = [ChatMessage::user("Is it raining?")];
+        let ollama = OllamaProvider::new(&server.url());
+        let openai = OpenAICompatibleProvider::new("one", &server.url());
+        let providers: [(&dyn ProviderPlugin, &str); 2] =
+            [(&ollama, "ollama"), (&openai, "openai")];
+        for (provider, name) in providers {
+            let ask = |arguments: Value| {
+                let calls =
+                    serde_json::json!([{"function": {"name": "weather", "arguments": arguments}}]);
+                let message = serde_json::json!({"content": null, "tool_calls": calls});
+                let answer =
+                    serde_json::json!({"message": message, "choices": [{"message": message}]});
+                server.enqueue_json(200, answer);
+                provider.generate_with_tools(&config(), &messages, "", &weather())
+            };
+            for arguments in [
+                serde_json::json!({"city": "Vigo"}),
+                serde_json::json!("{\"city\": \"Vigo\"}"),
+            ] {
+                let (said, calls) = ask(arguments).unwrap();
+                assert_eq!((said.as_str(), calls[0].name.as_str()), ("", "weather"));
+                assert_eq!(calls[0].arguments["city"], "Vigo");
+                assert_eq!(calls[0].id, format!("{name}_call_0"));
+            }
+            assert!(ask(serde_json::json!("")).unwrap().1[0]
+                .arguments
+                .is_empty());
+            let error = format!("{:#}", ask(serde_json::json!("{\"city\": ")).unwrap_err());
+            assert!(error.contains("weather"), "{error}");
+            assert_eq!(sent(&server)["tools"][0]["function"]["name"], "weather");
+        }
+
+        let kobold = KoboldCppProvider::new(&server.url());
+        let text = r#"{"tool_call": {"name": "weather", "arguments": {"city": "Vigo"}}}"#;
+        server.enqueue_json(200, serde_json::json!({"results": [{"text": text}]}));
+        let (_, calls) = kobold
+            .generate_with_tools(&config(), &messages, "", &weather())
+            .unwrap();
+        assert_eq!(calls[0].arguments["city"], "Vigo");
+    }
+
+    #[test]
+    fn ollama_is_told_the_window_and_the_temperature() {
+        let server = MockHttpServer::start();
+        let ollama = OllamaProvider::new(&server.url());
+        let long = "word ".repeat(12_000);
+        let mut messages = vec![ChatMessage::user(&long)];
+        messages.resize(40, ChatMessage::user("and more"));
+        server.enqueue_json(200, serde_json::json!({"message": {"content": "Hi"}}));
+        let mut config = config();
+        config.selected_model = "llama3.1:8b".to_string();
+        ollama.generate(&config, &messages, "").unwrap();
+        let options = &sent(&server)["options"];
+        assert_eq!(options["temperature"], 0.25);
+        // The long one is not among the last ones, and it goes all the same
+        assert!(options["num_ctx"].as_u64().unwrap() > 8192, "{options}");
+    }
+
+    #[test]
+    fn there_is_an_embedding_for_each_text() {
+        let server = MockHttpServer::start();
+        let ollama = OllamaProvider::new(&server.url());
+        server.enqueue_json(200, serde_json::json!({"embeddings": [[1.0, 2.0]]}));
+        assert_eq!(ollama.generate_embeddings(&["one"]).unwrap(), [[1.0, 2.0]]);
+        server.enqueue_json(200, serde_json::json!({"embeddings": []}));
+        assert!(ollama.generate_embeddings(&["one"]).is_err());
+
+        let openai = OpenAICompatibleProvider::new("one", &server.url());
+        let one = serde_json::json!({"embedding": [0.5]});
+        server.enqueue_json(200, serde_json::json!({"data": [one, one]}));
+        assert_eq!(
+            openai.generate_embeddings(&["a", "b"]).unwrap(),
+            [[0.5], [0.5]]
+        );
+        server.enqueue_json(200, serde_json::json!({"data": [one]}));
+        let error = openai.generate_embeddings(&["a", "b"]).unwrap_err();
+        assert!(error.to_string().contains("2 texts"), "{error}");
+        server.enqueue_json(200, serde_json::json!({"data": [{"embedding": [null]}]}));
+        assert!(openai.generate_embeddings(&["a"]).is_err());
+    }
+
+    #[test]
+    fn the_models_are_those_that_the_server_has() {
+        let server = MockHttpServer::start();
+        let gib = 1_073_741_824u64;
+        for (provider, _) in each(&server) {
+            let answer = match provider.name() {
+                "ollama" => serde_json::json!({"models": [{"name": "m", "size": 2 * gib}]}),
+                "kobold_cpp" => serde_json::json!({"result": "m"}),
+                _ => serde_json::json!({"data": [{"id": "m"}]}),
+            };
+            server.enqueue_json(200, answer);
+            let models = provider.list_models().unwrap();
+            assert_eq!((models.len(), models[0].name.as_str()), (1, "m"));
+            if provider.name() == "ollama" {
+                assert_eq!(models[0].size.as_deref(), Some("2.0 GB"));
+            }
+        }
+        let kobold = KoboldCppProvider::new(&server.url());
+        for none in [
+            serde_json::json!({"result": "Read Only"}),
+            serde_json::json!({}),
+        ] {
+            server.enqueue_json(200, none);
+            assert!(kobold.list_models().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_those_that_answer_are_discovered() {
+        let server = MockHttpServer::start();
+        for _ in 0..4 {
+            server.enqueue_json(200, serde_json::json!({"result": "m"}));
+        }
+        let wait = Duration::from_millis(500);
+        let config = DiscoveryConfig::default()
+            .with_ollama_url(server.url())
+            .with_check_lm_studio(false)
+            .with_check_text_gen_webui(false)
+            .with_kobold_cpp_url("http://127.0.0.1:1".to_string())
+            .with_timeout(wait);
+        let found = discover_providers(&config);
+        let names: Vec<&str> = found.iter().map(|p| p.name()).collect();
+        assert_eq!(names, ["ollama"]);
     }
 }
