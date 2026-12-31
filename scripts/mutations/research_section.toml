@@ -1,0 +1,31 @@
+# La seccion [research] nombra lo que existe.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/research_section.toml
+
+features = "full"
+filter = "the_research_section"
+
+[[mutation]]
+id = "M1"
+file = "src/config_file.rs"
+invariant = "un proveedor que no existe es un error"
+before = '''                if self.research.provider(name).is_none() {'''
+after = '''                if false && self.research.provider(name).is_none() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/config_file.rs"
+invariant = "y un formato"
+before = '''            if self.research.bibliography_format().is_none() {'''
+after = '''            if false && self.research.bibliography_format().is_none() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/config_file.rs"
+invariant = "las claves no se imprimen"
+before = '''    key.as_ref().map(|_| "<set>")'''
+after = '''    key.as_deref()'''
+occurrences = 1
+filter = "a_key_is_not"

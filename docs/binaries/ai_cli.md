@@ -47,6 +47,11 @@ ai_cli verify "Is water wet?" --strategy mark --faithfulness --cove --quality-ga
 # V88 research (academic literature, gated on research)
 ai_cli research "transformer attention" --providers arxiv,semantic_scholar --bibtex
 ai_cli research review "transformer attention"
+ai_cli research "transformer attention" --config assistant.toml   # its [research] section
+
+# A tool, run here in the current folder without a model
+ai_cli tool list
+ai_cli tool calculate --args '{"expression": "2 + 3 * 4"}'
 ```
 
 ## See also

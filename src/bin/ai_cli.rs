@@ -244,6 +244,7 @@ fn print_usage() {
         "    --providers <list>             arxiv, scholar, pubmed, openalex, crossref (comma-sep.)"
     );
     println!("    --max-results <N>              Max results (default: 10)");
+    println!("    --config <file>                Defaults and keys from its [research] section");
     println!("    --bibtex                       Output in BibTeX format");
     println!("    --index <db>                   Also ingest the papers into a RAG index");
     println!("    --fulltext                     With --index: download each PDF and index the whole paper");
@@ -259,6 +260,7 @@ fn print_usage() {
     println!(
         "    --providers <list>             arxiv, scholar, pubmed, openalex, crossref (comma-sep.)"
     );
+    println!("    --config <file>                Defaults and keys from its [research] section");
     println!("    --out <file.md>                Write the review to a file instead of stdout");
     println!("    --bibtex                       Also print BibTeX entries for the papers");
     println!("  quality <subcommand>           Quality gate operations");
@@ -3255,28 +3257,29 @@ fn cmd_verify(args: &[String]) -> ExitCode {
 // =============================================================================
 
 /// Printed whenever a provider name is not recognised. One constant so the list cannot
-/// drift out of step with [`resolve_academic_provider`] — it did, twice, before the two
+/// drift out of step with `academic_search::provider_by_name` — it did, twice, before the two
 /// copies of this mapping were collapsed into one.
 #[cfg(feature = "research")]
 const AVAILABLE_PROVIDERS: &str =
     "Available: arxiv, scholar, pubmed, openalex, crossref (openalex is the broadest)";
 
-/// Name → provider, in one place.
-///
-/// `research <query>` and `research review <topic>` each used to carry their own copy of
-/// this match, so adding a provider meant editing both and the error messages listed
-/// different sets. Returning `None` rather than a default keeps "unknown provider" a
-/// visible outcome instead of a silent substitution.
-/// Now a thin forward to the library, which is where this lives since V310.
-///
-/// It used to be defined here, in a binary — so the MCP tools, which are in the
-/// library, could not reach it and returned `"status": "requires_runtime"`
-/// instead of searching. One list, one place.
 #[cfg(feature = "research")]
-fn resolve_academic_provider(
-    name: &str,
-) -> Option<Box<dyn ai_assistant::academic_search::AcademicSearchProvider>> {
-    ai_assistant::academic_search::provider_by_name(name)
+/// The `[research]` section of `--config`, or the values these commands have
+/// always had. A file that cannot be used ends the program.
+fn research_settings(args: &[String]) -> ai_assistant::config_file::ResearchFileConfig {
+    let Some(path) = find_flag_value(args, "--config") else {
+        let mut settings = ai_assistant::config_file::ResearchFileConfig::default();
+        settings.default_providers = vec!["arxiv".to_string(), "semantic_scholar".to_string()];
+        return settings;
+    };
+    let loaded = ai_assistant::ConfigFile::load(std::path::Path::new(path));
+    match loaded.and_then(|file| file.validate().map(|()| file.research)) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("Error: {path}: {e}");
+            std::process::exit(1)
+        }
+    }
 }
 
 #[cfg(feature = "research")]
@@ -3293,8 +3296,9 @@ fn cmd_research(args: &[String]) -> ExitCode {
         return cmd_research_ask(&args[1..]);
     }
 
-    let mut providers = vec!["arxiv".to_string(), "semantic_scholar".to_string()];
-    let mut max_results: usize = 10;
+    let settings = research_settings(args);
+    let mut providers = settings.default_providers.clone();
+    let mut max_results = settings.default_max_results;
     let mut bibtex = false;
     let mut index_path: Option<String> = None;
     let mut fulltext = false;
@@ -3309,8 +3313,13 @@ fn cmd_research(args: &[String]) -> ExitCode {
             }
             "--max-results" if i + 1 < args.len() => {
                 i += 1;
-                max_results = args[i].parse().unwrap_or(10);
+                let Ok(n) = args[i].parse() else {
+                    eprintln!("Error: --max-results is a number, not '{}'", args[i]);
+                    return ExitCode::from(1);
+                };
+                max_results = n;
             }
+            "--config" => i += 1,
             "--bibtex" => bibtex = true,
             "--index" if i + 1 < args.len() => {
                 i += 1;
@@ -3335,7 +3344,7 @@ fn cmd_research(args: &[String]) -> ExitCode {
     println!("  BibTeX:      {}", bibtex);
     println!();
 
-    // No trait import needed: `resolve_academic_provider` hands back a `Box<dyn …>`, and
+    // No trait import needed: `provider` hands back a `Box<dyn …>`, and
     // its methods are callable through the trait object.
     let mut config = ai_assistant::academic_search::AcademicSearchConfig::default();
     config.max_results = max_results;
@@ -3364,9 +3373,10 @@ fn cmd_research(args: &[String]) -> ExitCode {
     // twice lands on one DOI key, and doing it per-provider would report it as two.
     let mut collected: Vec<ai_assistant::academic_search::AcademicPaper> = Vec::new();
 
+    let mut answered = false;
     for provider_name in &providers {
         println!("--- {} ---", provider_name);
-        let Some(provider) = resolve_academic_provider(provider_name) else {
+        let Some(provider) = settings.provider(provider_name) else {
             println!("  Unknown provider '{provider_name}'. {AVAILABLE_PROVIDERS}");
             continue;
         };
@@ -3374,9 +3384,16 @@ fn cmd_research(args: &[String]) -> ExitCode {
             Ok(papers) => {
                 display_papers(&papers, bibtex);
                 collected.extend(papers);
+                answered = true;
             }
             Err(e) => println!("  Error: {}", e),
         }
+    }
+
+    // Nobody answered is not «there are no papers».
+    if !answered {
+        eprintln!("Error: no provider answered");
+        return ExitCode::from(1);
     }
 
     match index_path {
@@ -3563,7 +3580,8 @@ fn cmd_research_review(args: &[String]) -> ExitCode {
     use ai_assistant::literature_review::{LiteratureReviewConfig, LiteratureReviewPipeline};
 
     let mut systematic = false;
-    let mut providers = vec!["arxiv".to_string(), "semantic_scholar".to_string()];
+    let settings = research_settings(args);
+    let mut providers = settings.default_providers.clone();
     let mut out_path: Option<String> = None;
     let mut want_bibtex = false;
     let mut topic_parts: Vec<String> = Vec::new();
@@ -3583,6 +3601,7 @@ fn cmd_research_review(args: &[String]) -> ExitCode {
                 i += 1;
                 out_path = Some(args[i].clone());
             }
+            "--config" => i += 1,
             "--bibtex" => want_bibtex = true,
             other => topic_parts.push(other.to_string()),
         }
@@ -3602,7 +3621,7 @@ fn cmd_research_review(args: &[String]) -> ExitCode {
     let mut engine = ai_assistant::academic_search::AcademicSearchEngine::new();
     let mut wired = 0usize;
     for name in &providers {
-        match resolve_academic_provider(name) {
+        match settings.provider(name) {
             Some(provider) => {
                 engine.add_provider(provider);
                 wired += 1;
@@ -3617,11 +3636,14 @@ fn cmd_research_review(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let config = if systematic {
+    let mut config = if systematic {
         LiteratureReviewConfig::systematic()
     } else {
         LiteratureReviewConfig::quick()
     };
+    if let Some(format) = settings.bibliography_format() {
+        config.bibliography_format = format;
+    }
     let review = LiteratureReviewPipeline::new(engine, config).execute(&topic);
     let markdown = review.to_markdown();
 

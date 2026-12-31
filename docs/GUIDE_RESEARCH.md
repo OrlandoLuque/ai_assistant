@@ -99,11 +99,22 @@ All research types are gated with `#[cfg(feature = "research")]`.
 
 ### Configuration file
 
-The configuration file has a `[research]` section, but **nothing reads it yet**: its
-providers, limits and keys have no effect. Choose the providers with `--providers` or
-in Rust.
+`ai_cli research` and `ai_cli research review` take the `[research]` section of the file
+given with `--config`. What the command line says goes first:
 
-API keys come from environment variables, or from `with_api_key` in Rust:
+```toml
+[research]
+default_providers = ["arxiv", "semantic_scholar", "pubmed"]
+default_max_results = 10
+default_bibliography_format = "apa"   # bibtex, apa, mla, chicago, ieee
+```
+
+`semantic_scholar_api_key` and `ncbi_api_key` can go there too. In Rust,
+`ConfigFile::load(path)?.research.provider("pubmed")` gives the provider with its key. A
+provider or a format that does not exist is an error of the file. The MCP tools do not read
+this section.
+
+Without them, API keys come from environment variables, or from `with_api_key` in Rust:
 
 ```bash
 export SEMANTIC_SCHOLAR_API_KEY="your-key-here"
@@ -654,8 +665,8 @@ export SEMANTIC_SCHOLAR_API_KEY="sk-..."
 export NCBI_API_KEY="..."
 ```
 
-or given in Rust with `with_api_key`. The keys in the `[research]` section of the
-configuration file are not read.
+or taken from the `[research]` section of the configuration file, or given in Rust with
+`with_api_key`.
 
 ---
 

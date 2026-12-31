@@ -92,6 +92,20 @@ pub enum BibliographyFormat {
 }
 
 impl BibliographyFormat {
+    /// The format with this name, in any case, or none.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_lowercase().as_str() {
+            "bibtex" => Some(Self::BibTeX),
+            "apa" => Some(Self::Apa),
+            "mla" => Some(Self::Mla),
+            "chicago" => Some(Self::Chicago),
+            "ieee" => Some(Self::Ieee),
+            _ => None,
+        }
+    }
+}
+
+impl BibliographyFormat {
     /// Format a paper reference in this style.
     pub fn format_reference(&self, paper: &AcademicPaper) -> String {
         let authors_str = if paper.authors.is_empty() {

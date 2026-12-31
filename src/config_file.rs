@@ -95,8 +95,41 @@ pub struct ConfigFile {
     pub research: ResearchFileConfig,
 }
 
+/// Whether there is a key, for printing a section that has one.
+fn hidden(key: &Option<String>) -> Option<&str> {
+    key.as_ref().map(|_| "<set>")
+}
+
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("provider_type", &self.provider_type)
+            .field("model", &self.model)
+            .field("custom_url", &self.custom_url)
+            .field("api_key", &hidden(&self.api_key))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ResearchFileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ncbi = hidden(&self.ncbi_api_key);
+        let scholar = hidden(&self.semantic_scholar_api_key);
+        f.debug_struct("ResearchFileConfig")
+            .field("semantic_scholar_api_key", &scholar)
+            .field("ncbi_api_key", &ncbi)
+            .field("default_providers", &self.default_providers)
+            .field("default_max_results", &self.default_max_results)
+            .field(
+                "default_bibliography_format",
+                &self.default_bibliography_format,
+            )
+            .finish()
+    }
+}
+
 /// Provider configuration section
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ProviderConfig {
@@ -634,16 +667,16 @@ fn default_gate_action() -> String {
 }
 
 /// Research configuration (file section).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ResearchFileConfig {
     /// Semantic Scholar API key (optional, falls back to SEMANTIC_SCHOLAR_API_KEY env var)
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub semantic_scholar_api_key: Option<String>,
 
     /// NCBI/PubMed API key (optional, falls back to NCBI_API_KEY env var)
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub ncbi_api_key: Option<String>,
 
     /// Default search providers: ["arxiv", "semantic_scholar", "pubmed"]
@@ -673,6 +706,36 @@ fn default_max_results() -> usize {
 
 fn default_bib_format() -> String {
     "bibtex".to_string()
+}
+
+#[cfg(feature = "research")]
+impl ResearchFileConfig {
+    /// The search provider with this name, with the key of this file if it has
+    /// one, or none if there is no such provider.
+    pub fn provider(
+        &self,
+        name: &str,
+    ) -> Option<Box<dyn crate::academic_search::AcademicSearchProvider>> {
+        use crate::academic_search::{
+            provider_by_name, AcademicSearchProvider, PubMedProvider, SemanticScholarProvider,
+        };
+        let provider = provider_by_name(name)?;
+        let key = |key: &Option<String>| key.clone().filter(|key| !key.is_empty());
+        let scholar = provider.name() == SemanticScholarProvider::new().name();
+        let pubmed = provider.name() == PubMedProvider::new().name();
+        match (key(&self.semantic_scholar_api_key), key(&self.ncbi_api_key)) {
+            (Some(key), _) if scholar => {
+                Some(Box::new(SemanticScholarProvider::new().with_api_key(&key)))
+            }
+            (_, Some(key)) if pubmed => Some(Box::new(PubMedProvider::new().with_api_key(&key))),
+            _ => Some(provider),
+        }
+    }
+
+    /// The format of `default_bibliography_format`, or none if it is not one.
+    pub fn bibliography_format(&self) -> Option<crate::literature_review::BibliographyFormat> {
+        crate::literature_review::BibliographyFormat::from_name(&self.default_bibliography_format)
+    }
 }
 
 impl Default for ResearchFileConfig {
@@ -1003,6 +1066,31 @@ impl ConfigFile {
                 expected: "0.0 to 2.0".to_string(),
             }
             .into());
+        }
+
+        #[cfg(feature = "research")]
+        {
+            let unknown = |field: &str, value: &str, expected: &str| {
+                Err(ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: value.to_string(),
+                    expected: expected.to_string(),
+                }
+                .into())
+            };
+            for name in &self.research.default_providers {
+                if self.research.provider(name).is_none() {
+                    let expected = "arxiv, semantic_scholar, pubmed, openalex or crossref";
+                    return unknown("research.default_providers", name, expected);
+                }
+            }
+            if self.research.bibliography_format().is_none() {
+                return unknown(
+                    "research.default_bibliography_format",
+                    &self.research.default_bibliography_format,
+                    "bibtex, apa, mla, chicago or ieee",
+                );
+            }
         }
 
         // Validate RAG weights
@@ -1715,6 +1803,39 @@ pub fn register_config_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_is_not_printed_nor_saved() {
+        let text = "[provider]\napi_key = \"hush-1\"\n\n[research]\nncbi_api_key = \"hush-2\"\nsemantic_scholar_api_key = \"hush-3\"\n";
+        let file = ConfigFile::parse(text, ConfigFormat::Toml).unwrap();
+        assert_eq!(file.research.ncbi_api_key.as_deref(), Some("hush-2"));
+        let printed = format!("{file:?}");
+        assert!(
+            printed.contains("<set>") && !printed.contains("hush"),
+            "{printed}"
+        );
+        for format in [ConfigFormat::Toml, ConfigFormat::Json] {
+            assert!(!file.serialize(format).unwrap().contains("hush"));
+        }
+    }
+
+    #[cfg(feature = "research")]
+    #[test]
+    fn the_research_section_names_what_exists() {
+        let of = |text: &str| ConfigFile::parse(text, ConfigFormat::Toml).unwrap();
+        assert!(of("").validate().is_ok());
+        let ok = of("[research]\ndefault_providers = [\"crossref\"]\ndefault_bibliography_format = \"APA\"\n");
+        assert!(ok.validate().is_ok());
+        for wrong in [
+            "default_providers = [\"arxvi\"]",
+            "default_bibliography_format = \"harvard\"",
+        ] {
+            assert!(
+                of(&format!("[research]\n{wrong}\n")).validate().is_err(),
+                "{wrong}"
+            );
+        }
+    }
 
     #[test]
     fn test_parse_toml() {

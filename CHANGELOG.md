@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v579 (2026-12-31) - V695: la seccion `[research]` de la configuracion no la leia nadie (0.2.662)
+
+Ni sus fuentes, ni sus limites, ni sus claves.
+
+### Que cambia
+
+- `ai_cli research` y `research review` la toman con `--config`.
+- Una fuente o un formato que no existe es un error del fichero, y si no contesta ninguna fuente la orden acaba mal.
+- Las claves de la configuracion no salen al imprimirla ni al guardarla.
+
+### Lo que NO es
+
+Las herramientas MCP no la leen.
+
+**Verificacion:** 3 mutaciones (`research_section`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v578 (2026-12-31) - V694: un proveedor mal escrito preguntaba a Ollama (0.2.661)
 
 Con un aviso, o sin el. Y `--url` se guardaba en un campo que no lee nadie, asi que se preguntaba a la direccion de siempre.
