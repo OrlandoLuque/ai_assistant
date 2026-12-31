@@ -121,6 +121,7 @@ DOCS = [
     "docs/GRAPH_RAG_GUIDE.md",
     "docs/GUIDE_ANTI_HALLUCINATION.md",
     "docs/GUIDE_RESEARCH.md",
+    "docs/PGVECTOR_SETUP.md",
     "docs/PROMPT_BREEDER_GUIDE.md",
     "docs/PROMPT_FRAGMENTS.md",
     "docs/PROTECTED_BUILD.md",
@@ -148,7 +149,7 @@ TESTS = ROOT / "tests" / "guide_examples.rs"
 # be able to build, so their blocks stay on the exempt list.
 EXTRA_FEATURES = [
     "p2p", "wasm", "home-automation", "egui-widgets", "prompt-fragments", "prompt-breeder",
-    "integrity-check",
+    "integrity-check", "vector-pgvector",
 ]
 EXTRA_DEPS = ["serde_json", "serde", "chrono", "anyhow", "tokio", "futures", "uuid", "log", "egui"]
 

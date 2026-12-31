@@ -1,7 +1,9 @@
 # pgvector Local Setup Guide
 
-pgvector is a PostgreSQL extension for vector similarity search.
-It can be used as a vector DB backend for the RAG pipeline.
+pgvector is a PostgreSQL extension for vector similarity search. Here
+`PgVectorDb` (feature `vector-pgvector`) **writes the SQL and does not connect**: you
+run it with your own PostgreSQL client. Asking it to insert or search is an error that
+says so, so it cannot be the backend of the RAG pipeline by itself.
 
 ## Installation
 
@@ -80,22 +82,26 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_vector
 --     WITH (m = 16, ef_construction = 64);
 ```
 
-## Configuration
+## The SQL from Rust
 
-In your `config.json`:
+```rust
+use ai_assistant::vector_db_pgvector::{PgVectorConfig, PgVectorDb};
 
-```json
-{
-  "vector_db": {
-    "backend": "pgvector",
-    "pgvector": {
-      "connection_string": "postgresql://ai_assistant:ai_assistant_dev@localhost:5432/ai_vectors",
-      "table_name": "embeddings",
-      "embedding_dimension": 1536
-    }
-  }
-}
+let db = PgVectorDb::new(
+    PgVectorConfig::default()
+        .with_table_name("embeddings".to_string())
+        .with_dimensions(1536),
+);
+
+// With the client that you use (`postgres`, `sqlx`...):
+let first = [db.create_extension_sql(), db.create_table_sql(), db.create_index_sql()];
+let add = db.upsert_sql(); // $1 id, $2 vector, $3 metadata, $4 when
+let find = db.search_sql(); // $1 vector, $2 how many
+let vector = PgVectorDb::format_vector(&[0.1, 0.2]); // What goes in `$1` or `$2`
 ```
+
+Its table is not the one above: its `id` is the text that you give, and the content
+goes inside `metadata`. Use one of the two.
 
 ## Verify Installation
 

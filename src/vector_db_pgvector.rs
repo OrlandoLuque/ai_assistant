@@ -1,7 +1,8 @@
 //! PostgreSQL pgvector backend for vector storage.
 //!
-//! Provides a [`VectorDb`] implementation backed by PostgreSQL with the pgvector extension.
-//! Requires the `vector-pgvector` feature flag and a PostgreSQL server with pgvector installed.
+//! Writes the SQL for a PostgreSQL with the pgvector extension; the connection is
+//! yours. Its [`VectorDb`] answers with an error that says so. Requires the
+//! `vector-pgvector` feature.
 //!
 //! ## SQL schema
 //!
@@ -9,9 +10,9 @@
 //! CREATE EXTENSION IF NOT EXISTS vector;
 //! CREATE TABLE IF NOT EXISTS {table} (
 //!     id TEXT PRIMARY KEY,
-//!     vector vector({dim}),
+//!     embedding vector({dim}),
 //!     metadata JSONB NOT NULL DEFAULT '{}',
-//!     timestamp BIGINT NOT NULL DEFAULT 0
+//!     created_at BIGINT NOT NULL DEFAULT 0
 //! );
 //! ```
 
@@ -46,9 +47,8 @@ impl Default for PgVectorConfig {
     }
 }
 
-/// pgvector-backed vector database.
+/// The SQL of a vector database in PostgreSQL, for the client that you have.
 ///
-/// Uses PostgreSQL with the pgvector extension for similarity search.
 /// Supports L2 distance (`<->`) and cosine distance (`<=>`) operators.
 pub struct PgVectorDb {
     config: PgVectorConfig,

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v649 (2026-12-31) - V765: una pagina ensenaba una configuracion que nadie lee (0.2.732)
+
+`PGVECTOR_SETUP.md` daba una seccion `vector_db` y presentaba pgvector como almacen, y `PgVectorDb` solo escribe el SQL.
+
+### Que cambia
+
+- La pagina dice lo que hace y ensena como usarlo.
+- Una prueba lee todas las configuraciones de los documentos con el lector de cada una.
+
+**Verificacion:** El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v648 (2026-12-31) - V764: el contenedor de pandoc podia terminar nada mas empezar (0.2.731)
 
 Las imagenes de pandoc arrancan `pandoc` con lo que se les da, y se les daba `sleep 7200`.
