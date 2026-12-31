@@ -178,7 +178,9 @@ pub struct AlertEvent {
 pub struct EvalSamplingConfig {
     /// Fraction of requests to evaluate (0.0 - 1.0).
     pub sample_rate: f64,
+    /// The first ones of each hour are evaluated whatever `sample_rate` says.
     pub min_samples_per_hour: usize,
+    /// From these on, none is evaluated until the next hour.
     pub max_samples_per_hour: usize,
 }
 
@@ -506,6 +508,8 @@ pub struct OnlineEvaluator {
     alert_callback: Option<Box<dyn Fn(&AlertEvent) + Send + Sync>>,
     consecutive_failures: HashMap<String, usize>,
     sample_count: usize,
+    /// When the hour being counted began, in seconds, and how many it has.
+    this_hour: (u64, usize),
     /// Simple pseudo-random state for sampling decisions.
     rng_state: u64,
 }
@@ -535,6 +539,7 @@ impl OnlineEvaluator {
             alert_callback: None,
             consecutive_failures: HashMap::new(),
             sample_count: 0,
+            this_hour: (0, 0),
             rng_state: now_unix_secs()
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1),
@@ -575,10 +580,11 @@ impl OnlineEvaluator {
         context: &EvalContext,
     ) -> Vec<FeedbackScore> {
         // Sampling gate
-        if !self.should_sample() {
+        if !self.should_sample(now_unix_secs()) {
             return Vec::new();
         }
         self.sample_count += 1;
+        self.this_hour.1 += 1;
 
         let mut results = Vec::with_capacity(self.hooks.len());
         for hook in &self.hooks {
@@ -644,10 +650,17 @@ impl OnlineEvaluator {
     // -- private helpers ---------------------------------------------------
 
     /// Determine if this invocation should be sampled.
-    fn should_sample(&mut self) -> bool {
+    fn should_sample(&mut self, now: u64) -> bool {
+        // Of more than an hour ago, or of after a clock that has gone back.
+        if now.saturating_sub(self.this_hour.0) >= 3600 || now < self.this_hour.0 {
+            self.this_hour = (now, 0);
+        }
         // Check max_samples_per_hour ceiling first (applies regardless of sample_rate)
-        if self.sample_count >= self.sampling.max_samples_per_hour {
+        if self.this_hour.1 >= self.sampling.max_samples_per_hour {
             return false;
+        }
+        if self.this_hour.1 < self.sampling.min_samples_per_hour {
+            return true;
         }
         if self.sampling.sample_rate >= 1.0 {
             return true;
@@ -1306,6 +1319,20 @@ mod tests {
         }
         // Only 3 should have been sampled
         assert_eq!(eval.sample_count(), 3);
+        // Until V687 there was no next hour.
+        eval.this_hour.0 -= 3600;
+        eval.evaluate("hi", "hello", &ctx);
+        assert_eq!(eval.sample_count(), 4);
+    }
+
+    #[test]
+    fn the_first_ones_of_the_hour_are_evaluated_whatever_the_rate() {
+        let config = EvalSamplingConfig::new(0.0).with_hourly_bounds(2, 100);
+        let mut eval = OnlineEvaluator::new().with_sampling(config);
+        for _ in 0..10 {
+            eval.evaluate("hi", "hello", &EvalContext::new());
+        }
+        assert_eq!(eval.sample_count(), 2);
     }
 
     // -- Custom hook test --------------------------------------------------

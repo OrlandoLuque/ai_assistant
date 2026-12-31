@@ -967,7 +967,9 @@ pub struct ExecutionFeedback {
     pub error_message: Option<String>,
 }
 
-/// Strategy for refining a plan.
+/// Strategy for refining a plan. The state given to
+/// [`RefinementLoop::evaluate_plan`] is where the planning starts, so it is who
+/// calls that applies it, by giving the state it asks for; the result repeats it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum RefinementStrategy {
@@ -1018,19 +1020,20 @@ impl RefinementLoop {
 
     /// Whether refinement is needed based on the given feedbacks.
     ///
-    /// Returns true if any step failed or if there's room for improvement.
+    /// Returns true if any step failed, unless `replan_on_failure` is off, or if
+    /// there's room for improvement.
     pub fn should_refine(&self, feedbacks: &[ExecutionFeedback]) -> bool {
         if feedbacks.is_empty() {
             return false;
         }
 
         // Check if any step failed
-        if feedbacks.iter().any(|f| !f.success) {
+        if self.config.replan_on_failure && feedbacks.iter().any(|f| !f.success) {
             return true;
         }
 
         // Check if actual vs expected diverges beyond threshold
-        for f in feedbacks {
+        for f in feedbacks.iter().filter(|f| f.success) {
             let diff = (f.actual_reward - f.expected_reward).abs();
             if diff > self.config.improvement_threshold {
                 return true;
@@ -1051,7 +1054,9 @@ impl RefinementLoop {
         (current - initial) / denominator
     }
 
-    /// Run one refinement iteration: check if refinement is needed, re-plan, and report.
+    /// Check if refinement is needed and, if it is, plan again from `state` until
+    /// a plan is no better than the best one by `improvement_threshold`, at most
+    /// `max_iterations` times.
     pub fn evaluate_plan<S: MctsState>(
         &self,
         planner: &MctsPlanner,
@@ -1077,18 +1082,29 @@ impl RefinementLoop {
             });
         }
 
-        // Run MCTS search from current state
-        let result = planner.search(state)?;
-        let new_reward = result.root_value;
-        let improvement = self.compute_improvement(initial_reward, new_reward);
-
-        let converged = improvement.abs() < self.config.improvement_threshold;
+        let mut best = initial_reward;
+        let mut iterations_used = 0;
+        let mut converged = false;
+        while iterations_used < self.config.max_iterations && !converged {
+            iterations_used += 1;
+            let reward = planner.search(state)?.root_value;
+            // The first plan is what there is from here, better or worse.
+            if iterations_used == 1 {
+                converged = self.compute_improvement(best, reward).abs()
+                    < self.config.improvement_threshold;
+                best = reward;
+            } else {
+                converged =
+                    self.compute_improvement(best, reward) < self.config.improvement_threshold;
+                best = best.max(reward);
+            }
+        }
 
         Ok(RefinementResult {
-            iterations_used: 1,
+            iterations_used,
             initial_reward,
-            final_reward: new_reward,
-            improvement,
+            final_reward: best,
+            improvement: self.compute_improvement(initial_reward, best),
             strategy_used: self.strategy.clone(),
             converged,
         })
@@ -2294,11 +2310,24 @@ mod tests {
         ];
 
         let result = rl.evaluate_plan(&planner, &state, &feedbacks).unwrap();
-        assert_eq!(result.iterations_used, 1);
+        assert!((1..=3).contains(&result.iterations_used));
         assert!(matches!(
             result.strategy_used,
             RefinementStrategy::ReplanEntire
         ));
+
+        // Until V687 it was one round, whatever `max_iterations` said. With a
+        // threshold that is always passed, they are all used.
+        let keeps_on = RefinementConfig::default()
+            .with_max_iterations(4)
+            .with_improvement_threshold(-10.0);
+        let rl = RefinementLoop::new(keeps_on, RefinementStrategy::ReplanEntire);
+        let result = rl.evaluate_plan(&planner, &state, &feedbacks).unwrap();
+        assert_eq!((result.iterations_used, result.converged), (4, false));
+
+        let config = RefinementConfig::default().with_replan_on_failure(false);
+        let rl = RefinementLoop::new(config, RefinementStrategy::ReplanEntire);
+        assert!(!rl.should_refine(&feedbacks));
     }
 
     // =========================================================================

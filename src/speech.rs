@@ -1241,6 +1241,15 @@ impl SpeechProvider for WhisperLocalProvider {
 pub fn create_speech_provider(name: &str) -> Result<Box<dyn SpeechProvider>> {
     match name.to_lowercase().as_str() {
         "openai" => Ok(Box::new(OpenAISpeechProvider::from_env()?)),
+        // A server of the API of OpenAI on this machine, such as Whisper's. It is
+        // what the butler suggests when it finds one, and it looks for it there.
+        "openai+local" => {
+            let url = std::env::var("WHISPER_SERVER_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+            Ok(Box::new(
+                OpenAISpeechProvider::new("local").with_base_url(&url),
+            ))
+        }
         "google" => Ok(Box::new(GoogleSpeechProvider::from_env()?)),
         "piper" => Ok(Box::new(PiperTtsProvider::default_local())),
         "coqui" => Ok(Box::new(CoquiTtsProvider::default_local())),
@@ -1277,7 +1286,8 @@ pub fn create_speech_provider(name: &str) -> Result<Box<dyn SpeechProvider>> {
             Ok(Box::new(LocalSpeechProvider::tts_only(tts)))
         }
         _ => anyhow::bail!(
-            "Unknown speech provider: {}. Available: openai, google, piper, coqui, whisper, local",
+            "Unknown speech provider: {}. Available: openai, openai+local, google, piper, \
+             coqui, whisper, local",
             name
         ),
     }
@@ -3531,5 +3541,12 @@ mod tests {
         let (method, path, _) = server.last_request().expect("llego la peticion");
         assert_eq!(method, "DELETE");
         assert!(path.contains("/voices/xyz"), "path = {}", path);
+    }
+
+    #[test]
+    fn what_the_butler_suggests_can_be_created() {
+        for name in ["openai+local", "piper", "coqui"] {
+            assert!(create_speech_provider(name).is_ok(), "{name}");
+        }
     }
 }

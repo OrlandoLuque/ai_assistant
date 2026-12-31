@@ -17,7 +17,8 @@ pub type NfaStateId = usize;
 pub enum NfaSymbol {
     /// Match a specific query feature domain
     Domain(String),
-    /// Match complexity percentage range [low_pct, high_pct) where complexity is mapped as (complexity * 100) as u32
+    /// Match complexity percentage range [low_pct, high_pct) where complexity is
+    /// mapped as (complexity * 100) as u32. A `high_pct` of 100 takes in the 100.
     ComplexityRange { low_pct: u32, high_pct: u32 },
     /// Match token count range [min, max]
     TokenRange { min: usize, max: usize },
@@ -123,7 +124,7 @@ impl NfaRouter {
             for &state in &current {
                 for trans in &self.transitions {
                     if trans.from == state
-                        && self.symbol_matches(&trans.symbol, features)
+                        && symbol_matches(&trans.symbol, features)
                         && !current.contains(&trans.to)
                     {
                         next.insert(trans.to);
@@ -137,18 +138,10 @@ impl NfaRouter {
             current = current.union(&reachable).cloned().collect();
         }
 
-        // Step 4: find all accepting states
-        let mut best_accepting: Option<&NfaState> = None;
-        for &sid in &current {
-            if let Some(state) = self.states.get(sid) {
-                if state.accepting_arm.is_some() {
-                    if best_accepting.is_none() || state.priority > best_accepting.unwrap().priority
-                    {
-                        best_accepting = Some(state);
-                    }
-                }
-            }
-        }
+        let accepting = current.iter().filter_map(|&id| self.states.get(id));
+        let best_accepting = accepting
+            .filter(|state| state.accepting_arm.is_some())
+            .min_by_key(|state| preference(state.priority, &state.accepting_arm, state.id));
 
         let elapsed = start.elapsed().as_micros() as u64;
 
@@ -209,26 +202,34 @@ impl NfaRouter {
         }
         closure
     }
+}
 
-    /// Check if a symbol matches the given features.
-    fn symbol_matches(&self, symbol: &NfaSymbol, features: &QueryFeatures) -> bool {
-        match symbol {
-            NfaSymbol::Domain(d) => features.domain == *d,
-            NfaSymbol::ComplexityRange { low_pct, high_pct } => {
-                let mapped = (features.complexity * 100.0) as u32;
-                mapped >= *low_pct && mapped < *high_pct
-            }
-            NfaSymbol::TokenRange { min, max } => {
-                features.token_count >= *min && features.token_count <= *max
-            }
-            NfaSymbol::BoolFeature { name, value } => match name.as_str() {
-                "has_code" => features.has_code == *value,
-                "is_question" => features.is_question == *value,
-                _ => false,
-            },
-            NfaSymbol::Epsilon => false, // Epsilon never matches as a regular symbol
-            NfaSymbol::Any => true,
+/// Which of several accepting states wins, the least first: the one with more
+/// priority and, if two have the same, the first arm by name. The NFA and the
+/// DFA compiled from it have to choose the same.
+fn preference(priority: u32, arm: &Option<ArmId>, id: usize) -> impl Ord {
+    (std::cmp::Reverse(priority), arm.clone(), id)
+}
+
+/// Check if a symbol matches the given features.
+fn symbol_matches(symbol: &NfaSymbol, features: &QueryFeatures) -> bool {
+    match symbol {
+        NfaSymbol::Domain(d) => features.domain == *d,
+        NfaSymbol::ComplexityRange { low_pct, high_pct } => {
+            let mapped = (features.complexity * 100.0) as u32;
+            // The most complex of all is 100, and it has to be in some range.
+            mapped >= *low_pct && (mapped < *high_pct || *high_pct >= 100)
         }
+        NfaSymbol::TokenRange { min, max } => {
+            features.token_count >= *min && features.token_count <= *max
+        }
+        NfaSymbol::BoolFeature { name, value } => match name.as_str() {
+            "has_code" => features.has_code == *value,
+            "is_question" => features.is_question == *value,
+            _ => false,
+        },
+        NfaSymbol::Epsilon => false, // Epsilon never matches as a regular symbol
+        NfaSymbol::Any => true,
     }
 }
 
@@ -258,7 +259,10 @@ pub struct DfaRouter {
 }
 
 impl DfaRouter {
-    /// Route a query through the DFA deterministically.
+    /// Route a query through the DFA. It chooses what the NFA it comes from does.
+    ///
+    /// The symbols are conditions and several can be true of one query, so all the
+    /// transitions that match are followed, and the best state they reach wins.
     pub fn route(&self, features: &QueryFeatures) -> Result<RoutingOutcome, AdvancedRoutingError> {
         if self.states.is_empty() {
             return Err(AdvancedRoutingError::NoRoutingPath {
@@ -268,36 +272,24 @@ impl DfaRouter {
         }
 
         let start = std::time::Instant::now();
-        let mut current = self.start_state;
-        let mut visited = HashSet::new();
-
-        loop {
-            if !visited.insert(current) {
-                break; // Avoid infinite loops
-            }
-
-            // Check if current state has transitions that match
-            let transitions = self.transition_table.get(&current);
-            let next = transitions.and_then(|ts| {
-                // Find first matching transition (deterministic: at most one should match per symbol)
-                for (symbol, target) in ts {
-                    if Self::symbol_matches_static(symbol, features) {
-                        return Some(*target);
-                    }
+        let mut reached = HashSet::from([self.start_state]);
+        let mut to_see = vec![self.start_state];
+        while let Some(current) = to_see.pop() {
+            for (symbol, target) in self.transition_table.get(&current).into_iter().flatten() {
+                if symbol_matches(symbol, features) && reached.insert(*target) {
+                    to_see.push(*target);
                 }
-                None
-            });
-
-            match next {
-                Some(target) => current = target,
-                None => break, // No matching transition, stay at current state
             }
         }
+        let best = reached
+            .iter()
+            .filter_map(|&id| self.states.get(id))
+            .filter(|state| state.accepting_arm.is_some())
+            .min_by_key(|state| preference(state.priority, &state.accepting_arm, state.id));
 
         let elapsed = start.elapsed().as_micros() as u64;
 
-        let state = &self.states[current];
-        if let Some(ref arm) = state.accepting_arm {
+        if let Some((state, arm)) = best.and_then(|s| Some((s, s.accepting_arm.as_ref()?))) {
             Ok(RoutingOutcome {
                 selected_arm: arm.clone(),
                 confidence: 1.0,
@@ -309,7 +301,7 @@ impl DfaRouter {
         } else {
             Err(AdvancedRoutingError::NoRoutingPath {
                 query: features.domain.clone(),
-                reason: format!("DFA stopped at non-accepting state '{}'", state.label),
+                reason: "No accepting state reached".to_string(),
             })
         }
     }
@@ -343,7 +335,7 @@ impl DfaRouter {
         loop {
             let mut new_partitions = Vec::new();
             for partition in &partitions {
-                let mut splits: HashMap<Vec<usize>, Vec<DfaStateId>> = HashMap::new();
+                let mut splits: HashMap<Vec<(String, usize)>, Vec<DfaStateId>> = HashMap::new();
                 for &state in partition {
                     let sig = self.compute_signature(state, &partitions);
                     splits.entry(sig).or_default().push(state);
@@ -404,45 +396,23 @@ impl DfaRouter {
         self.transition_table = new_table;
     }
 
-    fn compute_signature(&self, state: DfaStateId, partitions: &[Vec<DfaStateId>]) -> Vec<usize> {
-        let state_to_partition: HashMap<DfaStateId, usize> = partitions
-            .iter()
-            .enumerate()
-            .flat_map(|(pi, p)| p.iter().map(move |&s| (s, pi)))
+    /// Where each symbol goes from a state, in an order that does not depend on
+    /// the one in which the transitions were added.
+    fn compute_signature(
+        &self,
+        state: DfaStateId,
+        partitions: &[Vec<DfaStateId>],
+    ) -> Vec<(String, usize)> {
+        let part_of = |target: DfaStateId| {
+            let part = partitions.iter().position(|part| part.contains(&target));
+            part.unwrap_or(usize::MAX)
+        };
+        let transitions = self.transition_table.get(&state).into_iter().flatten();
+        let mut signature: Vec<(String, usize)> = transitions
+            .map(|(symbol, target)| (format!("{symbol:?}"), part_of(*target)))
             .collect();
-
-        let mut sig = Vec::new();
-        if let Some(transitions) = self.transition_table.get(&state) {
-            for (_, target) in transitions {
-                sig.push(
-                    state_to_partition
-                        .get(target)
-                        .copied()
-                        .unwrap_or(usize::MAX),
-                );
-            }
-        }
-        sig
-    }
-
-    fn symbol_matches_static(symbol: &NfaSymbol, features: &QueryFeatures) -> bool {
-        match symbol {
-            NfaSymbol::Domain(d) => features.domain == *d,
-            NfaSymbol::ComplexityRange { low_pct, high_pct } => {
-                let mapped = (features.complexity * 100.0) as u32;
-                mapped >= *low_pct && mapped < *high_pct
-            }
-            NfaSymbol::TokenRange { min, max } => {
-                features.token_count >= *min && features.token_count <= *max
-            }
-            NfaSymbol::BoolFeature { name, value } => match name.as_str() {
-                "has_code" => features.has_code == *value,
-                "is_question" => features.is_question == *value,
-                _ => false,
-            },
-            NfaSymbol::Epsilon => false,
-            NfaSymbol::Any => true,
-        }
+        signature.sort();
+        signature
     }
 }
 
@@ -547,27 +517,22 @@ impl NfaDfaCompiler {
         nfa_states: &HashSet<NfaStateId>,
         nfa: &NfaRouter,
     ) -> DfaState {
-        let mut best_arm: Option<&str> = None;
-        let mut best_priority = 0u32;
-        let mut labels = Vec::new();
-
-        for &sid in nfa_states {
-            if let Some(state) = nfa.states().get(sid) {
-                labels.push(state.label.as_str());
-                if let Some(ref arm) = state.accepting_arm {
-                    if best_arm.is_none() || state.priority > best_priority {
-                        best_arm = Some(arm.as_str());
-                        best_priority = state.priority;
-                    }
-                }
-            }
-        }
+        let mut members: Vec<&NfaState> = nfa_states
+            .iter()
+            .filter_map(|&sid| nfa.states().get(sid))
+            .collect();
+        members.sort_by_key(|state| state.id);
+        let labels: Vec<&str> = members.iter().map(|state| state.label.as_str()).collect();
+        let best = members
+            .iter()
+            .filter(|state| state.accepting_arm.is_some())
+            .min_by_key(|state| preference(state.priority, &state.accepting_arm, state.id));
 
         DfaState {
             id,
             label: format!("{{{}}}", labels.join(",")),
-            accepting_arm: best_arm.map(|s| s.to_string()),
-            priority: best_priority,
+            accepting_arm: best.and_then(|state| state.accepting_arm.clone()),
+            priority: best.map_or(0, |state| state.priority),
         }
     }
 }
@@ -2688,6 +2653,70 @@ mod tests {
             // Old method (no private args) still works
             let state = NfaStateMerger::extract_state(&nfa, "node1");
             assert_eq!(state.nfa.states.len(), 2);
+        }
+    }
+
+    /// Until V687 the DFA followed only the first transition that matched, and
+    /// the minimization did not look at the symbol: with rules that overlap it
+    /// chose another arm than the NFA, or none.
+    #[test]
+    fn the_dfa_chooses_what_the_nfa_does_also_when_the_rules_overlap() {
+        let domain = |d: &str| NfaSymbol::Domain(d.to_string());
+        let code = |value| NfaSymbol::BoolFeature {
+            name: "has_code".to_string(),
+            value,
+        };
+        let hard = NfaSymbol::ComplexityRange {
+            low_pct: 70,
+            high_pct: 100,
+        };
+        let mut nfa = NfaRouter::new();
+        let start = nfa.add_state("start", None, 0);
+        for (path, arm, priority) in [
+            (vec![NfaSymbol::Any], "cheap", 1),
+            (vec![domain("rust")], "coder", 5),
+            (vec![domain("rust"), hard.clone()], "best", 9),
+            (vec![hard, code(true)], "tie-b", 7),
+            (vec![code(true), domain("go")], "tie-a", 7),
+            (vec![domain("sql"), code(false)], "x", 3),
+            (vec![domain("sql"), code(true)], "y", 3),
+            // The same arms the other way round
+            (vec![domain("php"), code(true)], "x", 3),
+            (vec![domain("php"), code(false)], "y", 3),
+        ] {
+            let mut from = start;
+            let last = path.len() - 1;
+            for (step, symbol) in path.into_iter().enumerate() {
+                let arm = (step == last).then_some(arm);
+                let to = nfa.add_state("s", arm, if step == last { priority } else { 0 });
+                nfa.add_transition(from, symbol, to);
+                from = to;
+            }
+        }
+        let dfa = NfaDfaCompiler::compile(&nfa).unwrap();
+        let mut small = dfa.clone();
+        small.minimize();
+        let mut chosen = std::collections::BTreeSet::new();
+        for domain in ["rust", "go", "sql", "php", "none"] {
+            for complexity in [0.0, 0.7, 1.0] {
+                for has_code in [false, true] {
+                    let mut features = test_features(domain, complexity);
+                    features.has_code = has_code;
+                    let arm = nfa.route(&features).unwrap().selected_arm;
+                    let case = format!("{domain} {complexity} {has_code}");
+                    assert_eq!(dfa.route(&features).unwrap().selected_arm, arm, "{case}");
+                    assert_eq!(small.route(&features).unwrap().selected_arm, arm, "{case}");
+                    chosen.insert(arm);
+                }
+            }
+        }
+        let all = ["best", "cheap", "coder", "tie-a", "tie-b", "x", "y"];
+        assert!(chosen.iter().eq(all), "{chosen:?}");
+        // The most complex of all is hard, and of two equals the first by name.
+        for (domain, has_code, arm) in [("rust", false, "best"), ("go", true, "tie-a")] {
+            let mut features = test_features(domain, 1.0);
+            features.has_code = has_code;
+            assert_eq!(nfa.route(&features).unwrap().selected_arm, arm);
         }
     }
 }

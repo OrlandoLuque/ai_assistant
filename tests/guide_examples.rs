@@ -4499,7 +4499,8 @@ let feedback = vec![ExecutionFeedback {
 assert!(refinement.should_refine(&feedback));
 assert_eq!(refinement.identify_failure_point(&feedback), Some(0));
 
-// One round: it searches again from the state you pass and compares the rewards
+// It searches again from the state you pass, up to `max_iterations` times, until
+// a plan is no better than the best one
 let refined = refinement.evaluate_plan(&planner, &initial, &feedback)?;
 println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
     #[allow(unreachable_code)]

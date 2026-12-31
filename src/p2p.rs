@@ -209,6 +209,19 @@ pub struct NatDiscoveryResult {
 }
 
 /// Parse STUN MAPPED-ADDRESS or XOR-MAPPED-ADDRESS from attributes
+/// The address of `stun:host:port`, `host:port` or `host`, whose port is 3478. The
+/// host is a name or an IP, of version 4: the socket that asks is of that one.
+fn stun_address(server: &str) -> Option<SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let host = server.strip_prefix("stun:").unwrap_or(server);
+    let resolved = if host.contains(':') {
+        host.to_socket_addrs()
+    } else {
+        (host, 3478).to_socket_addrs()
+    };
+    resolved.ok()?.find(|address| address.is_ipv4())
+}
+
 fn parse_stun_mapped_address(attrs: &[u8], magic: &[u8]) -> Option<(IpAddr, u16)> {
     let mut offset = 0;
     while offset + 4 <= attrs.len() {
@@ -362,17 +375,9 @@ impl NatTraversal {
         }
 
         for server_str in &self.config.stun_servers {
-            // Parse "stun:host:port" or "host:port"
-            let addr_str = server_str.strip_prefix("stun:").unwrap_or(server_str);
-            let dest: SocketAddr = match addr_str.parse() {
-                Ok(a) => a,
-                Err(_) => {
-                    // Try adding default STUN port
-                    match format!("{}:3478", addr_str).parse() {
-                        Ok(a) => a,
-                        Err(_) => continue,
-                    }
-                }
+            let Some(dest) = stun_address(server_str) else {
+                log::warn!("the STUN server {server_str} has no IPv4 address; passing over it");
+                continue;
             };
 
             if socket.send_to(&stun_request, dest).is_ok() {
@@ -2556,6 +2561,25 @@ mod tests {
         // Messages from banned peer should be ignored
         let resp = manager.handle_message("bad_peer", PeerMessage::Ping { timestamp: 0 });
         assert!(resp.is_none());
+    }
+
+    #[test]
+    fn a_stun_server_can_be_given_by_its_name() {
+        // Until V687 only an IP was read, so the default servers were passed over.
+        for (server, address) in [
+            ("stun:localhost:19302", "127.0.0.1:19302"),
+            ("localhost", "127.0.0.1:3478"),
+            ("stun:192.0.2.7", "192.0.2.7:3478"),
+            ("192.0.2.7:5", "192.0.2.7:5"),
+        ] {
+            assert_eq!(
+                stun_address(server),
+                Some(address.parse().unwrap()),
+                "{server}"
+            );
+        }
+        assert_eq!(stun_address("stun:[::1]:5"), None);
+        assert_eq!(stun_address("a name with spaces"), None);
     }
 
     #[test]

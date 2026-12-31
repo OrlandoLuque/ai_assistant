@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v571 (2026-12-31) - V687: el automata compilado elegia una expresion distinta que el lento (0.2.654)
+
+Y varios fallos sueltos del mismo tamano.
+
+### Que cambia
+
+- El DFA elige lo mismo que el NFA.
+- STUN acepta nombres, el muestreo por hora se cumple y el refinamiento para cuando dice.
+
+**Verificacion:** 11 mutaciones (`small_faults`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v570 (2026-12-31) - V686: conectar un servidor MCP no traia sus herramientas (0.2.653)
 
 `connect_mcp_server` miraba que contestara y lo escribia en el contexto.

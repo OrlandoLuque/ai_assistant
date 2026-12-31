@@ -1,0 +1,108 @@
+# Fallos sueltos: el DFA elige lo que el NFA, STUN por nombre, muestreo por hora, refinamiento.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/small_faults.toml
+
+features = "full,distributed-network,p2p,audio"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_routing/automata.rs"
+invariant = "se siguen todas las transiciones que casan"
+before = '''                    to_see.push(*target);
+'''
+after = '''                    to_see = vec![*target];
+                    break;
+'''
+occurrences = 1
+filter = "the_dfa_chooses"
+
+[[mutation]]
+id = "M2"
+file = "src/advanced_routing/automata.rs"
+invariant = "la minimizacion mira el simbolo"
+before = '''.map(|(symbol, target)| (format!("{symbol:?}"), part_of(*target)))'''
+after = '''.map(|(_, target)| (String::new(), part_of(*target)))'''
+occurrences = 1
+filter = "the_dfa_chooses"
+
+[[mutation]]
+id = "M3"
+file = "src/advanced_routing/automata.rs"
+invariant = "a igual prioridad, el mismo en los dos"
+before = '''    (std::cmp::Reverse(priority), arm.clone(), id)'''
+after = '''    (std::cmp::Reverse(priority), arm.is_none(), id)'''
+occurrences = 1
+filter = "the_dfa_chooses"
+
+[[mutation]]
+id = "M4"
+file = "src/advanced_routing/automata.rs"
+invariant = "la mas compleja de todas esta en algun tramo"
+before = '''(mapped < *high_pct || *high_pct >= 100)'''
+after = '''(mapped < *high_pct)'''
+occurrences = 1
+filter = "the_dfa_chooses"
+
+[[mutation]]
+id = "M5"
+file = "src/p2p.rs"
+invariant = "la direccion es de la version 4"
+before = '''resolved.ok()?.find(|address| address.is_ipv4())'''
+after = '''resolved.ok()?.next()'''
+occurrences = 1
+filter = "a_stun_server"
+
+[[mutation]]
+id = "M6"
+file = "src/p2p.rs"
+invariant = "sin puerto es el 3478"
+before = '''(host, 3478).to_socket_addrs()'''
+after = '''(host, 3479).to_socket_addrs()'''
+occurrences = 1
+filter = "a_stun_server"
+
+[[mutation]]
+id = "M7"
+file = "src/speech.rs"
+invariant = "lo que propone el mayordomo se puede crear"
+before = '''        "openai+local" => {'''
+after = '''        "openai-local" => {'''
+occurrences = 1
+filter = "what_the_butler"
+
+[[mutation]]
+id = "M8"
+file = "src/online_eval.rs"
+invariant = "cada hora empieza de cero"
+before = '''now.saturating_sub(self.this_hour.0) >= 3600'''
+after = '''now.saturating_sub(self.this_hour.0) >= 7200'''
+occurrences = 1
+filter = "online_eval::"
+
+[[mutation]]
+id = "M9"
+file = "src/online_eval.rs"
+invariant = "los primeros de la hora se evaluan siempre"
+before = '''if self.this_hour.1 < self.sampling.min_samples_per_hour {'''
+after = '''if false {'''
+occurrences = 1
+filter = "online_eval::"
+
+[[mutation]]
+id = "M10"
+file = "src/mcts_planner.rs"
+invariant = "se repite hasta max_iterations"
+before = '''while iterations_used < self.config.max_iterations && !converged {'''
+after = '''while iterations_used < 1 && !converged {'''
+occurrences = 1
+filter = "mcts_planner::"
+
+[[mutation]]
+id = "M11"
+file = "src/mcts_planner.rs"
+invariant = "replan_on_failure se lee"
+before = '''if self.config.replan_on_failure && feedbacks'''
+after = '''if feedbacks'''
+occurrences = 1
+filter = "mcts_planner::"
