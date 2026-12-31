@@ -1,5 +1,7 @@
 //! XML/HTML helper functions for document parsing.
 
+use std::sync::LazyLock;
+
 use regex::Regex;
 
 use super::types::DocumentMetadata;
@@ -25,44 +27,79 @@ pub fn strip_xml_tags(xml: &str) -> String {
     let tag_re = Regex::new(r"<[^>]+>").expect("valid regex");
     let cleaned = tag_re.replace_all(&cleaned, "");
 
-    // Decode common HTML entities
-    let result = cleaned
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&mdash;", "\u{2014}")
-        .replace("&ndash;", "\u{2013}")
-        .replace("&hellip;", "\u{2026}")
-        .replace("&copy;", "\u{00A9}")
-        .replace("&reg;", "\u{00AE}");
+    decode_entities(&cleaned)
+}
 
-    // Decode numeric character references: &#NNN; and &#xHHH;
-    let num_entity_re = Regex::new(r"&#(\d+);").expect("valid regex");
-    let result = num_entity_re.replace_all(&result, |caps: &regex::Captures| {
-        if let Ok(code) = caps[1].parse::<u32>() {
-            if let Some(ch) = char::from_u32(code) {
-                return ch.to_string();
-            }
-        }
-        caps[0].to_string()
+/// The text that `&amp;`, `&#233;` and the like stand for. One that is not known stays as
+/// it is, and what comes out is not looked at again: `&amp;lt;` is `&lt;`.
+pub(crate) fn decode_entities(text: &str) -> String {
+    static ENTITY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"&(#[xX]?[0-9a-fA-F]+|[a-z]+);").expect("valid regex"));
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let decoded = ENTITY.replace_all(text, |entity: &regex::Captures| {
+        let known = match &entity[1] {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" | "#160" => Some(' '),
+            "mdash" => Some('\u{2014}'),
+            "ndash" => Some('\u{2013}'),
+            "hellip" => Some('\u{2026}'),
+            "copy" => Some('\u{00A9}'),
+            "reg" => Some('\u{00AE}'),
+            number => number.strip_prefix('#').and_then(|number| {
+                let code = match number.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16),
+                    None => number.parse(),
+                };
+                char::from_u32(code.ok()?)
+            }),
+        };
+        known.map_or_else(|| entity[0].to_string(), String::from)
     });
+    decoded.into_owned()
+}
 
-    let hex_entity_re = Regex::new(r"(?i)&#x([0-9a-f]+);").expect("valid regex");
-    let result = hex_entity_re.replace_all(&result, |caps: &regex::Captures| {
-        if let Ok(code) = u32::from_str_radix(&caps[1], 16) {
-            if let Some(ch) = char::from_u32(code) {
-                return ch.to_string();
-            }
+/// Finds the elements with a name, with a prefix or without it. One inside another of
+/// the same name is not told apart.
+#[cfg(any(feature = "documents", test))]
+pub(crate) struct Tag(Regex);
+
+#[cfg(any(feature = "documents", test))]
+impl Tag {
+    pub(crate) fn new(name: &str) -> Self {
+        let name = regex::escape(name);
+        let element = format!(r"(?s)<(?:\w+:)?{name}(\s[^>]*?)?(?:/>|>(.*?)</(?:\w+:)?{name}\s*>)");
+        Self(Regex::new(&element).expect("valid regex"))
+    }
+
+    /// The attributes of each element and what is inside it.
+    pub(crate) fn find_in<'a>(&'a self, xml: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.0.captures_iter(xml).map(|element| {
+            let part = |i| element.get(i).map_or("", |part| part.as_str());
+            (part(1), part(2))
+        })
+    }
+}
+
+/// The value of an attribute, as it is written.
+#[cfg(any(feature = "documents", test))]
+pub(crate) fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    while let Some((said, value)) = rest.split_once('=') {
+        let value = value.trim_start();
+        let mark = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, after) = value[1..].split_once(mark)?;
+        if said.trim() == name {
+            return Some(value);
         }
-        caps[0].to_string()
-    });
-
-    result.to_string()
+        rest = after;
+    }
+    None
 }
 
 /// Extract all text content found between opening and closing instances of the given tag.
@@ -176,4 +213,34 @@ pub(crate) fn extract_first_heading(html: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entity_is_decoded_once() {
+        assert_eq!(decode_entities("a &amp;lt; b"), "a &lt; b");
+        assert_eq!(decode_entities("&lt;&#233;&#xE9;&hellip;&#160;"), "<éé… ");
+        assert_eq!(
+            decode_entities("&unknown; &#xD800; & Co;"),
+            "&unknown; &#xD800; & Co;"
+        );
+        assert_eq!(strip_xml_tags("<p>5 &amp;gt; 3</p>").trim(), "5 &gt; 3");
+    }
+
+    #[test]
+    fn an_element_is_found_by_its_whole_name() {
+        let xml = r#"<x:col a="1"/><x:c a = "2" b='3>'/><c>one</c><x:c d="4">two</x:c>"#;
+        let tag = Tag::new("c");
+        let found: Vec<_> = tag
+            .find_in(&xml.replace("3>", "3"))
+            .map(|(_, i)| i.to_string())
+            .collect();
+        assert_eq!(found, ["", "one", "two"]);
+        assert_eq!(attribute(r#" a = "2" b='3'"#, "b"), Some("3"));
+        assert_eq!(attribute(r#" ab="2""#, "b"), None);
+        assert_eq!(attribute(r#" b=2"#, "b"), None);
+    }
 }

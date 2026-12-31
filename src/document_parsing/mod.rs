@@ -28,6 +28,8 @@
 mod image_extraction;
 mod ocr_engine;
 mod ocr_pipeline;
+#[cfg(feature = "documents")]
+mod office;
 mod parser;
 #[cfg(test)]
 mod tests;

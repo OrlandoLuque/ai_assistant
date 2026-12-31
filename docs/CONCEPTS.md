@@ -1784,11 +1784,13 @@ This enables both graph traversal AND text search in a single database.
 
 ### The ZIP Container Pattern
 
-EPUB, DOCX, and ODT are all ZIP archives containing XML files:
+EPUB, DOCX, ODT, PPTX and XLSX are all ZIP archives containing XML files:
 
 - **EPUB**: ZIP → `META-INF/container.xml` → `.opf` manifest → XHTML chapter files
 - **DOCX**: ZIP → `word/document.xml` with `<w:p>` paragraphs and `<w:r>` runs
 - **ODT**: ZIP → `content.xml` with `<text:p>` paragraphs
+- **PPTX**: ZIP → `ppt/presentation.xml` has the order, and `ppt/slides/` a file for each slide
+- **XLSX**: ZIP → `xl/worksheets/` has the cells, and most texts are apart, in `xl/sharedStrings.xml`: the cell only has their number
 
 The parser opens the ZIP, finds the right XML files, strips tags, and extracts clean text with sections, metadata (title, author, language), and structure.
 
@@ -1812,7 +1814,7 @@ Tables appear in 4 formats:
 
 The extractor auto-detects the format and produces a uniform structure: rows, columns, headers, with export to CSV/JSON/Markdown.
 
-**Feature flag**: `documents` (for EPUB/DOCX/ODT; HTML is always available)
+**Feature flag**: `documents` (for EPUB/DOCX/ODT/PPTX/XLSX; HTML is always available)
 
 ---
 

@@ -1276,6 +1276,56 @@ mod zip_tests {
         assert_eq!(doc.metadata.title.as_deref(), Some("ODT Title"));
     }
 
+    #[test]
+    fn what_is_not_text_in_an_odt_does_not_join_its_words() {
+        let data = build_odt(
+            &["one<text:tab/>two<text:line-break/>three</text:p><text:p text:style-name=\"A\"/><text:p>four"],
+            None,
+        );
+        for (kept, expected) in [(true, "one two three\nfour"), (false, "one two three four")] {
+            let config = DocumentParserConfig::default().with_preserve_paragraphs(kept);
+            let doc = DocumentParser::new(config);
+            let doc = doc.parse_bytes(&data, DocumentFormat::Odt).unwrap();
+            assert_eq!(doc.text, expected);
+        }
+    }
+
+    #[test]
+    fn a_workbook_and_a_presentation_are_read_with_what_was_asked() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in [
+            ("docProps/core.xml", "<x><dc:title>Mine</dc:title></x>"),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<sheetData><row><c t="str"><v>Tree</v></c><c t="str"><v>Age</v></c></row>
+                <row><c t="str"><v>Oak</v></c><c><v>90</v></c></row></sheetData>"#,
+            ),
+            (
+                "ppt/slides/slide1.xml",
+                "<p:sp><a:p><a:t>Trees</a:t></a:p><a:p><a:t>They grow</a:t></a:p></p:sp>",
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        let data = zip.finish().unwrap().into_inner();
+
+        let parser = DocumentParser::new(DocumentParserConfig::default());
+        let sheet = parser.parse_bytes(&data, DocumentFormat::Xlsx).unwrap();
+        assert_eq!(sheet.text, "## Sheet 1\nTree, Age\nOak, 90");
+        assert_eq!(sheet.tables[0].headers, ["Tree", "Age"]);
+        assert_eq!(sheet.tables[0].rows, [["Oak", "90"]]);
+        assert_eq!(sheet.metadata.title.as_deref(), Some("Mine"));
+
+        let config = DocumentParserConfig::default()
+            .with_extract_metadata(false)
+            .with_extract_sections(false);
+        let parser = DocumentParser::new(config);
+        let slides = parser.parse_bytes(&data, DocumentFormat::Pptx).unwrap();
+        assert_eq!(slides.text, "## Trees\nTrees\nThey grow");
+        assert!(slides.sections.is_empty() && slides.metadata.title.is_none());
+    }
+
     // ================================================================
     // Invalid/corrupt ZIP tests
     // ================================================================
@@ -1326,4 +1376,93 @@ fn the_height_of_the_letters_says_what_is_a_space() {
     };
     assert_eq!(read(7), (2, true));
     assert_eq!(read(14), (1, false));
+}
+
+/// A JPEG whose EXIF has the camera, a change and, in its own directory, the photo.
+fn a_photo() -> Vec<u8> {
+    let entry = |tag: u16, count: u32, at: u32| {
+        let mut entry = tag.to_be_bytes().to_vec();
+        entry.extend(2u16.to_be_bytes());
+        entry.extend(count.to_be_bytes());
+        entry.extend(at.to_be_bytes());
+        entry
+    };
+    let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec();
+    tiff.extend(3u16.to_be_bytes());
+    tiff.extend(entry(0x0110, 7, 80));
+    tiff.extend(entry(0x0132, 20, 87));
+    tiff.extend(entry(0x8769, 1, 60));
+    tiff.resize(60, 0);
+    tiff.extend(1u16.to_be_bytes());
+    tiff.extend(entry(0x9003, 20, 107));
+    tiff.resize(80, 0);
+    tiff.extend(b"Camera\0" as &[u8]);
+    tiff.extend(b"2026:12:31 10:00:00\0" as &[u8]);
+    tiff.extend(b"2020:01:02 03:04:05\0" as &[u8]);
+    let mut photo = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    photo.extend((tiff.len() as u16 + 8).to_be_bytes());
+    photo.extend(b"Exif\0\0");
+    photo.extend(tiff);
+    // Its size: 5 rows of 9
+    photo.extend([0xFF, 0xC0, 0, 11, 8, 0, 5, 0, 9, 1, 0, 0, 0]);
+    photo
+}
+
+#[test]
+fn a_photo_tells_when_it_was_taken_and_not_when_it_was_changed() {
+    let parser = DocumentParser::new(DocumentParserConfig::default());
+    let photo = a_photo();
+    let doc = parser.parse_bytes(&photo, DocumentFormat::Image).unwrap();
+    let extra = &doc.metadata.extra;
+    assert_eq!(extra["camera_model"], "Camera");
+    assert_eq!(extra["date_taken"], "2020:01:02 03:04:05");
+    assert_eq!(extra["date_modified"], "2026:12:31 10:00:00");
+    assert_eq!(doc.metadata.title.as_deref(), Some("JPEG image (9x5)"));
+
+    // Cut or changed anywhere it is read as far as it goes: a length of 3 was a panic
+    for end in 8..photo.len() {
+        let _ = parser.parse_bytes(&photo[..end], DocumentFormat::Image);
+    }
+    for at in 4..photo.len() {
+        for value in [0, 3, 0xFF] {
+            let mut photo = photo.clone();
+            photo[at] = value;
+            let _ = parser.parse_bytes(&photo, DocumentFormat::Image);
+        }
+    }
+}
+
+#[test]
+fn an_image_whose_size_is_not_known_does_not_say_one() {
+    let parser = DocumentParser::new(DocumentParserConfig::default());
+    let webp = b"RIFF\0\0\0\0WEBPVP8 ";
+    let doc = parser.parse_bytes(webp, DocumentFormat::Image).unwrap();
+    assert_eq!(doc.metadata.title.as_deref(), Some("WebP image"));
+    assert!(!doc.metadata.extra.contains_key("width"));
+
+    let mut bmp = b"BM".to_vec();
+    bmp.resize(18, 0);
+    bmp.extend(7i32.to_le_bytes());
+    bmp.extend((-3i32).to_le_bytes());
+    let doc = parser.parse_bytes(&bmp, DocumentFormat::Image).unwrap();
+    assert_eq!(doc.metadata.title.as_deref(), Some("BMP image (7x3)"));
+}
+
+#[test]
+fn a_csv_with_semicolons_keeps_its_decimal_commas() {
+    let parser = DocumentParser::new(DocumentParserConfig::default());
+    let read = |csv: &str| {
+        parser
+            .parse_bytes(csv.as_bytes(), DocumentFormat::Csv)
+            .unwrap()
+    };
+    let doc = read("Fruta;Precio\nPera;1,25\nUva;3,5\n");
+    assert_eq!(doc.metadata.extra["delimiter"], "semicolon");
+    assert_eq!(doc.tables[0].headers, ["Fruta", "Precio"]);
+    assert_eq!(doc.tables[0].rows, [["Pera", "1,25"], ["Uva", "3,5"]]);
+    assert_eq!(doc.text, "Fruta; Precio\nPera; 1,25\nUva; 3,5");
+    // What is inside quotes does not separate anything
+    let doc = read("\"a;b;c;d\",e\n1,2\n");
+    assert_eq!(doc.metadata.extra["delimiter"], "comma");
+    assert_eq!(doc.tables[0].headers, ["a;b;c;d", "e"]);
 }

@@ -1,0 +1,77 @@
+# What is read from Word, Excel and PowerPoint files, and from photos.
+features = "documents"
+filter = "document_parsing"
+
+[[mutation]]
+id = "a-shared-text-is-its-number"
+file = "src/document_parsing/office.rs"
+invariant = "a cell with a shared text has the text and not its place in the list"
+before = '''            Some("s") => {'''
+after = '''            Some("never") => {'''
+occurrences = 1
+
+[[mutation]]
+id = "the-column-is-the-next-one"
+file = "src/document_parsing/office.rs"
+invariant = "a cell goes in the column that it says"
+before = '''cells.push((column.unwrap_or(next), text));'''
+after = '''cells.push((column.map_or(next, |_| next), text));'''
+occurrences = 1
+
+[[mutation]]
+id = "how-it-is-pronounced-is-text"
+file = "src/document_parsing/office.rs"
+invariant = "how a text is pronounced is not part of it"
+before = '''    let xml = SPOKEN.replace_all(xml, "");'''
+after = '''    let xml = SPOKEN.replacen(xml, 0, "$0");'''
+occurrences = 1
+
+[[mutation]]
+id = "a-date-is-a-number"
+file = "src/document_parsing/office.rs"
+invariant = "the formats of date that have no code are known"
+before = '''            14..=17 => (true, false),'''
+after = '''            15..=17 => (true, false),'''
+occurrences = 1
+
+[[mutation]]
+id = "slides-by-file"
+file = "src/document_parsing/office.rs"
+invariant = "the slides go in the order of the presentation"
+before = '''    if names.is_empty() {
+        names = numbered(&mut archive, "ppt/slides/slide");
+    }'''
+after = '''    names = numbered(&mut archive, "ppt/slides/slide");'''
+occurrences = 1
+
+[[mutation]]
+id = "a-heading-by-its-id"
+file = "src/document_parsing/office.rs"
+invariant = "a heading is known by the name of its style, not by the identifier"
+before = '''        match name.strip_prefix("heading ") {'''
+after = '''        match name.strip_prefix("title ") {'''
+occurrences = 1
+
+[[mutation]]
+id = "decoded-twice"
+file = "src/document_parsing/xml_helpers.rs"
+invariant = "what comes out of decoding an entity is not decoded again"
+before = '''    decoded.into_owned()'''
+after = '''    decoded.replace("&lt;", "<")'''
+occurrences = 1
+
+[[mutation]]
+id = "taken-when-changed"
+file = "src/document_parsing/parser.rs"
+invariant = "the date of a change is not the date of the photo"
+before = '''                0x0132 => "date_modified",'''
+after = '''                0x0132 => "date_taken",'''
+occurrences = 1
+
+[[mutation]]
+id = "a-short-segment-panics"
+file = "src/document_parsing/parser.rs"
+invariant = "an EXIF segment that says it is too short has nothing"
+before = '''data.get(i + 10..end)?'''
+after = '''&data[i + 10..end]'''
+occurrences = 1

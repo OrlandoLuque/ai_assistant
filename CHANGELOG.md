@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v670 (2027-01-01) - V786: de un Excel de verdad salian numeros en lugar de textos (0.2.753)
+
+Un XLSX guarda los textos aparte y en la celda pone su numero. El tipo de la celda no se leia nunca, asi que el texto era ese numero. Ninguna prueba leia un XLSX ni un PPTX.
+
+### Que cambia
+
+- XLSX: textos, fechas, valores logicos y errores, cada uno en su columna, con el nombre y el orden de las hojas.
+- PPTX: el orden, el titulo y las notas de cada diapositiva. Las palabras ya no se parten.
+- DOCX: los titulos se reconocen por su estilo, en cualquier idioma. Antes no habia ninguno.
+- Una foto dice cuando se hizo: lo que se llamaba `date_taken` era la ultima modificacion, que ahora es `date_modified`. Una longitud mal escrita en sus datos era un panic.
+- Un CSV puede ir con punto y coma, con comas en los decimales.
+- `&amp;lt;` se lee una vez y no dos.
+- Un documento que ocupa descomprimido mas de veinte veces `max_size_bytes` es un error.
+
+### Lo que NO es
+
+No se aplica el formato de los numeros que no son fechas, y las tablas de un DOCX salen celda a celda. Las pruebas usan ficheros hechos a mano con la forma de los de Office, no ficheros suyos.
+
+**Verificacion:** 9 mutaciones (`office_files`): todas se notan. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v669 (2027-01-01) - V785: quitar el margen a un texto con espacios anchos era un panic (0.2.752)
 
 `Dedent` cortaba por bytes, y un espacio japones tiene tres. Lo demas que se ha visto en `TextTransformer` no se caia pero cambiaba el texto de mas.

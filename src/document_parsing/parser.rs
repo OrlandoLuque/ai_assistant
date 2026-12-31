@@ -9,6 +9,8 @@ use regex::Regex;
 #[cfg(feature = "documents")]
 use std::io::Read;
 
+#[cfg(feature = "documents")]
+use super::office;
 use super::types::*;
 use super::xml_helpers::*;
 
@@ -123,6 +125,27 @@ impl DocumentParser {
         }
     }
 
+    /// What the files inside a compressed document can take in all. A small file can be
+    /// made to take all the memory: a text that is normal is some ten times what it was.
+    #[cfg(feature = "documents")]
+    fn most_unpacked(&self) -> u64 {
+        match self.config.max_size_bytes {
+            0 => u64::MAX,
+            most => (most as u64).saturating_mul(20),
+        }
+    }
+
+    /// What goes between two paragraphs. When they are not kept, a space: the last word
+    /// of one is not the first of the next.
+    #[cfg(feature = "documents")]
+    fn paragraph_break(&self, kept: &'static str) -> &'static str {
+        if self.config.preserve_paragraphs {
+            kept
+        } else {
+            " "
+        }
+    }
+
     /// Parse a string in the specified format.
     pub fn parse_string(&self, content: &str, format: DocumentFormat) -> Result<ParsedDocument> {
         match format {
@@ -196,10 +219,7 @@ impl DocumentParser {
     /// each content file in order.
     #[cfg(feature = "documents")]
     fn parse_epub(&self, data: &[u8]) -> Result<ParsedDocument> {
-        use std::io::Cursor;
-
-        let cursor = Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
+        let mut archive = office::open(data, self.most_unpacked())?;
 
         // First, try to find the OPF file via META-INF/container.xml
         let opf_path = self.find_epub_opf_path(&mut archive)?;
@@ -238,8 +258,8 @@ impl DocumentParser {
                 };
 
                 if !text.trim().is_empty() {
-                    if !all_text.is_empty() && self.config.preserve_paragraphs {
-                        all_text.push_str("\n\n");
+                    if !all_text.is_empty() {
+                        all_text.push_str(self.paragraph_break("\n\n"));
                     }
                     all_text.push_str(&text);
 
@@ -269,8 +289,7 @@ impl DocumentParser {
                     continue;
                 };
                 if name.ends_with(".xhtml") || name.ends_with(".html") || name.ends_with(".htm") {
-                    let mut content = String::new();
-                    file.read_to_string(&mut content)?;
+                    let content = office::read(&mut file)?;
 
                     let text = strip_xml_tags(&content);
                     let text = if self.config.normalize_whitespace {
@@ -280,8 +299,8 @@ impl DocumentParser {
                     };
 
                     if !text.trim().is_empty() {
-                        if !all_text.is_empty() && self.config.preserve_paragraphs {
-                            all_text.push_str("\n\n");
+                        if !all_text.is_empty() {
+                            all_text.push_str(self.paragraph_break("\n\n"));
                         }
                         all_text.push_str(&text);
 
@@ -351,8 +370,7 @@ impl DocumentParser {
         name: &str,
     ) -> Result<String> {
         let mut file = archive.by_name(name)?;
-        let mut content = String::new();
-        file.read_to_string(&mut content)?;
+        let content = office::read(&mut file)?;
         Ok(content)
     }
 
@@ -448,14 +466,11 @@ impl DocumentParser {
 
     /// Parse a DOCX file from bytes.
     ///
-    /// DOCX files are ZIP archives. The main content is in `word/document.xml`.
-    /// Text runs are in `<w:t>` elements, paragraphs in `<w:p>` elements.
+    /// DOCX files are ZIP archives. The main content is in `word/document.xml`, and what
+    /// style is a heading, in `word/styles.xml`. The text of a table comes cell by cell.
     #[cfg(feature = "documents")]
     fn parse_docx(&self, data: &[u8]) -> Result<ParsedDocument> {
-        use std::io::Cursor;
-
-        let cursor = Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
+        let mut archive = office::open(data, self.most_unpacked())?;
 
         // Extract metadata from docProps/core.xml if available
         let metadata = if self.config.extract_metadata {
@@ -468,11 +483,7 @@ impl DocumentParser {
             DocumentMetadata::default()
         };
 
-        // Read the main document content
-        let doc_xml = self.read_zip_entry(&mut archive, "word/document.xml")?;
-
-        // Extract paragraphs from <w:p> elements
-        let paragraphs = self.extract_docx_paragraphs(&doc_xml);
+        let paragraphs = office::paragraphs(data, self.most_unpacked())?;
 
         let mut all_text = String::new();
         let mut sections: Vec<DocumentSection> = Vec::new();
@@ -481,10 +492,12 @@ impl DocumentParser {
         let mut current_section_content = String::new();
         let mut current_level: u8 = 0;
 
-        for para in &paragraphs {
-            // Check if this paragraph is a heading
-            let heading_level = self.detect_docx_heading_level(&doc_xml, para);
-
+        for office::Paragraph {
+            text: para,
+            level: heading_level,
+        } in &paragraphs
+        {
+            let heading_level = *heading_level;
             if heading_level > 0 && self.config.extract_sections {
                 // Save previous section if any
                 if !current_section_content.trim().is_empty() {
@@ -500,14 +513,14 @@ impl DocumentParser {
                 current_section_content = String::new();
                 current_level = heading_level;
             } else {
-                if !current_section_content.is_empty() && self.config.preserve_paragraphs {
-                    current_section_content.push_str("\n\n");
+                if !current_section_content.is_empty() {
+                    current_section_content.push_str(self.paragraph_break("\n\n"));
                 }
                 current_section_content.push_str(para);
             }
 
-            if !all_text.is_empty() && self.config.preserve_paragraphs {
-                all_text.push_str("\n\n");
+            if !all_text.is_empty() {
+                all_text.push_str(self.paragraph_break("\n\n"));
             }
             all_text.push_str(para);
         }
@@ -543,41 +556,6 @@ impl DocumentParser {
         })
     }
 
-    /// Extract paragraph texts from DOCX XML by finding <w:p> blocks and their <w:t> runs.
-    #[cfg(feature = "documents")]
-    fn extract_docx_paragraphs(&self, xml: &str) -> Vec<String> {
-        let mut paragraphs = Vec::new();
-
-        // Match each <w:p ...>...</w:p> block
-        let para_re = Regex::new(r"(?s)<w:p[\s>].*?</w:p>").expect("valid regex");
-        let text_re = Regex::new(r"(?s)<w:t[^>]*>(.*?)</w:t>").expect("valid regex");
-
-        for para_match in para_re.find_iter(xml) {
-            let para_xml = para_match.as_str();
-            let mut para_text = String::new();
-
-            for text_cap in text_re.captures_iter(para_xml) {
-                para_text.push_str(&text_cap[1]);
-            }
-
-            if !para_text.trim().is_empty() {
-                paragraphs.push(para_text.trim().to_string());
-            }
-        }
-
-        paragraphs
-    }
-
-    /// Detect if a paragraph in DOCX XML has a heading style (Heading1, Heading2, etc.)
-    /// Returns the heading level (1-9) or 0 if not a heading.
-    #[cfg(feature = "documents")]
-    fn detect_docx_heading_level(&self, _full_xml: &str, _para_text: &str) -> u8 {
-        // In a full implementation we would look at the paragraph's <w:pStyle> value
-        // within the <w:p> block. For regex-based parsing, we do a simplified check.
-        // This is best-effort since matching paragraph text back to XML is complex.
-        0
-    }
-
     // ========================================================================
     // ODT parsing
     // ========================================================================
@@ -588,10 +566,7 @@ impl DocumentParser {
     /// Text paragraphs are in `<text:p>` elements.
     #[cfg(feature = "documents")]
     fn parse_odt(&self, data: &[u8]) -> Result<ParsedDocument> {
-        use std::io::Cursor;
-
-        let cursor = Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
+        let mut archive = office::open(data, self.most_unpacked())?;
 
         // Extract metadata from meta.xml if available
         let metadata = if self.config.extract_metadata {
@@ -614,8 +589,12 @@ impl DocumentParser {
 
         // Match headings: <text:h ...>...</text:h>
         // Match paragraphs: <text:p ...>...</text:p>
-        let element_re =
-            Regex::new(r"(?s)<text:(h|p)([^>]*)>(.*?)</text:(h|p)>").expect("valid regex");
+        // An empty one has no closing tag, and a `<text:page-number>` is none of the two
+        let element_re = Regex::new(r"(?s)<text:(h|p)(\s[^>]*?)?(?:/>|>(.*?)</text:(?:h|p)>)")
+            .expect("valid regex");
+        // Spaces, tabs and line breaks are elements there
+        let space_re =
+            Regex::new(r"<text:(?:s|tab|line-break)(?:\s[^>]*)?/>").expect("valid regex");
         let outline_re = Regex::new(r#"text:outline-level="(\d+)""#).expect("valid regex");
 
         let mut current_section_title: Option<String> = None;
@@ -624,10 +603,10 @@ impl DocumentParser {
 
         for caps in element_re.captures_iter(&content_xml) {
             let tag_type = &caps[1]; // "h" or "p"
-            let attrs = &caps[2];
-            let inner = &caps[3];
+            let attrs = caps.get(2).map_or("", |m| m.as_str());
+            let inner = caps.get(3).map_or("", |m| m.as_str());
 
-            let text = strip_xml_tags(inner);
+            let text = strip_xml_tags(&space_re.replace_all(inner, " "));
             let text = text.trim().to_string();
 
             if text.is_empty() {
@@ -660,14 +639,14 @@ impl DocumentParser {
                 current_section_content = String::new();
                 current_level = heading_level;
             } else {
-                if !current_section_content.is_empty() && self.config.preserve_paragraphs {
-                    current_section_content.push('\n');
+                if !current_section_content.is_empty() {
+                    current_section_content.push_str(self.paragraph_break("\n"));
                 }
                 current_section_content.push_str(&text);
             }
 
-            if !all_text.is_empty() && self.config.preserve_paragraphs {
-                all_text.push('\n');
+            if !all_text.is_empty() {
+                all_text.push_str(self.paragraph_break("\n"));
             }
             all_text.push_str(&text);
         }
@@ -1718,11 +1697,7 @@ impl DocumentParser {
             });
         }
 
-        // Detect delimiter: if first line has more tabs than commas, use tab
-        let first_line = content.lines().next().unwrap_or("");
-        let tab_count = first_line.matches('\t').count();
-        let comma_count = first_line.matches(',').count();
-        let delimiter = if tab_count > comma_count { '\t' } else { ',' };
+        let (delimiter, delimiter_name) = Self::csv_delimiter(content);
 
         let rows = Self::parse_csv_rows(content, delimiter);
         if rows.is_empty() {
@@ -1738,14 +1713,14 @@ impl DocumentParser {
             });
         }
 
-        // First row is header if it has no numeric-only cells and subsequent rows have numbers
-        let has_header = if rows.len() > 1 {
-            let first_row_numeric = rows[0].iter().filter(|c| c.parse::<f64>().is_ok()).count();
-            let second_row_numeric = rows[1].iter().filter(|c| c.parse::<f64>().is_ok()).count();
-            first_row_numeric == 0 && second_row_numeric > 0
-        } else {
-            false
+        // First row is header if it has no numeric-only cells and subsequent rows have
+        // numbers. Where the columns go with semicolons it is because the comma is for them.
+        let is_number = |cell: &String| match delimiter {
+            ';' => cell.replace(',', ".").parse::<f64>().is_ok(),
+            _ => cell.parse::<f64>().is_ok(),
         };
+        let has_header =
+            rows.len() > 1 && !rows[0].iter().any(is_number) && rows[1].iter().any(is_number);
 
         let (headers, data_rows) = if has_header {
             (rows[0].clone(), &rows[1..])
@@ -1759,7 +1734,11 @@ impl DocumentParser {
         // Build text representation
         let mut text_lines = Vec::new();
         for row in &rows {
-            text_lines.push(row.join(if delimiter == '\t' { "\t" } else { ", " }));
+            text_lines.push(row.join(match delimiter {
+                '\t' => "\t",
+                ';' => "; ",
+                _ => ", ",
+            }));
         }
         let text = text_lines.join("\n");
 
@@ -1773,10 +1752,9 @@ impl DocumentParser {
         };
 
         let mut metadata = DocumentMetadata::default();
-        metadata.extra.insert(
-            "delimiter".to_string(),
-            (if delimiter == '\t' { "tab" } else { "comma" }).to_string(),
-        );
+        metadata
+            .extra
+            .insert("delimiter".to_string(), delimiter_name.to_string());
         metadata
             .extra
             .insert("rows".to_string(), rows.len().to_string());
@@ -1807,6 +1785,30 @@ impl DocumentParser {
             char_count,
             word_count,
         })
+    }
+
+    /// What separates the columns, and its name: of the three that there are, the one that
+    /// the first row has more of, without the ones that are inside quotes.
+    fn csv_delimiter(content: &str) -> (char, &'static str) {
+        let (mut quoted, mut found) = (false, [0usize; 3]);
+        for c in content.trim_start().chars() {
+            match c {
+                '"' => quoted = !quoted,
+                '\n' if !quoted => break,
+                ',' if !quoted => found[0] += 1,
+                '\t' if !quoted => found[1] += 1,
+                ';' if !quoted => found[2] += 1,
+                _ => {}
+            }
+        }
+        let [comma, tab, semicolon] = found;
+        if tab > comma.max(semicolon) {
+            ('\t', "tab")
+        } else if semicolon > comma {
+            (';', "semicolon")
+        } else {
+            (',', "comma")
+        }
     }
 
     /// Parse CSV rows handling RFC 4180 quoting rules.
@@ -2274,7 +2276,7 @@ impl DocumentParser {
         } else if data.starts_with(b"BM") {
             // BMP: width at offset 18, height at offset 22 (little-endian i32)
             let w = if data.len() >= 22 {
-                i32::from_le_bytes([data[18], data[19], data[20], data[21]]) as u32
+                i32::from_le_bytes([data[18], data[19], data[20], data[21]]).unsigned_abs()
             } else {
                 0
             };
@@ -2311,7 +2313,11 @@ impl DocumentParser {
 
         description_parts.push(format!("File size: {} bytes", data.len()));
 
-        metadata.title = Some(format!("{} image ({}x{})", format_name, width, height));
+        metadata.title = Some(if width > 0 && height > 0 {
+            format!("{} image ({}x{})", format_name, width, height)
+        } else {
+            format!("{} image", format_name)
+        });
 
         let text = description_parts.join("\n");
         let char_count = text.chars().count();
@@ -2359,7 +2365,8 @@ impl DocumentParser {
         (0, 0)
     }
 
-    /// Extract basic EXIF metadata from JPEG (date, camera model).
+    /// Extract basic EXIF metadata from JPEG: the camera, when the photo was taken and when
+    /// the file was changed.
     fn extract_basic_exif(data: &[u8]) -> Option<HashMap<String, String>> {
         // Look for APP1 marker (0xFF 0xE1) with "Exif\0\0" header
         let mut i = 2;
@@ -2371,8 +2378,9 @@ impl DocumentParser {
             if data[i + 1] == 0xE1 && i + 10 < data.len() {
                 let len = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
                 if &data[i + 4..i + 8] == b"Exif" {
-                    let exif_data = &data[i + 10..std::cmp::min(i + 2 + len, data.len())];
-                    return Self::parse_tiff_exif(exif_data);
+                    // One that says it is shorter than its own name has nothing
+                    let end = std::cmp::min(i + 2 + len, data.len());
+                    return Self::parse_tiff_exif(data.get(i + 10..end)?);
                 }
             }
             if i + 3 < data.len() {
@@ -2385,7 +2393,7 @@ impl DocumentParser {
         None
     }
 
-    /// Minimal TIFF/EXIF parser: extract DateTimeOriginal and Model tags.
+    /// Minimal TIFF/EXIF parser: extract the Model, DateTimeOriginal and DateTime tags.
     fn parse_tiff_exif(data: &[u8]) -> Option<HashMap<String, String>> {
         if data.len() < 8 {
             return None;
@@ -2422,38 +2430,41 @@ impl DocumentParser {
             }
         };
 
-        let ifd_offset = read_u32(4) as usize;
-        if ifd_offset >= data.len() {
-            return None;
-        }
+        // The tags of a directory, each with how much it has and where. It may point
+        // anywhere: what is outside of the data is not read.
+        let entries = |directory: usize| {
+            let count = usize::from(read_u16(directory));
+            let entries = (0..count).map(move |e| directory + 2 + e * 12);
+            let entries = entries.take_while(|entry| entry + 12 <= data.len());
+            entries.map(|entry| {
+                let (tag, count) = (read_u16(entry), read_u32(entry + 4));
+                (tag, count as usize, read_u32(entry + 8) as usize)
+            })
+        };
+        let text = |count: usize, at: usize| {
+            let end = at.saturating_add(count).min(data.len());
+            let text = std::str::from_utf8(data.get(at..end)?).ok()?;
+            let text = text.trim_end_matches('\0');
+            (!text.is_empty()).then(|| text.to_string())
+        };
 
         let mut result = HashMap::new();
-        let entry_count = read_u16(ifd_offset) as usize;
-
-        for e in 0..entry_count {
-            let entry_offset = ifd_offset + 2 + e * 12;
-            if entry_offset + 12 > data.len() {
-                break;
-            }
-
-            let tag = read_u16(entry_offset);
-            let count = read_u32(entry_offset + 4) as usize;
-            let value_offset = read_u32(entry_offset + 8) as usize;
-
-            // Tag 0x0110 = Model, Tag 0x0132 = DateTime
-            if (tag == 0x0110 || tag == 0x0132) && value_offset < data.len() {
-                let end = std::cmp::min(value_offset + count, data.len());
-                if let Ok(s) = std::str::from_utf8(&data[value_offset..end]) {
-                    let s = s.trim_end_matches('\0').to_string();
-                    if !s.is_empty() {
-                        let key = if tag == 0x0110 {
-                            "camera_model"
-                        } else {
-                            "date_taken"
-                        };
-                        result.insert(key.to_string(), s);
+        for (tag, count, at) in entries(read_u32(4) as usize) {
+            let key = match tag {
+                0x0110 => "camera_model",
+                0x0132 => "date_modified",
+                0x8769 => {
+                    // The photo itself is told in a directory of its own
+                    let taken = entries(at).find(|(tag, ..)| *tag == 0x9003);
+                    if let Some(taken) = taken.and_then(|(_, count, at)| text(count, at)) {
+                        result.insert("date_taken".to_string(), taken);
                     }
+                    continue;
                 }
+                _ => continue,
+            };
+            if let Some(value) = text(count, at) {
+                result.insert(key.to_string(), value);
             }
         }
 
@@ -2468,121 +2479,66 @@ impl DocumentParser {
     // PPTX parsing (Phase 2 -- requires `documents` feature for ZIP)
     // ========================================================================
 
+    /// The slides, in the order in which they are shown, with their notes.
     #[cfg(feature = "documents")]
     fn parse_pptx(&self, data: &[u8]) -> Result<ParsedDocument> {
-        let cursor = std::io::Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
-
-        // Find slide files: ppt/slides/slide1.xml, slide2.xml, etc.
-        let mut slide_names: Vec<String> = Vec::new();
-        for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                let Ok(name) = file.name().map(|n| n.to_string()) else {
-                    continue;
-                };
-                if name.starts_with("ppt/slides/slide") && name.ends_with(".xml") {
-                    slide_names.push(name);
-                }
-            }
-        }
-        // Sort by slide number
-        slide_names.sort_by(|a, b| {
-            let num_a = a
-                .trim_start_matches("ppt/slides/slide")
-                .trim_end_matches(".xml")
-                .parse::<u32>()
-                .unwrap_or(0);
-            let num_b = b
-                .trim_start_matches("ppt/slides/slide")
-                .trim_end_matches(".xml")
-                .parse::<u32>()
-                .unwrap_or(0);
-            num_a.cmp(&num_b)
-        });
-
         let mut sections = Vec::new();
         let mut all_text = Vec::new();
-
-        for (idx, slide_name) in slide_names.iter().enumerate() {
-            if let Ok(mut file) = archive.by_name(slide_name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
-
-                // Extract text from <a:t> elements
-                let text_re = Regex::new(r"<a:t>(.*?)</a:t>").expect("valid regex");
-                let texts: Vec<String> = text_re
-                    .captures_iter(&xml)
-                    .map(|c| c[1].to_string())
-                    .collect();
-                let slide_text = texts.join(" ");
-
-                // Try to extract title from <p:ph type="title"/>
-                let title = if let Some(title_match) =
-                    Regex::new(r#"<p:ph[^>]*type="(?:title|ctrTitle)"[^>]*/>"#)
-                        .ok()
-                        .and_then(|re| re.find(&xml))
-                {
-                    // Title is usually the first <a:t> in the shape containing the title placeholder
-                    let _before_title = &xml[..title_match.start()];
-                    // Find the enclosing <p:sp> and get its text
-                    texts.first().cloned()
-                } else {
-                    texts.first().cloned()
-                };
-
-                let slide_title = title.unwrap_or_else(|| format!("Slide {}", idx + 1));
-
-                if !slide_text.is_empty() {
-                    all_text.push(format!("## {}\n{}", slide_title, slide_text));
-                    sections.push(DocumentSection {
-                        title: Some(slide_title),
-                        content: slide_text,
-                        level: 1,
-                        index: idx,
-                    });
-                }
+        for (index, slide) in office::slides(data, self.most_unpacked())?
+            .into_iter()
+            .enumerate()
+        {
+            let title = slide.title;
+            let title = title.unwrap_or_else(|| format!("Slide {}", index + 1));
+            if !slide.text.is_empty() {
+                all_text.push(format!("## {title}\n{}", slide.text));
+                sections.push(DocumentSection {
+                    title: Some(title),
+                    content: slide.text,
+                    level: 1,
+                    index,
+                });
             }
-
-            // Try to extract speaker notes
-            let notes_name = format!("ppt/notesSlides/notesSlide{}.xml", idx + 1);
-            if let Ok(mut file) = archive.by_name(&notes_name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
-                let text_re = Regex::new(r"<a:t>(.*?)</a:t>").expect("valid regex");
-                let notes: Vec<String> = text_re
-                    .captures_iter(&xml)
-                    .map(|c| c[1].to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if !notes.is_empty() {
-                    let notes_text = notes.join(" ");
-                    all_text.push(format!("Notes: {}", notes_text));
-                }
+            if !slide.notes.is_empty() {
+                all_text.push(format!("Notes: {}", slide.notes));
             }
         }
+        self.office_document(data, DocumentFormat::Pptx, all_text, sections, Vec::new())
+    }
 
-        // Extract metadata from docProps/core.xml
-        let metadata = if let Ok(mut file) = archive.by_name("docProps/core.xml") {
-            let mut xml = String::new();
-            file.read_to_string(&mut xml)?;
-            extract_xml_metadata(&xml)
-        } else {
-            DocumentMetadata::default()
-        };
-
-        let text = all_text.join("\n\n");
-        let char_count = text.chars().count();
-        let word_count = text.split_whitespace().count();
-
+    /// What a presentation and a workbook have in common once they are read.
+    #[cfg(feature = "documents")]
+    fn office_document(
+        &self,
+        data: &[u8],
+        format: DocumentFormat,
+        parts: Vec<String>,
+        mut sections: Vec<DocumentSection>,
+        tables: Vec<PdfTable>,
+    ) -> Result<ParsedDocument> {
+        let mut metadata = DocumentMetadata::default();
+        if self.config.extract_metadata {
+            let mut archive = office::open(data, self.most_unpacked())?;
+            if let Ok(xml) = self.read_zip_entry(&mut archive, "docProps/core.xml") {
+                metadata = extract_xml_metadata(&xml);
+            }
+        }
+        if !self.config.extract_sections {
+            sections.clear();
+        }
+        let mut text = parts.join("\n\n");
+        if self.config.normalize_whitespace {
+            text = normalize_text(&text);
+        }
         Ok(ParsedDocument {
+            char_count: text.chars().count(),
+            word_count: text.split_whitespace().count(),
             text,
             metadata,
             sections,
-            tables: Vec::new(),
-            format: DocumentFormat::Pptx,
+            tables,
+            format,
             source_path: None,
-            char_count,
-            word_count,
         })
     }
 
@@ -2590,151 +2546,42 @@ impl DocumentParser {
     // XLSX parsing (Phase 2 -- requires `documents` feature)
     // ========================================================================
 
+    /// The sheets, each with its name. A date comes as a date; the format of the rest of
+    /// the numbers is not applied.
     #[cfg(feature = "documents")]
     fn parse_xlsx(&self, data: &[u8]) -> Result<ParsedDocument> {
-        // XLSX is a ZIP of XML files; we parse it manually using the existing zip dep
-        let cursor = std::io::Cursor::new(data);
-        let mut archive = zip::ZipArchive::new(cursor)?;
-
-        // Read shared strings from xl/sharedStrings.xml
-        let shared_strings = if let Ok(mut file) = archive.by_name("xl/sharedStrings.xml") {
-            let mut xml = String::new();
-            file.read_to_string(&mut xml)?;
-            Self::parse_shared_strings(&xml)
-        } else {
-            Vec::new()
-        };
-
-        // Find sheet files: xl/worksheets/sheet1.xml, etc.
-        let mut sheet_names: Vec<String> = Vec::new();
-        for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                let Ok(name) = file.name().map(|n| n.to_string()) else {
-                    continue;
-                };
-                if name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml") {
-                    sheet_names.push(name);
-                }
-            }
-        }
-        sheet_names.sort();
-
         let mut sections = Vec::new();
         let mut tables = Vec::new();
         let mut all_text = Vec::new();
-
-        for (idx, sheet_name) in sheet_names.iter().enumerate() {
-            if let Ok(mut file) = archive.by_name(sheet_name) {
-                let mut xml = String::new();
-                file.read_to_string(&mut xml)?;
-
-                let rows = Self::parse_xlsx_sheet(&xml, &shared_strings);
-                if rows.is_empty() {
-                    continue;
-                }
-
-                let sheet_label = format!("Sheet {}", idx + 1);
-                let mut text_rows = Vec::new();
-                for row in &rows {
-                    text_rows.push(row.join(", "));
-                }
-                let sheet_text = text_rows.join("\n");
-
-                all_text.push(format!("## {}\n{}", sheet_label, sheet_text));
-                sections.push(DocumentSection {
-                    title: Some(sheet_label),
-                    content: sheet_text,
-                    level: 1,
-                    index: idx,
-                });
-
-                // Build table
-                let (headers, data_rows) = if rows.len() > 1 {
-                    (rows[0].clone(), rows[1..].to_vec())
-                } else {
-                    (rows[0].clone(), Vec::new())
-                };
-                tables.push(PdfTable {
-                    caption: Some(format!("Sheet {}", idx + 1)),
-                    headers,
-                    rows: data_rows,
-                    page: None,
-                    confidence: 1.0,
-                    raw_text: String::new(),
-                });
-            }
+        for (index, sheet) in office::sheets(data, self.most_unpacked())?
+            .into_iter()
+            .enumerate()
+        {
+            let mut rows = sheet.rows.into_iter();
+            let Some(headers) = rows.next() else {
+                continue;
+            };
+            let rows: Vec<Vec<String>> = rows.collect();
+            let lines = std::iter::once(&headers).chain(&rows);
+            let lines: Vec<String> = lines.map(|row| row.join(", ")).collect();
+            let text = lines.join("\n");
+            all_text.push(format!("## {}\n{text}", sheet.name));
+            sections.push(DocumentSection {
+                title: Some(sheet.name.clone()),
+                content: text,
+                level: 1,
+                index,
+            });
+            tables.push(PdfTable {
+                caption: Some(sheet.name),
+                headers,
+                rows,
+                page: None,
+                confidence: 1.0,
+                raw_text: String::new(),
+            });
         }
-
-        // Extract metadata from docProps/core.xml
-        let metadata = if let Ok(mut file) = archive.by_name("docProps/core.xml") {
-            let mut xml = String::new();
-            file.read_to_string(&mut xml)?;
-            extract_xml_metadata(&xml)
-        } else {
-            DocumentMetadata::default()
-        };
-
-        let text = all_text.join("\n\n");
-        let char_count = text.chars().count();
-        let word_count = text.split_whitespace().count();
-
-        Ok(ParsedDocument {
-            text,
-            metadata,
-            sections,
-            tables,
-            format: DocumentFormat::Xlsx,
-            source_path: None,
-            char_count,
-            word_count,
-        })
-    }
-
-    /// Parse shared strings from xl/sharedStrings.xml
-    #[cfg(feature = "documents")]
-    fn parse_shared_strings(xml: &str) -> Vec<String> {
-        let re = Regex::new(r"<t[^>]*>(.*?)</t>").expect("valid regex");
-        re.captures_iter(xml).map(|c| c[1].to_string()).collect()
-    }
-
-    /// Parse a single XLSX sheet, returning rows of cell values.
-    #[cfg(feature = "documents")]
-    fn parse_xlsx_sheet(xml: &str, shared_strings: &[String]) -> Vec<Vec<String>> {
-        let mut rows = Vec::new();
-
-        // Match <row> elements
-        let row_re = Regex::new(r"(?s)<row[^>]*>(.*?)</row>").expect("valid regex");
-        let cell_re =
-            Regex::new(r#"(?s)<c[^>]*?(?:t="([^"]*)")?[^>]*>(?:.*?<v>(.*?)</v>)?.*?</c>"#)
-                .expect("valid regex");
-
-        for row_match in row_re.captures_iter(xml) {
-            let row_xml = &row_match[1];
-            let mut cells = Vec::new();
-
-            for cell_match in cell_re.captures_iter(row_xml) {
-                let cell_type = cell_match.get(1).map(|m| m.as_str()).unwrap_or("");
-                let value = cell_match.get(2).map(|m| m.as_str()).unwrap_or("");
-
-                let cell_value = if cell_type == "s" {
-                    // Shared string reference
-                    if let Ok(idx) = value.parse::<usize>() {
-                        shared_strings.get(idx).cloned().unwrap_or_default()
-                    } else {
-                        value.to_string()
-                    }
-                } else {
-                    value.to_string()
-                };
-                cells.push(cell_value);
-            }
-
-            if !cells.iter().all(|c| c.is_empty()) {
-                rows.push(cells);
-            }
-        }
-
-        rows
+        self.office_document(data, DocumentFormat::Xlsx, all_text, sections, tables)
     }
 }
 

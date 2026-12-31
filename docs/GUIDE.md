@@ -4152,7 +4152,7 @@ if let Some(conflict) = mlg.add_internet_data(
 
 ## 56. Document Parsing
 
-**What**: Extracts plain text, metadata, and structured sections from EPUB, DOCX, ODT, PDF, HTML, and plain-text files. HTML and plain text are always available; the richer binary formats require the `documents` feature flag.
+**What**: Extracts plain text, metadata, and structured sections from EPUB, DOCX, ODT, PDF, PPTX, XLSX, HTML, CSV, email and plain-text files, and the date and camera of a photo. HTML, CSV, email, photos and plain text are always available; the richer binary formats require the `documents` feature flag.
 
 ### Parsing Files
 
@@ -4193,7 +4193,17 @@ let doc = parser.parse_bytes(&epub_bytes, DocumentFormat::Epub)?;
 println!("Sections: {}", doc.sections.len());
 ```
 
-**Feature flag**: `documents` (required for EPUB, DOCX, ODT, PDF)
+### What Comes from Each Format
+
+- **XLSX**: each sheet is a section and a table, with its name and in the order of the workbook. A date comes as a date (`2023-12-31`); the format of the other numbers (decimals, currency, percent) is not applied, and a formula gives the last value that was saved.
+- **PPTX**: each slide is a section, in the order of the presentation, and the speaker's notes come after its text.
+- **DOCX**: the headings are known by their style, in any language. The text of a table comes cell by cell and not in `tables`.
+- **CSV**: separated by commas, semicolons or tabs, whichever the first row has more of. `metadata.extra["delimiter"]` says which.
+- **Photos**: `metadata.extra` has `camera_model`, `date_taken` and `date_modified`, if the photo says them.
+
+`max_size_bytes` is for the file. A compressed document can take twenty times that when it is unpacked, and one that takes more is an error.
+
+**Feature flag**: `documents` (required for EPUB, DOCX, ODT, PDF, PPTX, XLSX)
 
 ---
 
