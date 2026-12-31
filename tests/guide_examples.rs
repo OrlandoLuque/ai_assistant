@@ -2585,8 +2585,7 @@ use ai_assistant::openapi_export::{export_to_json, export_to_yaml, generate_ai_a
 
 let spec = generate_ai_assistant_spec();
 let json = export_to_json(&spec)?;
-// The YAML exporter returns the text directly: it has no error to report
-let yaml = export_to_yaml(&spec);
+let yaml = export_to_yaml(&spec)?;
 assert!(json.contains("\"openapi\": \"3.0.3\""));
 assert!(yaml.contains("openapi: \"3.0.3\""));
 assert_eq!(spec.paths.len(), 3);

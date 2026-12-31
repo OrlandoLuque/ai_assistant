@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v612 (2026-12-31) - V728: el YAML de la API no guardaba bien un texto con dos puntos (0.2.695)
+
+Y un fallo al convertir salia como la palabra `null`.
+
+### Que cambia
+
+- Los textos y las claves que lo necesitan van entre comillas, y `export_to_yaml` devuelve `Result`.
+- La referencia ya no promete una cabecera `X-API-Version` que no se manda.
+
+**Verificacion:** 2 mutaciones (`yaml_of_the_api`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v611 (2026-12-31) - V727: las notas guardadas en la base del RAG no llegaban al modelo (0.2.694)
 
 `set_rag_global_notes` las escribia y nadie las leia; y sin base contestaba que bien.

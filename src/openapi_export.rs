@@ -1468,10 +1468,28 @@ pub fn export_to_json(spec: &OpenApiSpec) -> Result<String, serde_json::Error> {
 }
 
 /// Export spec to YAML
-pub fn export_to_yaml(spec: &OpenApiSpec) -> String {
-    // Simple YAML-like format (without full YAML dependency)
-    let json = serde_json::to_value(spec).unwrap_or_default();
-    json_to_yaml(&json, 0)
+pub fn export_to_yaml(spec: &OpenApiSpec) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_value(spec)?;
+    Ok(json_to_yaml(&json, 0).trim_start().to_string() + "\n")
+}
+
+/// The text between quotes as in JSON, which YAML reads the same.
+fn quoted(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+fn yaml_key(key: &str) -> String {
+    // Without quotes `200` is a number, `no` is false and `$ref` or `/chat` depend
+    // on who reads it
+    let plain = key.starts_with(|c: char| c.is_ascii_alphabetic())
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !["true", "false", "null", "yes", "no", "on", "off", "y", "n"]
+            .contains(&key.to_ascii_lowercase().as_str());
+    if plain {
+        key.to_string()
+    } else {
+        quoted(key)
+    }
 }
 
 fn json_to_yaml(value: &serde_json::Value, indent: usize) -> String {
@@ -1480,13 +1498,7 @@ fn json_to_yaml(value: &serde_json::Value, indent: usize) -> String {
         serde_json::Value::Null => "null".to_string(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => {
-            if s.contains('\n') || s.contains(':') || s.contains('#') {
-                format!("|\n{}{}", prefix, s.replace('\n', &format!("\n{}", prefix)))
-            } else {
-                format!("\"{}\"", s.replace('\"', "\\\""))
-            }
-        }
+        serde_json::Value::String(s) => quoted(s),
         serde_json::Value::Array(arr) => {
             if arr.is_empty() {
                 "[]".to_string()
@@ -1506,6 +1518,7 @@ fn json_to_yaml(value: &serde_json::Value, indent: usize) -> String {
                     .iter()
                     .map(|(k, v)| {
                         let val_str = json_to_yaml(v, indent + 1);
+                        let k = yaml_key(k);
                         if val_str.starts_with('\n') {
                             format!("{}{}:{}", prefix, k, val_str)
                         } else {
@@ -1727,5 +1740,27 @@ mod tests {
             props.contains_key("uptime_secs"),
             "HealthResponse must have 'uptime_secs' field"
         );
+    }
+
+    #[test]
+    fn the_yaml_keeps_the_texts_that_have_signs_of_their_own() {
+        let value = serde_json::json!({
+            "a": "uno: dos\ntres \\ \"cuatro\"",
+            "200": { "$ref": "#/x" },
+            "list": [{ "b": 1, "c": "no" }, "#"],
+        });
+        let yaml = json_to_yaml(&value, 0);
+        let lines: Vec<&str> = yaml.trim_start().lines().collect();
+        assert!(
+            lines.contains(&r#"a: "uno: dos\ntres \\ \"cuatro\"""#),
+            "{yaml}"
+        );
+        assert!(yaml.contains("\"200\":\n  \"$ref\": \"#/x\""), "{yaml}");
+        assert!(
+            yaml.contains("list:\n  - b: 1\n    c: \"no\"\n  - \"#\""),
+            "{yaml}"
+        );
+        let whole = export_to_yaml(&generate_ai_assistant_spec()).unwrap();
+        assert!(whole.contains("openapi: \"3.0.3\""));
     }
 }

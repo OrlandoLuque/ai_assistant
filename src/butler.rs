@@ -2218,7 +2218,7 @@ impl<'a> ButlerAdvisor<'a> {
                 description: "Cloud API calls can be expensive. Token budget limits prevent \
                     runaway costs from loops or verbose prompts."
                     .into(),
-                action: "Use `TokenBudget` or `BudgetConfig` to set daily/monthly limits.".into(),
+                action: "Set `daily_limit` or `monthly_limit` in a `cost::BudgetManager`.".into(),
                 feature_flag: None,
                 already_enabled: self.is_enabled(|c| c.budget_limits_set),
             });
@@ -2369,7 +2369,7 @@ impl<'a> ButlerAdvisor<'a> {
             description: "Input sanitisation strips control characters, enforces length limits, \
                 and detects prompt injection attempts before they reach the model."
                 .into(),
-            action: "Add `InjectionGuard` and `SanitizationGuard` to your \
+            action: "Add `AttackGuard` and `ContentLengthGuard` to your \
                 `GuardrailPipeline`."
                 .into(),
             feature_flag: Some("security".into()),

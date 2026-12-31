@@ -1,0 +1,24 @@
+# El YAML guarda cualquier texto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/yaml_of_the_api.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/openapi_export.rs"
+invariant = "los textos"
+before = '''        serde_json::Value::String(s) => quoted(s),'''
+after = '''        serde_json::Value::String(s) => s.clone(),'''
+occurrences = 1
+filter = "the_yaml_keeps"
+
+[[mutation]]
+id = "M2"
+file = "src/openapi_export.rs"
+invariant = "y las claves"
+before = '''    if plain {'''
+after = '''    if plain || !key.is_empty() {'''
+occurrences = 1
+filter = "the_yaml_keeps"

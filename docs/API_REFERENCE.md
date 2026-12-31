@@ -86,7 +86,6 @@ When `auth.enabled = true`, all requests (except exempt paths) must include one 
 |--------|-----------|
 | `Content-Type` | `application/json` for most endpoints |
 | `X-Request-Id` | 32-character hex correlation ID |
-| `X-API-Version` | API version (e.g., `v1`) |
 | `Access-Control-Allow-Origin` | CORS origin (configurable) |
 | `Access-Control-Allow-Methods` | CORS methods |
 | `Access-Control-Allow-Headers` | CORS headers |
@@ -787,7 +786,7 @@ All endpoints are available under both root (`/`) and versioned (`/api/v1/`) pat
 | `POST /v1/chat/completions` | `POST /api/v1/chat/completions` |
 | `GET /v1/models` | `GET /api/v1/models` |
 
-The `X-API-Version` response header indicates the API version (`v1`).
+The version is in the path: no response header says it.
 
 ---
 

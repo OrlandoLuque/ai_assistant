@@ -21,11 +21,13 @@
 pub struct AutoPersistenceConfig {
     /// Base directory for persistence files.
     pub base_dir: std::path::PathBuf,
-    /// Save interval in seconds (0 = disabled).
+    /// How often you want to save, in seconds. This type has no clock: your program
+    /// reads it and calls [`save_compressed`](Self::save_compressed).
     pub save_interval_secs: u64,
     /// Maximum number of snapshot files to keep (older ones are rotated out).
     pub max_snapshots: usize,
-    /// Whether to save on Drop.
+    /// Whether you want to save at the end. Nothing here has the data to do it: your
+    /// program reads it and saves.
     pub save_on_drop: bool,
 }
 
