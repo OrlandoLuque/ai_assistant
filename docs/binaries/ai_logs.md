@@ -25,6 +25,8 @@ ai_logs tail --source ./logs
 ai_logs export <TRACE_ID> --format csv -o trace.csv
 ```
 
+`tail` follows every `.jsonl` file of the folder, also those that appear later. A file that cannot be read, or a line that is not an entry, is told in the error output.
+
 ## See also
 
 - [`docs/BINARIES.md`](../BINARIES.md)

@@ -16,9 +16,16 @@
 //! ```
 
 use ai_assistant::distributed_log::{
-    colorize_level, parse_log_level, ExportFormat, LogLevel, LogReader, LogTailer,
+    colorize_level, parse_log_level, write_entries, DistributedLogEntry, ExportFormat, LogFollower,
+    LogLevel, LogReader,
 };
 use std::path::{Path, PathBuf};
+
+/// Say it and end: a command that did not do its work does not end well.
+fn fail(why: impl std::fmt::Display) -> ! {
+    eprintln!("Error: {why}");
+    std::process::exit(1)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -32,10 +39,17 @@ fn main() {
     let source = get_arg(&args, "--source")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./logs"));
-    let level = get_arg(&args, "--level")
-        .and_then(|s| parse_log_level(&s))
-        .unwrap_or(LogLevel::Trace);
-    let format = get_arg(&args, "--format").unwrap_or_else(|| "text".to_string());
+    let level = match get_arg(&args, "--level") {
+        Some(name) => parse_log_level(&name).unwrap_or_else(|| {
+            fail(format!(
+                "unknown level '{name}': trace, debug, info, warn or error"
+            ))
+        }),
+        None => LogLevel::Trace,
+    };
+    let format: ExportFormat = get_arg(&args, "--format")
+        .map_or(Ok(ExportFormat::Text), |name| name.parse())
+        .unwrap_or_else(|e| fail(e));
     let no_color = args.iter().any(|a| a == "--no-color");
 
     match command {
@@ -48,9 +62,13 @@ fn main() {
             cmd_show(&args[2], &source, level, no_color);
         }
         "tail" => {
-            let interval: u64 = get_arg(&args, "--interval")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
+            let interval = match get_arg(&args, "--interval") {
+                Some(text) => match text.parse() {
+                    Ok(secs) if secs > 0 => secs,
+                    _ => fail(format!("--interval is a number of seconds, not '{text}'")),
+                },
+                None => 1,
+            };
             cmd_tail(&source, level, interval, no_color);
         }
         "export" => {
@@ -59,7 +77,7 @@ fn main() {
                 std::process::exit(1);
             }
             let output = get_arg(&args, "-o");
-            cmd_export(&args[2], &source, &format, output.as_deref());
+            cmd_export(&args[2], &source, level, format, output.as_deref());
         }
         _ => {
             eprintln!("Unknown command: {}. Use --help for usage.", command);
@@ -68,14 +86,9 @@ fn main() {
     }
 }
 
-fn cmd_list(source: &Path, _min_level: LogLevel) {
-    let traces = match LogReader::list_traces(source) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("Error reading {}: {}", source.display(), e);
-            std::process::exit(1);
-        }
-    };
+fn cmd_list(source: &Path, min_level: LogLevel) {
+    let entries = read_entries(source);
+    let traces = LogReader::summarize(entries.iter().filter(|e| e.level >= min_level));
 
     if traces.is_empty() {
         println!("No traces found in {}", source.display());
@@ -114,13 +127,7 @@ fn cmd_list(source: &Path, _min_level: LogLevel) {
 }
 
 fn cmd_show(trace_id: &str, source: &Path, min_level: LogLevel, no_color: bool) {
-    let entries = match read_entries(source) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
+    let entries = read_entries(source);
 
     let filtered: Vec<_> = entries
         .iter()
@@ -147,102 +154,61 @@ fn cmd_show(trace_id: &str, source: &Path, min_level: LogLevel, no_color: bool) 
     }
 }
 
-fn cmd_tail(source: &PathBuf, min_level: LogLevel, interval_secs: u64, no_color: bool) {
-    // Find all .jsonl files to tail
-    let files: Vec<PathBuf> = if source.is_file() {
-        vec![source.clone()]
-    } else if source.is_dir() {
-        std::fs::read_dir(source)
-            .unwrap_or_else(|e| {
-                eprintln!("Error reading {}: {}", source.display(), e);
-                std::process::exit(1);
-            })
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
-            .collect()
-    } else {
-        eprintln!("Source not found: {}", source.display());
-        std::process::exit(1);
-    };
-
-    if files.is_empty() {
-        eprintln!("No .jsonl files found in {}", source.display());
-        std::process::exit(1);
-    }
-
-    let mut tailers: Vec<LogTailer> = files
-        .iter()
-        .filter_map(|f| LogTailer::new(f).ok())
-        .collect();
-
+fn cmd_tail(source: &Path, min_level: LogLevel, interval_secs: u64, no_color: bool) {
+    let mut follower =
+        LogFollower::new(source).unwrap_or_else(|e| fail(format!("{}: {e}", source.display())));
     println!(
         "Tailing {} file(s) in {} (Ctrl+C to stop, interval: {}s)\n",
-        tailers.len(),
+        follower.files(),
         source.display(),
         interval_secs,
     );
 
+    // What cannot be read is told once, and again if it changes.
+    let mut told = Vec::new();
     loop {
-        let mut found_new = false;
-        for tailer in &mut tailers {
-            if let Ok(entries) = tailer.next_entries() {
-                for e in &entries {
-                    if e.level >= min_level {
-                        let line = e.to_text();
-                        if no_color {
-                            println!("{}", line);
-                        } else {
-                            println!("{}", colorize_level(e.level, &line));
-                        }
-                        found_new = true;
-                    }
-                }
+        let new = follower.next_entries();
+        for e in new.entries.iter().filter(|e| e.level >= min_level) {
+            let line = e.to_text();
+            if no_color {
+                println!("{}", line);
+            } else {
+                println!("{}", colorize_level(e.level, &line));
             }
         }
-
-        if found_new {
-            // Flush stdout for immediate display
-            use std::io::Write;
-            let _ = std::io::stdout().flush();
+        if new.problems != told {
+            for problem in &new.problems {
+                eprintln!("{problem}");
+            }
+            told = new.problems;
         }
+        // Flush stdout for immediate display
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
 
         std::thread::sleep(std::time::Duration::from_secs(interval_secs));
     }
 }
 
-fn cmd_export(trace_id: &str, source: &Path, format_str: &str, output: Option<&str>) {
-    let entries = match read_entries(source) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
-
+fn cmd_export(
+    trace_id: &str,
+    source: &Path,
+    min_level: LogLevel,
+    format: ExportFormat,
+    output: Option<&str>,
+) {
+    let entries = read_entries(source);
     let filtered: Vec<_> = entries
-        .into_iter()
-        .filter(|e| e.trace_id == trace_id)
+        .iter()
+        .filter(|e| e.trace_id == trace_id && e.level >= min_level)
         .collect();
 
     if filtered.is_empty() {
-        eprintln!("No entries found for trace '{}'", trace_id);
-        std::process::exit(1);
+        fail(format!(
+            "no entries for trace '{trace_id}' (level >= {min_level})"
+        ));
     }
-
-    let format = match format_str {
-        "json" => ExportFormat::Json,
-        "csv" => ExportFormat::Csv,
-        _ => ExportFormat::Text,
-    };
-
-    // Use LogCollector's export via a temporary collector
-    let mut collector =
-        ai_assistant::distributed_log::LogCollector::new("export", Default::default());
-    for e in filtered {
-        collector.add_entry(&e.trace_id.clone(), e);
-    }
-    let exported = collector.export_trace(trace_id, format);
+    let exported = write_entries(&filtered, format);
 
     if let Some(path) = output {
         match std::fs::write(path, &exported) {
@@ -259,16 +225,15 @@ fn cmd_export(trace_id: &str, source: &Path, format_str: &str, output: Option<&s
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-fn read_entries(
-    source: &Path,
-) -> Result<Vec<ai_assistant::distributed_log::DistributedLogEntry>, String> {
-    if source.is_dir() {
-        LogReader::read_dir(source).map_err(|e| format!("{}: {}", source.display(), e))
-    } else if source.is_file() {
-        LogReader::read_file(source).map_err(|e| format!("{}: {}", source.display(), e))
-    } else {
-        Err(format!("Source not found: {}", source.display()))
+/// The entries of a file or a folder. What cannot be read is told in the error
+/// output, so that what is shown does not pass for all there is.
+fn read_entries(source: &Path) -> Vec<DistributedLogEntry> {
+    let read =
+        LogReader::read(source).unwrap_or_else(|e| fail(format!("{}: {e}", source.display())));
+    for problem in &read.problems {
+        eprintln!("{problem}");
     }
+    read.entries
 }
 
 fn get_arg(args: &[String], flag: &str) -> Option<String> {

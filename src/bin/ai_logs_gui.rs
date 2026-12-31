@@ -4,22 +4,22 @@
 //! Run:   cargo run --bin ai_logs_gui --features gui-logs
 
 use ai_assistant::distributed_log::{
-    parse_log_level, DistributedLogEntry, LogLevel, LogReader, LogTailer, TraceSummary,
+    DistributedLogEntry, LogFollower, LogLevel, LogReader, TraceSummary,
 };
 use eframe::egui;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[path = "common/window.rs"]
+mod window;
+
+/// How often a log is looked at while it is followed.
+const EVERY: Duration = Duration::from_secs(1);
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_logs — Distributed Log Viewer")
-            .with_inner_size([1200.0, 800.0]),
-        ..Default::default()
-    };
-
     eframe::run_native(
         "ai_logs_gui",
-        options,
+        window::options("ai_logs: Distributed Log Viewer", [1200.0, 800.0]),
         Box::new(|_cc| Box::new(LogViewerApp::default())),
     )
 }
@@ -41,16 +41,14 @@ struct LogViewerApp {
     all_entries: Vec<DistributedLogEntry>,
     /// Filter settings.
     filter: LogFilter,
-    /// Live mode (auto-refresh).
-    live_mode: bool,
-    /// Tailer for live mode.
-    tailer: Option<LogTailer>,
+    /// What is being followed, in live mode.
+    following: Option<LogFollower>,
     /// Auto-scroll to bottom.
     auto_scroll: bool,
     /// Status message.
     status: String,
     /// Last refresh time.
-    last_refresh: std::time::Instant,
+    last_refresh: Instant,
     /// Expanded entry index (for detail view).
     expanded_entry: Option<usize>,
 }
@@ -58,14 +56,13 @@ struct LogViewerApp {
 struct LogFilter {
     min_level: LogLevel,
     node_filter: String,
-    operation_filter: String,
     search_text: String,
 }
 
 impl Default for LogViewerApp {
     fn default() -> Self {
-        Self {
-            source_path: "./logs".to_string(),
+        let mut app = Self {
+            source_path: window::path_given(0, "./logs"),
             traces: Vec::new(),
             selected_trace: None,
             entries: Vec::new(),
@@ -73,53 +70,48 @@ impl Default for LogViewerApp {
             filter: LogFilter {
                 min_level: LogLevel::Trace,
                 node_filter: String::new(),
-                operation_filter: String::new(),
                 search_text: String::new(),
             },
-            live_mode: false,
-            tailer: None,
+            following: None,
             auto_scroll: true,
-            status: "Ready — enter a path and click Load".to_string(),
-            last_refresh: std::time::Instant::now(),
+            status: String::new(),
+            last_refresh: Instant::now(),
             expanded_entry: None,
-        }
+        };
+        app.load_source(false);
+        app
     }
 }
 
 impl eframe::App for LogViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Live mode: poll every second
-        if self.live_mode && self.last_refresh.elapsed().as_secs() >= 1 {
-            self.poll_new_entries();
-            self.last_refresh = std::time::Instant::now();
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        if self.following.is_some() {
+            if self.last_refresh.elapsed() >= EVERY {
+                self.poll_new_entries();
+                self.last_refresh = Instant::now();
+            }
+            ctx.request_repaint_after(EVERY);
         }
 
         // Top bar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Source:");
-                ui.text_edit_singleline(&mut self.source_path);
-                if ui.button("Load").clicked() {
-                    self.load_source();
+                let done = window::path_field(ui, "Source:", &mut self.source_path, 520.0);
+                if ui.button("Load").clicked() || done {
+                    self.load_source(self.following.is_some());
                 }
                 ui.separator();
-                let live_label = if self.live_mode {
-                    "⏸ Pause"
-                } else {
-                    "▶ Live"
-                };
-                if ui.button(live_label).clicked() {
-                    self.live_mode = !self.live_mode;
-                    if self.live_mode {
-                        self.start_tailing();
-                        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                let mut live = self.following.is_some();
+                if ui.checkbox(&mut live, "Live").changed() {
+                    if live {
+                        self.load_source(true);
+                    } else {
+                        self.following = None;
                     }
                 }
-                ui.separator();
-                ui.label(&self.status);
             });
         });
+        window::status_bar(ctx, &self.status);
 
         // Left panel: trace list
         egui::SidePanel::left("traces_panel")
@@ -138,7 +130,7 @@ impl eframe::App for LogViewerApp {
                     for (trace_id, entry_count, node_count) in &traces_snapshot {
                         let selected = self.selected_trace.as_deref() == Some(trace_id.as_str());
                         let label = format!(
-                            "{}\n  {} entries | {} node(s)",
+                            "{}\n  entries: {} | nodes: {}",
                             truncate_str(trace_id, 32),
                             entry_count,
                             node_count,
@@ -146,6 +138,7 @@ impl eframe::App for LogViewerApp {
 
                         if ui.selectable_label(selected, &label).clicked() {
                             self.selected_trace = Some(trace_id.clone());
+                            self.expanded_entry = None;
                             self.apply_trace_filter();
                         }
                     }
@@ -181,19 +174,15 @@ impl eframe::App for LogViewerApp {
 
                 ui.separator();
                 ui.label("Node:");
-                if ui
-                    .text_edit_singleline(&mut self.filter.node_filter)
-                    .changed()
-                {
+                let node = egui::TextEdit::singleline(&mut self.filter.node_filter);
+                if ui.add(node.desired_width(160.0)).changed() {
                     self.apply_trace_filter();
                 }
 
                 ui.separator();
                 ui.label("Search:");
-                if ui
-                    .text_edit_singleline(&mut self.filter.search_text)
-                    .changed()
-                {
+                let search = egui::TextEdit::singleline(&mut self.filter.search_text);
+                if ui.add(search.desired_width(240.0)).changed() {
                     self.apply_trace_filter();
                 }
 
@@ -204,27 +193,27 @@ impl eframe::App for LogViewerApp {
 
         // Central panel: log entries
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.entries.is_empty() {
+            let Some(trace) = &self.selected_trace else {
                 ui.centered_and_justified(|ui| {
                     ui.label("Select a trace from the left panel");
                 });
                 return;
+            };
+            ui.heading(format!("Trace: {trace}"));
+            if self.entries.is_empty() {
+                ui.label("No entry of this trace passes the filters below.");
+                return;
             }
-
-            ui.heading(format!(
-                "Trace: {} ({} entries)",
-                self.selected_trace.as_deref().unwrap_or(""),
-                self.entries.len()
-            ));
+            ui.label(format!("Entries: {}", self.entries.len()));
             ui.separator();
 
-            let scroll = egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::both()
                 .auto_shrink([false; 2])
                 .stick_to_bottom(self.auto_scroll);
 
             scroll.show(ui, |ui| {
                 for (i, entry) in self.entries.iter().enumerate() {
-                    let color = level_color(entry.level);
+                    let color = level_color(ui, entry.level);
                     let text = format!(
                         "[{}] {} | {} | {} | {}",
                         format_ts(entry.timestamp_ms),
@@ -234,7 +223,10 @@ impl eframe::App for LogViewerApp {
                         entry.message,
                     );
 
-                    let response = ui.colored_label(color, &text);
+                    let label = egui::Label::new(egui::RichText::new(text).color(color));
+                    let response = ui
+                        .add(label.wrap(false).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
 
                     // Click to expand
                     if response.clicked() {
@@ -275,29 +267,46 @@ impl eframe::App for LogViewerApp {
 // ============================================================================
 
 impl LogViewerApp {
-    fn load_source(&mut self) {
-        let path = PathBuf::from(&self.source_path);
-        match LogReader::list_traces(&path) {
-            Ok(traces) => {
-                self.status = format!("Loaded {} trace(s) from {}", traces.len(), self.source_path);
-                self.traces = traces;
-                self.selected_trace = None;
-                self.entries.clear();
-                self.all_entries.clear();
+    /// Read the source from its start, and follow it from there if it is live. The
+    /// trace that was open stays open if it is still there.
+    fn load_source(&mut self, live: bool) {
+        self.following = None;
+        self.all_entries.clear();
+        self.traces.clear();
+        self.expanded_entry = None;
+        let source = PathBuf::from(&self.source_path);
+        let read = if live {
+            LogFollower::from_start(&source).map(|mut follower| {
+                let read = follower.next_entries();
+                self.following = Some(follower);
+                read
+            })
+        } else {
+            LogReader::read(&source)
+        };
+        match read {
+            Ok(read) => {
+                self.all_entries = read.entries;
+                self.traces = LogReader::summarize(&self.all_entries);
+                self.status = format!(
+                    "Traces: {}. Entries: {}.",
+                    self.traces.len(),
+                    self.all_entries.len()
+                );
+                self.say(&read.problems);
+            }
+            Err(e) => self.status = format!("{}: {e}", self.source_path),
+        }
+        let open = self.selected_trace.take();
+        self.selected_trace = open.filter(|id| self.traces.iter().any(|t| t.trace_id == *id));
+        self.apply_trace_filter();
+    }
 
-                // Also load all entries for filtering
-                if let Ok(entries) = if path.is_dir() {
-                    LogReader::read_dir(&path)
-                } else {
-                    LogReader::read_file(&path)
-                } {
-                    self.all_entries = entries;
-                }
-            }
-            Err(e) => {
-                self.status = format!("Error: {}", e);
-                self.traces.clear();
-            }
+    /// Add to the status what could not be read.
+    fn say(&mut self, problems: &[String]) {
+        for problem in problems {
+            self.status += " ";
+            self.status += problem;
         }
     }
 
@@ -327,41 +336,19 @@ impl LogViewerApp {
             .collect();
     }
 
-    fn start_tailing(&mut self) {
-        let path = PathBuf::from(&self.source_path);
-        if path.is_file() {
-            self.tailer = LogTailer::new(&path).ok();
-        } else if path.is_dir() {
-            // Tail first .jsonl file found
-            if let Ok(entries) = std::fs::read_dir(&path) {
-                for entry in entries.flatten() {
-                    if entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                        self.tailer = LogTailer::new(&entry.path()).ok();
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     fn poll_new_entries(&mut self) {
-        if let Some(ref mut tailer) = self.tailer {
-            if let Ok(new_entries) = tailer.next_entries() {
-                if !new_entries.is_empty() {
-                    self.status = format!("{} new entries", new_entries.len());
-                    self.all_entries.extend(new_entries.clone());
-
-                    // Update traces
-                    let path = PathBuf::from(&self.source_path);
-                    if let Ok(traces) = LogReader::list_traces(&path) {
-                        self.traces = traces;
-                    }
-
-                    // Re-apply filter
-                    self.apply_trace_filter();
-                }
-            }
+        let Some(follower) = &mut self.following else {
+            return;
+        };
+        let new = follower.next_entries();
+        if new.entries.is_empty() && new.problems.is_empty() {
+            return;
         }
+        self.status = format!("New entries: {}.", new.entries.len());
+        self.say(&new.problems);
+        self.all_entries.extend(new.entries);
+        self.traces = LogReader::summarize(&self.all_entries);
+        self.apply_trace_filter();
     }
 }
 
@@ -369,14 +356,13 @@ impl LogViewerApp {
 // Helpers
 // ============================================================================
 
-fn level_color(level: LogLevel) -> egui::Color32 {
+/// The colour of a level, readable on a light window and on a dark one.
+fn level_color(ui: &egui::Ui, level: LogLevel) -> egui::Color32 {
     match level {
-        LogLevel::Error => egui::Color32::from_rgb(239, 68, 68), // red
-        LogLevel::Warn => egui::Color32::from_rgb(234, 179, 8),  // yellow
-        LogLevel::Info => egui::Color32::from_rgb(226, 232, 240), // white-ish
-        LogLevel::Debug => egui::Color32::from_rgb(148, 163, 184), // gray
-        LogLevel::Trace => egui::Color32::from_rgb(100, 116, 139), // dark gray
-        _ => egui::Color32::from_rgb(226, 232, 240),             // default
+        LogLevel::Error => ui.visuals().error_fg_color,
+        LogLevel::Warn => ui.visuals().warn_fg_color,
+        LogLevel::Debug | LogLevel::Trace => ui.visuals().weak_text_color(),
+        _ => ui.visuals().text_color(),
     }
 }
 
@@ -393,6 +379,6 @@ fn truncate_str(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}...", &s[..max - 3])
+        format!("{}...", ai_assistant::text_util::truncate_str(s, max - 3))
     }
 }

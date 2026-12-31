@@ -1,0 +1,59 @@
+# Seguir un registro no pierde lineas ni nodos, y exportarlo no pierde nada.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/logs_of_every_node.toml
+
+features = "full,distributed-network"
+filter = "distributed_log"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_log.rs"
+invariant = "una linea a medias espera"
+before = '''new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1)'''
+after = '''new.len()'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_log.rs"
+invariant = "un fichero mas corto es otro"
+before = '''        if len < self.last_pos {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/distributed_log.rs"
+invariant = "un nodo nuevo se sigue"
+before = '''                    for file in files {
+                        self.tailers'''
+after = '''                    for file in files.into_iter().take(0) {
+                        self.tailers'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_log.rs"
+invariant = "lo que no es una entrada se cuenta"
+before = '''            Err(_) => unread += 1,'''
+after = '''            Err(_) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/distributed_log.rs"
+invariant = "el mensaje sale entero"
+before = '''                    csv_field(&e.message),'''
+after = '''                    e.message.replace(',', ";"),'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/text_util.rs"
+invariant = "una formula no lo es"
+before = '''        "'"
+    } else {'''
+after = '''        ""
+    } else {'''
+occurrences = 1
+filter = "a_csv_field"

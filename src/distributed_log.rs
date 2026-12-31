@@ -564,36 +564,7 @@ impl LogCollector {
             entries.retain(|e| e.level >= threshold);
         }
 
-        match format {
-            ExportFormat::Json => {
-                serde_json::to_string_pretty(&entries.iter().cloned().collect::<Vec<_>>())
-                    .unwrap_or_else(|_| "[]".to_string())
-            }
-            ExportFormat::Text => entries
-                .iter()
-                .map(|e| e.to_text())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            ExportFormat::Csv => {
-                let mut csv = String::from(
-                    "timestamp_ms,level,node_id,operation,message,duration_ms,trace_id,span_id\n",
-                );
-                for e in &entries {
-                    csv.push_str(&format!(
-                        "{},{},{},{},{},{},{},{}\n",
-                        e.timestamp_ms,
-                        e.level,
-                        e.node_id,
-                        e.operation,
-                        e.message.replace(',', ";"),
-                        e.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
-                        e.trace_id,
-                        e.span_id,
-                    ));
-                }
-                csv
-            }
-        }
+        write_entries(&entries, format)
     }
 
     /// Number of active traces being tracked.
@@ -620,6 +591,39 @@ impl LogCollector {
     }
 }
 
+/// Entries in a format to take away, in the order they come in.
+pub fn write_entries(entries: &[&DistributedLogEntry], format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Json => {
+            serde_json::to_string_pretty(entries).unwrap_or_else(|_| "[]".to_string())
+        }
+        ExportFormat::Text => {
+            let lines: Vec<String> = entries.iter().map(|e| e.to_text()).collect();
+            lines.join("\n")
+        }
+        ExportFormat::Csv => {
+            use crate::text_util::csv_field;
+            let mut csv = String::from(
+                "timestamp_ms,level,node_id,operation,message,duration_ms,trace_id,span_id\n",
+            );
+            for e in entries {
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{},{},{}\n",
+                    e.timestamp_ms,
+                    e.level,
+                    csv_field(&e.node_id),
+                    csv_field(&e.operation),
+                    csv_field(&e.message),
+                    e.duration_ms.map(|d| d.to_string()).unwrap_or_default(),
+                    csv_field(&e.trace_id),
+                    csv_field(&e.span_id),
+                ));
+            }
+            csv
+        }
+    }
+}
+
 /// Export format for trace logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -630,6 +634,19 @@ pub enum ExportFormat {
     Text,
     /// Comma-separated values.
     Csv,
+}
+
+impl std::str::FromStr for ExportFormat {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        match name.to_lowercase().as_str() {
+            "json" => Ok(Self::Json),
+            "text" => Ok(Self::Text),
+            "csv" => Ok(Self::Csv),
+            _ => Err(format!("unknown format '{name}': json, text or csv")),
+        }
+    }
 }
 
 // ============================================================================
@@ -696,65 +713,71 @@ impl LogWriter {
     }
 }
 
+/// What a log file or a folder of them has.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct LogContents {
+    /// The entries, from the oldest to the newest.
+    pub entries: Vec<DistributedLogEntry>,
+    /// What could not be read, in words: a file that does not open, or the lines
+    /// of one that are not entries.
+    pub problems: Vec<String>,
+}
+
 /// Reads log entries from JSONL files.
 pub struct LogReader;
 
 impl LogReader {
-    /// Read all entries from a single JSONL file.
-    pub fn read_file(path: &std::path::Path) -> Result<Vec<DistributedLogEntry>, std::io::Error> {
-        use std::io::BufRead;
-        let file = std::fs::File::open(path)?;
-        let reader = std::io::BufReader::new(file);
-        let mut entries = Vec::new();
-
-        for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<DistributedLogEntry>(trimmed) {
-                entries.push(entry);
-            }
-            // Skip unparseable lines silently (forward compat)
-        }
-
-        Ok(entries)
-    }
-
-    /// Read all .jsonl files from a directory, merged and sorted by timestamp.
-    pub fn read_dir(dir: &std::path::Path) -> Result<Vec<DistributedLogEntry>, std::io::Error> {
-        let mut all_entries = Vec::new();
-
-        if dir.is_file() {
-            return Self::read_file(dir);
-        }
-
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                if let Ok(entries) = Self::read_file(&path) {
-                    all_entries.extend(entries);
+    /// Read a file, or every `.jsonl` file of a folder, and say what could not be
+    /// read. Only a path that cannot be opened is an error.
+    pub fn read(path: &std::path::Path) -> Result<LogContents, std::io::Error> {
+        let mut contents = LogContents::default();
+        if path.is_dir() {
+            for file in jsonl_files(path)? {
+                if let Err(e) = Self::read_into(&file, &mut contents) {
+                    contents.problems.push(format!("{}: {e}", file.display()));
                 }
             }
+        } else {
+            Self::read_into(path, &mut contents)?;
         }
-
-        all_entries.sort_by_key(|e| e.timestamp_ms);
-        Ok(all_entries)
+        contents.entries.sort_by_key(|e| e.timestamp_ms);
+        Ok(contents)
     }
 
-    /// List unique trace IDs with summary from a file or directory.
-    pub fn list_traces(path: &std::path::Path) -> Result<Vec<TraceSummary>, std::io::Error> {
-        let entries = if path.is_dir() {
-            Self::read_dir(path)?
-        } else {
-            Self::read_file(path)?
-        };
+    fn read_into(path: &std::path::Path, contents: &mut LogContents) -> Result<(), std::io::Error> {
+        let (entries, unread) = parse_lines(&std::fs::read(path)?);
+        contents.entries.extend(entries);
+        if unread > 0 {
+            contents.problems.push(not_entries(path, unread));
+        }
+        Ok(())
+    }
 
+    /// Read the entries of a single JSONL file, in the order of the file. Lines
+    /// that are not entries are left out; [`Self::read`] says how many there are.
+    pub fn read_file(path: &std::path::Path) -> Result<Vec<DistributedLogEntry>, std::io::Error> {
+        Ok(parse_lines(&std::fs::read(path)?).0)
+    }
+
+    /// The entries of every `.jsonl` file of a folder, sorted by timestamp. What
+    /// cannot be read is left out; [`Self::read`] says it.
+    pub fn read_dir(dir: &std::path::Path) -> Result<Vec<DistributedLogEntry>, std::io::Error> {
+        Ok(Self::read(dir)?.entries)
+    }
+
+    /// The traces of a file or a folder, the most recent first.
+    pub fn list_traces(path: &std::path::Path) -> Result<Vec<TraceSummary>, std::io::Error> {
+        Ok(Self::summarize(&Self::read(path)?.entries))
+    }
+
+    /// The traces of some entries, the most recent first.
+    pub fn summarize<'a>(
+        entries: impl IntoIterator<Item = &'a DistributedLogEntry>,
+    ) -> Vec<TraceSummary> {
         let mut traces: HashMap<String, TraceSummary> = HashMap::new();
 
-        for entry in &entries {
+        for entry in entries {
             let summary = traces
                 .entry(entry.trace_id.clone())
                 .or_insert_with(|| TraceSummary {
@@ -781,8 +804,41 @@ impl LogReader {
 
         let mut result: Vec<TraceSummary> = traces.into_values().collect();
         result.sort_by_key(|e| std::cmp::Reverse(e.last_timestamp_ms));
-        Ok(result)
+        result
     }
+}
+
+/// The `.jsonl` files of a folder, in order.
+fn jsonl_files(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn not_entries(path: &std::path::Path, lines: usize) -> String {
+    format!("{}: lines that are not entries: {lines}", path.display())
+}
+
+/// The entries of some lines, and how many lines are not entries.
+fn parse_lines(bytes: &[u8]) -> (Vec<DistributedLogEntry>, usize) {
+    let mut entries = Vec::new();
+    let mut unread = 0;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => unread += 1,
+        }
+    }
+    (entries, unread)
 }
 
 /// Tails a JSONL log file, yielding new entries as they are appended.
@@ -810,34 +866,109 @@ impl LogTailer {
         })
     }
 
-    /// Check for new entries appended since last call.
+    /// Check for new entries appended since last call. A line still being written
+    /// waits for its end, and a file that is shorter than it was is another one,
+    /// read from its start.
     pub fn next_entries(&mut self) -> Result<Vec<DistributedLogEntry>, std::io::Error> {
-        use std::io::{BufRead, Seek, SeekFrom};
+        Ok(self.next_lines()?.0)
+    }
+
+    /// The new entries, and how many of the new lines are not entries.
+    fn next_lines(&mut self) -> Result<(Vec<DistributedLogEntry>, usize), std::io::Error> {
+        use std::io::{Read, Seek, SeekFrom};
 
         let mut file = std::fs::File::open(&self.path)?;
-        let current_len = file.metadata()?.len();
-
-        if current_len <= self.last_pos {
-            return Ok(Vec::new());
+        let len = file.metadata()?.len();
+        if len < self.last_pos {
+            self.last_pos = 0;
+        }
+        if len == self.last_pos {
+            return Ok((Vec::new(), 0));
         }
 
         file.seek(SeekFrom::Start(self.last_pos))?;
-        let reader = std::io::BufReader::new(&file);
-        let mut entries = Vec::new();
+        let mut new = Vec::new();
+        file.read_to_end(&mut new)?;
+        let whole = new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        self.last_pos += whole as u64;
+        Ok(parse_lines(&new[..whole]))
+    }
+}
 
-        for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<DistributedLogEntry>(trimmed) {
-                entries.push(entry);
+/// Follows a log file, or every `.jsonl` file of a folder, those that appear later
+/// included: in a folder each node has its own.
+pub struct LogFollower {
+    source: std::path::PathBuf,
+    tailers: std::collections::BTreeMap<std::path::PathBuf, LogTailer>,
+}
+
+impl LogFollower {
+    /// Follow from now on.
+    pub fn new(source: &std::path::Path) -> Result<Self, std::io::Error> {
+        Self::open(source, LogTailer::new)
+    }
+
+    /// Follow with what is already there: the first call to
+    /// [`Self::next_entries`] gives it.
+    pub fn from_start(source: &std::path::Path) -> Result<Self, std::io::Error> {
+        Self::open(source, LogTailer::from_start)
+    }
+
+    fn open(
+        source: &std::path::Path,
+        tail: impl Fn(&std::path::Path) -> Result<LogTailer, std::io::Error>,
+    ) -> Result<Self, std::io::Error> {
+        let files = if source.is_dir() {
+            jsonl_files(source)?
+        } else {
+            vec![source.to_path_buf()]
+        };
+        let mut tailers = std::collections::BTreeMap::new();
+        for file in files {
+            let tailer = tail(&file)?;
+            tailers.insert(file, tailer);
+        }
+        Ok(Self {
+            source: source.to_path_buf(),
+            tailers,
+        })
+    }
+
+    /// How many files are followed.
+    pub fn files(&self) -> usize {
+        self.tailers.len()
+    }
+
+    /// What has been written since the last call, from the oldest to the newest,
+    /// and what could not be read.
+    pub fn next_entries(&mut self) -> LogContents {
+        let mut new = LogContents::default();
+        if self.source.is_dir() {
+            match jsonl_files(&self.source) {
+                Ok(files) => {
+                    for file in files {
+                        self.tailers.entry(file.clone()).or_insert(LogTailer {
+                            path: file,
+                            last_pos: 0,
+                        });
+                    }
+                }
+                Err(e) => new.problems.push(format!("{}: {e}", self.source.display())),
             }
         }
-
-        self.last_pos = current_len;
-        Ok(entries)
+        for (path, tailer) in &mut self.tailers {
+            match tailer.next_lines() {
+                Ok((entries, unread)) => {
+                    new.entries.extend(entries);
+                    if unread > 0 {
+                        new.problems.push(not_entries(path, unread));
+                    }
+                }
+                Err(e) => new.problems.push(format!("{}: {e}", path.display())),
+            }
+        }
+        new.entries.sort_by_key(|e| e.timestamp_ms);
+        new
     }
 }
 
@@ -1252,6 +1383,78 @@ mod tests {
         // No more new entries
         let new = tailer.next_entries().unwrap();
         assert!(new.is_empty());
+    }
+
+    #[test]
+    fn a_line_is_read_when_it_is_whole_and_only_once() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("half.jsonl");
+        let line = serde_json::to_string(&make_entry("t1", "A", LogLevel::Info, "op", "whole", 1));
+        let line = line.unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        let mut tailer = LogTailer::from_start(&path).unwrap();
+
+        file.write_all(&line.as_bytes()[..20]).unwrap();
+        assert!(tailer.next_entries().unwrap().is_empty());
+        file.write_all(&line.as_bytes()[20..]).unwrap();
+        file.write_all(b"\n").unwrap();
+        assert_eq!(tailer.next_entries().unwrap()[0].message, "whole");
+        assert!(tailer.next_entries().unwrap().is_empty());
+
+        // Another file with the same name, and shorter.
+        std::fs::write(&path, format!("{}\n", line.replace("whole", "new"))).unwrap();
+        assert_eq!(tailer.next_entries().unwrap()[0].message, "new");
+    }
+
+    #[test]
+    fn a_folder_is_followed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |node: &str, at: u64| {
+            let mut writer = LogWriter::new(&dir.path().join(format!("{node}.jsonl"))).unwrap();
+            let entry = make_entry("t1", node, LogLevel::Info, "op", "hello", at);
+            writer.write_entry(&entry).unwrap();
+        };
+        write("A", 1);
+        write("B", 2);
+        let mut follower = LogFollower::new(dir.path()).unwrap();
+        assert_eq!(follower.files(), 2);
+        assert!(follower.next_entries().entries.is_empty());
+
+        // The second, a node that was not there, and the first.
+        write("B", 5);
+        write("C", 4);
+        write("A", 3);
+        let new = follower.next_entries();
+        let nodes: Vec<&str> = new.entries.iter().map(|e| e.node_id.as_str()).collect();
+        assert_eq!(nodes, ["A", "C", "B"]);
+        assert!(new.problems.is_empty());
+        assert!(LogFollower::new(&dir.path().join("none")).is_err());
+        let all = LogFollower::from_start(dir.path()).unwrap().next_entries();
+        assert_eq!(all.entries.len(), 5);
+    }
+
+    #[test]
+    fn what_a_log_has_that_is_not_an_entry_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let entry = make_entry("t1", "A", LogLevel::Info, "op", "good", 1);
+        let line = serde_json::to_string(&entry).unwrap();
+        std::fs::write(&path, format!("{line}\nnot an entry\n\n{{}}\n")).unwrap();
+
+        let read = LogReader::read(dir.path()).unwrap();
+        assert_eq!(read.entries.len(), 1);
+        assert_eq!(read.problems.len(), 1);
+        assert!(read.problems[0].ends_with("not entries: 2"));
+        assert_eq!(LogReader::summarize(&read.entries)[0].entry_count, 1);
+    }
+
+    #[test]
+    fn an_exported_message_keeps_its_commas_and_its_lines() {
+        let entry = make_entry("t1", "A", LogLevel::Info, "op", "a, \"b\"\nc", 1);
+        let csv = write_entries(&[&entry], ExportFormat::Csv);
+        assert!(csv.contains(",op,\"a, \"\"b\"\"\nc\",,t1,"));
+        assert!("xml".parse::<ExportFormat>().is_err());
     }
 
     #[test]

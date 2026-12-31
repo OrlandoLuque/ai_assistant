@@ -2363,18 +2363,18 @@ async fn get_trace_handler(
 
     let guard = collector.lock().await;
 
-    let format = match params.format.as_str() {
-        "text" => crate::distributed_log::ExportFormat::Text,
-        "csv" => crate::distributed_log::ExportFormat::Csv,
-        _ => crate::distributed_log::ExportFormat::Json,
+    let format: crate::distributed_log::ExportFormat =
+        params.format.parse().map_err(AppError::BadRequest)?;
+    let min_level = match params.min_level.as_deref() {
+        Some(name) => Some(
+            crate::distributed_log::parse_log_level(name).ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "unknown level '{name}': trace, debug, info, warn or error"
+                ))
+            })?,
+        ),
+        None => None,
     };
-
-    // Honor the optional `min_level` query param (trace/debug/info/warn/error).
-    // An unrecognized value is ignored (no filter) rather than erroring.
-    let min_level = params
-        .min_level
-        .as_deref()
-        .and_then(crate::distributed_log::parse_log_level);
 
     let body = guard.export_trace_filtered(&trace_id, format, min_level);
 

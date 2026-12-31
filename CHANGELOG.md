@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v585 (2026-12-31) - V701: `ai_logs export` perdia las entradas mas antiguas de una traza larga (0.2.668)
+
+Pasaba por un recolector que guarda 500, y lo demas se iba sin decirlo.
+
+### Que cambia
+
+- Exporta todas, y en CSV cada campo se queda entero: las comas de un mensaje se cambiaban por punto y coma.
+- Seguir un registro no pierde la linea que estaba a medio escribir ni la repite, y un fichero que empieza de nuevo se lee desde el principio.
+- La ventana sigue todos los ficheros de una carpeta, tambien los que aparecen despues: seguia el primero, que en un cluster es un solo nodo. `ai_logs tail` tambien ve los nuevos.
+- Lo que no se puede leer se dice, y un nivel o un formato que no existe es un error, en la orden y en el servidor.
+- Un campo de CSV que una hoja de calculo tomaria por una formula lleva un apostrofo: las comillas solas no lo evitan, y el informe de costes se fiaba de ellas.
+
+### Lo que NO es
+
+El recolector del servidor llega en V703.
+
+**Verificacion:** 6 mutaciones (`logs_of_every_node`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v584 (2026-12-31) - V700: los auditores decian OK sin haber leido nada (0.2.667)
 
 `ai_acp_audit` y `ai_local_infer_audit` pasaban por alto los ficheros que no podian leer y las lineas que no entendian, y sin registros la respuesta era «OK», tambien con `--strict`.

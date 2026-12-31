@@ -25,6 +25,22 @@ pub fn truncate_str(s: &str, max: usize) -> &str {
     &s[..floor_char_boundary(s, max)]
 }
 
+/// A text as one field of a CSV file: between quotes if it has a comma, a quote or
+/// a line break. One that a spreadsheet would take for a formula (it starts with
+/// `=`, `+`, `-`, `@`, a tab or a carriage return) gets an apostrophe before it:
+/// the quotes alone do not stop a spreadsheet from running it.
+pub fn csv_field(text: &str) -> String {
+    let guard = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        "'"
+    } else {
+        ""
+    };
+    if guard.is_empty() && !text.contains([',', '"', '\n', '\r']) {
+        return text.to_string();
+    }
+    format!("\"{guard}{}\"", text.replace('"', "\"\""))
+}
+
 /// Truncate a `String` in place to at most `max` bytes on a char boundary.
 /// Never panics (unlike `String::truncate`, which panics off-boundary).
 pub fn truncate_string(s: &mut String, max: usize) {
@@ -316,6 +332,17 @@ mod tests {
         assert_eq!(floor_char_boundary(s, 2), 1); // byte 2 is inside 'é'
         assert_eq!(floor_char_boundary(s, 3), 3);
         assert_eq!(floor_char_boundary(s, 99), 3);
+    }
+
+    #[test]
+    fn a_csv_field_stays_one_field_and_is_never_a_formula() {
+        assert_eq!(csv_field("gpt-4"), "gpt-4");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("say \"hi\"\nbye"), "\"say \"\"hi\"\"\nbye\"");
+        assert_eq!(csv_field("=cmd|' /C calc'!A0"), "\"'=cmd|' /C calc'!A0\"");
+        for formula in ["+1", "-2+3", "@SUM", "\t=1"] {
+            assert!(csv_field(formula).starts_with("\"'"));
+        }
     }
 
     #[test]

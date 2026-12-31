@@ -19,8 +19,11 @@ cargo build --release --bin ai_logs_gui --features gui-logs
 ## Usage
 
 ```bash
-ai_logs_gui
+ai_logs_gui             # reads ./logs
+ai_logs_gui /var/log/ai # another folder, or a file
 ```
+
+**Live** follows every `.jsonl` file of the folder: in a cluster, every node.
 
 ## See also
 

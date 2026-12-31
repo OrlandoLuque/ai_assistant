@@ -28,27 +28,6 @@ fn validate_cost(cost: f64) -> f64 {
     }
 }
 
-/// Sanitize a string field for CSV export to prevent formula injection.
-///
-/// Wraps fields that start with dangerous characters (`=`, `+`, `-`, `@`,
-/// `\t`, `\r`) or contain delimiters in double quotes with proper escaping.
-fn sanitize_csv_field(s: &str) -> String {
-    let needs_escape = s.starts_with('=')
-        || s.starts_with('+')
-        || s.starts_with('-')
-        || s.starts_with('@')
-        || s.starts_with('\t')
-        || s.starts_with('\r')
-        || s.contains(',')
-        || s.contains('"')
-        || s.contains('\n');
-    if needs_escape {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
-
 // ---------------------------------------------------------------------------
 // RequestType
 // ---------------------------------------------------------------------------
@@ -476,8 +455,8 @@ impl CostDashboard {
         for e in &self.entries {
             csv.push_str(&format!(
                 "{},{},{},{},{},{}\n",
-                sanitize_csv_field(&e.timestamp),
-                sanitize_csv_field(&e.model),
+                crate::text_util::csv_field(&e.timestamp),
+                crate::text_util::csv_field(&e.model),
                 e.input_tokens,
                 e.output_tokens,
                 if e.priced {
@@ -485,7 +464,7 @@ impl CostDashboard {
                 } else {
                     String::new()
                 },
-                sanitize_csv_field(e.request_type.as_str())
+                crate::text_util::csv_field(e.request_type.as_str())
             ));
         }
         csv
@@ -1177,26 +1156,12 @@ mod tests {
         assert!((validate_cost(2_000_000.0) - MAX_COST).abs() < f64::EPSILON);
     }
 
-    // S1: CSV injection is sanitized
+    // S1: a model with the name of a formula is not one in the export
     #[test]
     fn test_csv_injection_sanitized() {
-        let evil_model = "=cmd|'/C calc'!A0";
-        let sanitized = sanitize_csv_field(evil_model);
-        assert!(
-            sanitized.starts_with('"'),
-            "injection string must be quoted: {}",
-            sanitized
-        );
-        assert!(!sanitized.starts_with('='), "must not start with =");
-
-        // Other dangerous prefixes
-        assert!(sanitize_csv_field("+SUM(1)").starts_with('"'));
-        assert!(sanitize_csv_field("-2+3").starts_with('"'));
-        assert!(sanitize_csv_field("@SUM").starts_with('"'));
-
-        // Safe strings pass through unchanged
-        assert_eq!(sanitize_csv_field("gpt-4"), "gpt-4");
-        assert_eq!(sanitize_csv_field("claude3sonnet"), "claude3sonnet");
+        let mut dash = CostDashboard::new();
+        dash.record("=cmd|'/C calc'!A0", 100, 50, RequestType::Chat);
+        assert!(dash.export_csv().contains(",\"'=cmd|'/C calc'!A0\","));
     }
 
     // S2: Entries cap eviction
