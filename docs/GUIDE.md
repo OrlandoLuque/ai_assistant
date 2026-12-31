@@ -5193,9 +5193,11 @@ println!("{} gets '{}'", assignment.user_id, assignment.variant_name);
 // Record a metric against the variant that user was given
 manager.record_metric(&id, assignment.variant_index, 4.5); // e.g., satisfaction score
 
-// Welch's t-test between the first two variants, at 95% confidence
+// Welch's t-test of every variant against every other, at 95% confidence. The
+// p-values are multiplied by the number of comparisons (Bonferroni), and there is
+// a recommended variant only when the best one differs from each of the others
 let result = manager.get_results(&id, 0.95)?;
-// result.is_significant, result.p_value, result.recommended_variant
+// result.is_significant, result.p_value, result.recommended_variant, result.comparisons
 
 // Early stopping is a check you call: Some(winner) once p < 0.05
 if let Some(winner) = manager.check_early_stopping(&id, 0.05)? {

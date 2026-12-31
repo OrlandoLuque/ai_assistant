@@ -110,15 +110,34 @@ pub struct VariantStats {
     pub conversion_rate: f64,
 }
 
+/// Two variants compared with Welch's t-test.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantComparison {
+    /// Indices of the two variants, the lower one first.
+    pub variants: (usize, usize),
+    /// Two-tailed p-value, multiplied by the number of comparisons of the
+    /// experiment (Bonferroni) and capped at 1: with more variants there are more
+    /// chances for one to look better by luck.
+    pub p_value: f64,
+}
+
 /// Overall result of an experiment analysis.
 #[derive(Debug, Clone)]
 pub struct ExperimentResult {
     pub experiment_id: String,
     pub variants: Vec<VariantStats>,
+    /// Whether the variant with the highest mean differs from **every** other one
+    /// at the confidence asked for.
     pub is_significant: bool,
+    /// The p-value of the variant with the highest mean against the one it is
+    /// hardest to tell from. 1 when some variant has fewer than two values.
     pub p_value: f64,
     pub confidence_level: f64,
+    /// The variant with the highest mean, when it is significant.
     pub recommended_variant: Option<String>,
+    /// Every variant against every other. Empty when some variant has fewer than
+    /// two values.
+    pub comparisons: Vec<VariantComparison>,
 }
 
 // ---------------------------------------------------------------------------
@@ -664,31 +683,13 @@ impl ExperimentManager {
             });
         }
 
-        // Statistical significance: compare first two variants (control vs treatment)
-        let (is_significant, p_value) =
-            if variant_values[0].len() >= 2 && variant_values[1].len() >= 2 {
-                let (_, p) =
-                    SignificanceCalculator::welch_t_test(&variant_values[0], &variant_values[1]);
-                let alpha = 1.0 - confidence;
-                (p < alpha, p)
-            } else {
-                (false, 1.0)
-            };
-
-        // Determine recommended variant (the one with the highest mean, if significant)
-        let recommended_variant = if is_significant {
-            variant_stats
-                .iter()
-                .filter(|s| s.sample_size > 0)
-                .max_by(|a, b| {
-                    a.mean
-                        .partial_cmp(&b.mean)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|s| s.variant_name.clone())
-        } else {
-            None
-        };
+        let comparisons = compare_all(&variant_values);
+        let leader = leader(&variant_values, &comparisons);
+        let p_value = leader.map_or(1.0, |(_, p)| p);
+        let is_significant = p_value < 1.0 - confidence;
+        let recommended_variant = leader
+            .filter(|_| is_significant)
+            .map(|(i, _)| experiment.variants[i].name.clone());
 
         Ok(ExperimentResult {
             experiment_id: experiment_id.to_string(),
@@ -697,6 +698,7 @@ impl ExperimentManager {
             p_value,
             confidence_level: confidence,
             recommended_variant,
+            comparisons,
         })
     }
 
@@ -724,8 +726,8 @@ impl ExperimentManager {
     /// Check whether an experiment should be stopped early because one
     /// variant is already a clear winner at the given p-value threshold.
     ///
-    /// Returns `Ok(Some(winner_name))` if significance was reached, `Ok(None)`
-    /// otherwise.
+    /// Returns `Ok(Some(winner_name))` if that variant differs from every other
+    /// one, `Ok(None)` otherwise, also while some variant has fewer than two values.
     pub fn check_early_stopping(
         &self,
         experiment_id: &str,
@@ -749,22 +751,10 @@ impl ExperimentManager {
             }
         }
 
-        // Need at least 2 samples per variant
-        if variant_values[0].len() < 2 || variant_values[1].len() < 2 {
-            return Ok(None);
-        }
-
-        let (_, p) = SignificanceCalculator::welch_t_test(&variant_values[0], &variant_values[1]);
-
-        if p < p_threshold {
-            // Identify the winner by highest mean
-            let mean_0 = variant_values[0].iter().sum::<f64>() / variant_values[0].len() as f64;
-            let mean_1 = variant_values[1].iter().sum::<f64>() / variant_values[1].len() as f64;
-            let winner_idx = if mean_0 >= mean_1 { 0 } else { 1 };
-            Ok(Some(experiment.variants[winner_idx].name.clone()))
-        } else {
-            Ok(None)
-        }
+        let comparisons = compare_all(&variant_values);
+        Ok(leader(&variant_values, &comparisons)
+            .filter(|(_, p)| *p < p_threshold)
+            .map(|(i, _)| experiment.variants[i].name.clone()))
     }
 }
 
@@ -777,6 +767,42 @@ impl Default for ExperimentManager {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Every variant against every other. Empty if some variant has fewer than two
+/// values, which is not enough to compare it.
+fn compare_all(values: &[Vec<f64>]) -> Vec<VariantComparison> {
+    if values.iter().any(|v| v.len() < 2) {
+        return Vec::new();
+    }
+    let pairs = values.len() * values.len().saturating_sub(1) / 2;
+    let mut comparisons = Vec::with_capacity(pairs);
+    for (a, of_a) in values.iter().enumerate() {
+        for (b, of_b) in values.iter().enumerate().skip(a + 1) {
+            let (_, p) = SignificanceCalculator::welch_t_test(of_a, of_b);
+            comparisons.push(VariantComparison {
+                variants: (a, b),
+                p_value: (p * pairs as f64).min(1.0),
+            });
+        }
+    }
+    comparisons
+}
+
+/// The variant with the highest mean and its worst p-value against the others.
+/// `None` when they could not be compared.
+fn leader(values: &[Vec<f64>], comparisons: &[VariantComparison]) -> Option<(usize, f64)> {
+    if comparisons.is_empty() {
+        return None;
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let best = (0..values.len()).max_by(|&a, &b| mean(&values[a]).total_cmp(&mean(&values[b])))?;
+    let worst = comparisons
+        .iter()
+        .filter(|c| c.variants.0 == best || c.variants.1 == best)
+        .map(|c| c.p_value)
+        .fold(0.0, f64::max);
+    Some((best, worst))
+}
 
 /// Compute mean, standard deviation, min, and max of a non-empty slice.
 fn compute_stats(values: &[f64]) -> (f64, f64, f64, f64) {
@@ -1302,5 +1328,67 @@ mod tests {
         let result = mgr.get_results(&id, 0.95).unwrap();
         assert!(result.is_significant);
         assert_eq!(result.recommended_variant, Some("better".to_string()));
+    }
+
+    /// An experiment with these values for each variant, named "v0", "v1"...
+    fn experiment_with(values: &[&[f64]]) -> (ExperimentManager, String) {
+        let mut mgr = ExperimentManager::new();
+        let names = (0..values.len()).map(|i| ExperimentVariant::new(&format!("v{i}"), "", 1.0));
+        let id = mgr.create_experiment("many", names.collect()).unwrap();
+        for (i, values) in values.iter().enumerate() {
+            for value in *values {
+                mgr.record_metric(&id, i, *value);
+            }
+        }
+        (mgr, id)
+    }
+
+    const LOW: &[f64] = &[1.0, 2.0, 1.5, 2.5, 1.0];
+    const LOW_TOO: &[f64] = &[1.5, 2.0, 1.0, 2.0, 1.5];
+    const HIGH: &[f64] = &[9.0, 10.0, 9.5, 10.5, 9.0];
+    const HIGH_TOO: &[f64] = &[9.5, 9.0, 10.0, 10.0, 9.0];
+
+    #[test]
+    fn the_third_variant_can_win() {
+        // The first two are alike: until now they were the only ones compared.
+        let (mgr, id) = experiment_with(&[LOW, LOW_TOO, HIGH]);
+        let result = mgr.get_results(&id, 0.95).unwrap();
+        assert_eq!(result.recommended_variant.as_deref(), Some("v2"));
+        assert_eq!(result.comparisons.len(), 3);
+        assert_eq!(result.comparisons[0].variants, (0, 1));
+        assert!(result.comparisons[0].p_value > 0.05);
+        assert_eq!(
+            mgr.check_early_stopping(&id, 0.05).unwrap().as_deref(),
+            Some("v2")
+        );
+    }
+
+    #[test]
+    fn a_variant_that_ties_with_another_is_not_the_winner() {
+        // The first two differ, and the third is as good as the best of them.
+        let (mgr, id) = experiment_with(&[LOW, HIGH, HIGH_TOO]);
+        let result = mgr.get_results(&id, 0.95).unwrap();
+        assert!(!result.is_significant);
+        assert_eq!(result.recommended_variant, None);
+        assert_eq!(mgr.check_early_stopping(&id, 0.05).unwrap(), None);
+    }
+
+    #[test]
+    fn there_is_no_winner_while_a_variant_has_no_values() {
+        let (mgr, id) = experiment_with(&[LOW, HIGH, &[50.0]]);
+        let result = mgr.get_results(&id, 0.95).unwrap();
+        assert_eq!((result.is_significant, result.p_value), (false, 1.0));
+        assert!(result.comparisons.is_empty());
+        assert_eq!(mgr.check_early_stopping(&id, 0.05).unwrap(), None);
+    }
+
+    #[test]
+    fn more_variants_ask_for_more_evidence() {
+        let nearly: &[f64] = &[2.6, 1.9, 3.1, 2.4, 2.9];
+        let (two, id_two) = experiment_with(&[LOW, nearly]);
+        let (three, id_three) = experiment_with(&[LOW, nearly, LOW]);
+        let p_two = two.get_results(&id_two, 0.95).unwrap().comparisons[0].p_value;
+        let p_three = three.get_results(&id_three, 0.95).unwrap().comparisons[0].p_value;
+        assert!((p_three - 3.0 * p_two).abs() < 1e-9, "{p_two} {p_three}");
     }
 }

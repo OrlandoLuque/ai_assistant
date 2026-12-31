@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v485 (2026-12-31) - V601: un experimento con tres variantes solo comparaba las dos primeras (0.2.568)
+
+`ExperimentManager` admite las que se quieran y el analisis miraba la 0 contra la 1: la
+tercera no podia ganar, ni parar el experimento, ni salir en el resultado.
+
+### Que cambia
+
+- Se comparan todas con todas y el resultado trae cada comparacion.
+- Gana la de mayor media solo si se distingue de **todas** las demas. Si empata con una, no
+  hay ganadora.
+- Los valores p se corrigen por el numero de comparaciones (Bonferroni): con mas variantes
+  hay mas ocasiones de que una parezca mejor por suerte.
+- Con menos de dos valores en alguna no hay ganadora.
+
+Con dos variantes el resultado es el de antes.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v484 (2026-12-31) - V600: los optimizadores de prompts daban su nota sin preguntar a ningun modelo (0.2.567)
 
 `BootstrapFewShot`, `GridSearch`, `Bayesian`, `GEPA`, `MIPROv2` y `Simba` puntuaban cada
