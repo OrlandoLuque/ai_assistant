@@ -54,8 +54,10 @@ user service — no WSL required.
 ### Point ai_assistant at Ollama
 
 ```toml
-provider = "ollama"
-selected_model = "llama3.1:8b"
+[provider]
+type = "ollama"
+model = "llama3.1:8b"
+
 [urls]
 ollama = "http://localhost:11434"
 ```
@@ -73,8 +75,10 @@ enable the **Local Server** tab (defaults to port 1234).
 ### Point ai_assistant at LM Studio
 
 ```toml
-provider = "lm_studio"
-selected_model = "TheBloke/Llama-3.1-8B-Instruct-GGUF"
+[provider]
+type = "lm_studio"
+model = "TheBloke/Llama-3.1-8B-Instruct-GGUF"
+
 [urls]
 lm_studio = "http://localhost:1234"
 ```
@@ -132,8 +136,10 @@ llama-server -m /path/to/model.gguf --host 0.0.0.0 --port 8080
 ### Point ai_assistant at llama.cpp
 
 ```toml
-provider = "llama_cpp"
-selected_model = "my-model"
+[provider]
+type = "llama_cpp"
+model = "my-model"
+
 [urls]
 llama_cpp = "http://localhost:8080"
 ```
@@ -208,8 +214,10 @@ gated.
 ### Point ai_assistant at vLLM
 
 ```toml
-provider = "vllm"
-selected_model = "Qwen/Qwen2.5-7B-Instruct"
+[provider]
+type = "vllm"
+model = "Qwen/Qwen2.5-7B-Instruct"
+
 [urls]
 vllm = "http://localhost:8000"
 ```

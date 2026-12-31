@@ -9,7 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::config_file::{ConfigFile, ConfigFormat};
+use crate::error::ConfigError::InvalidValue;
+use crate::simple_toml;
 
 /// Result of setting a config value.
 #[derive(Debug, Clone)]
@@ -53,23 +57,21 @@ const SECRET_KEYS: &[&str] = &["api_key", "secret", "password", "token"];
 ///
 /// Returns a human-readable formatted string of the configuration.
 pub fn show_config(path: &Path, redact: bool) -> Result<String, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-
-    if redact {
-        Ok(redact_secrets(&content))
-    } else {
-        Ok(content)
+    let content = read(path)?;
+    if !redact {
+        return Ok(content);
     }
+    if format_of(path, &content) == ConfigFormat::Json {
+        let mut value = read_value(path)?;
+        redact_value(&mut value);
+        return serde_json::to_string_pretty(&value).map_err(|e| e.to_string());
+    }
+    Ok(redact_secrets(&content))
 }
 
 /// Read a specific dotted key from a config file (e.g. "provider.model").
 pub fn get_config_value(path: &Path, key: &str) -> Result<String, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-
-    let pairs = parse_flat_pairs(&content);
-    pairs
+    flat_pairs(&read_value(path)?)
         .get(key)
         .cloned()
         .ok_or_else(|| format!("Key '{}' not found in {}", key, path.display()))
@@ -77,19 +79,42 @@ pub fn get_config_value(path: &Path, key: &str) -> Result<String, String> {
 
 /// Set a specific dotted key in a config file.
 ///
-/// The file is read, the key is updated (or added), and the file is rewritten.
+/// The key is changed where it is, or added at the end of its section, and the
+/// rest of a TOML file stays as it was, comments included. What would leave a file
+/// that cannot be read ---a key that does not exist, a text where a number goes---
+/// is an error, and nothing is written.
+///
 /// Returns a [`SetResult`] indicating the old value and whether a restart is needed.
 pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<SetResult, String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let content = read(path)?;
+    let format = format_of(path, &content);
+    let old_value = flat_pairs(&read_value(path)?)
+        .get(key)
+        .cloned()
+        .unwrap_or_default();
 
-    let mut pairs = parse_flat_pairs(&content);
-    let old_value = pairs.get(key).cloned().unwrap_or_default();
-
-    pairs.insert(key.to_string(), value.to_string());
-
-    // Rebuild a minimal TOML-like file
-    let new_content = rebuild_config(&content, key, value);
+    let changed = |value: &Value| -> Result<String, String> {
+        let new = match format {
+            ConfigFormat::Json => set_in_json(&content, key, value)?,
+            ConfigFormat::Toml => rebuild_config(&content, key, &simple_toml::literal(value)),
+        };
+        let read = ConfigFile::parse(&new, format).map_err(|e| e.to_string())?;
+        match read.validate() {
+            // The two weights of the hybrid search add up to 1 and are changed one
+            // by one: only what is wrong with this key stops it
+            Err(crate::error::AiError::Config(e @ InvalidValue { .. })) if matches!(&e, InvalidValue { field, .. } if field == key) => {
+                Err(e.to_string())
+            }
+            _ => Ok(new),
+        }
+    };
+    // `7` is a number, unless the key wants a text: a model can be called `7`
+    let text = Value::String(value.to_string());
+    let new_content = match simple_toml::bare_value(value) {
+        Some(bare) => changed(&bare).or_else(|error| changed(&text).map_err(|_| error)),
+        None => changed(&text),
+    }
+    .map_err(|e| format!("{key} was not changed: {e}"))?;
     std::fs::write(path, &new_content)
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
 
@@ -104,12 +129,8 @@ pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<SetResult
 
 /// Compare two config files and return the differences.
 pub fn diff_configs(path_a: &Path, path_b: &Path) -> Vec<ConfigDiff> {
-    let pairs_a = std::fs::read_to_string(path_a)
-        .map(|c| parse_flat_pairs(&c))
-        .unwrap_or_default();
-    let pairs_b = std::fs::read_to_string(path_b)
-        .map(|c| parse_flat_pairs(&c))
-        .unwrap_or_default();
+    let pairs = |path| read_value(path).map(|v| flat_pairs(&v)).unwrap_or_default();
+    let (pairs_a, pairs_b) = (pairs(path_a), pairs(path_b));
 
     let mut diffs = Vec::new();
 
@@ -182,6 +203,11 @@ pub fn import_config(input: &Path, output: &Path) -> Result<Vec<String>, String>
         }
     }
 
+    // Saving never writes the key (see `ProviderConfig::api_key`)
+    if config.provider.api_key.is_some() {
+        warnings.push("provider.api_key is not copied: set it in the new file".to_string());
+    }
+
     config
         .save(output)
         .map_err(|e| format!("Failed to save {}: {}", output.display(), e))?;
@@ -193,97 +219,100 @@ pub fn import_config(input: &Path, output: &Path) -> Result<Vec<String>, String>
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Parse a TOML/JSON-like config into flat "section.key" -> "value" pairs.
-fn parse_flat_pairs(content: &str) -> BTreeMap<String, String> {
-    let mut pairs = BTreeMap::new();
-    let mut current_section = String::new();
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))
+}
 
-    for line in content.lines() {
-        let trimmed = line.trim();
+fn format_of(path: &Path, content: &str) -> ConfigFormat {
+    ConfigFormat::from_path(path).unwrap_or_else(|| ConfigFormat::from_content(content))
+}
 
-        // Skip comments and empty lines
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-            continue;
-        }
+fn read_value(path: &Path) -> Result<Value, String> {
+    let content = read(path)?;
+    match format_of(path, &content) {
+        ConfigFormat::Json => serde_json::from_str(&content).map_err(|e| e.to_string()),
+        ConfigFormat::Toml => simple_toml::parse(&content),
+    }
+    .map_err(|e| format!("Failed to read {}: {}", path.display(), e))
+}
 
-        // TOML section header
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains("[[") {
-            current_section = trimmed[1..trimmed.len() - 1].trim().to_string();
-            continue;
-        }
-
-        // Key = value
-        if let Some(eq_pos) = trimmed.find('=') {
-            let key = trimmed[..eq_pos].trim().to_string();
-            let val = trimmed[eq_pos + 1..].trim().to_string();
-            // Strip surrounding quotes
-            let val = val
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(&val)
-                .to_string();
-
-            let full_key = if current_section.is_empty() {
-                key
-            } else {
-                format!("{}.{}", current_section, key)
-            };
-            pairs.insert(full_key, val);
+/// The values as "section.key" -> "value", texts without their quotes.
+fn flat_pairs(value: &Value) -> BTreeMap<String, String> {
+    fn walk(value: &Value, name: &str, pairs: &mut BTreeMap<String, String>) {
+        match value {
+            Value::Object(table) => {
+                for (key, value) in table {
+                    let full = if name.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{name}.{key}")
+                    };
+                    walk(value, &full, pairs);
+                }
+            }
+            Value::Null => {}
+            Value::String(text) => {
+                pairs.insert(name.to_string(), text.clone());
+            }
+            other => {
+                pairs.insert(name.to_string(), simple_toml::literal(other));
+            }
         }
     }
-
+    let mut pairs = BTreeMap::new();
+    walk(value, "", &mut pairs);
     pairs
 }
 
-/// Rebuild config content after setting a key.
-fn rebuild_config(original: &str, changed_key: &str, new_value: &str) -> String {
+fn set_in_json(content: &str, key: &str, new_value: &Value) -> Result<String, String> {
+    let mut root: Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
+    let mut at = &mut root;
+    let (sections, bare_key) = split_key(key);
+    for part in sections.split('.').filter(|p| !p.is_empty()) {
+        let table = at.as_object_mut().ok_or("it is not inside a section")?;
+        at = table
+            .entry(part)
+            .or_insert_with(|| Value::Object(Default::default()));
+    }
+    let table = at.as_object_mut().ok_or("it is not inside a section")?;
+    table.insert(bare_key, new_value.clone());
+    serde_json::to_string_pretty(&root).map_err(|e| e.to_string())
+}
+
+/// A TOML file with one key changed. `literal` is written as it is.
+fn rebuild_config(original: &str, changed_key: &str, literal: &str) -> String {
     let (section, bare_key) = split_key(changed_key);
+    let new_line = format!("{bare_key} = {literal}");
+    let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
 
-    let mut result = String::new();
-    let mut found = false;
-    let mut in_target_section = section.is_empty();
-
-    for line in original.lines() {
-        let trimmed = line.trim();
-
-        // Track section
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains("[[") {
-            let sec = trimmed[1..trimmed.len() - 1].trim();
-            in_target_section = sec == section;
+    let mut inside = section.is_empty();
+    // After the last line of the section that says something
+    let mut end_of_section = inside.then_some(0);
+    for (i, line) in lines.iter().enumerate() {
+        let code = simple_toml::without_comment(line);
+        let trimmed = code.trim();
+        if let Some(name) = trimmed.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            inside = name.trim() == section;
+        } else if inside
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(k, _)| k.trim() == bare_key)
+        {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let comment = &line[code.len()..];
+            let gap = if comment.is_empty() { "" } else { " " };
+            lines[i] = format!("{indent}{new_line}{gap}{comment}");
+            return lines.join("\n") + "\n";
         }
-
-        // Replace the matching key
-        if in_target_section && !found {
-            if let Some(eq_pos) = trimmed.find('=') {
-                let key = trimmed[..eq_pos].trim();
-                if key == bare_key {
-                    // Preserve leading whitespace
-                    let indent = line.len() - line.trim_start().len();
-                    let prefix = &line[..indent];
-                    result.push_str(&format!("{}{} = \"{}\"\n", prefix, bare_key, new_value));
-                    found = true;
-                    continue;
-                }
-            }
+        if inside && !trimmed.is_empty() {
+            end_of_section = Some(i + 1);
         }
-
-        result.push_str(line);
-        result.push('\n');
     }
-
-    // If the key wasn't found, append it
-    if !found {
-        if !section.is_empty() {
-            // Check if section exists
-            let section_header = format!("[{}]", section);
-            if !original.contains(&section_header) {
-                result.push_str(&format!("\n{}\n", section_header));
-            }
-        }
-        result.push_str(&format!("{} = \"{}\"\n", bare_key, new_value));
+    match end_of_section {
+        Some(i) => lines.insert(i, new_line),
+        None => lines.extend([String::new(), format!("[{section}]"), new_line]),
     }
-
-    result
+    lines.join("\n") + "\n"
 }
 
 /// Split "section.key" into ("section", "key"). If no dot, section is "".
@@ -295,34 +324,44 @@ fn split_key(key: &str) -> (String, String) {
     }
 }
 
-/// Redact secret values in a config string.
+/// `api_key`, `auth_token`… and not `max_tokens`, which is a number of them.
+fn is_secret(key: &str) -> bool {
+    let key = key.trim().to_lowercase();
+    SECRET_KEYS
+        .iter()
+        .any(|k| key.ends_with(k) || (*k != "token" && key.contains(k)))
+}
+
+/// Redact secret values in a TOML string.
 fn redact_secrets(content: &str) -> String {
     let mut result = String::new();
-
     for line in content.lines() {
-        let trimmed = line.trim();
-        let is_secret = SECRET_KEYS.iter().any(|k| {
-            trimmed
-                .split('=')
-                .next()
-                .map(|lhs| lhs.trim().to_lowercase().contains(k))
-                .unwrap_or(false)
-        });
-
-        if is_secret && trimmed.contains('=') {
-            if let Some(eq_pos) = line.find('=') {
-                result.push_str(&line[..eq_pos + 1]);
-                result.push_str(" \"***REDACTED***\"");
-            } else {
-                result.push_str(line);
+        match line.split_once('=') {
+            Some((key, _)) if is_secret(key) => {
+                result.push_str(key);
+                result.push_str("= \"***REDACTED***\"");
             }
-        } else {
-            result.push_str(line);
+            _ => result.push_str(line),
         }
         result.push('\n');
     }
-
     result
+}
+
+fn redact_value(value: &mut Value) {
+    match value {
+        Value::Object(table) => {
+            for (key, value) in table.iter_mut() {
+                if is_secret(key) && !value.is_null() {
+                    *value = Value::from("***REDACTED***");
+                } else {
+                    redact_value(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_value),
+        _ => {}
+    }
 }
 
 // =============================================================================
@@ -376,6 +415,59 @@ mod tests {
         assert_eq!(val2, "mistral");
 
         let _ = std::fs::remove_file(&cfg);
+    }
+
+    #[test]
+    fn a_value_goes_in_its_section_with_its_kind_and_the_comments_stay() {
+        let cfg = temp_config(
+            "# mine\n[provider]\nmodel = \"llama3\" # the small one\n\n[generation]\nmax_history = 5\n",
+        );
+        set_config_value(&cfg, "provider.model", "7").unwrap();
+        set_config_value(&cfg, "provider.type", "vllm").unwrap();
+        set_config_value(&cfg, "generation.temperature", "0.5").unwrap();
+        set_config_value(&cfg, "rag.append_only", "true").unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let _ = std::fs::remove_file(&cfg);
+        assert_eq!(
+            text,
+            "# mine\n[provider]\nmodel = \"7\" # the small one\ntype = \"vllm\"\n\n\
+             [generation]\nmax_history = 5\ntemperature = 0.5\n\n[rag]\nappend_only = true\n"
+        );
+    }
+
+    #[test]
+    fn what_would_break_the_file_is_not_written() {
+        let before = "[generation]\ntemperature = 0.7\n";
+        let cfg = temp_config(before);
+        for (key, value) in [
+            ("generation.temperature", "warm"),
+            ("generation.temperature", "9"),
+            ("generation.temprature", "0.5"),
+            ("provider.type", "olama"),
+        ] {
+            let error = set_config_value(&cfg, key, value).expect_err(value);
+            assert!(error.contains("was not changed"), "{error}");
+        }
+        let after = std::fs::read_to_string(&cfg).unwrap();
+        let _ = std::fs::remove_file(&cfg);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_json_file_is_shown_without_its_key_and_changed_as_json() {
+        let cfg = std::env::temp_dir().join(format!("ai_setup_{}.json", uuid::Uuid::new_v4()));
+        let text = r#"{ "provider": { "type": "openai", "api_key": "sk-secret123" },
+            "generation": { "max_tokens": 300 } }"#;
+        std::fs::write(&cfg, text).unwrap();
+        let shown = show_config(&cfg, true).unwrap();
+        assert!(!shown.contains("sk-secret123"), "{shown}");
+        assert!(shown.contains("300"), "{shown}");
+        set_config_value(&cfg, "rag.top_k", "9").unwrap();
+        assert_eq!(get_config_value(&cfg, "rag.top_k").unwrap(), "9");
+        let config = ConfigFile::load(&cfg).unwrap();
+        let _ = std::fs::remove_file(&cfg);
+        assert_eq!(config.rag.top_k, 9);
+        assert_eq!(config.provider.api_key.as_deref(), Some("sk-secret123"));
     }
 
     #[test]

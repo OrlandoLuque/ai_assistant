@@ -192,7 +192,11 @@ fn build_server(opts: &Options) -> (McpServer, Vec<String>) {
     if publish.publishes(ToolGroup::Config) {
         let config = ai_assistant::config_file::default_config_path();
         let loaded = if config.exists() {
-            ai_assistant::config_file::load_config(&config).unwrap_or_default()
+            ai_assistant::config_file::load_config(&config).unwrap_or_else(|e| {
+                let file = config.display();
+                absent.push(format!("your configuration: {file} was not read: {e}"));
+                Default::default()
+            })
         } else {
             Default::default()
         };

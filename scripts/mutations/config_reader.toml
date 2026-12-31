@@ -1,0 +1,89 @@
+# Lo que dice un fichero de configuracion se lee o se rechaza, y `config set`
+# no escribe lo que no se podria volver a leer.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/config_reader.toml
+
+features = "full"
+filter = "config"
+
+[[mutation]]
+id = "M1"
+file = "src/simple_toml.rs"
+filter = "simple_toml"
+invariant = "una almohadilla entre comillas no es un comentario"
+before = '''outside_quotes(line, |c| c == '#').next()'''
+after = '''line.find('#').into_iter().next()'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/simple_toml.rs"
+filter = "simple_toml"
+invariant = "una clave repetida se rechaza"
+before = '''if table.insert(key, value).is_some() {'''
+after = '''if table.insert(key, value).is_some() && false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/config_file.rs"
+invariant = "una seccion que no existe se rechaza por su nombre"
+before = '''Some(unknown) => Err(format!("there is no section or key `{unknown}`")),'''
+after = '''Some(_) => Ok(config),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/config_file.rs"
+invariant = "[hybrid] sigue siendo [rag.hybrid]"
+before = '''rag.entry("hybrid").or_insert(hybrid);'''
+after = '''rag.remove("nada");let _ = hybrid;'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/config_file.rs"
+invariant = "un numero entre comillas que dejo `config set` sigue siendo un numero"
+before = '''Some(bare) => *value = bare,'''
+after = '''Some(_) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/config_file.rs"
+invariant = "un modelo que se llama 7 es un nombre"
+before = '''const TEXTS: [&str; 4] = ["provider", "urls", "quality_gates", "research"];'''
+after = '''const TEXTS: [&str; 3] = ["urls", "quality_gates", "research"];'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/config_file.rs"
+invariant = "un proveedor que no existe no es Ollama"
+before = '''if self.known_provider().is_none() {'''
+after = '''if self.known_provider().is_none() && false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/setup/config_ops.rs"
+invariant = "la clave va al final de su seccion y no al del fichero"
+before = '''Some(i) => lines.insert(i, new_line),'''
+after = '''Some(_) => lines.push(new_line),'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/setup/config_ops.rs"
+invariant = "el comentario de la linea se queda"
+before = '''lines[i] = format!("{indent}{new_line}{gap}{comment}");'''
+after = '''lines[i] = format!("{indent}{new_line}{}", &gap[..0]);'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/setup/config_ops.rs"
+invariant = "la clave secreta de un JSON no se ensena"
+before = '''if is_secret(key) && !value.is_null() {'''
+after = '''if is_secret(key) && value.is_null() {'''
+occurrences = 1

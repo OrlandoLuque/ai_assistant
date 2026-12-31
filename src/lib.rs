@@ -216,6 +216,7 @@ mod messages;
 pub mod model_recommender;
 mod models;
 pub mod models_dev;
+mod simple_toml;
 // What the kit offers over MCP, and what the operator lets it offer.
 #[cfg(feature = "tools")]
 pub mod mcp_publish;

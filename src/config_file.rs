@@ -47,6 +47,7 @@ use std::path::Path;
 
 /// Complete configuration file structure
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ConfigFile {
     /// Provider configuration
@@ -96,6 +97,7 @@ pub struct ConfigFile {
 
 /// Provider configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ProviderConfig {
     /// Provider type: "ollama", "lmstudio", "textgenwebui", "kobold", "localai", "openai_compatible"
@@ -134,6 +136,7 @@ impl Default for ProviderConfig {
 
 /// URL configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct UrlConfig {
     /// Ollama API URL
@@ -157,11 +160,15 @@ pub struct UrlConfig {
     pub local_ai: String,
 
     /// llama.cpp `llama-server` URL (upstream and PrismML fork).
-    #[serde(default = "default_llamacpp_url")]
+    #[serde(
+        default = "default_llamacpp_url",
+        alias = "llama_cpp",
+        alias = "llama-cpp"
+    )]
     pub llamacpp: String,
 
     /// vLLM OpenAI-compatible server URL (default port 8000).
-    #[serde(default = "default_vllm_url")]
+    #[serde(default = "default_vllm_url", alias = "v_llm", alias = "v-llm")]
     pub vllm: String,
 }
 
@@ -203,6 +210,7 @@ impl Default for UrlConfig {
 
 /// Generation configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GenerationConfig {
     /// Temperature (0.0 - 2.0)
@@ -285,10 +293,11 @@ impl Default for GenerationConfig {
 
 /// RAG configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RagFileConfig {
     /// Enable knowledge RAG
-    #[serde(default)]
+    #[serde(default, alias = "enabled")]
     pub knowledge_enabled: bool,
 
     /// Enable conversation RAG
@@ -355,6 +364,7 @@ impl Default for RagFileConfig {
 
 /// Hybrid search configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HybridConfig {
     /// Enable semantic search
@@ -389,6 +399,7 @@ impl Default for HybridConfig {
 
 /// Security configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SecurityConfig {
     /// Enable rate limiting
@@ -428,6 +439,7 @@ impl Default for SecurityConfig {
 
 /// Cache configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CacheConfig {
     /// Enable response caching
@@ -475,6 +487,7 @@ impl Default for CacheConfig {
 
 /// Logging configuration section
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoggingConfig {
     /// Log level: "trace", "debug", "info", "warn", "error"
@@ -510,6 +523,7 @@ impl Default for LoggingConfig {
 /// both in the CLI REPL (`enabled`) and via the MCP endpoint (`mcp_enabled`).
 /// Both default to `false` — Docker features must be explicitly opted into.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ContainersConfig {
     /// Whether container management commands are enabled (default: false).
@@ -546,6 +560,7 @@ impl Default for ContainersConfig {
 
 /// Anti-hallucination pipeline configuration (file section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AntiHallucinationFileConfig {
     /// Whether the anti-hallucination pipeline is enabled (default: false).
@@ -620,6 +635,7 @@ fn default_gate_action() -> String {
 
 /// Research configuration (file section).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ResearchFileConfig {
     /// Semantic Scholar API key (optional, falls back to SEMANTIC_SCHOLAR_API_KEY env var)
@@ -739,21 +755,23 @@ impl ConfigFile {
         Self::parse(&content, format)
     }
 
-    /// Parse configuration from a string
+    /// Parse configuration from a string.
+    ///
+    /// A section or a key that does not exist, or a value of another kind, is an
+    /// error that names it. Until V677 a TOML file with one was read as if it had
+    /// the default there.
     pub fn parse(content: &str, format: ConfigFormat) -> Result<Self, AiError> {
-        match format {
-            ConfigFormat::Toml => {
-                // Simple TOML parser (basic implementation without toml crate)
-                Self::parse_toml(content)
+        let value = match format {
+            ConfigFormat::Toml => crate::simple_toml::parse(content).map(numbers_out_of_quotes),
+            ConfigFormat::Json => serde_json::from_str(content).map_err(|e| e.to_string()),
+        };
+        value.and_then(Self::from_value).map_err(|reason| {
+            ConfigError::LoadFailed {
+                path: "<string>".to_string(),
+                reason,
             }
-            ConfigFormat::Json => serde_json::from_str(content).map_err(|e| {
-                ConfigError::LoadFailed {
-                    path: "<string>".to_string(),
-                    reason: e.to_string(),
-                }
-                .into()
-            }),
-        }
+            .into()
+        })
     }
 
     /// Save configuration to a file
@@ -781,10 +799,10 @@ impl ConfigFile {
         }
     }
 
-    /// Convert to AiConfig
-    pub fn to_ai_config(&self) -> AiConfig {
-        let provider = match self.provider.provider_type.to_lowercase().as_str() {
-            "ollama" => AiProvider::Ollama,
+    /// The provider that `provider.type` names. Empty is Ollama.
+    fn known_provider(&self) -> Option<AiProvider> {
+        Some(match self.provider.provider_type.to_lowercase().as_str() {
+            "" | "ollama" => AiProvider::Ollama,
             "lmstudio" | "lm_studio" => AiProvider::LMStudio,
             "textgenwebui" | "text_gen_webui" => AiProvider::TextGenWebUI,
             "kobold" | "koboldcpp" => AiProvider::KoboldCpp,
@@ -830,11 +848,17 @@ impl ConfigFile {
                     deployment,
                 }
             }
-            _ => AiProvider::Ollama,
-        };
+            _ => return None,
+        })
+    }
 
+    /// Convert to AiConfig.
+    ///
+    /// A `provider.type` that does not exist becomes Ollama here:
+    /// [`validate`](Self::validate) is what refuses it, and [`load_config`] calls it.
+    pub fn to_ai_config(&self) -> AiConfig {
         AiConfig {
-            provider,
+            provider: self.known_provider().unwrap_or(AiProvider::Ollama),
             selected_model: self.provider.model.clone(),
             ollama_url: self.urls.ollama.clone(),
             lm_studio_url: self.urls.lm_studio.clone(),
@@ -930,258 +954,64 @@ impl ConfigFile {
         }
     }
 
-    /// Parse TOML content (basic implementation)
-    fn parse_toml(content: &str) -> Result<Self, AiError> {
-        let mut config = ConfigFile::default();
-        let mut current_section = String::new();
-
-        for line in content.lines() {
-            let line = line.trim();
-
-            // Skip comments and empty lines
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            // Section header
-            if line.starts_with('[') && line.ends_with(']') {
-                current_section = line[1..line.len() - 1].to_string();
-                continue;
-            }
-
-            // Key-value pair
-            if let Some(eq_pos) = line.find('=') {
-                let key = line[..eq_pos].trim();
-                let value = line[eq_pos + 1..].trim();
-                let value = Self::parse_toml_value(value);
-
-                match current_section.as_str() {
-                    "provider" => match key {
-                        "type" => config.provider.provider_type = value,
-                        "model" => config.provider.model = value,
-                        "custom_url" => config.provider.custom_url = Some(value),
-                        "api_key" => config.provider.api_key = Some(value),
-                        _ => {}
-                    },
-                    "urls" => match key {
-                        "ollama" => config.urls.ollama = value,
-                        "lm_studio" => config.urls.lm_studio = value,
-                        "text_gen_webui" => config.urls.text_gen_webui = value,
-                        "kobold" => config.urls.kobold = value,
-                        "local_ai" => config.urls.local_ai = value,
-                        "llamacpp" | "llama_cpp" | "llama-cpp" => config.urls.llamacpp = value,
-                        "vllm" | "v_llm" | "v-llm" => config.urls.vllm = value,
-                        _ => {}
-                    },
-                    "generation" => match key {
-                        "temperature" => {
-                            config.generation.temperature = value.parse().unwrap_or(0.7)
-                        }
-                        "max_history" => {
-                            config.generation.max_history = value.parse().unwrap_or(20)
-                        }
-                        "top_p" => config.generation.top_p = value.parse().ok(),
-                        "top_k" => config.generation.top_k = value.parse().ok(),
-                        "repeat_penalty" => config.generation.repeat_penalty = value.parse().ok(),
-                        "max_tokens" => config.generation.max_tokens = value.parse().ok(),
-                        "seed" => config.generation.seed = value.parse().ok(),
-                        _ => {}
-                    },
-                    "rag" => match key {
-                        "knowledge_enabled" | "enabled" => {
-                            config.rag.knowledge_enabled = value == "true"
-                        }
-                        "conversation_enabled" => config.rag.conversation_enabled = value == "true",
-                        "knowledge_tokens" => {
-                            config.rag.knowledge_tokens = value.parse().unwrap_or(2000)
-                        }
-                        "conversation_tokens" => {
-                            config.rag.conversation_tokens = value.parse().unwrap_or(1500)
-                        }
-                        "top_k" => config.rag.top_k = value.parse().unwrap_or(5),
-                        "min_relevance" => config.rag.min_relevance = value.parse().unwrap_or(0.1),
-                        "append_only" => config.rag.append_only = value == "true",
-                        "database_path" => config.rag.database_path = Some(value),
-                        _ => {}
-                    },
-                    "security" => match key {
-                        "rate_limit_enabled" => {
-                            config.security.rate_limit_enabled = value == "true"
-                        }
-                        "requests_per_minute" => {
-                            config.security.requests_per_minute = value.parse().unwrap_or(60)
-                        }
-                        "sanitize_input" => config.security.sanitize_input = value == "true",
-                        "audit_logging" => config.security.audit_logging = value == "true",
-                        _ => {}
-                    },
-                    "cache" => match key {
-                        "enabled" => config.cache.enabled = value == "true",
-                        "max_entries" => config.cache.max_entries = value.parse().unwrap_or(100),
-                        "ttl_seconds" => config.cache.ttl_seconds = value.parse().unwrap_or(3600),
-                        "semantic_enabled" => config.cache.semantic_enabled = value == "true",
-                        "similarity_threshold" => {
-                            config.cache.similarity_threshold = value.parse().unwrap_or(0.95)
-                        }
-                        _ => {}
-                    },
-                    "logging" => match key {
-                        "level" => config.logging.level = value,
-                        "file" => config.logging.file = Some(value),
-                        "metrics" => config.logging.metrics = value == "true",
-                        _ => {}
-                    },
-                    "rag.hybrid" | "hybrid" => {
-                        let hybrid = config.rag.hybrid.get_or_insert_with(HybridConfig::default);
-                        match key {
-                            "semantic_enabled" => hybrid.semantic_enabled = value == "true",
-                            "bm25_weight" => hybrid.bm25_weight = value.parse().unwrap_or(0.6),
-                            "semantic_weight" => {
-                                hybrid.semantic_weight = value.parse().unwrap_or(0.4)
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
+    /// Each section by itself, so that an error can say which one it is in.
+    fn from_value(value: serde_json::Value) -> Result<Self, String> {
+        let serde_json::Value::Object(mut sections) = value else {
+            return Err("it is not a table of sections".to_string());
+        };
+        // `[hybrid]` was read as `[rag.hybrid]`
+        if let Some(hybrid) = sections.remove("hybrid") {
+            let rag = sections
+                .entry("rag")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(rag) = rag.as_object_mut() {
+                rag.entry("hybrid").or_insert(hybrid);
             }
         }
-
-        Ok(config)
-    }
-
-    /// Parse a TOML value (remove quotes, handle basic types)
-    fn parse_toml_value(value: &str) -> String {
-        let value = value.trim();
-        if (value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\''))
-        {
-            value[1..value.len() - 1].to_string()
-        } else {
-            value.to_string()
+        let config = Self {
+            provider: section(&mut sections, "provider")?,
+            urls: section(&mut sections, "urls")?,
+            generation: section(&mut sections, "generation")?,
+            rag: section(&mut sections, "rag")?,
+            security: section(&mut sections, "security")?,
+            cache: section(&mut sections, "cache")?,
+            logging: section(&mut sections, "logging")?,
+            containers: section(&mut sections, "containers")?,
+            anti_hallucination: section(&mut sections, "anti_hallucination")?,
+            quality_gates: section(&mut sections, "quality_gates")?,
+            research: section(&mut sections, "research")?,
+        };
+        match sections.keys().next() {
+            Some(unknown) => Err(format!("there is no section or key `{unknown}`")),
+            None => Ok(config),
         }
     }
 
     /// Generate TOML string
     fn to_toml(&self) -> String {
-        let mut out = String::new();
-
-        out.push_str("# AI Assistant Configuration\n\n");
-
-        out.push_str("[provider]\n");
-        out.push_str(&format!("type = \"{}\"\n", self.provider.provider_type));
-        if !self.provider.model.is_empty() {
-            out.push_str(&format!("model = \"{}\"\n", self.provider.model));
-        }
-        if let Some(ref url) = self.provider.custom_url {
-            out.push_str(&format!("custom_url = \"{}\"\n", url));
-        }
-        out.push('\n');
-
-        out.push_str("[urls]\n");
-        out.push_str(&format!("ollama = \"{}\"\n", self.urls.ollama));
-        out.push_str(&format!("lm_studio = \"{}\"\n", self.urls.lm_studio));
-        out.push_str(&format!(
-            "text_gen_webui = \"{}\"\n",
-            self.urls.text_gen_webui
-        ));
-        out.push_str(&format!("kobold = \"{}\"\n", self.urls.kobold));
-        out.push_str(&format!("local_ai = \"{}\"\n", self.urls.local_ai));
-        out.push_str(&format!("llamacpp = \"{}\"\n", self.urls.llamacpp));
-        out.push('\n');
-
-        out.push_str("[generation]\n");
-        out.push_str(&format!("temperature = {}\n", self.generation.temperature));
-        out.push_str(&format!("max_history = {}\n", self.generation.max_history));
-        if let Some(top_p) = self.generation.top_p {
-            out.push_str(&format!("top_p = {}\n", top_p));
-        }
-        if let Some(top_k) = self.generation.top_k {
-            out.push_str(&format!("top_k = {}\n", top_k));
-        }
-        if let Some(seed) = self.generation.seed {
-            out.push_str(&format!("seed = {}\n", seed));
-        }
-        out.push('\n');
-
-        out.push_str("[rag]\n");
-        out.push_str(&format!(
-            "knowledge_enabled = {}\n",
-            self.rag.knowledge_enabled
-        ));
-        out.push_str(&format!(
-            "conversation_enabled = {}\n",
-            self.rag.conversation_enabled
-        ));
-        out.push_str(&format!(
-            "knowledge_tokens = {}\n",
-            self.rag.knowledge_tokens
-        ));
-        out.push_str(&format!(
-            "conversation_tokens = {}\n",
-            self.rag.conversation_tokens
-        ));
-        out.push_str(&format!("top_k = {}\n", self.rag.top_k));
-        out.push_str(&format!("min_relevance = {}\n", self.rag.min_relevance));
-        out.push_str(&format!("append_only = {}\n", self.rag.append_only));
-        if let Some(ref path) = self.rag.database_path {
-            out.push_str(&format!("database_path = \"{}\"\n", path));
-        }
-        out.push('\n');
-
-        if let Some(ref hybrid) = self.rag.hybrid {
-            out.push_str("[rag.hybrid]\n");
-            out.push_str(&format!("semantic_enabled = {}\n", hybrid.semantic_enabled));
-            out.push_str(&format!("bm25_weight = {}\n", hybrid.bm25_weight));
-            out.push_str(&format!("semantic_weight = {}\n", hybrid.semantic_weight));
-            out.push('\n');
-        }
-
-        out.push_str("[security]\n");
-        out.push_str(&format!(
-            "rate_limit_enabled = {}\n",
-            self.security.rate_limit_enabled
-        ));
-        out.push_str(&format!(
-            "requests_per_minute = {}\n",
-            self.security.requests_per_minute
-        ));
-        out.push_str(&format!(
-            "sanitize_input = {}\n",
-            self.security.sanitize_input
-        ));
-        out.push_str(&format!(
-            "audit_logging = {}\n",
-            self.security.audit_logging
-        ));
-        out.push('\n');
-
-        out.push_str("[cache]\n");
-        out.push_str(&format!("enabled = {}\n", self.cache.enabled));
-        out.push_str(&format!("max_entries = {}\n", self.cache.max_entries));
-        out.push_str(&format!("ttl_seconds = {}\n", self.cache.ttl_seconds));
-        out.push_str(&format!(
-            "semantic_enabled = {}\n",
-            self.cache.semantic_enabled
-        ));
-        out.push_str(&format!(
-            "similarity_threshold = {}\n",
-            self.cache.similarity_threshold
-        ));
-        out.push('\n');
-
-        out.push_str("[logging]\n");
-        out.push_str(&format!("level = \"{}\"\n", self.logging.level));
-        if let Some(ref file) = self.logging.file {
-            out.push_str(&format!("file = \"{}\"\n", file));
-        }
-        out.push_str(&format!("metrics = {}\n", self.logging.metrics));
-
-        out
+        // Through the text and not `to_value`, which turns the 0.7 of an `f32`
+        // into 0.699999988079071
+        let value = serde_json::to_string(self)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        format!(
+            "# AI Assistant Configuration\n\n{}",
+            crate::simple_toml::write(&value)
+        )
     }
 
     /// Validate the configuration
     pub fn validate(&self) -> Result<(), AiError> {
+        if self.known_provider().is_none() {
+            return Err(ConfigError::InvalidValue {
+                field: "provider.type".to_string(),
+                value: self.provider.provider_type.clone(),
+                expected: "the name of a provider, such as \"ollama\" or \"openai\"".to_string(),
+            }
+            .into());
+        }
+
         // Validate temperature
         if self.generation.temperature < 0.0 || self.generation.temperature > 2.0 {
             return Err(ConfigError::InvalidValue {
@@ -1207,6 +1037,50 @@ impl ConfigFile {
 
         Ok(())
     }
+}
+
+/// Takes the section `name` out of `sections`. Its default if it is not there.
+fn section<T: serde::de::DeserializeOwned + Default>(
+    sections: &mut serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> Result<T, String> {
+    match sections.remove(name) {
+        Some(value) => serde_json::from_value(value).map_err(|e| format!("in [{name}]: {e}")),
+        None => Ok(T::default()),
+    }
+}
+
+/// `temperature = "0.5"` as the number it is.
+///
+/// `ai_setup config set` wrote every value in quotes until V677, and those files
+/// are still there. Only for the keys that are not texts, so a model called `7`
+/// is still a name.
+fn numbers_out_of_quotes(mut value: serde_json::Value) -> serde_json::Value {
+    const TEXTS: [&str; 4] = ["provider", "urls", "quality_gates", "research"];
+    const TEXT_KEYS: [&str; 4] = ["database_path", "level", "file", "strategy"];
+    fn walk(value: &mut serde_json::Value) {
+        let Some(table) = value.as_object_mut() else {
+            return;
+        };
+        for (key, value) in table.iter_mut() {
+            if TEXT_KEYS.contains(&key.as_str()) {
+                continue;
+            }
+            let bare = value.as_str().and_then(crate::simple_toml::bare_value);
+            match bare {
+                Some(bare) => *value = bare,
+                None => walk(value),
+            }
+        }
+    }
+    if let Some(sections) = value.as_object_mut() {
+        for (name, section) in sections.iter_mut() {
+            if !TEXTS.contains(&name.as_str()) {
+                walk(section);
+            }
+        }
+    }
+    value
 }
 
 /// Convenience function to load config from a path
@@ -1931,6 +1805,78 @@ knowledge_enabled = true
         // And back the other way, so the GUI/CLI can persist what it was given.
         let ai = crate::config::AiConfig::default().with_seed(7);
         assert_eq!(ConfigFile::from_ai_config(&ai).generation.seed, Some(7));
+    }
+
+    fn toml(content: &str) -> Result<ConfigFile, String> {
+        ConfigFile::parse(content, ConfigFormat::Toml).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_comment_after_a_value_is_not_part_of_it() {
+        let config = toml("[provider]\nmodel = \"llama3\" # the small one\n[generation]\ntemperature = 0.2 # calm\n").unwrap();
+        assert_eq!(config.provider.model, "llama3");
+        assert_eq!(config.generation.temperature, 0.2);
+    }
+
+    #[test]
+    fn what_a_file_says_is_read_or_refused_by_name() {
+        for (content, named) in [
+            ("[generation]\ntemperature = \"warm\"", "[generation]"),
+            ("[generation]\ntemprature = 0.2", "temprature"),
+            ("[generaton]\ntemperature = 0.2", "generaton"),
+            ("model = \"llama3\"", "model"),
+            ("[rag]\nappend_only = yes", "line 2"),
+        ] {
+            let error = toml(content).expect_err(content);
+            assert!(error.contains(named), "{content:?} gave {error:?}");
+        }
+        let json = r#"{ "generation": { "temprature": 0.2 } }"#;
+        assert!(ConfigFile::parse(json, ConfigFormat::Json).is_err());
+    }
+
+    #[test]
+    fn every_section_is_read_from_toml_and_written_back() {
+        let text = "[provider]\ntype = \"vllm\"\nmodel = \"7\"\n[urls]\nllama_cpp = \"http://a:1\"\nv-llm = \"http://b:2\"\n\
+            [generation]\nmax_tokens = 300\nstop_sequences = [\"END\"]\nstream_stall_secs = 9\n\
+            [rag]\nenabled = false\n[hybrid]\nbm25_weight = 0.3\nsemantic_weight = 0.7\n\
+            [containers]\nenabled = true\n[anti_hallucination]\nstrategy = \"mark\"\n\
+            [[quality_gates]]\nname = \"one\"\nmetric = \"faithfulness\"\nthreshold = 0.7\n\
+            [research]\ndefault_max_results = 3\n";
+        let config = toml(text).unwrap();
+        let check = |config: &ConfigFile| {
+            assert_eq!(config.provider.model, "7");
+            assert_eq!(config.urls.llamacpp, "http://a:1");
+            assert_eq!(config.urls.vllm, "http://b:2");
+            assert_eq!(config.generation.max_tokens, Some(300));
+            assert_eq!(config.generation.stop_sequences, ["END"]);
+            assert_eq!(config.generation.stream_stall_secs, Some(9));
+            assert!(!config.rag.knowledge_enabled);
+            assert_eq!(config.rag.hybrid.as_ref().unwrap().bm25_weight, 0.3);
+            assert!(config.containers.enabled);
+            assert_eq!(config.anti_hallucination.strategy, "mark");
+            assert_eq!(config.quality_gates[0].name, "one");
+            assert_eq!(config.research.default_max_results, 3);
+        };
+        check(&config);
+        check(&toml(&config.to_toml()).unwrap());
+        assert!(config.to_toml().contains("temperature = 0.7\n"));
+    }
+
+    #[test]
+    fn a_number_that_config_set_left_in_quotes_is_still_a_number() {
+        let config =
+            toml("[generation]\ntop_p = \"0.9\"\nseed = \"7\"\n[rag]\nappend_only = \"true\"")
+                .unwrap();
+        assert_eq!(config.generation.top_p, Some(0.9));
+        assert_eq!(config.generation.seed, Some(7));
+        assert!(config.rag.append_only);
+    }
+
+    #[test]
+    fn a_provider_that_does_not_exist_is_refused() {
+        let config = toml("[provider]\ntype = \"olama\"").unwrap();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("olama"), "{error}");
     }
 
     #[test]

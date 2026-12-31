@@ -103,6 +103,7 @@ fn tls_accept(
 
 /// Authentication configuration for the server.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct AuthConfig {
     /// Whether authentication is enabled (default: false).
@@ -161,6 +162,7 @@ pub enum AuthResult {
 
 /// CORS (Cross-Origin Resource Sharing) configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CorsConfig {
     /// Allowed origins (default: ["*"]).
@@ -293,7 +295,12 @@ impl TlsConfig {
 }
 
 /// Configuration for the embedded HTTP server.
+///
+/// From JSON, what is not said keeps its default and a name that does not exist is
+/// an error. TLS does not go in the file: `ai_assistant_server` takes the two paths
+/// as options.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ServerConfig {
     /// Host to bind to (default: "127.0.0.1").
@@ -371,6 +378,7 @@ with_setters!(ServerConfig {
 
 /// Granular guardrail configuration for the enrichment pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GuardrailEnrichmentConfig {
     /// Enable attack/injection detection guard. Default: true (when guardrails enabled).
@@ -456,6 +464,7 @@ impl Default for GuardrailEnrichmentConfig {
 
 /// RAG retrieval configuration for enrichment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RagEnrichmentConfig {
     /// Enable knowledge-base RAG retrieval. Default: true (when RAG enabled).
@@ -501,6 +510,7 @@ impl Default for RagEnrichmentConfig {
 
 /// Context composition / token budget configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ContextEnrichmentConfig {
     /// Enable context budget management. Default: false.
@@ -534,6 +544,7 @@ impl Default for ContextEnrichmentConfig {
 
 /// Conversation compaction configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CompactionEnrichmentConfig {
     /// Enable conversation compaction. Default: false.
@@ -571,6 +582,7 @@ impl Default for CompactionEnrichmentConfig {
 
 /// Auto model selection configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ModelSelectionEnrichmentConfig {
     /// Enable auto model selection. Default: false.
@@ -604,6 +616,7 @@ impl Default for ModelSelectionEnrichmentConfig {
 
 /// Cost tracking and budget configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CostEnrichmentConfig {
     /// Enable cost tracking/budget enforcement. Default: false.
@@ -637,6 +650,7 @@ impl Default for CostEnrichmentConfig {
 
 /// Adaptive thinking / chain-of-thought configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ThinkingEnrichmentConfig {
     /// Enable adaptive thinking. Default: false.
@@ -685,6 +699,7 @@ impl Default for ThinkingEnrichmentConfig {
 /// are applied to incoming requests.
 /// All features are disabled by default for backward compatibility.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct EnrichmentConfig {
     /// Enable RAG knowledge retrieval for incoming queries.

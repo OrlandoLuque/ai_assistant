@@ -431,7 +431,13 @@ impl AgentDefinitionLoader {
         content: &str,
         unknown: UnknownFields,
     ) -> AiResult<(AgentDefinition, Vec<ValidationWarning>)> {
-        let value = Self::parse_toml_to_json_value(content)?;
+        let value = crate::simple_toml::parse(content).map_err(|reason| {
+            AiError::Serialization(SerializationError {
+                format: "TOML".to_string(),
+                operation: "parse".to_string(),
+                reason,
+            })
+        })?;
         Self::from_value(value, "TOML", unknown)
     }
 
@@ -605,160 +611,6 @@ impl AgentDefinitionLoader {
         }
 
         Ok(warnings)
-    }
-
-    // ── Minimal TOML-to-JSON parser ─────────────────────────────────────
-
-    /// Convert the basic TOML subset into a [`serde_json::Value`] tree.
-    fn parse_toml_to_json_value(content: &str) -> AiResult<serde_json::Value> {
-        use serde_json::{Map, Value};
-
-        let mut root = Map::new();
-        let mut current_table: Option<String> = None;
-        let mut current_array_table: Option<String> = None;
-
-        for (line_no, raw_line) in content.lines().enumerate() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-
-            // [[array_of_tables]]
-            if line.starts_with("[[") && line.ends_with("]]") {
-                let table_name = line[2..line.len() - 2].trim().to_string();
-                current_table = None;
-                current_array_table = Some(table_name.clone());
-
-                // Ensure the array exists in root.
-                if !root.contains_key(&table_name) {
-                    root.insert(table_name.clone(), Value::Array(Vec::new()));
-                }
-                // Push a new empty object into the array.
-                if let Some(Value::Array(arr)) = root.get_mut(&table_name) {
-                    arr.push(Value::Object(Map::new()));
-                }
-                continue;
-            }
-
-            // [table]
-            if line.starts_with('[') && line.ends_with(']') {
-                let table_name = line[1..line.len() - 1].trim().to_string();
-                current_array_table = None;
-                current_table = Some(table_name.clone());
-
-                if !root.contains_key(&table_name) {
-                    root.insert(table_name, Value::Object(Map::new()));
-                }
-                continue;
-            }
-
-            // key = value
-            if let Some(eq_pos) = line.find('=') {
-                let key = line[..eq_pos].trim().to_string();
-                let val_str = line[eq_pos + 1..].trim();
-                let value = Self::parse_toml_value(val_str, line_no)?;
-
-                // Determine the target map.
-                if let Some(ref arr_name) = current_array_table {
-                    if let Some(Value::Array(arr)) = root.get_mut(arr_name) {
-                        if let Some(Value::Object(obj)) = arr.last_mut() {
-                            obj.insert(key, value);
-                        }
-                    }
-                } else if let Some(ref tbl_name) = current_table {
-                    if let Some(Value::Object(obj)) = root.get_mut(tbl_name) {
-                        obj.insert(key, value);
-                    }
-                } else {
-                    root.insert(key, value);
-                }
-                continue;
-            }
-
-            // Unrecognised line.
-            return Err(AiError::Serialization(SerializationError {
-                format: "TOML".to_string(),
-                operation: "parse".to_string(),
-                reason: format!("unrecognised syntax at line {}: {}", line_no + 1, raw_line),
-            }));
-        }
-
-        Ok(Value::Object(root))
-    }
-
-    /// Parse a single TOML value token into a [`serde_json::Value`].
-    fn parse_toml_value(s: &str, line_no: usize) -> AiResult<serde_json::Value> {
-        use serde_json::Value;
-
-        // String literal: "..."
-        if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-            let inner = &s[1..s.len() - 1];
-            // Basic escape processing.
-            let unescaped = inner
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\")
-                .replace("\\n", "\n")
-                .replace("\\t", "\t");
-            return Ok(Value::String(unescaped));
-        }
-
-        // Boolean
-        if s == "true" {
-            return Ok(Value::Bool(true));
-        }
-        if s == "false" {
-            return Ok(Value::Bool(false));
-        }
-
-        // Inline array: ["a", "b"]
-        if s.starts_with('[') && s.ends_with(']') {
-            let inner = s[1..s.len() - 1].trim();
-            if inner.is_empty() {
-                return Ok(Value::Array(Vec::new()));
-            }
-            let mut items = Vec::new();
-            for item in Self::split_respecting_quotes(inner) {
-                items.push(Self::parse_toml_value(item.trim(), line_no)?);
-            }
-            return Ok(Value::Array(items));
-        }
-
-        // Integer (try before float so "42" is parsed as Number(42) not 42.0)
-        if let Ok(i) = s.parse::<i64>() {
-            return Ok(Value::Number(serde_json::Number::from(i)));
-        }
-
-        // Float
-        if let Ok(f) = s.parse::<f64>() {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                return Ok(Value::Number(n));
-            }
-        }
-
-        Err(AiError::Serialization(SerializationError {
-            format: "TOML".to_string(),
-            operation: "parse_value".to_string(),
-            reason: format!("cannot parse value at line {}: {}", line_no + 1, s),
-        }))
-    }
-
-    /// Split a string by commas while respecting double-quoted strings.
-    fn split_respecting_quotes(s: &str) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut start = 0;
-        let mut in_quotes = false;
-        for (i, ch) in s.char_indices() {
-            match ch {
-                '"' => in_quotes = !in_quotes,
-                ',' if !in_quotes => {
-                    parts.push(&s[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&s[start..]);
-        parts
     }
 }
 
@@ -1179,6 +1031,15 @@ mod tests {
         let (_, warnings) =
             AgentDefinitionLoader::from_json_with(&whole, UnknownFields::Reject).expect("known");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_prompt_with_a_hash_is_whole() {
+        let toml =
+            "[agent]\nname = \"reviewer\"\nsystem_prompt = \"Review C# and issue #3\" # both\n";
+        let definition = AgentDefinitionLoader::from_toml(toml).expect("loads");
+        let prompt = definition.agent.system_prompt.expect("a prompt");
+        assert_eq!(prompt, "Review C# and issue #3");
     }
 
     #[test]
