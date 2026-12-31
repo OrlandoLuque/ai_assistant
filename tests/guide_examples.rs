@@ -2405,6 +2405,10 @@ let mut store = ContentVersionStore::new(config);
 let v1 = store.add_version("page/home", "Hello world.");
 let v2 = store.add_version("page/home", "Hello world. New paragraph added.");
 assert!(v2.is_some()); // a new version, because the content changed
+
+// With `auto_diff` (the default) it says what changed since the one before
+let last = store.history("page/home").and_then(|h| h.latest());
+println!("{:?}", last.and_then(|v| v.metadata.get("diff")));
     #[allow(unreachable_code)]
     Ok(())
 }

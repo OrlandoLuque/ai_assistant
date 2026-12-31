@@ -90,7 +90,27 @@ pub struct VersionDiff {
     pub similarity: f64,
 }
 
+/// Where `auto_diff` leaves its summary in the metadata of a version. One the
+/// caller wrote under this name stays.
+pub const DIFF_KEY: &str = "diff";
+
 impl VersionDiff {
+    /// Compare two contents line by line.
+    fn between(old_version: &str, old: &str, new_version: &str, new: &str) -> Self {
+        let changes = compute_diff(old, new);
+        let count = |kind: ChangeType| changes.iter().filter(|c| c.change_type == kind).count();
+        Self {
+            old_version: old_version.to_string(),
+            new_version: new_version.to_string(),
+            lines_added: count(ChangeType::Added),
+            lines_removed: count(ChangeType::Removed),
+            lines_modified: count(ChangeType::Modified),
+            identical: changes.is_empty(),
+            similarity: calculate_similarity(old, new),
+            changes,
+        }
+    }
+
     /// Returns a human-readable summary of the diff.
     pub fn summary(&self) -> String {
         if self.identical {
@@ -177,10 +197,13 @@ impl VersionDiff {
 pub struct VersioningConfig {
     /// Maximum number of versions to keep per content ID.
     pub max_versions: usize,
-    /// Whether to automatically compute diffs when adding versions.
+    /// Whether a new version carries what changed since the one before, as
+    /// [`VersionDiff::summary`] says it, in its metadata under [`DIFF_KEY`].
+    /// It needs `store_content`.
     pub auto_diff: bool,
     /// Minimum change threshold (0.0 - 1.0) to store a new version.
-    /// A value of 0.0 means all changes are stored.
+    /// A value of 0.0 means all changes are stored. It needs `store_content`:
+    /// without it there is nothing to compare with, and all are stored.
     pub change_threshold: f64,
     /// Whether to store the full content in snapshots.
     pub store_content: bool,
@@ -238,6 +261,15 @@ impl VersionHistory {
 // Content Version Store (in-memory)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// An error for a version whose content was not kept (`store_content`): it would
+/// compare as an empty text, and two of them as identical.
+fn require_content(version_id: &str, content: &str, size: usize) -> Result<()> {
+    if content.is_empty() && size > 0 {
+        anyhow::bail!("the content of version '{version_id}' was not stored");
+    }
+    Ok(())
+}
+
 /// In-memory content version store that tracks changes over time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContentVersionStore {
@@ -271,13 +303,14 @@ impl ContentVersionStore {
         &mut self,
         content_id: &str,
         content: &str,
-        metadata: HashMap<String, String>,
+        mut metadata: HashMap<String, String>,
         label: Option<String>,
     ) -> Option<String> {
         let new_hash = compute_hash(content);
+        let kept = self.config.store_content;
 
         // Check threshold: if there is a previous version, compute similarity
-        if self.config.change_threshold > 0.0 {
+        if kept && self.config.change_threshold > 0.0 {
             if let Some(history) = self.histories.get(content_id) {
                 if let Some(latest) = history.latest() {
                     let similarity = calculate_similarity(&latest.content, content);
@@ -292,13 +325,25 @@ impl ContentVersionStore {
         // Check if content is identical to latest (always skip if hash matches)
         if let Some(history) = self.histories.get(content_id) {
             if let Some(latest) = history.latest() {
-                if latest.content_hash == new_hash && latest.content == content {
+                let same = latest.content == content
+                    || (latest.content.is_empty() && latest.size_bytes == content.len());
+                if latest.content_hash == new_hash && same {
                     return None;
                 }
             }
         }
 
         let version_id = Uuid::new_v4().to_string();
+        let before = self.histories.get(content_id).and_then(|h| h.latest());
+        if let Some(before) = before.filter(|_| kept && self.config.auto_diff) {
+            if before.size_bytes == before.content.len() {
+                let diff =
+                    VersionDiff::between(&before.version_id, &before.content, &version_id, content);
+                metadata
+                    .entry(DIFF_KEY.to_string())
+                    .or_insert_with(|| diff.summary());
+            }
+        }
         let stored_content = if self.config.store_content {
             content.to_string()
         } else {
@@ -352,33 +397,15 @@ impl ContentVersionStore {
             .get_version(new_version)
             .ok_or_else(|| anyhow::anyhow!("New version '{}' not found", new_version))?;
 
-        let changes = compute_diff(&old_snapshot.content, &new_snapshot.content);
-        let similarity = calculate_similarity(&old_snapshot.content, &new_snapshot.content);
-
-        let lines_added = changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Added)
-            .count();
-        let lines_removed = changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Removed)
-            .count();
-        let lines_modified = changes
-            .iter()
-            .filter(|c| c.change_type == ChangeType::Modified)
-            .count();
-        let identical = changes.is_empty();
-
-        Ok(VersionDiff {
-            old_version: old_version.to_string(),
-            new_version: new_version.to_string(),
-            changes,
-            lines_added,
-            lines_removed,
-            lines_modified,
-            identical,
-            similarity,
-        })
+        for snapshot in [old_snapshot, new_snapshot] {
+            require_content(&snapshot.version_id, &snapshot.content, snapshot.size_bytes)?;
+        }
+        Ok(VersionDiff::between(
+            old_version,
+            &old_snapshot.content,
+            new_version,
+            &new_snapshot.content,
+        ))
     }
 
     /// Computes the diff between the last two versions of a content ID.
@@ -600,6 +627,14 @@ pub mod sqlite_store {
         config: VersioningConfig,
     }
 
+    /// The last version of a content.
+    struct Latest {
+        id: String,
+        content: String,
+        hash: i64,
+        size: usize,
+    }
+
     impl SqliteVersionStore {
         /// Opens (or creates) the SQLite database at the given path and initializes tables.
         pub fn new(db_path: &str, config: VersioningConfig) -> Result<Self> {
@@ -644,15 +679,17 @@ pub mod sqlite_store {
             &self,
             content_id: &str,
             content: &str,
-            metadata: HashMap<String, String>,
+            mut metadata: HashMap<String, String>,
             label: Option<String>,
         ) -> Result<Option<String>> {
             let new_hash = compute_hash(content) as i64;
+            let kept = self.config.store_content;
 
             // Check threshold
-            if self.config.change_threshold > 0.0 {
-                if let Some(latest) = self.get_latest_content(content_id)? {
-                    let similarity = calculate_similarity(&latest, content);
+            let latest = self.get_latest(content_id)?;
+            if kept && self.config.change_threshold > 0.0 {
+                if let Some(latest) = &latest {
+                    let similarity = calculate_similarity(&latest.content, content);
                     if (1.0 - similarity) < self.config.change_threshold {
                         return Ok(None);
                     }
@@ -660,17 +697,24 @@ pub mod sqlite_store {
             }
 
             // Check for identical content
-            if let Some(latest_hash) = self.get_latest_hash(content_id)? {
-                if latest_hash == new_hash as u64 {
-                    if let Some(latest_content) = self.get_latest_content(content_id)? {
-                        if latest_content == content {
-                            return Ok(None);
-                        }
-                    }
+            if let Some(latest) = &latest {
+                let same = latest.content == content
+                    || (latest.content.is_empty() && latest.size == content.len());
+                if latest.hash == new_hash && same {
+                    return Ok(None);
                 }
             }
 
             let version_id = Uuid::new_v4().to_string();
+            if let Some(before) = latest.filter(|_| kept && self.config.auto_diff) {
+                if before.size == before.content.len() {
+                    let diff =
+                        VersionDiff::between(&before.id, &before.content, &version_id, content);
+                    metadata
+                        .entry(DIFF_KEY.to_string())
+                        .or_insert_with(|| diff.summary());
+                }
+            }
             let timestamp = Utc::now().to_rfc3339();
             let stored_content = if self.config.store_content {
                 content
@@ -712,33 +756,12 @@ pub mod sqlite_store {
             let old_content = self.get_version_content(content_id, old_version)?;
             let new_content = self.get_version_content(content_id, new_version)?;
 
-            let changes = compute_diff(&old_content, &new_content);
-            let similarity = calculate_similarity(&old_content, &new_content);
-
-            let lines_added = changes
-                .iter()
-                .filter(|c| c.change_type == ChangeType::Added)
-                .count();
-            let lines_removed = changes
-                .iter()
-                .filter(|c| c.change_type == ChangeType::Removed)
-                .count();
-            let lines_modified = changes
-                .iter()
-                .filter(|c| c.change_type == ChangeType::Modified)
-                .count();
-            let identical = changes.is_empty();
-
-            Ok(VersionDiff {
-                old_version: old_version.to_string(),
-                new_version: new_version.to_string(),
-                changes,
-                lines_added,
-                lines_removed,
-                lines_modified,
-                identical,
-                similarity,
-            })
+            Ok(VersionDiff::between(
+                old_version,
+                &old_content,
+                new_version,
+                &new_content,
+            ))
         }
 
         /// Computes the diff between the last two versions.
@@ -891,26 +914,32 @@ pub mod sqlite_store {
             Ok(result.map(|h| h as u64))
         }
 
-        fn get_latest_content(&self, content_id: &str) -> Result<Option<String>> {
-            let result: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT content FROM content_versions WHERE content_id = ?1 ORDER BY timestamp DESC LIMIT 1",
-                    params![content_id],
-                    |row| row.get(0),
-                )
-                .ok();
-            Ok(result)
+        fn get_latest(&self, content_id: &str) -> Result<Option<Latest>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, content, hash, size FROM content_versions WHERE content_id = ?1 ORDER BY timestamp DESC LIMIT 1",
+            )?;
+            let mut rows = stmt.query_map(params![content_id], |row| {
+                Ok(Latest {
+                    id: row.get(0)?,
+                    content: row.get(1)?,
+                    hash: row.get(2)?,
+                    size: row.get::<_, i64>(3)? as usize,
+                })
+            })?;
+            Ok(rows.next().transpose()?)
         }
 
         fn get_version_content(&self, content_id: &str, version_id: &str) -> Result<String> {
-            self.conn
+            let (content, size): (String, i64) = self
+                .conn
                 .query_row(
-                    "SELECT content FROM content_versions WHERE content_id = ?1 AND id = ?2",
+                    "SELECT content, size FROM content_versions WHERE content_id = ?1 AND id = ?2",
                     params![content_id, version_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .map_err(|e| anyhow::anyhow!("Version '{}' not found: {}", version_id, e))
+                .map_err(|e| anyhow::anyhow!("Version '{}' not found: {}", version_id, e))?;
+            require_content(version_id, &content, size as usize)?;
+            Ok(content)
         }
 
         fn get_version_ids(&self, content_id: &str) -> Result<Vec<String>> {
@@ -1325,5 +1354,54 @@ mod tests {
             out.contains("+   2 | nueva"),
             "y la anadida con '+':\n{out}"
         );
+    }
+    fn keeping(store_content: bool, auto_diff: bool) -> VersioningConfig {
+        VersioningConfig::default()
+            .with_store_content(store_content)
+            .with_auto_diff(auto_diff)
+    }
+
+    #[test]
+    fn a_new_version_says_what_changed() {
+        let said = |auto_diff| {
+            let mut store = ContentVersionStore::new(keeping(true, auto_diff));
+            store.add_version("a", "one");
+            store.add_version("a", "one\ntwo");
+            let versions = &store.history("a").unwrap().snapshots;
+            assert_eq!(versions[0].metadata.get(DIFF_KEY), None);
+            versions[1].metadata.get(DIFF_KEY).cloned()
+        };
+        assert!(said(true).unwrap().contains("+1 added, -0 removed"));
+        assert_eq!(said(false), None);
+    }
+
+    #[test]
+    fn two_versions_whose_content_was_not_kept_are_not_identical() {
+        let mut store = ContentVersionStore::new(keeping(false, true));
+        store.config.change_threshold = 0.5;
+        assert!(store.add_version("a", "one").is_some());
+        assert!(store.add_version("a", "one").is_none(), "the hash says it");
+        assert!(store.add_version("a", "two").is_some());
+        let why = store.diff_latest("a").unwrap_err().to_string();
+        assert!(why.contains("was not stored"), "{why}");
+    }
+
+    #[cfg(feature = "rag")]
+    #[test]
+    fn the_sqlite_store_does_the_same() {
+        use super::sqlite_store::SqliteVersionStore;
+        let store = SqliteVersionStore::new(":memory:", keeping(true, true)).unwrap();
+        store.add_version("a", "one").unwrap();
+        store.add_version("a", "one\ntwo").unwrap();
+        let versions = store.history("a").unwrap().unwrap().snapshots;
+        let said = versions.iter().filter_map(|v| v.metadata.get(DIFF_KEY));
+        assert!(said.last().unwrap().contains("+1 added, -0 removed"));
+
+        let store = SqliteVersionStore::new(":memory:", keeping(false, true)).unwrap();
+        assert!(store.add_version("a", "one").unwrap().is_some());
+        assert!(store.add_version("a", "one").unwrap().is_none());
+        assert!(store.add_version("a", "two").unwrap().is_some());
+        let why = store.diff_latest("a").unwrap_err().to_string();
+        assert!(why.contains("was not stored"), "{why}");
     }
 }

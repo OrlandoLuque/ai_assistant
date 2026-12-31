@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v510 (2026-12-31) - V626: dos versiones de las que no se guardo el contenido salian «identicas» (0.2.593)
+
+Sin contenido no hay nada que comparar, y la comparacion decia que no habia cambios.
+
+### Que cambia
+
+- Se dice que no se puede comparar.
+- `auto_diff` deja en cada version que cambio respecto a la anterior.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v509 (2026-12-31) - V625: el seguimiento de fuentes no tenia en cuenta cada cuanto habia que mirarlas (0.2.592)
 
 `check_interval_secs` no lo leia nadie, y con el limite de entradas recordadas las viejas volvian a ser nuevas.
