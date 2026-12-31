@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v568 (2026-12-31) - V684: la voz contestaba frases inventadas cuando le faltaba una parte (0.2.651)
+
+Sin transcriptor, sin modelo o sin voz habia un texto de relleno.
+
+### Que cambia
+
+- Lo que falta es un error.
+- `WebRtcTransport::connect_over` va sobre la pila de medios que se le da; `connect` a secas es un error.
+
+### Lo que NO es
+
+No hay ICE, DTLS ni RTP propios.
+
+**Verificacion:** 8 mutaciones (`voice_parts`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v567 (2026-12-31) - V683: un nodo no contestaba a la mitad de lo que otro le pedia (0.2.650)
 
 Buscar vectores, pedir registros y cancelar una tarea no tenian respuesta o la tenian inventada, y una peticion lenta paraba el nodo.

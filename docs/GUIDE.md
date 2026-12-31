@@ -7307,7 +7307,7 @@ assert_eq!(conflict.resolved_value, Some(b"new".to_vec()));
 
 ## 101. Voice Agent
 
-**What**: Real-time bidirectional audio streaming with an STT -> LLM -> TTS pipeline (real once you give the agent its providers with `set_stt_provider`, `set_tts_provider` and `set_llm_callback`; without them it answers with simulated responses), energy-based voice activity detection (VAD), conversation turn management with configurable policies, and interruption handling. The `VoiceAgent` orchestrates sessions, processes incoming audio through VAD to detect speech boundaries, and manages turns between user and agent.
+**What**: Real-time bidirectional audio streaming with an STT -> LLM -> TTS pipeline (give the agent its three parts with `set_stt_provider` or `set_stt_callback`, `set_llm_callback`, and `set_tts_provider` or `set_tts_callback`; without one of them, the end of an utterance is an error that says which), energy-based voice activity detection (VAD), conversation turn management with configurable policies, and interruption handling. The `VoiceAgent` orchestrates sessions, processes incoming audio through VAD to detect speech boundaries, and manages turns between user and agent.
 
 **Why**: Voice interfaces require tight coordination between speech detection, transcription, reasoning, and synthesis. This module provides the entire pipeline as a single cohesive unit, handling the hard parts -- silence detection, barge-in interruptions, and turn-taking -- so you can focus on the conversation logic.
 
@@ -9104,19 +9104,19 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
 
 ## 121. Voice & Multimodal v2
 
-**What**: Building blocks for voice and video in agents. `WebRtcTransport` models the signalling side of a WebRTC session -- SDP offer/answer, ICE candidates and connection state behind the `VoiceTransport` trait (feature `webrtc`); it generates the offer itself and does not open sockets, so a real media stack has to sit behind it. `SpeechToSpeechPipeline` decides between direct audio-to-audio and the STT -> LLM -> TTS fallback from the model's declared `AudioModelCapability` and records a transcript per call; both paths are placeholders that call no model. `VoiceAgent` runs voice-activity detection over the chunks you feed it and, when an utterance ends, runs STT -> your LLM callback -> TTS, keeping the turn history; speech providers are plugged with `set_stt_provider` / `set_tts_provider`. `VideoAnalyzer` (feature `media-generation`) chooses the timestamps to sample and turns the per-frame descriptions you supply into a summary, key moments and a timeline; it does not decode video or call a vision model.
+**What**: Building blocks for voice and video in agents. `WebRtcTransport` keeps the signalling of a WebRTC session -- SDP offer/answer, ICE candidates and connection state behind the `VoiceTransport` trait (feature `webrtc`). It has no ICE, DTLS or RTP: `connect_over` takes the media stack that carries the audio, and `connect` alone is an error. `SpeechToSpeechPipeline` decides between direct audio-to-audio and the STT -> LLM -> TTS fallback from the model's declared `AudioModelCapability`, calls the functions you give it with `with_model` or `with_stages`, and records a transcript per call. `VoiceAgent` runs voice-activity detection over the chunks you feed it and, when an utterance ends, runs STT -> your LLM callback -> TTS, keeping the turn history; speech is plugged with `set_stt_provider` / `set_tts_provider`, or with a function of yours. `VideoAnalyzer` (feature `media-generation`) chooses the timestamps to sample and turns the per-frame descriptions you supply into a summary, key moments and a timeline; it does not decode video or call a vision model.
 
 **Why**: Text-based interaction is a bottleneck for many use cases: accessibility, hands-free operation, customer service, and real-time collaboration. These types give the turn-taking, the fallback decision and the timeline their own tested place, so that the audio and video engines you plug in only have to do the decoding and the inference.
 
 ```rust
 // --- WebRTC voice transport (feature: webrtc) ---
-// Signalling state only: the offer is generated locally and `connect` checks
-// that both descriptions are present. No socket is opened.
+// The descriptions and the state are here; the audio goes over a media stack of
+// yours. `InMemoryTransport` stands in for it: it opens no socket.
 #[cfg(feature = "webrtc")]
 {
     use ai_assistant::voice_agent::{
-        AudioChunk, AudioFormat, SdpAnswer, VoiceTransport, WebRtcAudioCodec, WebRtcConfig,
-        WebRtcTransport,
+        AudioChunk, AudioFormat, InMemoryTransport, SdpAnswer, VoiceTransport, WebRtcAudioCodec,
+        WebRtcConfig, WebRtcTransport,
     };
 
     let mut transport = WebRtcTransport::new(
@@ -9132,7 +9132,7 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
         sdp: "v=0\r\n".to_string(),
         session_id: offer.session_id.clone(),
     });
-    transport.connect()?;
+    transport.connect_over(Box::new(InMemoryTransport::new()))?;
 
     let frame = AudioChunk::new(vec![0u8; 1920], 48_000, 1, AudioFormat::Pcm16);
     transport.send_audio(&frame)?;
@@ -9148,8 +9148,8 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
     };
 
     // Speech-to-speech: direct when the model takes and returns audio,
-    // otherwise the STT -> LLM -> TTS fallback. Both paths are placeholders
-    // in this crate (no model is called); the transcript says which one ran.
+    // otherwise the STT -> LLM -> TTS fallback, with the three functions you
+    // give it. These stand in for real ones; the transcript says which way ran.
     let mut pipeline = SpeechToSpeechPipeline::new(
         S2SConfig::new(
             "local-s2s",
@@ -9158,6 +9158,13 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
             AudioModelCapability::TextOnly,
         ),
         S2SFallbackMode::SttLlmTts,
+    )
+    .with_stages(
+        Box::new(|_audio, _language| Ok("what is the weather?".to_string())),
+        Box::new(|_heard| Ok("It is sunny.".to_string())),
+        Box::new(|text, _voice| {
+            Ok(AudioChunk::new(vec![0; 640 * text.len()], 16_000, 1, AudioFormat::Pcm16))
+        }),
     );
     let audio_in = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Pcm16);
     let audio_out = pipeline.process_audio(&audio_in)?;
@@ -9175,8 +9182,12 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
             .with_voice_id("alloy")
             .with_language(Some("en".to_string())),
     )?;
-    // Your model call. Without `set_stt_provider` / `set_tts_provider` the
-    // transcript and the returned audio are placeholders.
+    // Your transcriber, your model and your voice. `set_stt_provider` and
+    // `set_tts_provider` take one of the `SpeechProvider`s of the crate instead.
+    agent.set_stt_callback(Box::new(|_audio, _language| Ok("what is the weather?".to_string())));
+    agent.set_tts_callback(Box::new(|text, _voice| {
+        Ok(AudioChunk::new(vec![0; 640 * text.len()], 16_000, 1, AudioFormat::Pcm16))
+    }));
     agent.set_llm_callback(Box::new(|_transcript: &str| Ok("It is sunny.".to_string())));
 
     // 300 ms of tone, then 1 s of silence: PCM16 mono at 16 kHz.

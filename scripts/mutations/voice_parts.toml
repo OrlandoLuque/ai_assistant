@@ -1,0 +1,71 @@
+# La voz no inventa: lo que falta es un error, y lo que se cuenta ha pasado.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/voice_parts.toml
+
+features = "full,webrtc"
+filter = "voice_agent"
+
+[[mutation]]
+id = "M1"
+file = "src/voice_agent.rs"
+invariant = "el audio que no toca se rechaza"
+before = '''                != (&AudioFormat::Pcm16, self.config.sample_rate, 1)'''
+after = '''                != (&chunk.format, self.config.sample_rate, 1)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/voice_agent.rs"
+invariant = "se oyen todas las respuestas"
+before = '''Some(before) => before.bytes.extend(chunk.bytes),'''
+after = '''Some(before) => *before = chunk,'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/voice_agent.rs"
+invariant = "el turno dura lo que dura su audio"
+before = '''.end_turn(agent_response, response_chunk.duration_ms())'''
+after = '''.end_turn(agent_response, duration_ms / 2)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/voice_agent.rs"
+invariant = "solo no conecta"
+before = '''            self.negotiated()?;
+            self.media = Some(media);'''
+after = '''            self.media = Some(media);'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/voice_agent.rs"
+invariant = "lo que se envia llega"
+before = '''            media.send_audio(chunk)?;'''
+after = '''            let _ = media;'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/voice_agent.rs"
+invariant = "al soltarla se cierra"
+before = '''                if let Err(e) = media.close() {'''
+after = '''                if let Err(e) = media.receive_audio() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/voice_agent.rs"
+invariant = "la respuesta va en el formato pedido"
+before = '''            in_format(&output, &self.config.output_format, "the answer")?;'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/voice_agent.rs"
+invariant = "un codec con su numero"
+before = '''(8, "PCMA/8000".to_string())'''
+after = '''(111, "PCMA/8000".to_string())'''
+occurrences = 1

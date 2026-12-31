@@ -2835,7 +2835,7 @@ pub use voice_agent::{
     AudioChunk, AudioFormat as VoiceAudioFormat, ConversationTurn as VoiceTurn, InMemoryTransport,
     InterruptionEvent, InterruptionPolicy, PipelineLatency, TurnManager, TurnPolicy, TurnSpeaker,
     VadConfig, VadDetector, VadEvent, VoiceAgent, VoiceAgentConfig, VoiceLlmCallback, VoiceSession,
-    VoiceSessionState, VoiceTransport,
+    VoiceSessionState, VoiceSttCallback, VoiceTransport, VoiceTtsCallback,
 };
 
 // =============================================================================

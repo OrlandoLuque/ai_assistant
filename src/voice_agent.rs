@@ -139,16 +139,19 @@ mod inner {
         /// Close the transport.
         fn close(&mut self) -> Result<(), AiError>;
 
-        /// Send a single video frame alongside the audio stream. Default
-        /// implementation drops the frame — transports that support video
-        /// (camera/screen-share) override this to forward the bytes.
+        /// Send a single video frame alongside the audio stream. Transports that
+        /// support video (camera/screen-share) override this to forward the
+        /// bytes; the others refuse it.
         ///
         /// The frame is delivered as a vision [`crate::vision::ImageInput`]
         /// so the same content-addressed pipeline as still-image attachments
         /// applies (sha256 keying, EXIF scrub, ImageStore lookup).
         #[cfg(feature = "vision")]
         fn send_video_frame(&self, _frame: &crate::vision::ImageInput) -> Result<(), AiError> {
-            Ok(())
+            Err(VoiceAgentError::UnsupportedFormat {
+                format: "video, by this transport".to_string(),
+            }
+            .into())
         }
     }
 
@@ -1060,14 +1063,23 @@ mod inner {
     /// and returns the LLM response text.
     pub type VoiceLlmCallback = Box<dyn Fn(&str) -> Result<String, AiError> + Send + Sync>;
 
+    /// What is said in the audio. The second argument is the language, if known.
+    pub type VoiceSttCallback =
+        Box<dyn Fn(&AudioChunk, Option<&str>) -> Result<String, AiError> + Send + Sync>;
+
+    /// The audio of a text. The second argument is the voice, if there is one.
+    pub type VoiceTtsCallback =
+        Box<dyn Fn(&str, Option<&str>) -> Result<AudioChunk, AiError> + Send + Sync>;
+
     /// Main voice agent — orchestrates the STT -> LLM -> TTS pipeline.
     ///
     /// The `VoiceAgent` manages sessions, processes incoming audio through VAD,
     /// sends detected speech to STT, feeds transcripts through the LLM, and
     /// synthesises responses via TTS.
     ///
-    /// When STT/TTS providers are set (requires `audio` feature), the pipeline
-    /// uses real providers. Otherwise it falls back to simulated responses.
+    /// It needs the three: `set_stt_provider` or `set_stt_callback`,
+    /// `set_llm_callback`, and `set_tts_provider` or `set_tts_callback`. When an
+    /// utterance ends and one is missing, `process_audio` gives an error.
     pub struct VoiceAgent {
         config: VoiceAgentConfig,
         vad: VadDetector,
@@ -1088,6 +1100,8 @@ mod inner {
         /// Emotion detector for mood analysis on transcribed text (requires `audio` feature).
         #[cfg(feature = "audio")]
         emotion_detector: Option<Box<dyn EmotionDetector>>,
+        stt_callback: Option<VoiceSttCallback>,
+        tts_callback: Option<VoiceTtsCallback>,
         /// LLM callback for generating responses from transcribed text.
         llm_callback: Option<VoiceLlmCallback>,
         /// Latency measurements from the last pipeline cycle.
@@ -1135,6 +1149,8 @@ mod inner {
                 tts_provider: None,
                 #[cfg(feature = "audio")]
                 emotion_detector: None,
+                stt_callback: None,
+                tts_callback: None,
                 llm_callback: None,
                 last_latency: None,
             })
@@ -1162,6 +1178,17 @@ mod inner {
             self.tts_provider = Some(provider);
         }
 
+        /// Transcribe with a function of your own, if there is no provider. It gets
+        /// PCM16, mono, at the rate of the configuration.
+        pub fn set_stt_callback(&mut self, callback: VoiceSttCallback) {
+            self.stt_callback = Some(callback);
+        }
+
+        /// Speak with a function of your own, if there is no provider.
+        pub fn set_tts_callback(&mut self, callback: VoiceTtsCallback) {
+            self.tts_callback = Some(callback);
+        }
+
         /// Set the emotion detector for mood analysis (requires `audio` feature).
         #[cfg(feature = "audio")]
         pub fn set_emotion_detector(&mut self, detector: Box<dyn EmotionDetector>) {
@@ -1187,11 +1214,13 @@ mod inner {
         /// Process an incoming audio chunk for a session.
         ///
         /// Runs the audio effect chain (if set), then VAD on the chunk. When a
-        /// speech segment ends, executes the STT → LLM → TTS pipeline using real
-        /// providers when available, falling back to simulated responses otherwise.
+        /// speech segment ends, executes the STT → LLM → TTS pipeline.
+        ///
+        /// The audio has to be PCM16, mono, at the rate of the configuration.
         ///
         /// Returns `None` if no complete response is ready yet, or `Some(chunk)`
-        /// with the TTS response audio when a full cycle completes.
+        /// with the TTS response audio when a full cycle completes. If the chunk
+        /// ends several utterances, the audio of all the responses, in order.
         pub fn process_audio(
             &mut self,
             session: &mut VoiceSession,
@@ -1214,6 +1243,18 @@ mod inner {
                     }
                     .into());
                 }
+            }
+
+            if (&chunk.format, chunk.sample_rate, chunk.channels)
+                != (&AudioFormat::Pcm16, self.config.sample_rate, 1)
+            {
+                return Err(VoiceAgentError::UnsupportedFormat {
+                    format: format!(
+                        "{} at {} Hz with {} channels; this agent hears pcm16 at {} Hz, mono",
+                        chunk.format, chunk.sample_rate, chunk.channels, self.config.sample_rate
+                    ),
+                }
+                .into());
             }
 
             // Convert bytes to PCM16 samples for VAD
@@ -1239,7 +1280,7 @@ mod inner {
             let max_samples =
                 self.config.max_audio_duration_secs as usize * self.config.sample_rate as usize;
 
-            let mut response = None;
+            let mut response: Option<AudioChunk> = None;
 
             for frame_start in (0..samples.len()).step_by(frame_size) {
                 let frame_end = (frame_start + frame_size).min(samples.len());
@@ -1272,9 +1313,10 @@ mod inner {
                         self.audio_buffer.clear();
 
                         match pipeline_result {
-                            Ok(Some(chunk)) => {
-                                response = Some(chunk);
-                            }
+                            Ok(Some(chunk)) => match &mut response {
+                                Some(before) => before.bytes.extend(chunk.bytes),
+                                None => response = Some(chunk),
+                            },
                             Ok(None) => {}
                             Err(e) => {
                                 // Pipeline error — transition back to Listening
@@ -1293,8 +1335,6 @@ mod inner {
         }
 
         /// Execute the full STT → Emotion → LLM → TTS pipeline.
-        ///
-        /// Uses real providers when available, falls back to simulation otherwise.
         fn execute_pipeline(
             &mut self,
             session: &mut VoiceSession,
@@ -1308,7 +1348,7 @@ mod inner {
 
             // ── Stage 1: STT ──────────────────────────────────────────────
             let stt_start = std::time::Instant::now();
-            let transcript = self.run_stt(duration_ms)?;
+            let transcript = self.run_stt()?;
             latency.stt_ms = stt_start.elapsed().as_millis() as u64;
 
             // Record user turn
@@ -1349,16 +1389,20 @@ mod inner {
             let agent_response = self.run_llm(&llm_input)?;
             latency.llm_ms = llm_start.elapsed().as_millis() as u64;
 
+            // ── Stage 4: TTS ──────────────────────────────────────────────
+            let tts_start = std::time::Instant::now();
+            let response_chunk = self.run_tts(&agent_response)?;
+            latency.tts_ms = tts_start.elapsed().as_millis() as u64;
+
             // Record agent turn
             if session.turn_manager().policy() != &TurnPolicy::StrictAlternating
                 || session.turn_manager().current_speaker() != Some(&TurnSpeaker::Agent)
             {
                 let _ = session.turn_manager_mut().start_turn(TurnSpeaker::Agent);
             }
-            let response_duration = duration_ms / 2; // estimate
             let agent_turn = session
                 .turn_manager_mut()
-                .end_turn(agent_response.clone(), response_duration)
+                .end_turn(agent_response, response_chunk.duration_ms())
                 .ok()
                 .map(|t| ConversationTurn {
                     speaker: t.speaker.clone(),
@@ -1370,11 +1414,6 @@ mod inner {
             if let Some(turn) = agent_turn {
                 session.push_turn(turn);
             }
-
-            // ── Stage 4: TTS ──────────────────────────────────────────────
-            let tts_start = std::time::Instant::now();
-            let response_chunk = self.run_tts(&agent_response)?;
-            latency.tts_ms = tts_start.elapsed().as_millis() as u64;
 
             // Compute total
             latency.total_ms = latency.effects_ms
@@ -1391,8 +1430,8 @@ mod inner {
             Ok(Some(response_chunk))
         }
 
-        /// Run STT: real provider if available, otherwise simulated.
-        fn run_stt(&self, duration_ms: u64) -> Result<String, AiError> {
+        /// What was said, by the provider or else by the callback.
+        fn run_stt(&self) -> Result<String, AiError> {
             #[cfg(feature = "audio")]
             if let Some(ref stt) = self.stt_provider {
                 if stt.supports_stt() {
@@ -1406,12 +1445,21 @@ mod inner {
                     return Ok(result.text);
                 }
             }
-            // Fallback: simulated transcript
-            Ok(format!(
-                "[user speech: {}ms, {} samples]",
-                duration_ms,
-                self.audio_buffer.len()
-            ))
+            let Some(callback) = &self.stt_callback else {
+                return Err(VoiceAgentError::TranscriptionFailed {
+                    reason: "there is nothing to transcribe with: call set_stt_provider, with \
+                             one that transcribes, or set_stt_callback"
+                        .to_string(),
+                }
+                .into());
+            };
+            let heard = AudioChunk::new(
+                samples_to_bytes(&self.audio_buffer),
+                self.config.sample_rate,
+                1,
+                AudioFormat::Pcm16,
+            );
+            callback(&heard, self.config.language.as_deref())
         }
 
         /// Run emotion detection on transcript text.
@@ -1437,16 +1485,18 @@ mod inner {
             String::new()
         }
 
-        /// Run LLM: callback if set, otherwise simulated.
+        /// What the model answers.
         fn run_llm(&self, input: &str) -> Result<String, AiError> {
-            if let Some(ref callback) = self.llm_callback {
-                return callback(input);
+            match &self.llm_callback {
+                Some(callback) => callback(input),
+                None => Err(VoiceAgentError::StreamFailed {
+                    reason: "there is no model to answer: call set_llm_callback".to_string(),
+                }
+                .into()),
             }
-            // Fallback: simulated response
-            Ok(format!("[agent response to: {}]", input))
         }
 
-        /// Run TTS: real provider if available, otherwise simulated.
+        /// The answer said aloud, by the provider or else by the callback.
         fn run_tts(&self, text: &str) -> Result<AudioChunk, AiError> {
             #[cfg(feature = "audio")]
             if let Some(ref tts) = self.tts_provider {
@@ -1477,13 +1527,16 @@ mod inner {
                     ));
                 }
             }
-            // Fallback: simulated TTS (text bytes as audio)
-            Ok(AudioChunk::new(
-                text.as_bytes().to_vec(),
-                self.config.sample_rate,
-                1,
-                AudioFormat::Pcm16,
-            ))
+            let Some(callback) = &self.tts_callback else {
+                return Err(VoiceAgentError::SynthesisFailed {
+                    reason: "there is no voice: call set_tts_provider, with one that speaks, \
+                             or set_tts_callback"
+                        .to_string(),
+                }
+                .into());
+            };
+            let voice = Some(self.config.voice_id.as_str()).filter(|v| !v.is_empty());
+            callback(text, voice)
         }
 
         /// Handle an interruption while the agent is speaking.
@@ -1683,6 +1736,8 @@ mod inner {
         pub jitter_buffer_ms: u32,
     }
 
+    /// What is known of the session. `WebRtcTransport` counts the bytes; it does
+    /// not measure the other three, which stay at 0: ask your media stack.
     #[cfg(feature = "webrtc")]
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct WebRtcSessionStats {
@@ -1706,14 +1761,20 @@ mod inner {
         }
     }
 
+    /// The signalling of a WebRTC session: the descriptions, the candidates and
+    /// whether it is connected.
+    ///
+    /// It has no ICE, DTLS or RTP. The audio goes over the media stack that you
+    /// give to [`connect_over`](Self::connect_over).
     #[cfg(feature = "webrtc")]
     pub struct WebRtcTransport {
         config: WebRtcConfig,
         local_sdp: Option<SdpOffer>,
         remote_sdp: Option<SdpAnswer>,
         ice_candidates: Vec<WebRtcIceCandidate>,
-        connected: bool,
-        stats: WebRtcSessionStats,
+        media: Option<Box<dyn VoiceTransport>>,
+        bytes_sent: std::sync::atomic::AtomicU64,
+        bytes_received: u64,
     }
 
     #[cfg(feature = "webrtc")]
@@ -1725,8 +1786,9 @@ mod inner {
                 local_sdp: None,
                 remote_sdp: None,
                 ice_candidates: Vec::new(),
-                connected: false,
-                stats: WebRtcSessionStats::default(),
+                media: None,
+                bytes_sent: Default::default(),
+                bytes_received: 0,
             }
         }
 
@@ -1735,9 +1797,11 @@ mod inner {
             Self::new(WebRtcConfig::default())
         }
 
-        /// Generate a mock SDP offer. In production, this would delegate to a
-        /// real WebRTC stack (e.g. libwebrtc). The SDP string follows the
-        /// general structure of a real offer for testing purposes.
+        /// Describe the audio of the configuration as an SDP offer.
+        ///
+        /// It has neither the credentials of ICE nor the fingerprint of DTLS, which
+        /// are of the media stack: a browser refuses it. If your stack makes its
+        /// own offer, use that one, with [`set_local_offer`](Self::set_local_offer).
         pub fn create_offer(&mut self) -> SdpOffer {
             let session_id = format!("webrtc-{}", {
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1750,10 +1814,16 @@ mod inner {
                 format!("{:x}-{:04x}", ts, count)
             });
 
-            let codec_name = match &self.config.audio_codec {
-                WebRtcAudioCodec::Opus => "opus",
-                WebRtcAudioCodec::Pcm16 => "PCMU",
-                WebRtcAudioCodec::G711 => "PCMA",
+            // G.711 has a payload type of its own, and only one rate.
+            let rate = self.config.sample_rate;
+            let (payload, codec) = match &self.config.audio_codec {
+                WebRtcAudioCodec::Opus => (111, format!("opus/{rate}/2")),
+                WebRtcAudioCodec::Pcm16 => (112, format!("L16/{rate}")),
+                WebRtcAudioCodec::G711 => (8, "PCMA/8000".to_string()),
+            };
+            let options = match &self.config.audio_codec {
+                WebRtcAudioCodec::Opus => "a=fmtp:111 minptime=10;useinbandfec=1\r\n",
+                _ => "",
             };
 
             let sdp = format!(
@@ -1761,13 +1831,10 @@ mod inner {
                  o=- {session_id} 2 IN IP4 127.0.0.1\r\n\
                  s=-\r\n\
                  t=0 0\r\n\
-                 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
-                 a=rtpmap:111 {codec}/{rate}/2\r\n\
-                 a=fmtp:111 minptime=10;useinbandfec=1\r\n\
-                 a=sendrecv\r\n",
-                session_id = session_id,
-                codec = codec_name,
-                rate = self.config.sample_rate,
+                 m=audio 9 UDP/TLS/RTP/SAVPF {payload}\r\n\
+                 a=rtpmap:{payload} {codec}\r\n\
+                 {options}\
+                 a=sendrecv\r\n"
             );
 
             let offer = SdpOffer {
@@ -1776,6 +1843,11 @@ mod inner {
             };
             self.local_sdp = Some(offer.clone());
             offer
+        }
+
+        /// Use the offer that your media stack has made.
+        pub fn set_local_offer(&mut self, offer: SdpOffer) {
+            self.local_sdp = Some(offer);
         }
 
         /// Set the remote SDP answer received from the peer.
@@ -1793,47 +1865,61 @@ mod inner {
             &self.ice_candidates
         }
 
-        /// Attempt to establish the WebRTC connection.
-        ///
-        /// Requires both local SDP offer and remote SDP answer to be set.
-        /// In production this would perform the full ICE connectivity check
-        /// and DTLS handshake. Here we simulate a successful connection.
+        /// It cannot connect by itself, so this is always an error, which says what
+        /// is missing. See [`connect_over`](Self::connect_over).
         pub fn connect(&mut self) -> Result<(), VoiceAgentError> {
-            if self.local_sdp.is_none() {
-                return Err(VoiceAgentError::StreamFailed {
-                    reason: "No local SDP offer — call create_offer() first".to_string(),
-                });
-            }
-            if self.remote_sdp.is_none() {
-                return Err(VoiceAgentError::StreamFailed {
-                    reason: "No remote SDP answer — call set_remote_answer() first".to_string(),
-                });
-            }
-            self.connected = true;
-            // Simulate initial stats from a successful connection
-            self.stats = WebRtcSessionStats {
-                latency_ms: 25.0,
-                packet_loss_pct: 0.0,
-                jitter_ms: 2.0,
-                bytes_sent: 0,
-                bytes_received: 0,
-            };
+            self.negotiated()?;
+            Err(VoiceAgentError::StreamFailed {
+                reason: "this crate has no ICE, DTLS or RTP: give connect_over the media stack \
+                         that is to carry the audio"
+                    .to_string(),
+            })
+        }
+
+        /// Send and receive the audio over `media`, a stack that has already
+        /// agreed with the peer on the offer and the answer.
+        pub fn connect_over(
+            &mut self,
+            media: Box<dyn VoiceTransport>,
+        ) -> Result<(), VoiceAgentError> {
+            self.negotiated()?;
+            self.media = Some(media);
             Ok(())
         }
 
-        /// Disconnect the transport, resetting connection state.
+        /// Whether there are an offer and an answer.
+        fn negotiated(&self) -> Result<(), VoiceAgentError> {
+            let missing = match (&self.local_sdp, &self.remote_sdp) {
+                (None, _) => "No local SDP offer — call create_offer() first",
+                (_, None) => "No remote SDP answer — call set_remote_answer() first",
+                _ => return Ok(()),
+            };
+            Err(VoiceAgentError::StreamFailed {
+                reason: missing.to_string(),
+            })
+        }
+
+        /// Let go of the media stack, closing it.
         pub fn disconnect(&mut self) {
-            self.connected = false;
+            if let Some(mut media) = self.media.take() {
+                if let Err(e) = media.close() {
+                    log::warn!("the media stack did not close: {e}");
+                }
+            }
         }
 
-        /// Whether the transport is currently connected.
+        /// Whether there is a media stack to carry the audio.
         pub fn is_connected(&self) -> bool {
-            self.connected
+            self.media.is_some()
         }
 
-        /// Get the current session statistics.
-        pub fn stats(&self) -> &WebRtcSessionStats {
-            &self.stats
+        /// The bytes that have gone over the media stack, both ways.
+        pub fn stats(&self) -> WebRtcSessionStats {
+            WebRtcSessionStats {
+                bytes_sent: self.bytes_sent.load(std::sync::atomic::Ordering::Relaxed),
+                bytes_received: self.bytes_received,
+                ..Default::default()
+            }
         }
 
         /// Get the transport configuration.
@@ -1843,35 +1929,42 @@ mod inner {
     }
 
     #[cfg(feature = "webrtc")]
+    fn not_connected() -> AiError {
+        VoiceAgentError::StreamFailed {
+            reason: "WebRTC transport is not connected".to_string(),
+        }
+        .into()
+    }
+
+    #[cfg(feature = "webrtc")]
     impl VoiceTransport for WebRtcTransport {
         fn send_audio(&self, chunk: &AudioChunk) -> Result<(), AiError> {
-            if !self.connected {
-                return Err(VoiceAgentError::StreamFailed {
-                    reason: "WebRTC transport is not connected".to_string(),
-                }
-                .into());
-            }
-            // In production, this would encode and send via RTP.
-            // For simulation, we just validate the chunk is non-empty.
+            let media = self.media.as_ref().ok_or_else(not_connected)?;
             if chunk.is_empty() {
                 return Err(VoiceAgentError::StreamFailed {
                     reason: "Cannot send empty audio chunk".to_string(),
                 }
                 .into());
             }
+            media.send_audio(chunk)?;
+            self.bytes_sent.fetch_add(
+                chunk.bytes.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             Ok(())
         }
 
         fn receive_audio(&mut self) -> Result<Option<AudioChunk>, AiError> {
-            if !self.connected {
-                return Err(VoiceAgentError::StreamFailed {
-                    reason: "WebRTC transport is not connected".to_string(),
-                }
-                .into());
-            }
-            // In production, this would dequeue from a jitter buffer.
-            // Simulated: no data available.
-            Ok(None)
+            let media = self.media.as_mut().ok_or_else(not_connected)?;
+            let chunk = media.receive_audio()?;
+            self.bytes_received += chunk.as_ref().map_or(0, |c| c.bytes.len() as u64);
+            Ok(chunk)
+        }
+
+        #[cfg(feature = "vision")]
+        fn send_video_frame(&self, frame: &crate::vision::ImageInput) -> Result<(), AiError> {
+            let media = self.media.as_ref().ok_or_else(not_connected)?;
+            media.send_video_frame(frame)
         }
 
         fn close(&mut self) -> Result<(), AiError> {
@@ -1979,13 +2072,30 @@ mod inner {
 
     /// Speech-to-Speech pipeline that processes audio input and produces audio output.
     ///
-    /// When the model supports `AudioInputOutput`, audio is processed directly (native S2S).
-    /// Otherwise, depending on the fallback mode, the pipeline falls back to the
-    /// traditional STT -> LLM -> TTS chain.
+    /// When the model supports `AudioInputOutput`, the audio goes to the function
+    /// given to [`with_model`](Self::with_model). Otherwise, if the fallback mode
+    /// lets it, it goes through the three of [`with_stages`](Self::with_stages).
     pub struct SpeechToSpeechPipeline {
         config: S2SConfig,
         fallback: S2SFallbackMode,
         transcripts: Vec<S2STranscript>,
+        model: Option<S2SCallback>,
+        stages: Option<(VoiceSttCallback, VoiceLlmCallback, VoiceTtsCallback)>,
+    }
+
+    /// A model that hears and speaks: from the audio, the audio of the answer.
+    pub type S2SCallback =
+        Box<dyn Fn(&AudioChunk, &S2SConfig) -> Result<AudioChunk, AiError> + Send + Sync>;
+
+    impl fmt::Debug for SpeechToSpeechPipeline {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SpeechToSpeechPipeline")
+                .field("config", &self.config)
+                .field("fallback", &self.fallback)
+                .field("has_model", &self.model.is_some())
+                .field("has_stages", &self.stages.is_some())
+                .finish_non_exhaustive()
+        }
     }
 
     impl SpeechToSpeechPipeline {
@@ -1995,7 +2105,26 @@ mod inner {
                 config,
                 fallback,
                 transcripts: Vec::new(),
+                model: None,
+                stages: None,
             }
+        }
+
+        /// The model that answers audio with audio.
+        pub fn with_model(mut self, model: S2SCallback) -> Self {
+            self.model = Some(model);
+            self
+        }
+
+        /// The three steps of the fallback: transcribe, answer and speak.
+        pub fn with_stages(
+            mut self,
+            stt: VoiceSttCallback,
+            llm: VoiceLlmCallback,
+            tts: VoiceTtsCallback,
+        ) -> Self {
+            self.stages = Some((stt, llm, tts));
+            self
         }
 
         /// Returns true if the configured model supports direct audio-to-audio processing.
@@ -2005,62 +2134,54 @@ mod inner {
 
         /// Process an audio input chunk and return an audio output chunk.
         ///
-        /// If the model supports `AudioInputOutput`, the audio is processed directly
-        /// (simulated here). Otherwise, falls back to STT -> LLM -> TTS if fallback
-        /// mode is `SttLlmTts`, or returns an error if fallback is `Disabled`.
+        /// If the model supports `AudioInputOutput`, it answers. Otherwise, the three
+        /// steps do, if the fallback mode is `SttLlmTts`. It is an error if the one
+        /// that has to answer has not been given, or if the audio, in or out, is not
+        /// in the format of the configuration.
         pub fn process_audio(&mut self, input: &AudioChunk) -> Result<AudioChunk, VoiceAgentError> {
-            let start = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-
-            let (output, used_fallback, input_text, output_text) = if self.supports_direct_audio() {
-                // Native S2S: simulate direct audio processing
-                // In production, this sends audio to the model and receives audio back.
-                let response_bytes = vec![0u8; input.bytes.len()];
-                let output_chunk = AudioChunk::new(
-                    response_bytes,
-                    input.sample_rate,
-                    input.channels,
-                    self.config.output_format.clone(),
-                );
-                (
-                    output_chunk,
-                    false,
-                    Some("[direct audio input]".to_string()),
-                    Some("[direct audio output]".to_string()),
-                )
-            } else {
-                // Model does not support direct S2S
-                match &self.fallback {
-                    S2SFallbackMode::SttLlmTts => {
-                        // Simulate STT -> LLM -> TTS fallback
-                        let stt_text = format!(
-                            "[stt: {} bytes, {}Hz]",
-                            input.bytes.len(),
-                            input.sample_rate
-                        );
-                        let llm_response = format!("[llm response to: {}]", stt_text);
-                        // Simulate TTS output
-                        let tts_bytes = llm_response.as_bytes().to_vec();
-                        let output_chunk = AudioChunk::new(
-                            tts_bytes,
-                            input.sample_rate,
-                            input.channels,
-                            self.config.output_format.clone(),
-                        );
-                        (output_chunk, true, Some(stt_text), Some(llm_response))
-                    }
-                    S2SFallbackMode::Disabled => {
-                        return Err(VoiceAgentError::StreamFailed {
-                                reason: format!(
-                                    "Model '{}' does not support AudioInputOutput and fallback is disabled",
-                                    self.config.model_id
-                                ),
-                            });
-                    }
-                }
+            let start = std::time::Instant::now();
+            let failed = |reason: String| VoiceAgentError::StreamFailed { reason };
+            let ours = |e: AiError| match e {
+                AiError::VoiceAgent(e) => e,
+                other => VoiceAgentError::StreamFailed {
+                    reason: other.to_string(),
+                },
             };
+            let in_format = |audio: &AudioChunk, wanted: &AudioFormat, whose: &str| {
+                if audio.format == *wanted {
+                    return Ok(());
+                }
+                Err(VoiceAgentError::UnsupportedFormat {
+                    format: format!("{} in {whose}, where {wanted} was expected", audio.format),
+                })
+            };
+            in_format(input, &self.config.input_format, "the input")?;
+
+            let used_fallback = !self.supports_direct_audio();
+            let (output, input_text, output_text) = if !used_fallback {
+                let model = self.model.as_ref().ok_or_else(|| {
+                    failed(format!(
+                        "nobody calls model '{}': give it with with_model",
+                        self.config.model_id
+                    ))
+                })?;
+                // What was said is in the audio: there is no text of it.
+                (model(input, &self.config).map_err(ours)?, None, None)
+            } else if self.fallback == S2SFallbackMode::SttLlmTts {
+                let (stt, llm, tts) = self.stages.as_ref().ok_or_else(|| {
+                    failed("the three steps of the fallback are missing: with_stages".to_string())
+                })?;
+                let heard = stt(input, None).map_err(ours)?;
+                let said = llm(&heard).map_err(ours)?;
+                let output = tts(&said, self.config.voice_id.as_deref()).map_err(ours)?;
+                (output, Some(heard), Some(said))
+            } else {
+                return Err(failed(format!(
+                    "Model '{}' does not support AudioInputOutput and fallback is disabled",
+                    self.config.model_id
+                )));
+            };
+            in_format(&output, &self.config.output_format, "the answer")?;
 
             let end = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2072,7 +2193,7 @@ mod inner {
                 output_text,
                 model_id: self.config.model_id.clone(),
                 used_fallback,
-                latency_ms: end.saturating_sub(start),
+                latency_ms: start.elapsed().as_millis() as u64,
                 timestamp: end,
             };
             self.transcripts.push(transcript);
@@ -2109,6 +2230,19 @@ mod inner {
     mod tests {
         use super::*;
 
+        /// A transcriber that says how much it heard, and a voice whose audio is the
+        /// text, in the format asked for.
+        fn hears() -> VoiceSttCallback {
+            Box::new(|audio, _| Ok(format!("{} bytes", audio.bytes.len())))
+        }
+
+        fn speaks(format: AudioFormat) -> VoiceTtsCallback {
+            Box::new(move |text, _| {
+                let bytes = text.as_bytes().to_vec();
+                Ok(AudioChunk::new(bytes, 16_000, 1, format.clone()))
+            })
+        }
+
         /// The speech-to-speech and voice-agent example of `docs/GUIDE.md`
         /// section 121, as code that runs. That example called
         /// `SpeechToSpeechPipeline::new(PipelineConfig { .. })`,
@@ -2124,15 +2258,17 @@ mod inner {
                     AudioModelCapability::TextOnly,
                 ),
                 S2SFallbackMode::SttLlmTts,
+            )
+            .with_stages(
+                hears(),
+                Box::new(|heard| Ok(format!("you said {heard}"))),
+                speaks(AudioFormat::Pcm16),
             );
             let audio_in = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Pcm16);
             let audio_out = pipeline.process_audio(&audio_in).unwrap();
             assert_eq!(pipeline.transcripts().len(), 1);
             assert!(pipeline.transcripts()[0].used_fallback);
-            assert_eq!(
-                audio_out.bytes,
-                b"[llm response to: [stt: 640 bytes, 16000Hz]]"
-            );
+            assert_eq!(audio_out.bytes, b"you said 640 bytes");
 
             let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
             let heard_by_model = std::sync::Arc::clone(&heard);
@@ -2146,6 +2282,18 @@ mod inner {
             agent.set_llm_callback(Box::new(move |transcript: &str| {
                 heard_by_model.lock().unwrap().push(transcript.to_string());
                 Ok("It is sunny.".to_string())
+            }));
+            agent.set_stt_callback(Box::new(|audio, language| {
+                Ok(format!("{} in {}", audio.format, language.unwrap_or("?")))
+            }));
+            agent.set_tts_callback(Box::new(|text, voice| {
+                let said = format!("{}: {text}", voice.unwrap_or("?"));
+                Ok(AudioChunk::new(
+                    said.into_bytes(),
+                    16_000,
+                    1,
+                    AudioFormat::Pcm16,
+                ))
             }));
 
             // 300 ms of tone, then 1 s of silence: PCM16 mono at 16 kHz.
@@ -2161,13 +2309,12 @@ mod inner {
                 .process_audio(&mut session, &mic)
                 .unwrap()
                 .expect("the silence after the tone ends the utterance");
-            // No TTS provider is set, so the reply is the model's text as bytes.
-            assert_eq!(reply.bytes, b"It is sunny.");
+            assert_eq!(reply.bytes, b"alloy: It is sunny.");
             assert_eq!(session.state(), &VoiceSessionState::Listening);
 
             let said = heard.lock().unwrap().clone();
             assert_eq!(said.len(), 1, "one utterance, one model call");
-            assert!(said[0].contains("[user speech:"), "got: {}", said[0]);
+            assert!(said[0].contains("pcm16 in en"), "got: {}", said[0]);
 
             let turns = agent.get_transcript(&session);
             assert_eq!(turns.len(), 2);
@@ -2184,6 +2331,8 @@ mod inner {
         /// runs. That example built `WebRtcConfig` with `codec`, `channels`
         /// and `enable_echo_cancellation` and called `start_listener` and
         /// `accept`, none of which exist.
+        ///
+        /// Until V684 `connect` said yes with nobody on the other side.
         #[cfg(feature = "webrtc")]
         #[test]
         fn the_guides_webrtc_example_runs() {
@@ -2199,17 +2348,95 @@ mod inner {
                 sdp: "v=0\r\n".to_string(),
                 session_id: offer.session_id.clone(),
             });
-            transport.connect().unwrap();
+            let alone = transport.connect().unwrap_err().to_string();
+            assert!(alone.contains("connect_over"), "{alone}");
+            assert!(!transport.is_connected());
+            let (media, mut peer) = a_stack();
+            transport.connect_over(media).unwrap();
             assert!(transport.is_connected());
 
             let frame = AudioChunk::new(vec![0u8; 1920], 48_000, 1, AudioFormat::Pcm16);
             transport.send_audio(&frame).unwrap();
+            assert_eq!(peer.sent().len(), 1, "and it gets there");
+            peer.says(AudioChunk::new(vec![1, 2], 48_000, 1, AudioFormat::Pcm16));
+            let heard = transport.receive_audio().unwrap().unwrap();
+            assert_eq!(heard.bytes, [1, 2]);
+            let stats = transport.stats();
+            assert_eq!((stats.bytes_sent, stats.bytes_received), (1920, 2));
             transport.close().unwrap();
+            assert!(peer.is_closed());
             assert!(!transport.is_connected());
             assert!(
                 transport.send_audio(&frame).is_err(),
                 "a closed transport must refuse audio"
             );
+        }
+
+        /// A media stack, and who sees it from outside.
+        #[cfg(feature = "webrtc")]
+        fn a_stack() -> (Box<dyn VoiceTransport>, Peer) {
+            let peer = Peer::default();
+            (Box::new(peer.clone()), peer)
+        }
+
+        /// What has been sent, what is waiting to be heard, and if it is closed.
+        #[cfg(feature = "webrtc")]
+        #[derive(Clone, Default)]
+        struct Peer(std::sync::Arc<std::sync::Mutex<(Vec<AudioChunk>, Vec<AudioChunk>, bool)>>);
+
+        #[cfg(feature = "webrtc")]
+        impl Peer {
+            fn sent(&self) -> Vec<AudioChunk> {
+                self.0.lock().unwrap().0.clone()
+            }
+
+            fn says(&mut self, chunk: AudioChunk) {
+                self.0.lock().unwrap().1.push(chunk);
+            }
+
+            fn is_closed(&self) -> bool {
+                self.0.lock().unwrap().2
+            }
+        }
+
+        #[cfg(feature = "webrtc")]
+        impl VoiceTransport for Peer {
+            fn send_audio(&self, chunk: &AudioChunk) -> Result<(), AiError> {
+                self.0.lock().unwrap().0.push(chunk.clone());
+                Ok(())
+            }
+
+            fn receive_audio(&mut self) -> Result<Option<AudioChunk>, AiError> {
+                Ok(self.0.lock().unwrap().1.pop())
+            }
+
+            fn close(&mut self) -> Result<(), AiError> {
+                self.0.lock().unwrap().2 = true;
+                Ok(())
+            }
+        }
+
+        #[cfg(feature = "webrtc")]
+        #[test]
+        fn the_offer_describes_the_codec_of_the_configuration() {
+            for (codec, map) in [
+                (
+                    WebRtcAudioCodec::Opus,
+                    "RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp",
+                ),
+                (
+                    WebRtcAudioCodec::Pcm16,
+                    "RTP/SAVPF 112\r\na=rtpmap:112 L16/48000\r\na=sendrecv",
+                ),
+                (
+                    WebRtcAudioCodec::G711,
+                    "RTP/SAVPF 8\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv",
+                ),
+            ] {
+                let config = WebRtcConfig::default().with_audio_codec(codec);
+                let sdp = WebRtcTransport::new(config).create_offer().sdp;
+                assert!(sdp.contains(map), "{sdp}");
+            }
         }
 
         // ----------------------------------------------------------------
@@ -3128,6 +3355,7 @@ mod inner {
             // Offer created but no answer — should fail
             let result = transport.connect();
             assert!(result.is_err());
+            assert!(transport.connect_over(a_stack().0).is_err());
         }
 
         #[cfg(feature = "webrtc")]
@@ -3139,7 +3367,7 @@ mod inner {
                 sdp: "v=0\r\n".to_string(),
                 session_id: "remote-1".to_string(),
             });
-            let result = transport.connect();
+            let result = transport.connect_over(a_stack().0);
             assert!(result.is_ok());
             assert!(transport.is_connected());
         }
@@ -3153,7 +3381,7 @@ mod inner {
                 sdp: "v=0\r\n".to_string(),
                 session_id: "remote-2".to_string(),
             });
-            transport.connect().unwrap();
+            transport.connect_over(a_stack().0).unwrap();
             assert!(transport.is_connected());
 
             transport.disconnect();
@@ -3173,11 +3401,10 @@ mod inner {
                 sdp: "v=0\r\n".to_string(),
                 session_id: "remote-3".to_string(),
             });
-            transport.connect().unwrap();
+            transport.connect_over(a_stack().0).unwrap();
 
-            // After connection, stats are populated with initial values
-            assert!(transport.stats().latency_ms > 0.0);
-            assert!((transport.stats().packet_loss_pct - 0.0).abs() < f64::EPSILON);
+            // Nobody has measured the latency: until V684 it said 25 ms.
+            assert_eq!(transport.stats().latency_ms, 0.0);
         }
 
         #[cfg(feature = "webrtc")]
@@ -3301,7 +3528,7 @@ mod inner {
                 sdp: "v=0\r\n".to_string(),
                 session_id: "vt-test".to_string(),
             });
-            transport.connect().unwrap();
+            transport.connect_over(a_stack().0).unwrap();
 
             // send_audio with valid data should succeed
             let chunk = AudioChunk::new(vec![1, 2, 3, 4], 48000, 1, AudioFormat::Pcm16);
@@ -3311,7 +3538,7 @@ mod inner {
             let empty_chunk = AudioChunk::new(vec![], 48000, 1, AudioFormat::Pcm16);
             assert!(transport.send_audio(&empty_chunk).is_err());
 
-            // receive_audio returns None (simulated)
+            // Nothing has come
             let received = transport.receive_audio().unwrap();
             assert!(received.is_none());
 
@@ -3437,6 +3664,49 @@ mod inner {
             assert!(!p3.supports_direct_audio());
         }
 
+        /// A model that answers with twice the audio, as the configuration asks.
+        fn answers() -> S2SCallback {
+            Box::new(|audio, config| {
+                Ok(AudioChunk::new(
+                    audio.bytes.repeat(2),
+                    audio.sample_rate,
+                    1,
+                    config.output_format.clone(),
+                ))
+            })
+        }
+
+        #[test]
+        fn what_nobody_does_is_an_error_and_not_a_made_up_answer() {
+            let audio = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Pcm16);
+            let wav = AudioChunk::new(vec![0u8; 640], 16_000, 1, AudioFormat::Wav);
+            let pipeline = |capability| {
+                let pcm = AudioFormat::Pcm16;
+                let config = S2SConfig::new("m", pcm.clone(), pcm, capability);
+                SpeechToSpeechPipeline::new(config, S2SFallbackMode::SttLlmTts)
+            };
+            for (capability, missing) in [
+                (AudioModelCapability::AudioInputOutput, "with_model"),
+                (AudioModelCapability::TextOnly, "with_stages"),
+            ] {
+                let mut nobody = pipeline(capability);
+                let error = nobody.process_audio(&audio).unwrap_err().to_string();
+                assert!(error.contains(missing), "{error}");
+                assert!(nobody.transcripts().is_empty());
+            }
+            let mut model = pipeline(AudioModelCapability::AudioInputOutput).with_model(answers());
+            assert!(model.process_audio(&audio).is_ok());
+            let error = model.process_audio(&wav).unwrap_err().to_string();
+            assert!(error.contains("wav in the input"), "{error}");
+            let mut other = pipeline(AudioModelCapability::TextOnly).with_stages(
+                hears(),
+                Box::new(|_| Ok("yes".to_string())),
+                speaks(AudioFormat::Mp3),
+            );
+            let error = other.process_audio(&audio).unwrap_err().to_string();
+            assert!(error.contains("mp3 in the answer"), "{error}");
+        }
+
         #[test]
         fn test_s2s_pipeline_process_audio_direct() {
             let config = S2SConfig {
@@ -3446,11 +3716,12 @@ mod inner {
                 voice_id: Some("echo".to_string()),
                 capability: AudioModelCapability::AudioInputOutput,
             };
-            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled);
+            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled)
+                .with_model(answers());
             let input = AudioChunk::new(vec![0u8; 640], 16000, 1, AudioFormat::Pcm16);
 
             let output = pipeline.process_audio(&input).unwrap();
-            assert_eq!(output.bytes.len(), 640);
+            assert_eq!(output.bytes.len(), 1280);
             assert_eq!(output.sample_rate, 16000);
             assert_eq!(output.format, AudioFormat::Pcm16);
             assert_eq!(pipeline.transcripts().len(), 1);
@@ -3467,7 +3738,8 @@ mod inner {
                 voice_id: None,
                 capability: AudioModelCapability::AudioInputOutput,
             };
-            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled);
+            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled)
+                .with_model(answers());
 
             let input1 = AudioChunk::new(vec![0u8; 320], 16000, 1, AudioFormat::Pcm16);
             let input2 = AudioChunk::new(vec![1u8; 640], 16000, 1, AudioFormat::Pcm16);
@@ -3476,8 +3748,9 @@ mod inner {
             pipeline.process_audio(&input2).unwrap();
 
             assert_eq!(pipeline.transcripts().len(), 2);
-            assert!(pipeline.transcripts()[0].input_text.is_some());
-            assert!(pipeline.transcripts()[1].output_text.is_some());
+            // The model gives no text of what was said.
+            assert!(pipeline.transcripts()[0].input_text.is_none());
+            assert!(pipeline.transcripts()[1].output_text.is_none());
             assert!(pipeline.transcripts()[0].timestamp > 0);
         }
 
@@ -3490,7 +3763,8 @@ mod inner {
                 voice_id: None,
                 capability: AudioModelCapability::AudioInputOutput,
             };
-            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled);
+            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::Disabled)
+                .with_model(answers());
             let input = AudioChunk::new(vec![0u8; 100], 16000, 1, AudioFormat::Pcm16);
             pipeline.process_audio(&input).unwrap();
             assert_eq!(pipeline.transcripts().len(), 1);
@@ -3526,7 +3800,12 @@ mod inner {
                 voice_id: None,
                 capability: AudioModelCapability::TextOnly,
             };
-            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::SttLlmTts);
+            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::SttLlmTts)
+                .with_stages(
+                    hears(),
+                    Box::new(|heard| Ok(heard.to_uppercase())),
+                    speaks(AudioFormat::Wav),
+                );
             let input = AudioChunk::new(vec![0u8; 640], 16000, 1, AudioFormat::Pcm16);
 
             let output = pipeline.process_audio(&input).unwrap();
@@ -3566,12 +3845,12 @@ mod inner {
                 voice_id: Some("nova".to_string()),
                 capability: AudioModelCapability::AudioInputOutput,
             };
-            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::SttLlmTts);
+            let mut pipeline = SpeechToSpeechPipeline::new(config, S2SFallbackMode::SttLlmTts)
+                .with_model(answers());
             let input = AudioChunk::new(vec![42u8; 1024], 24000, 1, AudioFormat::Wav);
 
             let output = pipeline.process_audio(&input).unwrap();
-            // Direct S2S: output should have same byte count as input (simulated)
-            assert_eq!(output.bytes.len(), 1024);
+            assert_eq!(output.bytes.len(), 2048);
             assert_eq!(output.format, AudioFormat::Mp3);
             assert_eq!(output.sample_rate, 24000);
 
@@ -3659,30 +3938,39 @@ mod inner {
         }
 
         #[test]
-        fn test_voice_agent_llm_fallback() {
-            let agent = VoiceAgent::with_defaults().unwrap();
-            // Without callback, should return simulated response
-            let result = agent.run_llm("hello").unwrap();
-            assert!(result.contains("[agent response to:"));
-            assert!(result.contains("hello"));
+        fn an_agent_with_something_missing_says_what_it_is() {
+            let mut agent = VoiceAgent::with_defaults().unwrap();
+            for (answer, missing) in [
+                (agent.run_stt(), "set_stt_callback"),
+                (agent.run_llm("hello"), "set_llm_callback"),
+                (
+                    agent.run_tts("hello").map(|_| String::new()),
+                    "set_tts_callback",
+                ),
+            ] {
+                let error = answer.unwrap_err().to_string();
+                assert!(error.contains(missing), "{error}");
+            }
+            let mut session = agent.start_session().unwrap();
+            let wav = AudioChunk::new(vec![0; 640], 16_000, 1, AudioFormat::Wav);
+            let error = agent.process_audio(&mut session, &wav).unwrap_err();
+            assert!(error.to_string().contains("wav at 16000 Hz"), "{error}");
         }
 
         #[test]
-        fn test_voice_agent_run_stt_fallback() {
-            let agent = VoiceAgent::with_defaults().unwrap();
-            // Without provider, should return simulated transcript
-            let result = agent.run_stt(500).unwrap();
-            assert!(result.contains("[user speech:"));
-            assert!(result.contains("500ms"));
-        }
-
-        #[test]
-        fn test_voice_agent_run_tts_fallback() {
-            let agent = VoiceAgent::with_defaults().unwrap();
-            let chunk = agent.run_tts("Hello world").unwrap();
-            assert_eq!(chunk.bytes, b"Hello world");
-            assert_eq!(chunk.sample_rate, 16000);
-            assert_eq!(chunk.channels, 1);
+        fn two_utterances_in_one_chunk_get_both_answers_at_their_length() {
+            let mut agent = VoiceAgent::with_defaults().unwrap();
+            agent.set_stt_callback(hears());
+            agent.set_llm_callback(Box::new(|_| Ok("x".repeat(3_200))));
+            agent.set_tts_callback(speaks(AudioFormat::Pcm16));
+            let tone = [8_000i16; 4_800].into_iter().chain([0; 16_000]);
+            let pcm: Vec<i16> = tone.clone().chain(tone).collect();
+            let mic = AudioChunk::new(samples_to_bytes(&pcm), 16_000, 1, AudioFormat::Pcm16);
+            let mut session = agent.start_session().unwrap();
+            let reply = agent.process_audio(&mut session, &mic).unwrap().unwrap();
+            assert_eq!(reply.bytes.len(), 6_400);
+            // 3,200 bytes of PCM16 at 16 kHz are 100 ms, and not half of what was said.
+            assert_eq!(agent.get_transcript(&session)[1].audio_duration_ms, 100);
         }
 
         #[test]
@@ -3706,7 +3994,9 @@ mod inner {
             agent.set_audio_chain(chain);
 
             // Set up LLM callback
+            agent.set_stt_callback(hears());
             agent.set_llm_callback(Box::new(|input| Ok(format!("Response to: {}", input))));
+            agent.set_tts_callback(speaks(AudioFormat::Pcm16));
 
             // Create a session and process audio with speech
             let mut session = agent.start_session().unwrap();
