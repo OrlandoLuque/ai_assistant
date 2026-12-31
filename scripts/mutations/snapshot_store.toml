@@ -1,0 +1,35 @@
+# Deshacer: en orden, cada copia con su nombre, y con limite (V593).
+#
+# El orden salia de un reloj de segundos y la copia se llamaba como el fichero.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/snapshot_store.toml
+
+features = "full"
+filter = "tool_safety::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/tool_safety.rs"
+filter = "tool_safety::tests::an_iteration_is_undone_backwards_however_fast_it_was"
+invariant = "se deshace del ultimo al primero"
+before = '''        for snapshot in self.snapshots.iter_mut().rev() {'''
+after = '''        for snapshot in self.snapshots.iter_mut() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/tool_safety.rs"
+filter = "tool_safety::tests::two_files_of_one_name_are_both_kept"
+invariant = "dos ficheros del mismo nombre tienen copias distintas"
+before = '''self.trash_dir.join(format!("{tag}-{filename}"))'''
+after = '''self.trash_dir.join(format!("{}{filename}", &tag[..0]))'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/tool_safety.rs"
+filter = "tool_safety::tests::the_store_keeps_no_more_than_its_maximum"
+invariant = "se olvida lo que pasa del maximo"
+before = '''        let extra = self.snapshots.len().saturating_sub(self.max_snapshots);'''
+after = '''        let extra = self.snapshots.len().saturating_sub(self.max_snapshots) * 0;'''
+occurrences = 1

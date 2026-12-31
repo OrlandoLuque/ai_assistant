@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v477 (2026-12-31) - V593: deshacer lo que hizo una herramienta podia hacerlo en el orden equivocado y perder uno de dos ficheros con el mismo nombre (0.2.560)
+
+`SnapshotStore` guarda lo que una herramienta va a cambiar para poder deshacerlo.
+
+| defecto | consecuencia |
+|---|---|
+| el orden salia de un reloj de segundos enteros | dos escrituras del mismo segundo se deshacian en cualquier orden |
+| la copia se llamaba `<llamada>/<fichero>` | borrar `x/notes.txt` e `y/notes.txt` en una llamada dejaba solo el segundo |
+| el identificador de la llamada, que escribe el modelo, elegia la carpeta | un `../../` sacaba la copia de su sitio |
+| `max_snapshots` solo borraba los caducados | no limitaba nada |
+| un fichero que existe y no se puede leer contaba como nuevo | deshacer lo borraba |
+| deshacer un borrado sin copia, o un renombrado sin resultado | contestaba que si |
+
+### Que cambia
+
+- El orden es el de llegada. Cada copia tiene nombre propio.
+- Lo que no se puede deshacer es un error, y no se pisa lo que haya ahora en la ruta.
+- Deshacer un renombrado devuelve tambien el fichero que piso.
+- Lo ya deshecho no se deshace otra vez si se repite la llamada.
+
+### Cambio que se nota
+
+`max_snapshots` (100) se aplica: pasado ese numero, el mas antiguo no se puede
+deshacer, y **si era un borrado, el fichero que se guardaba se borra del todo**. Quien
+necesite mas, `with_max_snapshots`.
+
+**Verificacion:** 5 pruebas nuevas; las 3 mutaciones de `scripts/mutations/snapshot_store.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v476 (2026-12-31) - V592: una politica escrita en lenguaje natural prohibia la palabra «the», y otra sin palabras utiles no protegia nada sin decirlo (0.2.559)
 
 `NaturalLanguageGuard` saca palabras del texto de la politica y las busca en la

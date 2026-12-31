@@ -15,7 +15,6 @@
 //! (NOT dependent on OS trash — works on Linux server, macOS, Windows).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -251,14 +250,13 @@ pub enum GitRollbackMode {
 pub struct SnapshotStore {
     /// Directory for storing backups.
     trash_dir: PathBuf,
-    /// Active snapshots indexed by tool_call_id.
-    snapshots: HashMap<String, Vec<FileSnapshot>>,
-    /// Maximum number of snapshots to retain (LRU eviction).
+    /// Snapshots in the order they were taken, which is what an undo needs: a
+    /// clock of whole seconds does not tell two of the same second apart (V593).
+    snapshots: Vec<FileSnapshot>,
+    /// Maximum number of snapshots to retain; past it the oldest go.
     max_snapshots: usize,
     /// Time-to-live for snapshots before auto-cleanup.
     ttl: Duration,
-    /// Total snapshot count.
-    total_count: usize,
 }
 
 impl SnapshotStore {
@@ -268,10 +266,9 @@ impl SnapshotStore {
         let _ = std::fs::create_dir_all(&dir);
         Self {
             trash_dir: dir,
-            snapshots: HashMap::new(),
+            snapshots: Vec::new(),
             max_snapshots: 100,
             ttl: Duration::from_secs(3600), // 1 hour
-            total_count: 0,
         }
     }
 
@@ -281,6 +278,9 @@ impl SnapshotStore {
     }
 
     /// Set maximum snapshots.
+    ///
+    /// Past it the oldest is forgotten and can no longer be undone. If it was a
+    /// deletion, the file kept for it is **deleted for good**.
     pub fn with_max_snapshots(mut self, max: usize) -> Self {
         self.max_snapshots = max;
         self
@@ -299,8 +299,14 @@ impl SnapshotStore {
         tool_call_id: &str,
         iteration_id: &str,
     ) -> Result<FileSnapshot, String> {
-        let content = std::fs::read(path).ok();
-        let original_size = std::fs::metadata(path).ok().map(|m| m.len());
+        // A file that is there and cannot be read is not a new one: undoing it as
+        // such would delete it.
+        let content = match std::fs::read(path) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("Cannot keep {}: {e}", path.display())),
+        };
+        let original_size = content.as_ref().map(|c| c.len() as u64);
 
         let snapshot = FileSnapshot {
             operation: if content.is_some() {
@@ -335,14 +341,18 @@ impl SnapshotStore {
         }
 
         // Move to trash instead of deleting
-        let trash_subdir = self.trash_dir.join(tool_call_id);
-        let _ = std::fs::create_dir_all(&trash_subdir);
+        std::fs::create_dir_all(&self.trash_dir)
+            .map_err(|e| format!("Failed to create the trash directory: {e}"))?;
 
+        // A name of its own. Until V593 it was `<tool call>/<file name>`, so two
+        // files called the same in one call left only the second; and the id,
+        // which a model writes, chose the folder.
         let filename = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        let backup_path = trash_subdir.join(&filename);
+        let tag = crate::unique_name::tag_at(crate::unique_name::now_nanos());
+        let backup_path = self.trash_dir.join(format!("{tag}-{filename}"));
 
         std::fs::rename(path, &backup_path)
             .map_err(|e| format!("Failed to move to trash: {}", e))?;
@@ -372,11 +382,18 @@ impl SnapshotStore {
         tool_call_id: &str,
         iteration_id: &str,
     ) -> Result<FileSnapshot, String> {
+        // What the rename is about to overwrite, if anything.
+        let content = match std::fs::read(to) {
+            Ok(content) => Some(content),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) if to.is_dir() => None,
+            Err(e) => return Err(format!("Cannot keep {}: {e}", to.display())),
+        };
         let snapshot = FileSnapshot {
             operation: FileOperation::Rename,
             original_path: from.to_path_buf(),
             backup_path: None,
-            content: None,
+            content,
             original_size: None,
             destination_path: Some(to.to_path_buf()),
             timestamp: now_secs(),
@@ -389,8 +406,37 @@ impl SnapshotStore {
         Ok(snapshot)
     }
 
-    /// Rollback a single snapshot.
+    /// Rollback a single snapshot, which is then no longer active.
+    ///
+    /// What cannot be undone is an error: until V593 a deletion whose kept file
+    /// was gone, or a rename whose result was, answered as if it had been.
     pub fn rollback(&mut self, snapshot: &FileSnapshot) -> Result<(), String> {
+        Self::undo(snapshot)?;
+        if let Some(stored) = self.snapshots.iter_mut().rev().find(|s| {
+            !s.compensated
+                && s.tool_call_id == snapshot.tool_call_id
+                && s.operation == snapshot.operation
+                && s.original_path == snapshot.original_path
+                && s.backup_path == snapshot.backup_path
+                && s.timestamp == snapshot.timestamp
+        }) {
+            stored.compensated = true;
+        }
+        Ok(())
+    }
+
+    /// Move `from` back to `to`, unless something is there by now.
+    fn put_back(from: &Path, to: &Path, what: &str) -> Result<(), String> {
+        if to.exists() {
+            return Err(format!(
+                "Rollback {what} failed: there is another {} now",
+                to.display()
+            ));
+        }
+        std::fs::rename(from, to).map_err(|e| format!("Rollback {what} failed: {e}"))
+    }
+
+    fn undo(snapshot: &FileSnapshot) -> Result<(), String> {
         match snapshot.operation {
             FileOperation::Write | FileOperation::Edit => {
                 // Restore original content
@@ -408,19 +454,19 @@ impl SnapshotStore {
             }
             FileOperation::Delete => {
                 // Move back from trash
-                if let Some(ref backup) = snapshot.backup_path {
-                    if backup.exists() {
-                        std::fs::rename(backup, &snapshot.original_path)
-                            .map_err(|e| format!("Rollback delete failed: {}", e))?;
-                    }
-                }
+                let backup = snapshot
+                    .backup_path
+                    .as_ref()
+                    .ok_or("Rollback delete failed: no copy was kept")?;
+                Self::put_back(backup, &snapshot.original_path, "delete")?;
             }
             FileOperation::Rename | FileOperation::Move => {
                 // Move back to original path
                 if let Some(ref dest) = snapshot.destination_path {
-                    if dest.exists() {
-                        std::fs::rename(dest, &snapshot.original_path)
-                            .map_err(|e| format!("Rollback rename failed: {}", e))?;
+                    Self::put_back(dest, &snapshot.original_path, "rename")?;
+                    if let Some(ref overwritten) = snapshot.content {
+                        std::fs::write(dest, overwritten)
+                            .map_err(|e| format!("Rollback rename failed: {e}"))?;
                     }
                 }
             }
@@ -455,44 +501,25 @@ impl SnapshotStore {
         Ok(())
     }
 
-    /// Rollback all snapshots from a specific iteration (in reverse order — LIFO).
+    /// Rollback all snapshots from a specific iteration, last taken first.
+    ///
+    /// Stops at the first that cannot be undone. Those undone before it are not
+    /// undone again by another call.
     pub fn rollback_iteration(&mut self, iteration_id: &str) -> Result<usize, String> {
-        let mut to_rollback: Vec<FileSnapshot> = self
-            .snapshots
-            .values()
-            .flatten()
-            .filter(|s| s.iteration_id == iteration_id && !s.compensated)
-            .cloned()
-            .collect();
-
-        // LIFO order — reverse chronological
-        to_rollback.sort_by_key(|e| std::cmp::Reverse(e.timestamp));
-
         let mut count = 0;
-        for snapshot in &to_rollback {
-            self.rollback(snapshot)?;
-            count += 1;
-        }
-
-        // Mark as compensated
-        for snapshots in self.snapshots.values_mut() {
-            for s in snapshots.iter_mut() {
-                if s.iteration_id == iteration_id {
-                    s.compensated = true;
-                }
+        for snapshot in self.snapshots.iter_mut().rev() {
+            if snapshot.iteration_id == iteration_id && !snapshot.compensated {
+                Self::undo(snapshot)?;
+                snapshot.compensated = true;
+                count += 1;
             }
         }
-
         Ok(count)
     }
 
-    /// List all active (non-compensated) snapshots.
+    /// List all active (non-compensated) snapshots, in the order they were taken.
     pub fn list_active(&self) -> Vec<&FileSnapshot> {
-        self.snapshots
-            .values()
-            .flatten()
-            .filter(|s| !s.compensated)
-            .collect()
+        self.snapshots.iter().filter(|s| !s.compensated).collect()
     }
 
     /// Total number of active snapshots.
@@ -504,47 +531,44 @@ impl SnapshotStore {
     pub fn cleanup_expired(&mut self) -> usize {
         let now = now_secs();
         let ttl_secs = self.ttl.as_secs();
-        let mut removed = 0;
-
-        self.snapshots.retain(|_, snapshots| {
-            let before = snapshots.len();
-            snapshots.retain(|s| {
-                let expired = now.saturating_sub(s.timestamp) > ttl_secs;
-                if expired {
-                    // Clean up backup files
-                    if let Some(ref backup) = s.backup_path {
-                        let _ = std::fs::remove_file(backup);
-                    }
-                }
-                !expired
-            });
-            removed += before - snapshots.len();
-            !snapshots.is_empty()
-        });
-
-        // Clean up empty trash subdirectories
-        if let Ok(entries) = std::fs::read_dir(&self.trash_dir) {
-            for entry in entries.flatten() {
-                if entry.path().is_dir() {
-                    let _ = std::fs::remove_dir(entry.path()); // only removes if empty
-                }
+        let before = self.snapshots.len();
+        self.snapshots.retain(|s| {
+            let expired = now.saturating_sub(s.timestamp) > ttl_secs;
+            if expired {
+                Self::discard_backup(s);
             }
-        }
-
-        removed
+            !expired
+        });
+        before - self.snapshots.len()
     }
 
-    /// Store a snapshot internally.
-    fn store_snapshot(&mut self, snapshot: FileSnapshot) {
-        self.snapshots
-            .entry(snapshot.tool_call_id.clone())
-            .or_default()
-            .push(snapshot);
-        self.total_count += 1;
+    /// Delete for good what was kept for `snapshot`, unless it was put back.
+    fn discard_backup(snapshot: &FileSnapshot) {
+        let Some(backup) = snapshot.backup_path.as_ref().filter(|b| b.exists()) else {
+            return;
+        };
+        let gone = if backup.is_dir() {
+            std::fs::remove_dir_all(backup)
+        } else {
+            std::fs::remove_file(backup)
+        };
+        if let Err(e) = gone {
+            log::warn!("could not discard {}: {e}", backup.display());
+        }
+    }
 
-        // Evict if over limit
-        if self.total_count > self.max_snapshots {
-            self.cleanup_expired();
+    /// Store a snapshot, and make room for it: first go those already undone,
+    /// then the expired, then the oldest.
+    fn store_snapshot(&mut self, snapshot: FileSnapshot) {
+        self.snapshots.push(snapshot);
+        if self.snapshots.len() <= self.max_snapshots {
+            return;
+        }
+        self.snapshots.retain(|s| !s.compensated);
+        self.cleanup_expired();
+        let extra = self.snapshots.len().saturating_sub(self.max_snapshots);
+        for old in self.snapshots.drain(..extra) {
+            Self::discard_backup(&old);
         }
     }
 }
@@ -679,6 +703,105 @@ mod tests {
         assert!(file_path.exists());
         assert_eq!(fs::read_to_string(&file_path).unwrap(), "important data");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_iteration_is_undone_backwards_however_fast_it_was() {
+        let dir = test_dir();
+        let file = dir.join("a.txt");
+        fs::write(&file, "0").unwrap();
+        let mut store = SnapshotStore::new(dir.join("trash"));
+        // Many writes in one second, each from a call of its own.
+        for n in 1..=20 {
+            store
+                .snapshot_write(&file, &format!("call-{n}"), "it")
+                .unwrap();
+            fs::write(&file, n.to_string()).unwrap();
+        }
+        assert_eq!(store.rollback_iteration("it"), Ok(20));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "0");
+        assert_eq!(store.rollback_iteration("it"), Ok(0), "only once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_files_of_one_name_are_both_kept() {
+        let dir = test_dir();
+        let mut store = SnapshotStore::new(dir.join("trash"));
+        let files = ["x", "y"].map(|folder| {
+            let _ = fs::create_dir_all(dir.join(folder));
+            let file = dir.join(folder).join("notes.txt");
+            fs::write(&file, folder).unwrap();
+            // The id is a model's: it must not choose where the copy goes.
+            store.snapshot_delete(&file, "../../call", "it").unwrap();
+            file
+        });
+        for kept in store.list_active() {
+            let backup = kept.backup_path.as_ref().unwrap();
+            assert_eq!(backup.parent(), Some(dir.join("trash").as_path()));
+        }
+        assert_eq!(store.rollback_iteration("it"), Ok(2));
+        assert_eq!(fs::read_to_string(&files[0]).unwrap(), "x");
+        assert_eq!(fs::read_to_string(&files[1]).unwrap(), "y");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_store_keeps_no_more_than_its_maximum() {
+        let dir = test_dir();
+        let trash = dir.join("trash");
+        let mut store = SnapshotStore::new(&trash).with_max_snapshots(3);
+        for n in 0..10 {
+            let file = dir.join(format!("{n}.txt"));
+            fs::write(&file, "x").unwrap();
+            store.snapshot_delete(&file, "call", "it").unwrap();
+        }
+        assert_eq!(store.active_count(), 3);
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 3);
+        // The three last ones, not any three.
+        assert_eq!(store.rollback_iteration("it"), Ok(3));
+        assert!(dir.join("9.txt").exists() && dir.join("7.txt").exists());
+        assert!(!dir.join("6.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_cannot_be_undone_is_an_error() {
+        let dir = test_dir();
+        let mut store = SnapshotStore::new(dir.join("trash"));
+        let file = dir.join("a.txt");
+        fs::write(&file, "old").unwrap();
+        let deleted = store.snapshot_delete(&file, "call", "it").unwrap();
+
+        // Somebody wrote another one meanwhile: it is not overwritten.
+        fs::write(&file, "new").unwrap();
+        assert!(store.rollback(&deleted).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(deleted.backup_path.as_ref().unwrap()).unwrap();
+        assert!(store.rollback(&deleted).is_err(), "the copy is gone");
+        assert_eq!(store.active_count(), 1);
+
+        // And a folder cannot be kept as if it were a file about to be created.
+        assert!(store.snapshot_write(&dir, "call", "it").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undoing_a_rename_gives_back_what_it_overwrote() {
+        let dir = test_dir();
+        let (from, to) = (dir.join("from.txt"), dir.join("to.txt"));
+        fs::write(&from, "from").unwrap();
+        fs::write(&to, "to").unwrap();
+        let mut store = SnapshotStore::new(dir.join("trash"));
+        let renamed = store.snapshot_rename(&from, &to, "call", "it").unwrap();
+        fs::rename(&from, &to).unwrap();
+        store.rollback(&renamed).unwrap();
+        assert_eq!(fs::read_to_string(&from).unwrap(), "from");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "to");
+        assert_eq!(store.active_count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

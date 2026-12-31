@@ -12333,7 +12333,7 @@ let profile = ToolSafetyProfile::long_running();
 
 ### Snapshot Store — LIFO Rollback
 
-`SnapshotStore` captures the state before destructive operations and can reverse them in LIFO (Saga pattern) order:
+`SnapshotStore` captures the state before destructive operations and can reverse them, the last one first (Saga pattern). It keeps 100 by default (`with_max_snapshots`): past that the oldest can no longer be undone, and a file it kept for a deletion is deleted for good. What cannot be undone is an error:
 
 ```rust
 use ai_assistant::SnapshotStore;
