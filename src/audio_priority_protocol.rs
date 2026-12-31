@@ -1106,6 +1106,18 @@ impl MessagePlayer {
         }
     }
 
+    /// Stop what is playing. It is not kept, and it does not matter what the policy
+    /// says of interruptions.
+    pub fn stop(&mut self) {
+        self.current = None;
+        self.pending_interrupt = false;
+    }
+
+    /// Forget the message that was interrupted.
+    pub fn forget_interrupted(&mut self) {
+        self.interrupted = None;
+    }
+
     fn do_interrupt(&mut self) {
         if let Some(mut st) = self.current.take() {
             st.fading_out = true;

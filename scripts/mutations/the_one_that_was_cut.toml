@@ -1,0 +1,36 @@
+# El mensaje cortado sigue; el parado no.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_one_that_was_cut.toml
+
+features = "full,audio"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/group_queue_runtime.rs"
+invariant = "sigue con la cola vacia"
+before = '''let something = self.player.has_interrupted() || !self.queue.is_empty();'''
+after = '''let something = !self.queue.is_empty();'''
+occurrences = 1
+filter = "a_message_that_was_cut"
+
+[[mutation]]
+id = "M2"
+file = "src/group_queue_runtime.rs"
+invariant = "vaciar olvida el cortado"
+before = '''        self.player.forget_interrupted();
+'''
+after = ''''''
+occurrences = 1
+filter = "a_message_that_was_cut"
+
+[[mutation]]
+id = "M3"
+file = "src/group_queue_runtime.rs"
+invariant = "parar no lo guarda"
+before = '''        self.player.stop();
+'''
+after = '''        self.player.request_interrupt();
+'''
+occurrences = 1
+filter = "a_message_that_was_cut"

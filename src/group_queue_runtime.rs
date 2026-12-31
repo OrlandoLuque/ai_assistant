@@ -245,15 +245,15 @@ impl GroupQueueRuntime {
         self.recorder.cancel();
     }
 
+    /// Drop the messages that wait, and the one that was cut and waits to go on.
     pub fn clear_queue(&mut self) {
         self.queue.clear();
+        self.player.forget_interrupted();
     }
 
     /// Drop the message currently in playback and return to waiting state.
     pub fn stop_playback(&mut self) {
-        if self.player.is_playing() {
-            self.player.request_interrupt();
-        }
+        self.player.stop();
     }
 
     /// Snapshot of all peers for GUI display.
@@ -456,12 +456,13 @@ impl GroupQueueRuntime {
         if !self.player.is_playing() && ended {
             self.scheduler.set_state(NodeState::EndingMessage);
         }
-        if self.queue.is_empty() {
+        let something = self.player.has_interrupted() || !self.queue.is_empty();
+        if !something {
             self.withdraw();
         }
 
         // If not playing and queue has messages and floor clear, start next
-        let waiting = !self.player.is_playing() && !self.queue.is_empty();
+        let waiting = !self.player.is_playing() && something;
         if waiting && self.takes_the_floor(can, now) {
             // First resume interrupted message if any
             if self.player.has_interrupted() {
@@ -480,7 +481,7 @@ impl GroupQueueRuntime {
         if !self.player.is_playing() {
             self.status = if self.recorder.is_recording() {
                 RuntimeStatus::Recording
-            } else if !self.queue.is_empty() {
+            } else if something {
                 RuntimeStatus::Waiting {
                     queued: self.queue.len(),
                 }
@@ -704,5 +705,57 @@ mod tests {
         alone.clear_queue();
         alone.tick_output(&mut out, at(100));
         assert_eq!(alone.scheduler.state(), NodeState::Idle);
+    }
+
+    #[test]
+    fn a_message_that_was_cut_goes_on_and_one_that_was_stopped_does_not() {
+        let mut cfg = test_cfg();
+        cfg.protocol.csma_wait_ms = 0;
+        cfg.my_slot = SlotId(2);
+        cfg.interrupt_policy = InterruptPolicy::Hard;
+        let start = || {
+            let mut rt = GroupQueueRuntime::new(cfg.clone(), PriorityTable::flat(4));
+            let message = VoiceMessage {
+                id: 0,
+                samples: vec![0.2; 480_000],
+                sample_rate: 48_000,
+                recorded_at: Instant::now(),
+            };
+            rt.queue.push(message).expect("there is room");
+            rt
+        };
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let until = |rt: &mut GroupQueueRuntime, from: u64, to: u64| {
+            let mut out = vec![0.0f32; 480];
+            (from..to).step_by(10).any(|ms| {
+                rt.monitor.update(&DetectionFrame::default(), at(ms));
+                rt.tick_output(&mut out, at(ms));
+                rt.player.is_playing()
+            })
+        };
+        let mut cut = start();
+        assert!(until(&mut cut, 0, 100));
+        let other = DetectionFrame {
+            active_slots: vec![SlotId(1)],
+            ..Default::default()
+        };
+        cut.monitor.update(&other, at(110));
+        cut.tick_output(&mut vec![0.0; 480], at(110));
+        assert!(!cut.player.is_playing() && cut.queue.is_empty());
+        assert!(until(&mut cut, 120, 20_000), "it goes on by itself");
+
+        for stop in [true, false] {
+            let mut rt = start();
+            assert!(until(&mut rt, 0, 100));
+            if stop {
+                rt.stop_playback();
+            } else {
+                rt.monitor.update(&other, at(110));
+                rt.tick_output(&mut vec![0.0; 480], at(110));
+                rt.clear_queue();
+            }
+            assert!(!until(&mut rt, 120, 20_000), "{stop}");
+        }
     }
 }
