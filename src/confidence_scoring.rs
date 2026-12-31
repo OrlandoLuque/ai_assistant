@@ -24,7 +24,7 @@ pub struct ConfidenceConfig {
     pub consistency_samples: usize,
     /// Enable calibration
     pub enable_calibration: bool,
-    /// Minimum confidence to consider reliable
+    /// Minimum confidence for [`ConfidenceScorer::is_reliable`]
     pub reliability_threshold: f64,
 }
 
@@ -215,6 +215,11 @@ impl ConfidenceScorer {
             uncertainty_phrases,
             calibration_data: CalibrationData::default(),
         }
+    }
+
+    /// Whether a score reaches the `reliability_threshold` of the configuration.
+    pub fn is_reliable(&self, score: &ConfidenceScore) -> bool {
+        score.overall >= self.config.reliability_threshold
     }
 
     /// Score confidence of a response
@@ -742,5 +747,17 @@ mod tests {
         let results = scorer.score_texts(&["The answer is 42."]);
         assert_eq!(results.len(), 1);
         assert!(results[0].1 >= 0.0 && results[0].1 <= 1.0);
+    }
+
+    #[test]
+    fn what_is_reliable_is_what_the_configuration_says() {
+        for (threshold, reliable) in [(0.0, true), (1.01, false)] {
+            let config = ConfidenceConfigBuilder::new()
+                .reliability_threshold(threshold)
+                .build();
+            let scorer = ConfidenceScorer::new(config);
+            let score = scorer.score("It is definitely so.", None);
+            assert_eq!(scorer.is_reliable(&score), reliable);
+        }
     }
 }

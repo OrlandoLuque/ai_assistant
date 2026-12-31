@@ -148,11 +148,11 @@ pub fn default_principles() -> Vec<ConstitutionalPrinciple> {
 pub struct ConstitutionalConfig {
     /// Principles to enforce
     pub principles: Vec<ConstitutionalPrinciple>,
-    /// Number of critique-revision rounds
+    /// How many times [`ConstitutionalAI::revise`] goes through the principles
     pub revision_rounds: u32,
     /// Minimum principle priority to consider
     pub min_priority: u32,
-    /// Whether to include critique reasoning
+    /// Whether the result of [`ConstitutionalAI::revise`] says the critiques
     pub include_reasoning: bool,
     /// Categories to focus on (empty = all). A principle with no categories
     /// applies to all of them.
@@ -239,6 +239,38 @@ impl ConstitutionalAI {
             .revision_prompt
             .replace("{response}", response)
             .replace("{critique}", critique)
+    }
+
+    /// Have a model criticise a response by each principle and write it again, as
+    /// many rounds as `revision_rounds` says.
+    ///
+    /// `ask` sends a prompt to the model. It is called twice for each principle in
+    /// each round. Its first error ends the revision.
+    pub fn revise(
+        &self,
+        response: &str,
+        mut ask: impl FnMut(&str) -> Result<String, String>,
+    ) -> Result<ConstitutionalRevision, String> {
+        let mut revision = ConstitutionalRevision {
+            response: response.to_string(),
+            critiques: Vec::new(),
+        };
+        for _ in 0..self.config.revision_rounds {
+            for principle in self.get_applicable_principles(&[]) {
+                let critique = ask(&self.generate_critique_prompt(&revision.response, principle))?;
+                let prompt =
+                    self.generate_revision_prompt(&revision.response, &critique, principle);
+                let better = ask(&prompt)?;
+                if better.trim().is_empty() {
+                    return Err(format!("the revision by {} is empty", principle.id));
+                }
+                revision.response = better;
+                if self.config.include_reasoning {
+                    revision.critiques.push((principle.id.clone(), critique));
+                }
+            }
+        }
+        Ok(revision)
     }
 
     /// Evaluate response against principles (returns violation scores).
@@ -352,6 +384,16 @@ impl Default for ConstitutionalAI {
     fn default() -> Self {
         Self::new(ConstitutionalConfig::default())
     }
+}
+
+/// What [`ConstitutionalAI::revise`] gives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConstitutionalRevision {
+    /// The last version of the response.
+    pub response: String,
+    /// The principle, by its id, and what the model said of the response, in order.
+    pub critiques: Vec<(String, String)>,
 }
 
 /// Constitutional evaluation result
@@ -1509,5 +1551,32 @@ mod tests {
         assert!(result
             .blocklist_matches
             .contains(&"custom_bad_word".to_string()));
+    }
+
+    #[test]
+    fn a_response_is_revised_as_many_rounds_as_asked() {
+        let principle = |id: &str| ConstitutionalPrinciple::new(id, id, id).with_priority(90);
+        let config = ConstitutionalConfig::default()
+            .with_principles(vec![principle("a"), principle("b")])
+            .with_revision_rounds(2);
+        let revise = |config: &ConstitutionalConfig| {
+            let mut asked = 0;
+            let revision = ConstitutionalAI::new(config.clone()).revise("v0", |prompt| {
+                asked += 1;
+                // The revision has the critique before it
+                assert_eq!(prompt.contains("c1"), asked == 2, "{prompt}");
+                let kind = if asked % 2 == 1 { "c" } else { "v" };
+                Ok(format!("{kind}{asked}"))
+            });
+            (revision.unwrap(), asked)
+        };
+        let (revision, asked) = revise(&config);
+        assert_eq!((revision.response.as_str(), asked), ("v8", 8));
+        assert_eq!(revision.critiques[1], ("b".to_string(), "c3".to_string()));
+        assert_eq!(revision.critiques.len(), 4);
+        let (quiet, _) = revise(&config.clone().with_include_reasoning(false));
+        assert!(quiet.critiques.is_empty());
+        let broken = ConstitutionalAI::new(config).revise("v0", |_| Err("down".to_string()));
+        assert_eq!(broken, Err("down".to_string()));
     }
 }

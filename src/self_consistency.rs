@@ -23,9 +23,10 @@ pub struct ConsistencyConfig {
     pub temperature: f32,
     /// Minimum agreement ratio for consensus
     pub min_consensus: f64,
-    /// Enable parallel sampling
+    /// Whether [`ConsistencyChecker::check_parallel`] asks for all the samples at once
     pub parallel: bool,
-    /// Timeout per sample
+    /// Longest that a sample may take. One that takes longer does not count: it is not
+    /// interrupted, because the function that asks the model is yours.
     pub sample_timeout: Duration,
     /// Similarity threshold for grouping answers
     pub similarity_threshold: f64,
@@ -99,6 +100,28 @@ pub struct ConsistencyChecker {
     config: ConsistencyConfig,
 }
 
+impl ConsistencyConfig {
+    /// Ask for the sample `index`.
+    fn sample(&self, index: usize, ask: impl FnOnce(f32) -> Result<String, String>) -> Sample {
+        let start = Instant::now();
+        let mut result = ask(self.temperature);
+        let duration = start.elapsed();
+        if duration > self.sample_timeout {
+            let limit = self.sample_timeout;
+            result = Err(format!(
+                "the sample took {duration:?}, and it may take {limit:?}"
+            ));
+        }
+        Sample {
+            index,
+            duration,
+            success: result.is_ok(),
+            error: result.as_ref().err().cloned(),
+            response: result.unwrap_or_default(),
+        }
+    }
+}
+
 impl ConsistencyChecker {
     /// Create a new consistency checker
     pub fn new(config: ConsistencyConfig) -> Self {
@@ -111,36 +134,48 @@ impl ConsistencyChecker {
         F: Fn(&str, &str, f32) -> Result<String, String>,
     {
         let start = Instant::now();
-        let mut samples = Vec::with_capacity(self.config.num_samples);
+        let samples = (0..self.config.num_samples)
+            .map(|i| {
+                self.config
+                    .sample(i, |temperature| generate(prompt, model, temperature))
+            })
+            .collect();
+        self.judge(prompt, samples, start)
+    }
 
-        // Generate samples
-        for i in 0..self.config.num_samples {
-            let sample_start = Instant::now();
-            let result = generate(prompt, model, self.config.temperature);
-            let duration = sample_start.elapsed();
-
-            match result {
-                Ok(response) => {
-                    samples.push(Sample {
-                        index: i,
-                        response,
-                        duration,
-                        success: true,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    samples.push(Sample {
-                        index: i,
-                        response: String::new(),
-                        duration,
-                        success: false,
-                        error: Some(e),
-                    });
-                }
-            }
+    /// Check self-consistency of a prompt with a function that can be called from
+    /// several threads: with `parallel`, all the samples are asked for at once.
+    pub fn check_parallel<F>(&self, prompt: &str, model: &str, generate: F) -> ConsistencyResult
+    where
+        F: Fn(&str, &str, f32) -> Result<String, String> + Sync,
+    {
+        if !self.config.parallel {
+            return self.check(prompt, model, generate);
         }
+        let start = Instant::now();
+        let ask = |temperature: f32| generate(prompt, model, temperature);
+        let samples = std::thread::scope(|scope| {
+            let ask = &ask;
+            let running: Vec<_> = (0..self.config.num_samples)
+                .map(|i| scope.spawn(move || self.config.sample(i, ask)))
+                .collect();
+            let done = running.into_iter().enumerate();
+            done.map(|(index, sample)| {
+                sample.join().unwrap_or_else(|_| Sample {
+                    index,
+                    duration: start.elapsed(),
+                    success: false,
+                    error: Some("the function that asks the model panicked".to_string()),
+                    response: String::new(),
+                })
+            })
+            .collect()
+        });
+        self.judge(prompt, samples, start)
+    }
 
+    /// What a group of samples agree on.
+    fn judge(&self, prompt: &str, samples: Vec<Sample>, start: Instant) -> ConsistencyResult {
         // Group similar answers
         let successful_count = samples.iter().filter(|s| s.success).count();
         let successful_refs: Vec<_> = samples.iter().filter(|s| s.success).collect();
@@ -304,31 +339,14 @@ impl VotingConsistency {
         let mut samples = Vec::new();
 
         for i in 0..self.config.num_samples {
-            let sample_start = Instant::now();
-            match generate(prompt, model, self.config.temperature) {
-                Ok(response) => {
-                    // Extract the answer (first word or line)
-                    let answer = extract_categorical_answer(&response);
-                    *votes.entry(answer.clone()).or_insert(0) += 1;
-
-                    samples.push(Sample {
-                        index: i,
-                        response,
-                        duration: sample_start.elapsed(),
-                        success: true,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    samples.push(Sample {
-                        index: i,
-                        response: String::new(),
-                        duration: sample_start.elapsed(),
-                        success: false,
-                        error: Some(e),
-                    });
-                }
+            let ask = |temperature: f32| generate(prompt, model, temperature);
+            let sample = self.config.sample(i, ask);
+            if sample.success {
+                // Extract the answer (first word or line)
+                let answer = extract_categorical_answer(&sample.response);
+                *votes.entry(answer).or_insert(0) += 1;
             }
+            samples.push(sample);
         }
 
         // Find winner
@@ -926,5 +944,48 @@ mod tests {
             result.groups.len() > 1,
             "Should have multiple groups for divergent answers"
         );
+    }
+
+    #[test]
+    fn a_sample_that_takes_too_long_does_not_count() {
+        let config = ConsistencyConfigBuilder::new()
+            .samples(2)
+            .timeout(Duration::from_millis(5))
+            .build();
+        let slow = |_: &str, _: &str, _: f32| {
+            std::thread::sleep(Duration::from_millis(20));
+            Ok("yes".to_string())
+        };
+        let checked = ConsistencyChecker::new(config.clone()).check("p", "m", slow);
+        assert_eq!((checked.samples.len(), checked.successful_samples), (2, 0));
+        let voted = VotingConsistency::new(config).vote("p", "m", slow);
+        assert!(voted.samples.iter().all(|s| !s.success));
+    }
+
+    #[test]
+    fn the_samples_are_asked_for_at_once_if_the_configuration_says_so() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for parallel in [true, false] {
+            let config = ConsistencyConfigBuilder::new()
+                .samples(3)
+                .parallel(parallel);
+            let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let checker = ConsistencyChecker::new(config.build());
+            let result = checker.check_parallel("p", "m", |_, _, _| {
+                let there = now.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(there, Ordering::SeqCst);
+                // The three meet here, or time passes
+                for _ in 0..if parallel { 10_000 } else { 5 } {
+                    if most.load(Ordering::SeqCst) == 3 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                now.fetch_sub(1, Ordering::SeqCst);
+                Ok("yes".to_string())
+            });
+            assert_eq!(result.successful_samples, 3);
+            assert_eq!(most.into_inner(), if parallel { 3 } else { 1 });
+        }
     }
 }

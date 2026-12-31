@@ -1275,9 +1275,10 @@ pub use content_encryption::{
 pub use advanced_guardrails::{
     default_principles, AttackDetectionResult, AttackDetector, AttackType, BiasConfig,
     BiasDetectionResult, BiasDetector, BiasDimension, BiasOccurrence, ConstitutionalAI,
-    ConstitutionalConfig, ConstitutionalEvaluation, ConstitutionalPrinciple, DetectedAttack,
-    FullSafetyCheck, GuardrailsManager, InputCheckResult, OutputCheckResult, PrincipleViolation,
-    ToxicityCategory, ToxicityConfig, ToxicityDetector, ToxicityResult,
+    ConstitutionalConfig, ConstitutionalEvaluation, ConstitutionalPrinciple,
+    ConstitutionalRevision, DetectedAttack, FullSafetyCheck, GuardrailsManager, InputCheckResult,
+    OutputCheckResult, PrincipleViolation, ToxicityCategory, ToxicityConfig, ToxicityDetector,
+    ToxicityResult,
 };
 
 #[cfg(feature = "security")]

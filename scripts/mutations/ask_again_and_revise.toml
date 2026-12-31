@@ -1,0 +1,24 @@
+# Las muestras y las revisiones son las pedidas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/ask_again_and_revise.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/self_consistency.rs"
+invariant = "a la vez, si se dice"
+before = '''if !self.config.parallel {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_samples_are_asked"
+
+[[mutation]]
+id = "M2"
+file = "src/advanced_guardrails.rs"
+invariant = "las vueltas pedidas"
+before = '''for _ in 0..self.config.revision_rounds {'''
+after = '''for _ in 0..1 {'''
+occurrences = 1
+filter = "a_response_is_revised"

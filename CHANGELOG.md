@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v628 (2026-12-31) - V744: las muestras de la autoconsistencia iban una a una (0.2.711)
+
+Y sin plazo, y una respuesta se revisaba una sola vez pidieran las que pidieran.
+
+### Que cambia
+
+- Van a la vez si se dice, y la que tarda de mas no cuenta.
+- La revision da las vueltas de `revision_rounds`, y explica por que si se pide.
+
+**Verificacion:** 2 mutaciones (`ask_again_and_revise`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v627 (2026-12-31) - V743: una ventana de contexto en la que nada cabia no acababa nunca (0.2.710)
 
 El bucle quitaba mensajes que no podia quitar.
