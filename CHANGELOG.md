@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v473 (2026-12-31) - V589: pedir aprobacion para un mensaje consultaba a alguien que lo aprueba todo (0.2.556)
+
+`send_message_with_approval(mensaje, false)` creaba una puerta que dice que si a
+todo y le preguntaba a ella: `true` y `false` hacian lo mismo.
+
+### Que cambia
+
+- Con `false` pregunta a la persona que hay detras del gestor de interaccion. Si
+  no hay a quien preguntar es un error, y sale antes de llamar al modelo.
+- `send_message_with_gate` recibe la puerta que se quiera usar.
+- Una respuesta denegada no se devuelve **ni se queda en la conversacion**: antes
+  se guardaba antes de preguntar, y el modelo seguia a partir de lo denegado.
+- Dos preguntas hechas en el mismo milisegundo tenian el mismo identificador, y
+  contestar a una contestaba a las dos. Una aprobacion entre ellas.
+- `SandboxValidator::export_audit` escribia el JSON a mano: un motivo con una
+  barra invertida, como cualquier ruta de Windows, lo dejaba ilegible.
+
+### Cambio que rompe
+
+Con `false` y sin nadie a quien preguntar, donde antes habia respuesta ahora hay
+un error.
+
+**Verificacion:** 4 pruebas nuevas. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v472 (2026-12-31) - V588: quien pedia firmar con SHA-512 recibia una firma SHA-256, y una peticion fechada en el futuro no caducaba (0.2.555)
 
 `SignatureAlgorithm::HmacSha512` firmaba con HMAC-SHA256. Y `verify` calculaba la

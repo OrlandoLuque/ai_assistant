@@ -9424,12 +9424,13 @@ let result = assistant.generate_with_grammar(grammar, "Generate a person record"
 // Output is guaranteed to match the grammar
 
 // --- HITL approval gate ---
-// Require human approval before executing tool calls
+// Ask a person before the message is sent to the model
 let response = assistant.send_message_with_approval(
     "Delete all files in /tmp",
-    false, // auto_approve = false -> requires manual approval
+    false, // auto_approve = false -> the interaction manager is asked
 );
-// The assistant pauses and waits for human review of the proposed action
+// With no interaction manager set there is nobody to ask, and that is an error
+assert!(response.is_err());
 
 // --- MCP client integration ---
 // Connect to a remote MCP server and discover its tools

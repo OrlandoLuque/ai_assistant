@@ -257,22 +257,26 @@ impl SandboxValidator {
 
     /// Export audit log as JSON.
     pub fn export_audit(&self) -> String {
-        let entries: Vec<String> = self.audit_log.iter().map(|e| {
-            format!(
-                r#"  {{"timestamp":{},"action_type":"{:?}","target":"{}","decision":"{:?}","risk":"{:?}"{}}}"#,
-                e.timestamp,
-                e.action.action_type,
-                e.action.target.replace('\\', "\\\\").replace('"', "\\\""),
-                e.decision,
-                e.risk,
-                if let Some(ref r) = e.reason {
-                    format!(r#","reason":"{}""#, r.replace('"', "\\\""))
-                } else {
-                    String::new()
+        // Until V589 this was written by hand, and a reason with a backslash ---
+        // any Windows path --- made the whole log something no parser reads.
+        let entries: Vec<serde_json::Value> = self
+            .audit_log
+            .iter()
+            .map(|e| {
+                let mut entry = serde_json::json!({
+                    "timestamp": e.timestamp,
+                    "action_type": format!("{:?}", e.action.action_type),
+                    "target": e.action.target,
+                    "decision": format!("{:?}", e.decision),
+                    "risk": format!("{:?}", e.risk),
+                });
+                if let Some(ref reason) = e.reason {
+                    entry["reason"] = serde_json::json!(reason);
                 }
-            )
-        }).collect();
-        format!("[\n{}\n]", entries.join(",\n"))
+                entry
+            })
+            .collect();
+        serde_json::to_string_pretty(&entries).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// Clear the audit log.
@@ -307,6 +311,17 @@ mod tests {
     use crate::agent_policy::{
         AgentPolicyBuilder, AutoApproveAll, AutoDenyAll, AutonomyLevel, InternetMode,
     };
+
+    #[test]
+    fn the_exported_audit_is_json_whatever_the_paths_look_like() {
+        let mut sandbox = SandboxValidator::new(AgentPolicyBuilder::new().build());
+        let path = "C:\\Users\\ana\\\"x\"\nnew.txt";
+        let _ = sandbox.validate_file_write(path);
+        let json: serde_json::Value =
+            serde_json::from_str(&sandbox.export_audit()).expect("valid JSON");
+        assert_eq!(json[0]["target"], path);
+        assert!(json[0]["reason"].is_string());
+    }
 
     #[test]
     fn test_validate_file_read_allowed() {

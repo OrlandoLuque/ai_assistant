@@ -347,7 +347,11 @@ impl BufferedInteractionHandler {
 
 impl UserInteractionHandler for BufferedInteractionHandler {
     fn ask_user(&self, agent_name: &str, query: UserQuery) -> UserResponse {
-        let id = format!("q-{}-{}", agent_name, now_millis() % 1_000_000);
+        let id = format!(
+            "q-{}-{}",
+            agent_name,
+            crate::unique_name::tag_at(now_millis().into())
+        );
         let pending = PendingQuery {
             id: id.clone(),
             agent_name: agent_name.to_string(),
@@ -504,7 +508,14 @@ impl InteractionManager {
 
     /// Submit a query without blocking. Returns query_id for later retrieval.
     pub fn ask_async(&self, agent_name: &str, query: UserQuery) -> String {
-        let id = format!("iq-{}-{}", agent_name, now_millis() % 1_000_000);
+        // Not the clock alone: until V589 two questions asked in the same
+        // millisecond had one id, and the answer to either was the answer to
+        // both --- an approval among them.
+        let id = format!(
+            "iq-{}-{}",
+            agent_name,
+            crate::unique_name::tag_at(now_millis().into())
+        );
         let pending = PendingQuery {
             id: id.clone(),
             agent_name: agent_name.to_string(),
@@ -633,6 +644,21 @@ mod tests {
             |_, _, _| {},
         );
         Arc::new(InteractionManager::new(Arc::new(handler), 5))
+    }
+
+    #[test]
+    fn two_questions_asked_at_once_have_an_answer_each() {
+        let manager = InteractionManager::new(Arc::new(AutoApproveHandler::default()), 60);
+        let ids: Vec<String> = (0..50)
+            .map(|n| manager.ask_async("agent", UserQuery::confirmation(format!("delete {n}?"))))
+            .collect();
+        assert_eq!(manager.pending_queries().len(), 50);
+        assert!(manager.respond(&ids[0], UserResponse::Confirmed(true)));
+        assert!(manager.get_response(&ids[0]).is_some());
+        assert!(
+            manager.get_response(&ids[1]).is_none(),
+            "nobody answered this one"
+        );
     }
 
     #[test]

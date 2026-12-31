@@ -2449,11 +2449,47 @@ ws ::= " "*"#;
 
     #[cfg(feature = "hitl")]
     #[test]
-    fn test_send_message_with_approval_manual_gate() {
+    fn without_anybody_to_ask_the_model_is_not_even_called() {
         let mut ai = AiAssistant::new();
-        let result = ai.send_message_with_approval("Test message", false);
-        // Will fail because no LLM server is running
-        assert!(result.is_err());
+        ai.set_llm_provider(std::sync::Arc::new(crate::MockLlmProvider::new(
+            "an answer",
+        )));
+        let err = ai.send_message_with_approval("Hello", false).unwrap_err();
+        // Until V589: Ok("an answer"), approved by a gate that says yes to all.
+        assert!(err.to_string().contains("nobody to ask"), "{err}");
+        assert_eq!(
+            ai.send_message_with_approval("Hello", true).unwrap(),
+            "an answer"
+        );
+    }
+
+    #[cfg(feature = "hitl")]
+    #[test]
+    fn what_the_gate_denies_is_neither_returned_nor_remembered() {
+        use crate::hitl::{ApprovalDecision, CallbackApprovalGate};
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(std::sync::Arc::new(crate::MockLlmProvider::new(
+            "a bad idea",
+        )));
+        for (decision, expected) in [
+            (
+                ApprovalDecision::Deny {
+                    reason: "no".into(),
+                },
+                false,
+            ),
+            (ApprovalDecision::Timeout, false),
+            (ApprovalDecision::Approve, true),
+        ] {
+            let before = ai.conversation.len();
+            let gate = CallbackApprovalGate::new("test", move |request| {
+                assert!(request.context.contains("a bad idea"));
+                decision.clone()
+            });
+            assert_eq!(ai.send_message_with_gate("Hello", &gate).is_ok(), expected);
+            let added = ai.conversation.len() - before;
+            assert_eq!(added, if expected { 2 } else { 0 });
+        }
     }
 
     #[cfg(feature = "hitl")]

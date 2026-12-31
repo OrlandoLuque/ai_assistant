@@ -479,31 +479,61 @@ impl AiAssistant {
 
     /// Send a message with an optional HITL approval gate.
     ///
-    /// When `auto_approve` is `true`, the message is sent and the response
-    /// returned directly. When `false`, the method simulates a HITL approval
-    /// gate by creating an [`crate::hitl::ApprovalRequest`] and logging it to an
-    /// [`crate::hitl::ApprovalLog`] before returning the response.
+    /// With `auto_approve` the answer is returned without asking. Without it a
+    /// person has to approve: the one behind the assistant's interaction
+    /// manager. If there is nobody to ask it is an error, before the model is
+    /// called; to bring your own way of asking, use
+    /// [`send_message_with_gate`](Self::send_message_with_gate).
     ///
-    /// The approval request records the prompt as the tool name and the
-    /// response as context, providing a full audit trail of LLM interactions.
-    ///
-    /// # Arguments
-    /// * `message` - The user message to send
-    /// * `auto_approve` - If true, skip the approval gate
+    /// Until V589 `false` asked a gate that approves everything, so both values
+    /// did the same.
     ///
     /// # Errors
-    /// Returns `AiError` if the LLM call fails.
+    /// Returns `AiError` if the LLM call fails, if there is nobody to ask, or if
+    /// the answer is not approved.
     #[cfg(feature = "hitl")]
     pub fn send_message_with_approval(
         &mut self,
         message: &str,
         auto_approve: bool,
     ) -> Result<String, crate::error::AiError> {
-        use crate::hitl::{
-            ApprovalDecision, ApprovalLog, ApprovalLogEntry, ApprovalRequest, AutoApproveGate,
-            HitlApprovalGate, ImpactLevel,
-        };
-        use std::collections::HashMap as HitlHashMap;
+        if auto_approve {
+            return self.send_message_with_gate(message, &crate::hitl::AutoApproveGate);
+        }
+        #[cfg(feature = "autonomous")]
+        if let Some(manager) = self.interaction_manager.clone() {
+            use crate::hitl::ApprovalDecision;
+            use crate::user_interaction::{UserQuery, UserResponse};
+            let gate = crate::hitl::CallbackApprovalGate::new("interaction", move |request| {
+                let question = format!("Return this answer? {}", request.context);
+                match manager.ask("ai_assistant", UserQuery::confirmation(question)) {
+                    UserResponse::Confirmed(true) => ApprovalDecision::Approve,
+                    _ => ApprovalDecision::Deny {
+                        reason: "the person asked did not approve it".to_string(),
+                    },
+                }
+            });
+            return self.send_message_with_gate(message, &gate);
+        }
+        Err(crate::error::AiError::Other(
+            "Approval is required and there is nobody to ask: set an interaction manager, or \
+             use send_message_with_gate"
+                .to_string(),
+        ))
+    }
+
+    /// Send a message and return the answer only if `gate` approves it.
+    ///
+    /// The gate sees the message and the answer. An answer it does not approve
+    /// is not returned and does not stay in the conversation: until V589 it was
+    /// recorded before asking, and the model went on from what had been denied.
+    #[cfg(feature = "hitl")]
+    pub fn send_message_with_gate(
+        &mut self,
+        message: &str,
+        gate: &dyn crate::hitl::HitlApprovalGate,
+    ) -> Result<String, crate::error::AiError> {
+        use crate::hitl::{ApprovalDecision, ApprovalRequest, ImpactLevel};
 
         // 1. Send the message to the LLM synchronously with context budget allocation
         let hitl_intent = self.classify_intent_for_budget(message);
@@ -533,47 +563,37 @@ impl AiAssistant {
             .generate(&conversation, &system_prompt)
             .map_err(|e| crate::error::AiError::Other(format!("LLM generation failed: {}", e)))?;
 
-        // 2. Record in conversation
+        // 2. Ask, before anything is recorded
+        let request = ApprovalRequest::new(
+            format!("msg-{}", self.conversation.len()),
+            "send_message",
+            std::collections::HashMap::new(),
+            "ai_assistant",
+            format!("User message: {message}; LLM response: {response}"),
+            ImpactLevel::Low,
+        );
+        let decision = gate
+            .request_approval(&request)
+            .map_err(|e| crate::error::AiError::Other(format!("HITL gate error: {e}")))?;
+        let refused = match decision {
+            ApprovalDecision::Approve => None,
+            ApprovalDecision::Deny { reason } => Some(reason),
+            // Modified arguments mean nothing here, and a gate that ran out of
+            // time has not said yes.
+            other => Some(format!("the gate answered {other:?}")),
+        };
+        if let Some(reason) = refused {
+            return Err(crate::error::AiError::Other(format!(
+                "Message denied by HITL gate {:?}: {reason}",
+                gate.name()
+            )));
+        }
+
+        // 3. Record in conversation
         self.conversation
             .push(crate::messages::ChatMessage::user(message));
         self.conversation
             .push(crate::messages::ChatMessage::assistant(&response));
-
-        // 3. Apply approval gate
-        if !auto_approve {
-            let request = ApprovalRequest::new(
-                format!("msg-{}", self.conversation.len()),
-                "send_message",
-                HitlHashMap::new(),
-                "ai_assistant",
-                format!("User message: {}; LLM response: {}", message, response),
-                ImpactLevel::Low,
-            );
-
-            let gate = AutoApproveGate;
-            let decision = gate
-                .request_approval(&request)
-                .map_err(|e| crate::error::AiError::Other(format!("HITL gate error: {}", e)))?;
-
-            // Log the decision
-            let mut log = ApprovalLog::new(1000);
-            log.record(ApprovalLogEntry {
-                request,
-                decision: decision.clone(),
-                gate_name: gate.name().to_string(),
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            });
-
-            if let ApprovalDecision::Deny { reason } = decision {
-                return Err(crate::error::AiError::Other(format!(
-                    "Message denied by HITL gate: {}",
-                    reason
-                )));
-            }
-        }
 
         Ok(response)
     }
