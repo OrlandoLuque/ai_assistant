@@ -35,7 +35,7 @@ pub struct DeviceState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HomeConfig {
-    /// Backend type: "home_assistant", "generic_rest", "mqtt_bridge".
+    /// What [`HomeConfig::open`] opens: `home_assistant`, `openhab` or `mqtt`.
     pub backend_type: String,
     /// Base URL (e.g., "http://homeassistant.local:8123").
     pub base_url: String,
@@ -94,6 +94,89 @@ pub trait HomeBackend: Send + Sync {
     /// List automations.
     fn list_automations(&self) -> Result<Vec<DeviceState>, String>;
 }
+
+impl HomeConfig {
+    /// The backend that `backend_type` says, for [`register_home_tools`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::home_automation::HomeConfig::open`].
+    pub fn open(&self) -> Result<Arc<Mutex<dyn HomeBackend>>, String> {
+        if self.backend_type == "home_assistant" {
+            return Ok(Arc::new(Mutex::new(HomeAssistantBackend::new(self))));
+        }
+        let config = crate::home_automation::HomeConfig::default()
+            .with_backend_type(self.backend_type.clone())
+            .with_base_url(self.base_url.clone())
+            .with_token(self.token.clone())
+            .with_verify_ssl(self.verify_ssl)
+            .with_timeout_secs(self.timeout_secs);
+        Ok(Arc::new(Mutex::new(Opened(config.open()?))))
+    }
+}
+
+/// A backend of [`crate::home_automation`] for the tools of this module.
+struct Opened(Box<dyn crate::home_automation::HomeBackend>);
+
+/// The two modules have the same trait, each with its own `DeviceState`.
+macro_rules! same_backend {
+    ($trait:path, $state:ident, $other:ident, $who:ty, $inner:ident => $call:expr) => {
+        impl $trait for $who {
+            fn list_devices(&self, domain: Option<&str>) -> Result<Vec<$state>, String> {
+                let $inner = self;
+                Ok($call
+                    .list_devices(domain)?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect())
+            }
+            fn get_device(&self, entity_id: &str) -> Result<$state, String> {
+                let $inner = self;
+                $call.get_device(entity_id).map(Into::into)
+            }
+            fn call_service(
+                &self,
+                domain: &str,
+                service: &str,
+                entity_id: &str,
+                data: Option<&serde_json::Value>,
+            ) -> Result<serde_json::Value, String> {
+                let $inner = self;
+                $call.call_service(domain, service, entity_id, data)
+            }
+            fn list_scenes(&self) -> Result<Vec<$state>, String> {
+                let $inner = self;
+                Ok($call.list_scenes()?.into_iter().map(Into::into).collect())
+            }
+            fn list_automations(&self) -> Result<Vec<$state>, String> {
+                let $inner = self;
+                Ok($call
+                    .list_automations()?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect())
+            }
+        }
+
+        impl From<$other> for $state {
+            fn from(device: $other) -> Self {
+                Self {
+                    entity_id: device.entity_id,
+                    name: device.name,
+                    state: device.state,
+                    attributes: device.attributes,
+                    last_changed: device.last_changed,
+                }
+            }
+        }
+    };
+}
+type HomeDevice = crate::home_automation::DeviceState;
+same_backend!(HomeBackend, DeviceState, HomeDevice, Opened, it => it.0);
+same_backend!(
+    crate::home_automation::HomeBackend, HomeDevice, DeviceState, HomeAssistantBackend,
+    it => (it as &dyn HomeBackend)
+);
 
 // ============================================================================
 // Home Assistant Backend
@@ -1223,5 +1306,55 @@ mod tests {
         // Should fall back to heuristic (not crash)
         assert_eq!(result.action, "turn_off");
         assert_eq!(result.target, "light.kitchen");
+    }
+
+    #[test]
+    fn the_backend_that_was_said_is_the_one_opened() {
+        let open = |kind: &str, url: &str| {
+            let config = HomeConfig {
+                backend_type: kind.to_string(),
+                base_url: url.to_string(),
+                timeout_secs: 5,
+                ..Default::default()
+            };
+            config.open()
+        };
+        let refused = |kind: &str, url: &str| open(kind, url).err().unwrap_or_default();
+        assert!(refused("generic_rest", "http://localhost").contains("openhab"));
+        assert!(refused("mqtt", "mqtts://localhost:8883").is_empty());
+        let config = HomeConfig {
+            backend_type: "mqtt".to_string(),
+            token: "t".to_string(),
+            ..Default::default()
+        };
+        assert!(config.open().is_err(), "MQTT has no token");
+
+        // The answer of a device of each: only the right one asks for it so.
+        let asked = |kind: &str, answer: &str| {
+            use std::io::{BufRead, BufReader, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let answer = answer.to_string();
+            let served = std::thread::spawn(move || {
+                let (mut client, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(client.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                let _ = lines.find(|line| line.as_ref().is_ok_and(|l| l.is_empty()));
+                let size = answer.len();
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n\r\n{answer}"
+                )
+                .unwrap();
+                first
+            });
+            let backend = open(kind, &url).unwrap();
+            let listed = backend.lock().unwrap().list_devices(None);
+            (served.join().unwrap(), listed.unwrap().len())
+        };
+        let (path, _) = asked("home_assistant", "[]");
+        assert!(path.starts_with("GET /api/states "), "{path}");
+        let (path, _) = asked("openhab", "[]");
+        assert!(path.starts_with("GET /rest/items"), "{path}");
     }
 }

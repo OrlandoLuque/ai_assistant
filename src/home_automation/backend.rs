@@ -16,7 +16,9 @@ pub struct DeviceState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct HomeConfig {
+    /// What [`HomeConfig::open`] opens: `home_assistant`, `openhab` or `mqtt`.
     pub backend_type: String,
+    /// The address of the server, or of the MQTT broker.
     pub base_url: String,
     #[serde(skip_serializing)]
     pub token: String,
@@ -40,6 +42,58 @@ impl Default for HomeConfig {
             token: String::new(),
             verify_ssl: true,
             timeout_secs: 10,
+        }
+    }
+}
+
+impl HomeConfig {
+    /// The backend that `backend_type` says, with the rest of the settings.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such type, or it cannot do what is set here: MQTT does not
+    /// use a token, and always verifies the certificate. For the rest of its
+    /// settings, and for CoAP, whose devices are registered one by one, make the
+    /// backend itself.
+    pub fn open(&self) -> Result<Box<dyn HomeBackend>, String> {
+        match self.backend_type.as_str() {
+            #[cfg(feature = "tools")]
+            "home_assistant" => {
+                let config = crate::mcp_home_tools::HomeConfig {
+                    backend_type: self.backend_type.clone(),
+                    base_url: self.base_url.clone(),
+                    token: self.token.clone(),
+                    verify_ssl: self.verify_ssl,
+                    timeout_secs: self.timeout_secs,
+                };
+                let backend = crate::mcp_home_tools::HomeAssistantBackend::new(&config);
+                Ok(Box::new(backend))
+            }
+            #[cfg(not(feature = "tools"))]
+            "home_assistant" => Err("Home Assistant needs the `tools` feature".to_string()),
+            "openhab" => {
+                let token = Some(self.token.clone()).filter(|token| !token.is_empty());
+                let config = super::OpenHabConfig::default()
+                    .with_base_url(self.base_url.clone())
+                    .with_api_token(token)
+                    .with_timeout_secs(self.timeout_secs)
+                    .with_verify_ssl(self.verify_ssl);
+                Ok(Box::new(super::OpenHabBackend::new(config)?))
+            }
+            "mqtt" | "mqtt_bridge" => {
+                if !self.token.is_empty() || !self.verify_ssl {
+                    return Err(
+                        "MQTT takes its login from MqttConfig, not a token, and always \
+                                verifies the certificate"
+                            .to_string(),
+                    );
+                }
+                let config = super::MqttConfig::default().with_broker_url(self.base_url.clone());
+                Ok(Box::new(super::MqttHomeBackend::new(config)?))
+            }
+            other => Err(format!(
+                "no home backend '{other}': home_assistant, openhab or mqtt"
+            )),
         }
     }
 }

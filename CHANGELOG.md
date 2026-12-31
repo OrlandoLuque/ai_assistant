@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v642 (2026-12-31) - V758: `backend_type` decia que casa abrir y siempre se abria Home Assistant (0.2.725)
+
+La configuracion lo leia y nadie lo miraba.
+
+### Que cambia
+
+- `HomeConfig::open` abre Home Assistant, OpenHAB o MQTT, y otro nombre es un error.
+- Las herramientas de MCP sirven para los tres.
+
+**Verificacion:** 2 mutaciones (`the_home_it_said`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v641 (2026-12-31) - V757: siete opciones que elegian algo no elegian nada (0.2.724)
 
 `merge_results`, `retry_policy`, `rag_tier_priority`, `mandatory`, `merge_notice`, `bias` y `pooling`.

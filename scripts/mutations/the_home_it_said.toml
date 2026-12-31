@@ -1,0 +1,24 @@
+# La casa que se abre es la que se dijo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_home_it_said.toml
+
+features = "full,home-automation"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_home_tools.rs"
+invariant = "no todas son Home Assistant"
+before = '''if self.backend_type == "home_assistant" {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_backend_that_was_said"
+
+[[mutation]]
+id = "M2"
+file = "src/home_automation/backend.rs"
+invariant = "MQTT no usa token"
+before = '''if !self.token.is_empty() || !self.verify_ssl {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_backend_that_was_said"

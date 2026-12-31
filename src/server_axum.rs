@@ -2939,12 +2939,13 @@ fn build_unified_mcp_server(
     {
         // Home automation tools need a HomeBackend — use HomeAssistantBackend with default config
         let ha_config = crate::mcp_home_tools::HomeConfig::default();
-        let ha_backend: std::sync::Arc<std::sync::Mutex<dyn crate::mcp_home_tools::HomeBackend>> =
-            std::sync::Arc::new(std::sync::Mutex::new(
-                crate::mcp_home_tools::HomeAssistantBackend::new(&ha_config),
-            ));
-        crate::mcp_home_tools::register_home_tools(&mut mcp, ha_backend);
-        log::info!("MCP: Home automation tools");
+        match ha_config.open() {
+            Ok(backend) => {
+                crate::mcp_home_tools::register_home_tools(&mut mcp, backend);
+                log::info!("MCP: Home automation tools");
+            }
+            Err(e) => log::warn!("MCP: no home automation tools: {e}"),
+        }
     }
 
     // Note: Agent management tools (mcp_agent_tools) require an AgentPool
