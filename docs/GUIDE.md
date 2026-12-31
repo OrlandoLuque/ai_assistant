@@ -9480,7 +9480,7 @@ assert_eq!(decompressed, body);
 
 ## 125. Rate Limiting
 
-**What**: `ServerRateLimiter` limits the number of requests per minute to the embedded HTTP server: a total for the server, and for each client a quarter of that total (never under 10). Clients are told apart by the address of their connection. Behind a reverse proxy every connection comes from the proxy: set `with_trust_proxy(true)` and the client is the last address in `X-Forwarded-For`, which is the one the proxy writes. Without that setting the header is ignored, because a client can write it. With `ServerRateLimiter::new(60)` one client gets 15 requests a minute. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. It is configured via `ServerConfig`.
+**What**: `ServerRateLimiter` limits the number of requests per minute to the embedded HTTP server: a total for the server, and for each client a quarter of that total (never under 10). Clients are told apart by the address of their connection. Behind a reverse proxy every connection comes from the proxy: set `with_trust_proxy(true)` and the client is the last address in `X-Forwarded-For`, which is the one the proxy writes. Without that setting the header is ignored, because a client can write it. With `ServerRateLimiter::new(60)` one client gets 15 requests a minute. When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header indicating how many seconds the client should wait. The limiter is thread-safe, using `AtomicU32` for the counter and `Mutex` for the timestamp window. In the configuration file it is `"requests_per_minute": 60`; from a program, `with_requests_per_minute(Some(60))` or your own limiter as below.
 
 **Why**: LLM inference is expensive (GPU time, memory, energy). Without rate limiting, a single client can monopolize the server, starving other users. Rate limiting ensures fair resource sharing, protects against accidental loops, and provides a foundation for usage-based billing.
 
@@ -10824,7 +10824,7 @@ EnrichmentConfig
 |-------|------|---------|-------------|
 | `enable_rag` | bool | false | Enable RAG context retrieval for every request |
 | `enable_guardrails` | bool | false | Enable the guardrail pipeline on input **and** output |
-| `enable_memory` | bool | false | Enable conversation memory (future) |
+| `enable_memory` | bool | false | Not done yet: with it on the server does not start |
 | `block_on_input_violation` | bool | true | Return 400 when guardrails detect violations |
 | `redact_output_pii` | bool | true | Mask PII in generated responses |
 | `block_on_output_violation` | bool | true | Withhold a response the output guards blocked |
@@ -10889,6 +10889,8 @@ Individual toggles for each guard type, plus output guardrail configuration:
 
 ### Context Sub-Config (`context`)
 
+Not done yet: with `enabled` on the server does not start.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | false | Enable context window management |
@@ -10909,6 +10911,8 @@ Individual toggles for each guard type, plus output guardrail configuration:
 | `min_importance` | f64 | 0.8 | Minimum importance score to preserve a message |
 
 ### Model Selection Sub-Config (`model_selection`)
+
+Not done yet: with `enabled` on the server does not start.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -11092,9 +11096,9 @@ let config = ServerConfig::default()
 |------------|---------------|--------|
 | `guardrails` | Input + Output | Selects which guards are active, configures rate limits and patterns |
 | `rag` | Pre-generation | Controls knowledge retrieval parameters |
-| `context` | Pre-generation | Manages context window budget and overflow |
+| `context` | None yet | The server does not start with it on |
 | `compaction` | Pre-generation | Compacts long conversation histories |
-| `model_selection` | Pre-generation | Auto-selects optimal model for the query |
+| `model_selection` | None yet | The server does not start with it on |
 | `cost` | Pre-check + Post | Budget enforcement with automatic HTTP 429 |
 | `thinking` | Pre-generation | Adjusts reasoning depth and chain-of-thought |
 
@@ -12419,7 +12423,24 @@ cargo test --features "full" --lib -- agent_methodology::tests
 
 ## 165. Browser Policy — Controlling Browser Automation Safety
 
-`BrowserPolicy` controls what an autonomous agent can do when using browser automation (CDP). It prevents SSRF, limits JavaScript execution, and enforces domain restrictions.
+`BrowserPolicy` controls what a browser session (CDP) can do. It prevents SSRF, limits JavaScript execution, and enforces domain restrictions. It is applied by the session it is given to:
+
+```rust
+use ai_assistant::{BrowserPolicy, BrowserSession};
+use std::sync::Arc;
+
+let session = BrowserSession::new()
+    .with_policy(BrowserPolicy::restrictive())
+    // The restrictive policy wants clicks and texts approved. Without this they are refused
+    .with_approver(Arc::new(|what| {
+        println!("allow {what}?");
+        false
+    }));
+```
+
+A session with no policy does what it is asked. The browser tools of an agent also ask the agent's own policy (`AgentPolicyBuilder::internet`), whether the session has one or not.
+
+What it looks at: the address before opening it and the one the page ends up in, the redirections the browser tells about (those within one site), the size of the page once loaded, scripts, screenshots, and forms sent by a click. With `allow_downloads` off the browser is told to refuse them. A script of the page that acts later, by itself, is not seen until the next step.
 
 ### Configuration
 
@@ -12484,8 +12505,8 @@ assert!(!verdict.is_allowed());
 match verdict {
     JsValidation::Allowed => { /* safe */ }
     JsValidation::Blocked { reason } => {
-        // The reason names the mode, not the pattern that was found
-        assert_eq!(reason, "Pattern blocked in ReadOnly JS mode");
+        // Cookies have a switch of their own: `allow_cookie_access`
+        assert_eq!(reason, "Pattern blocked: the policy does not allow cookies");
     }
 }
 ```

@@ -203,6 +203,11 @@ impl BrowserPolicy {
     /// restrictive CSP. Do not treat a `ReadOnly`/`Mutating` pass as proof the
     /// script is safe.
     pub fn validate_js(&self, js: &str) -> JsValidation {
+        if !self.allow_cookie_access && js.to_lowercase().contains("document.cookie") {
+            return JsValidation::Blocked {
+                reason: "Pattern blocked: the policy does not allow cookies".to_string(),
+            };
+        }
         match self.js_permission {
             JsPermission::Disabled => {
                 return JsValidation::Blocked {

@@ -1,0 +1,98 @@
+# El servidor contesta a un navegador sin clave, no pierde espacios y rechaza lo que no lee; la sesion del navegador cumple su politica.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/server_files_and_browser.toml
+
+features = "full,browser,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "los trozos llevan sus espacios"
+before = '''    text.split_inclusive(char::is_whitespace)'''
+after = '''    text.split_whitespace()'''
+occurrences = 1
+filter = "server::"
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "un fallo del modelo no es una respuesta"
+before = '''                    Err(e) => {
+                        let err = serde_json::json!({"type": "error", "message": e});'''
+after = '''                    Err(e) => {
+                        let err = serde_json::json!({"type": "chunk", "data": e});'''
+occurrences = 1
+filter = "over_a_websocket"
+
+[[mutation]]
+id = "M3"
+file = "src/server.rs"
+invariant = "el limite del fichero se aplica"
+before = '''(&self.rate_limiter, self.requests_per_minute)'''
+after = '''(&self.rate_limiter, None::<u32>)'''
+occurrences = 1
+filter = "the_limit_"
+
+[[mutation]]
+id = "M4"
+file = "src/server.rs"
+invariant = "lo que nadie lee se rechaza"
+before = '''    if enrichment.enable_memory {'''
+after = '''    if false {'''
+occurrences = 1
+filter = "a_switch_that"
+
+[[mutation]]
+id = "M5"
+file = "src/server.rs"
+invariant = "se puede borrar desde un navegador"
+before = '''["GET", "POST", "DELETE", "OPTIONS"]'''
+after = '''["GET", "POST", "PUT", "OPTIONS"]'''
+occurrences = 1
+filter = "a_browser_may_ask"
+
+[[mutation]]
+id = "M6"
+file = "src/browser_tools.rs"
+invariant = "la direccion se mira antes"
+before = '''                UrlValidation::Blocked { reason } => Err(reason),'''
+after = '''                UrlValidation::Blocked { .. } => Ok(()),'''
+occurrences = 1
+filter = "a_policy_is_asked"
+
+[[mutation]]
+id = "M7"
+file = "src/browser_tools.rs"
+invariant = "y donde acaba"
+before = '''            UrlValidation::Blocked { reason } => Some('''
+after = '''            UrlValidation::Blocked { reason } if false => Some('''
+occurrences = 1
+filter = "a_policy_is_asked"
+
+[[mutation]]
+id = "M8"
+file = "src/browser_tools.rs"
+invariant = "sin nadie a quien preguntar es que no"
+before = '''self.approver.as_ref().is_some_and('''
+after = '''self.approver.as_ref().is_none_or('''
+occurrences = 1
+filter = "a_policy_decides"
+
+[[mutation]]
+id = "M9"
+file = "src/browser_tools.rs"
+invariant = "las capturas"
+before = '''            false => Err("screenshots".to_string()),'''
+after = '''            false => Ok(()),'''
+occurrences = 1
+filter = "a_policy_decides"
+
+[[mutation]]
+id = "M10"
+file = "src/browser_tools.rs"
+invariant = "los guiones"
+before = '''            JsValidation::Blocked { reason } => Err(reason),'''
+after = '''            JsValidation::Blocked { .. } => Ok(()),'''
+occurrences = 1
+filter = "a_policy_decides"

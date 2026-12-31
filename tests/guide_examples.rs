@@ -5449,6 +5449,30 @@ assert_eq!(agent.methodology().name, "Research");
 #[test]
 #[rustfmt::skip]
 fn the_guides_165_browser_policy_controlling_browser_automation_safety_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::{BrowserPolicy, JsPermission};
+
+// Restrictive (default) — HTTPS only, block SSRF, ReadOnly JS
+let policy = BrowserPolicy::restrictive();
+
+// Permissive — HTTP+HTTPS, no SSRF blocking, Mutating JS
+let policy = BrowserPolicy::permissive();
+
+// Custom
+let mut policy = BrowserPolicy::restrictive();
+policy.js_permission = JsPermission::Mutating;   // allow DOM modification
+policy.allow_form_submission = true;
+policy.allow_downloads = false;
+policy.max_redirect_depth = 3;
+policy.max_page_size_bytes = 5_000_000;
+policy.domain_blocklist.insert("evil.com".into());
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// docs/GUIDE.md, block `165. Browser Policy — Controlling Browser Automation Safety #3`.
+#[test]
+#[rustfmt::skip]
+fn the_guides_165_browser_policy_controlling_browser_automation_safety_3_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::{BrowserPolicy, UrlValidation};
 
 let mut policy = BrowserPolicy::restrictive();
@@ -5461,27 +5485,6 @@ match verdict {
     UrlValidation::Allowed => { /* proceed */ }
     UrlValidation::Blocked { reason } => {
         assert_eq!(reason, "IP 169.254.169.254 is private/reserved (SSRF protection)");
-    }
-}
-    #[allow(unreachable_code)]
-    Ok(())
-}
-
-/// docs/GUIDE.md, block `165. Browser Policy — Controlling Browser Automation Safety #3`.
-#[test]
-#[rustfmt::skip]
-fn the_guides_165_browser_policy_controlling_browser_automation_safety_3_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::{BrowserPolicy, JsValidation};
-
-let policy = BrowserPolicy::restrictive(); // JsPermission::ReadOnly
-
-let verdict = policy.validate_js("document.cookie");
-assert!(!verdict.is_allowed());
-match verdict {
-    JsValidation::Allowed => { /* safe */ }
-    JsValidation::Blocked { reason } => {
-        // The reason names the mode, not the pattern that was found
-        assert_eq!(reason, "Pattern blocked in ReadOnly JS mode");
     }
 }
     #[allow(unreachable_code)]

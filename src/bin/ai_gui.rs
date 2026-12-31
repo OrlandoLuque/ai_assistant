@@ -40,10 +40,12 @@ use ai_assistant::{
     ContextMode,
     ContextUsage,
     ConversationSentimentAnalysis,
+    CustomKeyProvider,
     // Debug / diagnostics
     DebugConfig,
     DebugLevel,
     DebugLogger,
+    ExtractedDocument,
     FreshContextEffectiveness,
     FreshContextWarning,
     GuiLogger,
@@ -51,6 +53,7 @@ use ai_assistant::{
     KGStats,
     KnowledgeGraph,
     KnowledgeGraphConfig,
+    KpkgError,
     KpkgReader,
     // Models
     ModelInfo,
@@ -742,6 +745,12 @@ struct AiGuiApp {
     graph_viz: Option<GraphVisualizationData>,
     pattern_extractor: PatternEntityExtractor,
     pending_graph_docs: Vec<(String, String)>,
+    /// Packages that did not open with the key of the application: they wait for
+    /// their password.
+    locked_packages: Vec<PathBuf>,
+    package_password: String,
+    /// The passwords given in this session, by file. They are not saved.
+    package_passwords: HashMap<String, String>,
 
     // Context mode
     context_mode: ContextMode,
@@ -865,6 +874,9 @@ impl AiGuiApp {
             graph_viz: None,
             pattern_extractor: PatternEntityExtractor::new(),
             pending_graph_docs: Vec::new(),
+            locked_packages: Vec::new(),
+            package_password: String::new(),
+            package_passwords: HashMap::new(),
             context_mode: ContextMode::default(),
 
             // advisor is in scan_result_data
@@ -1283,8 +1295,11 @@ impl AiGuiApp {
     fn load_kpkg_file(&mut self, path: &Path) {
         match std::fs::read(path) {
             Ok(data) => {
-                let reader = KpkgReader::<AppKeyProvider>::with_app_key();
-                match reader.read(&data) {
+                let password = self
+                    .package_passwords
+                    .get(&path.display().to_string())
+                    .cloned();
+                match read_package(&data, password.as_deref()) {
                     Ok(docs) => {
                         let name = path
                             .file_stem()
@@ -1307,10 +1322,53 @@ impl AiGuiApp {
                         });
                         self.add_toast(&format!("Loaded {} ({} docs)", name, count), false);
                     }
+                    Err(KpkgError::DecryptionFailed) => {
+                        if password.is_some() {
+                            self.add_toast("The password does not open the package", true);
+                        }
+                        self.locked_packages.push(path.to_path_buf());
+                    }
                     Err(e) => self.add_toast(&format!("Decrypt error: {}", e), true),
                 }
             }
             Err(e) => self.add_toast(&format!("Read error: {}", e), true),
+        }
+    }
+
+    /// Ask for the password of the first package that waits for one.
+    fn render_package_password(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.locked_packages.first().cloned() else {
+            return;
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let (mut open, mut cancel) = (false, false);
+        egui::Window::new("Package password")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{name} does not open with the key of this application."
+                ));
+                ui.label("If it has a password, write it:");
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut self.package_password).password(true));
+                open = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    open |= ui.button("Open").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if !open && !cancel {
+            return;
+        }
+        self.locked_packages.remove(0);
+        let password = std::mem::take(&mut self.package_password);
+        if open {
+            self.package_passwords
+                .insert(path.display().to_string(), password);
+            self.load_kpkg_file(&path);
+            self.assistant.start_background_indexing();
         }
     }
 
@@ -1387,8 +1445,8 @@ impl AiGuiApp {
             if ks.is_kpkg {
                 // Re-read .kpkg
                 if let Ok(data) = std::fs::read(&ks.file_path) {
-                    let reader = KpkgReader::<AppKeyProvider>::with_app_key();
-                    if let Ok(docs) = reader.read(&data) {
+                    let password = self.package_passwords.get(&ks.file_path);
+                    if let Ok(docs) = read_package(&data, password.map(String::as_str)) {
                         for doc in &docs {
                             let source = format!("kpkg:{}:{}", ks.name, doc.path);
                             self.pending_graph_docs.push((source, doc.content.clone()));
@@ -3616,6 +3674,17 @@ impl AiGuiApp {
 // eframe::App implementation
 // =============================================================================
 
+/// The documents of a package, opened with its password or, without one, with the
+/// key of the application.
+fn read_package(data: &[u8], password: Option<&str>) -> Result<Vec<ExtractedDocument>, KpkgError> {
+    match password {
+        Some(password) => {
+            KpkgReader::with_key_provider(CustomKeyProvider::new(password)).read(data)
+        }
+        None => KpkgReader::<AppKeyProvider>::with_app_key().read(data),
+    }
+}
+
 impl eframe::App for AiGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Poll background tasks
@@ -3673,6 +3742,7 @@ impl eframe::App for AiGuiApp {
             }
         }
 
+        self.render_package_password(ctx);
         self.render_toasts(ctx);
     }
 
@@ -3811,4 +3881,26 @@ fn main() -> eframe::Result<()> {
             Box::new(app)
         }),
     )
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    #[test]
+    fn a_package_opens_with_its_password_and_not_without_it() {
+        let package = ai_assistant::KpkgBuilder::with_key_provider(CustomKeyProvider::new("s"))
+            .add_document("a.md", "hello", None)
+            .build()
+            .unwrap();
+        let locked = |password| {
+            let read = read_package(&package, password);
+            matches!(read, Err(KpkgError::DecryptionFailed))
+        };
+        assert!(locked(None) && locked(Some("other")));
+        assert_eq!(
+            read_package(&package, Some("s")).unwrap()[0].content,
+            "hello"
+        );
+    }
 }

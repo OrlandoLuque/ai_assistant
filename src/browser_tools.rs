@@ -8,6 +8,7 @@
 
 use crate::agent_policy::{ActionDescriptor, ActionType, InternetMode};
 use crate::agent_sandbox::SandboxValidator;
+use crate::browser_policy::{BrowserPolicy, JsValidation, UrlValidation};
 use crate::http_client::{HttpClient, UreqClient};
 use crate::unified_tools::{ToolBuilder, ToolCall, ToolError, ToolOutput, ToolRegistry};
 use std::sync::{Arc, RwLock};
@@ -68,6 +69,8 @@ pub enum BrowserError {
     Timeout(String),
     /// Element not found.
     ElementNotFound(String),
+    /// The [`BrowserPolicy`] of the session does not allow it.
+    NotAllowed(String),
 }
 
 impl std::fmt::Display for BrowserError {
@@ -77,6 +80,7 @@ impl std::fmt::Display for BrowserError {
                 f,
                 "Chrome/Chromium not found. Set CHROME_BIN env var or install Chrome."
             ),
+            Self::NotAllowed(e) => write!(f, "Not allowed by the browser policy: {}", e),
             Self::LaunchFailed(e) => write!(f, "Failed to launch Chrome: {}", e),
             Self::NotConnected => write!(f, "Not connected to a browser"),
             Self::WebSocketError(e) => write!(f, "WebSocket error: {}", e),
@@ -448,7 +452,14 @@ pub struct BrowserSession {
     next_request_id: std::sync::atomic::AtomicU64,
     /// Whether we're connected
     connected: bool,
+    /// What this session may do. Without one, anything it is asked.
+    policy: Option<BrowserPolicy>,
+    /// Who says yes to a click or a text when the policy wants them approved.
+    approver: Option<BrowserApprover>,
 }
+
+/// Answers whether an interaction, described in the text, may be done.
+pub type BrowserApprover = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl BrowserSession {
     /// Create a new disconnected browser session.
@@ -461,7 +472,102 @@ impl BrowserSession {
             process: None,
             next_request_id: std::sync::atomic::AtomicU64::new(1),
             connected: false,
+            policy: None,
+            approver: None,
         }
+    }
+
+    /// Hold this session to `policy`: the address it is sent to and the one it
+    /// ends up in, scripts, screenshots, forms, downloads and the size of a page.
+    /// Until V690 nothing read a [`BrowserPolicy`].
+    ///
+    /// With `require_approval_for_interaction` a click and a text need
+    /// [`with_approver`](Self::with_approver); without one they are refused.
+    pub fn with_policy(mut self, policy: BrowserPolicy) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Ask `approver` before a click or a text, when the policy wants it.
+    pub fn with_approver(mut self, approver: BrowserApprover) -> Self {
+        self.approver = Some(approver);
+        self
+    }
+
+    fn check(
+        &self,
+        allowed: impl Fn(&BrowserPolicy) -> Result<(), String>,
+    ) -> Result<(), BrowserError> {
+        self.policy.as_ref().map_or(Ok(()), |policy| {
+            allowed(policy).map_err(BrowserError::NotAllowed)
+        })
+    }
+
+    fn check_interaction(&self, what: &str) -> Result<(), BrowserError> {
+        self.check(|policy| {
+            let approved = || self.approver.as_ref().is_some_and(|approve| approve(what));
+            if policy.require_approval_for_interaction && !approved() {
+                return Err(format!("{what} was not approved"));
+            }
+            Ok(())
+        })
+    }
+
+    /// Open `url` and wait a little for it.
+    fn open(&mut self, url: &str) -> Result<(), BrowserError> {
+        let id = self.next_id();
+        let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
+        send_cdp_command(stream, id, "Page.navigate", serde_json::json!({"url": url}))?;
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Ok(())
+    }
+
+    /// What `js` gives, with no look at the policy: for the scripts of this file.
+    fn run_js(&mut self, js: &str) -> Result<serde_json::Value, BrowserError> {
+        let id = self.next_id();
+        let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
+        let result = send_cdp_command(
+            stream,
+            id,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": js, "returnByValue": true}),
+        )?;
+        if let Some(ex) = result.get("exceptionDetails") {
+            return Err(BrowserError::CdpError(format!("JS error: {}", ex)));
+        }
+        Ok(result.pointer("/result/value").cloned().unwrap_or_default())
+    }
+
+    /// Leave the page if the policy does not allow where it ended up, how many
+    /// redirections took it there or how big it is.
+    fn check_page(&mut self) -> Result<(), BrowserError> {
+        let Some(policy) = self.policy.clone() else {
+            return Ok(());
+        };
+        let page = self.run_js(
+            "[location.href, (performance.getEntriesByType('navigation')[0] || {}).redirectCount \
+             || 0, new Blob([document.documentElement.outerHTML]).size]",
+        )?;
+        let number = |i: usize| page[i].as_u64().unwrap_or(u64::MAX);
+        let url = page[0].as_str().unwrap_or_default();
+        let why = match policy.validate_url(url) {
+            UrlValidation::Blocked { reason } => Some(format!("it led to {url}: {reason}")),
+            _ if number(1) > policy.max_redirect_depth as u64 => {
+                Some(format!("{} redirections", number(1)))
+            }
+            _ if number(2) > policy.max_page_size_bytes as u64 => {
+                Some(format!("a page of {} bytes", number(2)))
+            }
+            _ => None,
+        };
+        let Some(why) = why else {
+            return Ok(());
+        };
+        let left = match self.open("about:blank") {
+            Ok(()) => "the page was closed",
+            Err(_) => "and the page could not be closed",
+        };
+        Err(BrowserError::NotAllowed(format!("{why}; {left}")))
     }
 
     fn next_id(&self) -> u64 {
@@ -487,24 +593,35 @@ impl BrowserSession {
 
     /// Navigate to a URL and return the page content.
     pub fn navigate(&mut self, url: &str) -> Result<PageContent, BrowserError> {
+        // `about:blank` has nothing: it is where a page is left for.
+        let guarded = url != "about:blank";
+        if guarded {
+            self.check(|policy| match policy.validate_url(url) {
+                UrlValidation::Allowed => Ok(()),
+                UrlValidation::Blocked { reason } => Err(reason),
+            })?;
+            if self.policy.as_ref().is_some_and(|p| !p.allow_downloads) {
+                let id = self.next_id();
+                let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
+                // An error here is an error: what cannot be refused is not opened.
+                send_cdp_command(
+                    stream,
+                    id,
+                    "Browser.setDownloadBehavior",
+                    serde_json::json!({"behavior": "deny"}),
+                )?;
+            }
+        }
+        self.open(url)?;
+        if guarded {
+            self.check_page()?;
+        }
+
         // Pre-allocate all command IDs before borrowing the stream mutably
-        let nav_id = self.next_id();
         let eval_id = self.next_id();
         let html_id = self.next_id();
         let text_id = self.next_id();
-
         let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
-
-        // Navigate
-        send_cdp_command(
-            stream,
-            nav_id,
-            "Page.navigate",
-            serde_json::json!({"url": url}),
-        )?;
-
-        // Wait a bit for page load
-        std::thread::sleep(std::time::Duration::from_millis(500));
 
         // Get title
         let title_result = send_cdp_command(
@@ -568,12 +685,28 @@ impl BrowserSession {
 
     /// Click on an element matching the CSS selector.
     pub fn click(&mut self, selector: &str) -> Result<(), BrowserError> {
+        self.check_interaction(&format!("a click on {selector}"))?;
+        let forms = self.policy.as_ref().is_none_or(|p| p.allow_form_submission);
         let id = self.next_id();
         let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
-        let js = format!(
-            "(() => {{ const el = document.querySelector('{}'); if (!el) throw new Error('not found'); el.click(); return 'clicked'; }})()",
-            escape_js_string(selector)
-        );
+        let js = if forms {
+            format!(
+                "(() => {{ const el = document.querySelector('{}'); if (!el) throw new Error('not found'); el.click(); return 'clicked'; }})()",
+                escape_js_string(selector)
+            )
+        } else {
+            // The form that the click sends is stopped, whether the browser sends
+            // it or a script of the page does.
+            format!(
+                "(() => {{ const el = document.querySelector('{}'); if (!el) throw new Error('not found'); \
+                 let sent = false; const stop = e => {{ sent = true; e.preventDefault(); }}; \
+                 const forms = HTMLFormElement.prototype, submit = forms.submit; \
+                 forms.submit = () => {{ sent = true; }}; addEventListener('submit', stop, true); \
+                 try {{ el.click(); }} finally {{ forms.submit = submit; removeEventListener('submit', stop, true); }} \
+                 return sent ? 'form' : 'clicked'; }})()",
+                escape_js_string(selector)
+            )
+        };
         let result = send_cdp_command(
             stream,
             id,
@@ -590,11 +723,18 @@ impl BrowserSession {
                 selector, ex
             )));
         }
-        Ok(())
+        if result.pointer("/result/value") == Some(&serde_json::json!("form")) {
+            return Err(BrowserError::NotAllowed(format!(
+                "the click on {selector} sends a form, and it was stopped"
+            )));
+        }
+        // The click may have gone somewhere else.
+        self.check_page()
     }
 
     /// Type text into an element matching the CSS selector.
     pub fn type_text(&mut self, selector: &str, text: &str) -> Result<(), BrowserError> {
+        self.check_interaction(&format!("writing in {selector}"))?;
         let id = self.next_id();
         let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
         let js = format!(
@@ -655,6 +795,10 @@ impl BrowserSession {
     /// network access, code injection, or prototype pollution from the
     /// browser context.
     pub fn evaluate(&mut self, js: &str) -> Result<String, BrowserError> {
+        self.check(|policy| match policy.validate_js(js) {
+            JsValidation::Allowed => Ok(()),
+            JsValidation::Blocked { reason } => Err(reason),
+        })?;
         // Validate the JS expression against dangerous patterns
         const DANGEROUS_PATTERNS: &[&str] = &[
             "fetch(",
@@ -701,6 +845,10 @@ impl BrowserSession {
 
     /// Take a screenshot and return the PNG data as a base64-encoded string.
     pub fn screenshot(&mut self) -> Result<String, BrowserError> {
+        self.check(|policy| match policy.allow_screenshots {
+            true => Ok(()),
+            false => Err("screenshots".to_string()),
+        })?;
         let id = self.next_id();
         let stream = self.ws_stream.as_mut().ok_or(BrowserError::NotConnected)?;
         let result = send_cdp_command(
@@ -781,7 +929,8 @@ impl BrowserSession {
     /// [`current_url`](Self::current_url) is the last address navigated to:
     /// a redirect, a click or a script may have left it since.
     pub fn page_url(&mut self) -> Result<String, BrowserError> {
-        self.evaluate("location.href")
+        let url = self.run_js("location.href")?;
+        Ok(url.as_str().unwrap_or_default().to_string())
     }
 
     /// Get the current page title, if any.
@@ -1448,5 +1597,109 @@ mod tests {
                 .to_string();
             assert!(answer.contains("Only http and https"), "{url}: {answer}");
         }
+    }
+
+    /// A session with a browser that says the page is `page` (address,
+    /// redirections and size) and `"form"` to a click, and the list of what it
+    /// was asked.
+    fn with_a_browser(page: serde_json::Value) -> (BrowserSession, Arc<RwLock<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(RwLock::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n");
+            // `ws_recv` reads a masked frame too: it is what the session sends.
+            while let Ok(text) = ws_recv(&mut stream) {
+                let command: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let js = command["params"]["expression"].as_str().unwrap_or_default();
+                let value = if js.contains("redirectCount") {
+                    page.clone()
+                } else if js.contains("forms.submit") {
+                    serde_json::json!("form")
+                } else {
+                    serde_json::json!("x")
+                };
+                log.write().unwrap().push(format!(
+                    "{} {}",
+                    command["method"].as_str().unwrap(),
+                    command["params"]["url"].as_str().unwrap_or(js)
+                ));
+                let answer = serde_json::json!({
+                    "id": command["id"],
+                    "result": {"result": {"value": value}, "data": "png"},
+                });
+                if ws_send(&mut stream, &answer.to_string()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut session = BrowserSession::new();
+        session.connect(&format!("ws://{address}/x")).unwrap();
+        (session, asked)
+    }
+
+    fn refused<T: std::fmt::Debug>(result: Result<T, BrowserError>, why: &str) {
+        match result {
+            Err(BrowserError::NotAllowed(e)) => assert!(e.contains(why), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_policy_is_asked_before_and_after_a_page() {
+        let policy = BrowserPolicy::restrictive();
+        let small = serde_json::json!(["https://example.com/", 0, 10]);
+        let (session, asked) = with_a_browser(small);
+        let mut session = session.with_policy(policy.clone());
+        refused(session.navigate("http://example.com/"), "Scheme");
+        assert!(asked.read().unwrap().is_empty());
+        session.navigate("https://example.com/").unwrap();
+        let first = asked.read().unwrap()[0].clone();
+        assert!(first.starts_with("Browser.setDownloadBehavior"), "{first}");
+
+        for (page, why) in [
+            (serde_json::json!(["https://10.0.0.1/", 0, 10]), "10.0.0.1"),
+            (
+                serde_json::json!(["https://example.com/", 6, 10]),
+                "6 redirections",
+            ),
+            (
+                serde_json::json!(["https://example.com/", 0, 99_999_999]),
+                "99999999 bytes",
+            ),
+        ] {
+            let (session, asked) = with_a_browser(page);
+            let mut session = session.with_policy(policy.clone());
+            refused(session.navigate("https://example.com/"), why);
+            let last = asked.read().unwrap().last().cloned();
+            assert_eq!(last.as_deref(), Some("Page.navigate about:blank"));
+        }
+    }
+
+    #[test]
+    fn a_policy_decides_on_scripts_pictures_and_forms() {
+        let page = serde_json::json!(["https://example.com/", 0, 10]);
+        let (session, asked) = with_a_browser(page);
+        let mut policy = BrowserPolicy::restrictive();
+        policy.allow_screenshots = false;
+        let mut session = session.with_policy(policy.clone());
+        refused(session.evaluate("document.body.innerHTML = ''"), "ReadOnly");
+        refused(session.screenshot(), "screenshots");
+        // Nobody to ask: it is a no.
+        refused(session.click("a"), "not approved");
+        refused(session.type_text("a", "x"), "not approved");
+        assert!(asked.read().unwrap().is_empty());
+
+        let mut session = session.with_approver(Arc::new(|what| what.contains("click")));
+        refused(session.type_text("a", "x"), "not approved");
+        refused(session.click("a"), "sends a form");
+        policy.allow_form_submission = true;
+        let mut session = session.with_policy(policy);
+        session.click("a").unwrap();
     }
 }

@@ -1085,7 +1085,7 @@ pub use trigger_system::{
 
 #[cfg(feature = "browser")]
 pub use browser_tools::{
-    find_chrome_binary, register_browser_tools, BrowserError, BrowserSession,
+    find_chrome_binary, register_browser_tools, BrowserApprover, BrowserError, BrowserSession,
     PageContent as BrowserPageContent,
 };
 

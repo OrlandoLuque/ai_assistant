@@ -726,7 +726,7 @@ The enrichment config has 52 configurable fields across 7 sub-configs. See the [
 |-------|------|---------|-------------|
 | `enable_rag` | bool | false | Enable RAG context retrieval |
 | `enable_guardrails` | bool | false | Enable the guardrail pipeline on input **and** output |
-| `enable_memory` | bool | false | Enable conversation memory |
+| `enable_memory` | bool | false | Not done yet: the server does not start with it on |
 | `block_on_input_violation` | bool | true | Return 400 on guardrail violations |
 | `redact_output_pii` | bool | true | Mask PII in responses |
 | `block_on_output_violation` | bool | true | Withhold a response the output guards blocked, returning `finish_reason: "content_filter"`. Streaming routes stop the stream. |
@@ -739,7 +739,7 @@ The enrichment config has 52 configurable fields across 7 sub-configs. See the [
 
 ## CORS
 
-The server handles CORS preflight (`OPTIONS`) requests automatically based on `CorsConfig`:
+The server handles CORS preflight (`OPTIONS`) requests automatically based on `CorsConfig`. They need no key: a browser asks before it sends it.
 
 ```bash
 # Preflight request
@@ -750,7 +750,7 @@ curl -X OPTIONS \
 
 # Response headers:
 # Access-Control-Allow-Origin: *
-# Access-Control-Allow-Methods: GET, POST, OPTIONS
+# Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS
 # Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key
 # Access-Control-Max-Age: 86400
 ```
@@ -782,7 +782,7 @@ The `X-API-Version` response header indicates the API version (`v1`).
 
 ## Rate Limiting
 
-When rate limiting is configured, the server tracks requests per time window.
+Set `requests_per_minute` in the configuration file, or a `ServerRateLimiter` from a program. The server then tracks requests per time window.
 Exceeding the limit returns:
 
 **Response**: `429 Too Many Requests`
@@ -912,11 +912,15 @@ Sec-WebSocket-Version: 13
 ### Response Frames (server → client)
 
 ```json
-{"type": "chunk", "data": "Hello"}
-{"type": "chunk", "data": "! How"}
-{"type": "chunk", "data": " can I help?"}
+{"type": "chunk", "data": "Hello! "}
+{"type": "chunk", "data": "How "}
+{"type": "chunk", "data": "can "}
+{"type": "chunk", "data": "I "}
+{"type": "chunk", "data": "help?"}
 {"type": "done"}
 ```
+
+The chunks are sent when the whole answer is ready; for the text as the model writes it use `POST /chat/stream`. If the model fails there is one frame, `{"type": "error", "message": "..."}`, and no `done`.
 
 ### JavaScript Example
 

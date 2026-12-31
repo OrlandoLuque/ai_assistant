@@ -2917,7 +2917,7 @@ fn verify_claims(text: &str, context: &[&str]) -> Result<serde_json::Value, Stri
 
 /// Initialize enrichment subsystems (guardrails, budget manager).
 fn init_enrichment(config: ServerConfig) -> ServerConfig {
-    let config = init_guardrail_pipeline(config);
+    let config = init_guardrail_pipeline(config.with_its_limiter());
     init_budget_manager(config)
 }
 
@@ -3042,6 +3042,13 @@ mod tests {
         assert_eq!(state.metrics.requests_total.load(Ordering::Relaxed), 0);
         assert!(state.sessions.is_empty());
         assert!(state.rate_limiter.is_none());
+    }
+
+    #[test]
+    fn the_limit_of_the_file_is_this_server_s_too() {
+        let config = init_enrichment(ServerConfig::default().with_requests_per_minute(Some(7)));
+        let state = build_app_state(config, AiAssistant::new());
+        assert!(state.rate_limiter.is_some());
     }
 
     #[test]

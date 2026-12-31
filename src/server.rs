@@ -189,7 +189,9 @@ impl Default for CorsConfig {
     fn default() -> Self {
         Self {
             allowed_origins: vec!["*".to_string()],
-            allowed_methods: vec!["GET".to_string(), "POST".to_string(), "OPTIONS".to_string()],
+            allowed_methods: ["GET", "POST", "DELETE", "OPTIONS"]
+                .map(String::from)
+                .to_vec(),
             allowed_headers: vec![
                 "Content-Type".to_string(),
                 "Authorization".to_string(),
@@ -333,6 +335,9 @@ pub struct ServerConfig {
     /// Rate limiter (optional). When set, requests exceeding the limit get 429.
     #[serde(skip)]
     pub rate_limiter: Option<Arc<ServerRateLimiter>>,
+    /// Requests per minute of the limiter that the server makes when it is not
+    /// given one in `rate_limiter`. `None` (default): no limit.
+    pub requests_per_minute: Option<u32>,
     /// Guardrail pipeline (built automatically when enrichment.enable_guardrails is true).
     #[serde(skip)]
     #[cfg(feature = "security")]
@@ -366,6 +371,7 @@ with_setters!(ServerConfig {
     with_enrichment -> enrichment: EnrichmentConfig,
     with_tls -> tls: Option<TlsConfig>,
     with_rate_limiter -> rate_limiter: Option<Arc<ServerRateLimiter>>,
+    with_requests_per_minute -> requests_per_minute: Option<u32>,
     #[cfg(feature = "security")]
     with_guardrail_pipeline -> guardrail_pipeline: Option<Arc<Mutex<crate::guardrail_pipeline::GuardrailPipeline>>>,
     with_budget_manager -> budget_manager: Option<Arc<Mutex<crate::cost::BudgetManager>>>,
@@ -1167,6 +1173,7 @@ impl Default for ServerConfig {
             enrichment: EnrichmentConfig::default(),
             tls: None,
             rate_limiter: None,
+            requests_per_minute: None,
             #[cfg(feature = "security")]
             guardrail_pipeline: None,
             budget_manager: None,
@@ -1181,6 +1188,14 @@ impl ServerConfig {
     /// Get the bind address as "host:port".
     pub fn bind_address(&self) -> String {
         format!("{}:{}", self.host, self.port)
+    }
+
+    /// With the limiter that `requests_per_minute` asks for, if there is none.
+    pub(crate) fn with_its_limiter(mut self) -> Self {
+        if let (None, Some(rpm)) = (&self.rate_limiter, self.requests_per_minute) {
+            self.rate_limiter = Some(Arc::new(ServerRateLimiter::new(rpm)));
+        }
+        self
     }
 }
 
@@ -1892,6 +1907,14 @@ fn ws_handshake(
     Ok(())
 }
 
+/// `text` in words, each with the space or the line break that follows it: joined
+/// again they are the text. Until V690 they came without them, and an answer with
+/// code arrived in one line.
+#[cfg(any(feature = "advanced-streaming", feature = "adapters"))]
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split_inclusive(char::is_whitespace)
+}
+
 /// Handle a WebSocket chat session after upgrade.
 #[cfg(feature = "advanced-streaming")]
 fn handle_ws_chat(
@@ -1948,21 +1971,29 @@ fn handle_ws_chat(
                     let gen_start = Instant::now();
                     loop {
                         if gen_start.elapsed() > std::time::Duration::from_secs(300) {
-                            break "[Error: LLM generation timed out after 300s]".to_string();
+                            break Err("LLM generation timed out after 300s".to_string());
                         }
                         match guard.poll_response() {
-                            Some(crate::messages::AiResponse::Complete(text)) => break text,
-                            Some(crate::messages::AiResponse::Error(e)) => {
-                                break format!("[Error: {}]", e)
+                            Some(crate::messages::AiResponse::Complete(text)) => break Ok(text),
+                            Some(crate::messages::AiResponse::Error(e)) => break Err(e),
+                            Some(crate::messages::AiResponse::Cancelled(partial)) => {
+                                break Ok(partial)
                             }
-                            Some(crate::messages::AiResponse::Cancelled(partial)) => break partial,
                             Some(_) => continue,
                             None => std::thread::sleep(std::time::Duration::from_millis(10)),
                         }
                     }
                 };
 
-                for word in response_text.split_whitespace() {
+                let response_text = match response_text {
+                    Ok(text) => text,
+                    Err(e) => {
+                        let err = serde_json::json!({"type": "error", "message": e});
+                        let _ = write_ws_frame(stream, &WsFrame::text(&err.to_string()));
+                        continue;
+                    }
+                };
+                for word in words(&response_text) {
                     let chunk = serde_json::json!({"type": "chunk", "data": word});
                     if write_ws_frame(stream, &WsFrame::text(&chunk.to_string())).is_err() {
                         return Ok(());
@@ -2030,7 +2061,21 @@ fn tls_unavailable(config: &ServerConfig) -> Option<String> {
 /// Why a server that was asked for RAG cannot start, when this build has none.
 /// Until V669 `AiServer` answered as if there were no knowledge, and said nothing.
 pub(crate) fn rag_unavailable(config: &ServerConfig) -> Option<&'static str> {
-    rag_unavailable_if(cfg!(feature = "rag"), config)
+    rag_unavailable_if(cfg!(feature = "rag"), config).or_else(|| not_done_yet(&config.enrichment))
+}
+
+/// The switches of `enrichment` that nothing reads. Until V690 turning one on
+/// changed nothing and said nothing.
+fn not_done_yet(enrichment: &EnrichmentConfig) -> Option<&'static str> {
+    if enrichment.enable_memory {
+        Some("`enrichment.enable_memory` does nothing in this server: leave it off")
+    } else if enrichment.context.enabled {
+        Some("`enrichment.context.enabled` does nothing in this server: leave it off")
+    } else if enrichment.model_selection.enabled {
+        Some("`enrichment.model_selection.enabled` does nothing in this server: leave it off")
+    } else {
+        None
+    }
 }
 
 /// [`rag_unavailable`], for a build that has RAG or has not.
@@ -2096,6 +2141,7 @@ impl AiServer {
 
     /// Initialize all enrichment subsystems (guardrails, budget manager).
     fn init_enrichment(config: ServerConfig) -> ServerConfig {
+        let config = config.with_its_limiter();
         #[cfg(feature = "security")]
         let config = Self::init_guardrail_pipeline(config);
         Self::init_budget_manager(config)
@@ -2590,6 +2636,25 @@ fn handle_connection(
         }
     }
 
+    // A browser asks this before it sends the key, and without it: until V690 the
+    // question was a 401 and no page could use a server with keys.
+    if request.method == "OPTIONS" {
+        let response = format!(
+            "HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n",
+            extra_headers,
+        );
+        log::info!(
+            "[{}] OPTIONS {} → 204 ({:.1}ms)",
+            request_id,
+            request.path,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        metrics.record_request("204", start.elapsed());
+        stream.write_all(response.as_bytes())?;
+        stream.flush()?;
+        return Ok(());
+    }
+
     // Authenticate the request
     let auth_result = authenticate_request(&request.headers, &request.path, &config.auth);
     if let AuthResult::Rejected(reason) = auth_result {
@@ -2612,24 +2677,6 @@ fn handle_connection(
         );
         log::debug!("Auth rejected: {}", reason);
         metrics.record_request("401", start.elapsed());
-        stream.write_all(response.as_bytes())?;
-        stream.flush()?;
-        return Ok(());
-    }
-
-    // Handle OPTIONS preflight with CORS headers
-    if request.method == "OPTIONS" {
-        let response = format!(
-            "HTTP/1.1 204 No Content\r\n{}Connection: close\r\n\r\n",
-            extra_headers,
-        );
-        log::info!(
-            "[{}] OPTIONS {} → 204 ({:.1}ms)",
-            request_id,
-            request.path,
-            start.elapsed().as_secs_f64() * 1000.0
-        );
-        metrics.record_request("204", start.elapsed());
         stream.write_all(response.as_bytes())?;
         stream.flush()?;
         return Ok(());
@@ -3962,8 +4009,8 @@ fn handle_openai_chat_completions_stream(
         serde_json::to_string(&first_chunk).unwrap_or_default()
     ));
 
-    // Content chunks: one per whitespace-delimited word
-    for word in full_text.split_whitespace() {
+    // Content chunks: one per word
+    for word in words(&full_text) {
         let chunk = crate::openai_adapter::StreamChunk {
             id: Some(id.clone()),
             object: Some("chat.completion.chunk".to_string()),
@@ -3973,7 +4020,7 @@ fn handle_openai_chat_completions_stream(
                 index: Some(0),
                 delta: crate::openai_adapter::StreamDelta {
                     role: None,
-                    content: Some(format!("{} ", word)),
+                    content: Some(word.to_string()),
                 },
                 finish_reason: None,
             }],
@@ -6953,6 +7000,143 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
                 .with_rate_limiter(Some(Arc::new(ServerRateLimiter::new(rpm))))
                 .with_trust_proxy(trust_proxy),
         )
+    }
+
+    /// What the server answers to `request`, as it goes out.
+    fn answer_to(server: &AiServer, request: &str) -> String {
+        let mut stream = FakeStream {
+            input: std::io::Cursor::new(request.as_bytes().to_vec()),
+            output: Vec::new(),
+        };
+        let peer = "10.0.0.1".parse().ok();
+        let _ = handle_connection(
+            &mut stream,
+            peer,
+            &server.assistant,
+            &server.config,
+            &server.metrics,
+        );
+        String::from_utf8_lossy(&stream.output).into_owned()
+    }
+
+    #[test]
+    fn a_browser_may_ask_before_it_has_a_key() {
+        let mut config = ServerConfig::default();
+        config.auth.enabled = true;
+        config.auth.bearer_tokens = vec!["k".to_string()];
+        let server = AiServer::new(config);
+        let preflight = "OPTIONS /sessions/1 HTTP/1.1\r\nHost: x\r\nOrigin: http://a.example\r\n\
+                         Access-Control-Request-Method: DELETE\r\n\r\n";
+        let answer = answer_to(&server, preflight);
+        assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+        assert!(answer.contains("DELETE"), "{answer}");
+        // And only the question is free.
+        let models = answer_to(&server, "GET /models HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(models.starts_with("HTTP/1.1 401"), "{models}");
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn the_pieces_of_an_answer_are_the_answer() {
+        let text = "fn main() {\n    println!(\"a  b\");\n}\n";
+        assert_eq!(words(text).collect::<String>(), text);
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new(text)));
+        let request = IncomingRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![],
+            body: r#"{"messages": [{"role": "user", "content": "x"}], "stream": true}"#.to_string(),
+        };
+        let assistant = Arc::new(Mutex::new(ai));
+        let sent =
+            handle_openai_chat_completions_stream(&request, &assistant, &ServerConfig::default())
+                .unwrap();
+        let received: String = sent
+            .lines()
+            .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
+            .filter_map(|chunk: serde_json::Value| {
+                Some(
+                    chunk["choices"][0]["delta"]["content"]
+                        .as_str()?
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(received, text);
+    }
+
+    /// The frames that a chat over `/ws` sends for one message.
+    #[cfg(feature = "advanced-streaming")]
+    fn frames_of(ai: AiAssistant) -> Vec<serde_json::Value> {
+        use crate::websocket_streaming::{WsFrame, WsOpcode};
+        let mut input = Vec::new();
+        write_ws_frame(&mut input, &WsFrame::text(r#"{"message": "x"}"#)).unwrap();
+        let mut stream = FakeStream {
+            input: std::io::Cursor::new(input),
+            output: Vec::new(),
+        };
+        handle_ws_chat(
+            &mut stream,
+            &Arc::new(Mutex::new(ai)),
+            &ServerConfig::default(),
+        )
+        .unwrap();
+        let mut sent = std::io::Cursor::new(stream.output);
+        std::iter::from_fn(|| read_ws_frame(&mut sent).ok())
+            .filter(|frame| frame.opcode == WsOpcode::Text)
+            .map(|frame| serde_json::from_slice(&frame.payload).unwrap())
+            .collect()
+    }
+
+    #[cfg(feature = "advanced-streaming")]
+    #[test]
+    fn over_a_websocket_the_answer_keeps_its_lines_and_an_error_is_an_error() {
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("a\n  b")));
+        let frames = frames_of(ai);
+        let said: String = frames.iter().filter_map(|f| f["data"].as_str()).collect();
+        assert_eq!(said, "a\n  b");
+        assert_eq!(frames.last().unwrap()["type"], "done");
+
+        let mut ai = AiAssistant::new();
+        ai.config.ollama_url = "http://127.0.0.1:9".to_string();
+        let frames = frames_of(ai);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(frames[0]["type"], "error");
+    }
+
+    #[test]
+    fn the_limit_can_be_set_in_the_file() {
+        let config: ServerConfig = serde_json::from_str(r#"{"requests_per_minute": 40}"#).unwrap();
+        let server = AiServer::new(config);
+        // A quarter for each client, and never under 10.
+        for _ in 0..10 {
+            assert_eq!(status_from(&server, "10.0.0.1", ""), 200);
+        }
+        assert_eq!(status_from(&server, "10.0.0.1", ""), 429);
+        assert!(AiServer::new(ServerConfig::default())
+            .config
+            .rate_limiter
+            .is_none());
+    }
+
+    #[test]
+    fn a_switch_that_nothing_reads_is_refused() {
+        type Switch = fn(&mut EnrichmentConfig);
+        let switches: [(&str, Switch); 3] = [
+            ("enable_memory", |e| e.enable_memory = true),
+            ("context.enabled", |e| e.context.enabled = true),
+            ("model_selection.enabled", |e| {
+                e.model_selection.enabled = true
+            }),
+        ];
+        for (name, turn_on) in switches {
+            let mut config = ServerConfig::default().with_port(0);
+            turn_on(&mut config.enrichment);
+            let error = AiServer::new(config).start_background().err().expect(name);
+            assert!(error.to_string().contains(name), "{error}");
+        }
     }
 
     #[test]

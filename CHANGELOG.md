@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v574 (2026-12-31) - V690: un navegador no podia usar el servidor con clave (0.2.657)
+
+El permiso previo de CORS pedia una credencial que el navegador no manda.
+
+### Que cambia
+
+- Contesta sin clave, `DELETE` esta entre los metodos, `/metrics` sale con su tipo y `/ws` no pierde espacios.
+- El servidor no arranca con tres opciones que nadie leia.
+- `ai_gui` pide la contrasena de un `.kpkg`, y una sesion de navegador cumple la `BrowserPolicy` que se le da.
+
+**Verificacion:** 10 mutaciones (`server_files_and_browser`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v573 (2026-12-31) - V689: `ai_optimize` puntuaba con una formula y no preguntaba a ningun modelo (0.2.656)
 
 Su consejo no tenia que ver con la maquina de nadie.
