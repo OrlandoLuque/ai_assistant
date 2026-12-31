@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v623 (2026-12-31) - V739: las respuestas guardadas no caducaban y las cadenas no seguian donde estaban (0.2.706)
+
+Tampoco se juntaban las peticiones parecidas, y un paso que tardaba de mas contaba como bueno.
+
+### Que cambia
+
+- Lo guardado vale `cache_ttl`, y lo parecido se junta con `use_semantic_matching`.
+- Una cadena que fallo sigue desde el ultimo paso que salio bien.
+
+### Lo que NO es
+
+Parecido es por palabras (TF-IDF), no por significado.
+
+**Verificacion:** 4 mutaciones (`same_request`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v622 (2026-12-31) - V738: las citas no llevaban la pagina ni el dia aunque se pidieran (0.2.705)
 
 Estaban en la configuracion y en la fuente, y no en el texto.

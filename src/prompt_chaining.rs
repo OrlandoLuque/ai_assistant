@@ -11,21 +11,24 @@
 //! - **Error handling**: Continue or abort on errors
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Configuration for prompt chaining
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ChainConfig {
     /// Maximum steps in a chain
     pub max_steps: usize,
-    /// Timeout per step
+    /// Longest that a step may take. One that takes longer has failed when it ends:
+    /// it is not interrupted, because the function that asks the model is yours.
     pub step_timeout: Duration,
     /// Total chain timeout
     pub chain_timeout: Duration,
     /// Continue on step errors
     pub continue_on_error: bool,
-    /// Enable caching of intermediate results
+    /// Keep the answers of a chain that fails, so that running it again with the same
+    /// executor goes on from there. They are forgotten when it ends well.
     pub cache_intermediates: bool,
 }
 
@@ -164,7 +167,8 @@ pub struct PromptChain {
     pub default_model: String,
     /// Initial variables
     pub initial_vars: HashMap<String, String>,
-    /// Configuration
+    /// Configuration. If it is not the default one, it is the one that is used, and
+    /// not the one of the executor.
     pub config: ChainConfig,
 }
 
@@ -240,7 +244,12 @@ pub struct ChainExecutor {
     config: ChainConfig,
     /// Custom extractors
     custom_extractors: HashMap<String, Box<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    /// The answers of the chains that failed.
+    kept: Mutex<HashMap<StepKey, String>>,
 }
+
+/// Chain, step, how many times the step had run, model and prompt.
+type StepKey = (String, String, usize, String, String);
 
 impl ChainExecutor {
     /// Create a new chain executor
@@ -248,6 +257,7 @@ impl ChainExecutor {
         Self {
             config,
             custom_extractors: HashMap::new(),
+            kept: Mutex::new(HashMap::new()),
         }
     }
 
@@ -265,6 +275,12 @@ impl ChainExecutor {
         F: Fn(&str, &str) -> Result<String, String>,
     {
         let start = Instant::now();
+        let config = if chain.config == ChainConfig::default() {
+            &self.config
+        } else {
+            &chain.config
+        };
+        let mut times: HashMap<&str, usize> = HashMap::new();
         let mut vars = chain.initial_vars.clone();
         let mut step_results = Vec::new();
         let mut steps_executed = 0;
@@ -275,13 +291,13 @@ impl ChainExecutor {
 
         while let Some(step_name) = current_step {
             // Check chain timeout
-            if start.elapsed() > self.config.chain_timeout {
+            if start.elapsed() > config.chain_timeout {
                 success = false;
                 break;
             }
 
             // Check step limit
-            if steps_executed >= self.config.max_steps {
+            if steps_executed >= config.max_steps {
                 success = false;
                 break;
             }
@@ -318,9 +334,29 @@ impl ChainExecutor {
             let model = step.model.as_ref().unwrap_or(&chain.default_model);
 
             // Execute
+            let time = times.entry(step.name.as_str()).or_default();
+            let step_name_and_time = (step.name.clone(), *time);
+            *time += 1;
+            let (name, time) = step_name_and_time;
+            let key = (chain.name.clone(), name, time, model.clone(), prompt);
+            let kept = self.kept().get(&key).cloned();
             let step_start = Instant::now();
-            let result = generate(&prompt, model);
+            let result = match kept.filter(|_| config.cache_intermediates) {
+                Some(response) => Ok(response),
+                None => generate(&key.4, model),
+            };
             let duration = step_start.elapsed();
+            let result = if duration > config.step_timeout {
+                Err(format!(
+                    "the step took {duration:?}, and it may take {:?}",
+                    config.step_timeout
+                ))
+            } else {
+                result
+            };
+            if let (Ok(response), true) = (&result, config.cache_intermediates) {
+                self.kept().insert(key, response.clone());
+            }
             steps_executed += 1;
 
             match result {
@@ -353,7 +389,7 @@ impl ChainExecutor {
                         skipped: false,
                     });
 
-                    if self.config.continue_on_error {
+                    if config.continue_on_error {
                         current_step =
                             self.get_next_step(chain, step_name, false, &step.next_on_failure);
                     } else {
@@ -362,6 +398,10 @@ impl ChainExecutor {
                     }
                 }
             }
+        }
+
+        if success {
+            self.kept().retain(|key, _| key.0 != chain.name);
         }
 
         ChainResult {
@@ -373,6 +413,10 @@ impl ChainExecutor {
             steps_executed,
             steps_skipped,
         }
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<StepKey, String>> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get_next_step<'a>(
@@ -776,5 +820,60 @@ mod tests {
         assert!(chain.steps[0].images.is_empty());
         assert_eq!(chain.steps[1].images.len(), 1);
         assert_eq!(chain.steps[1].images[0].media_type, "image/png");
+    }
+
+    #[test]
+    fn a_chain_that_failed_goes_on_from_where_it_was() {
+        let chain = |config: ChainConfig| {
+            ChainBuilder::new("c", "m")
+                .step("one", "first")
+                .step("two", "second")
+                .config(config)
+                .build()
+        };
+        for keep in [true, false] {
+            let chain = chain(ChainConfig::default().with_cache_intermediates(keep));
+            let executor = ChainExecutor::new(ChainConfig::default());
+            let asked = Mutex::new(Vec::new());
+            let run = |broken: bool| {
+                executor.execute(&chain, |prompt, _| {
+                    asked.lock().unwrap().push(prompt.to_string());
+                    if broken && prompt == "second" {
+                        return Err("down".to_string());
+                    }
+                    Ok("fine".to_string())
+                })
+            };
+            assert!(!run(true).success);
+            assert!(run(false).success);
+            let first = |asked: &[String]| asked.iter().filter(|p| *p == "first").count();
+            assert_eq!(first(&asked.lock().unwrap()), if keep { 1 } else { 2 });
+            // It ended well: the next one starts again
+            run(false);
+            assert_eq!(first(&asked.lock().unwrap()), if keep { 2 } else { 3 });
+        }
+
+        // What another chain of the same name kept is not for one that keeps nothing
+        let executor = ChainExecutor::new(ChainConfig::default());
+        let asked = Mutex::new(0);
+        for keep in [true, false] {
+            let chain = chain(ChainConfig::default().with_cache_intermediates(keep));
+            executor.execute(&chain, |prompt, _| {
+                if prompt == "second" {
+                    return Err("down".to_string());
+                }
+                *asked.lock().unwrap() += 1;
+                Ok("fine".to_string())
+            });
+        }
+        assert_eq!(*asked.lock().unwrap(), 2);
+
+        // The limits of the chain are the ones that count
+        let slow = chain(ChainConfig::default().with_step_timeout(Duration::from_millis(1)));
+        let result = ChainExecutor::new(ChainConfig::default()).execute(&slow, |_, _| {
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(String::new())
+        });
+        assert!(!result.success && result.steps_executed == 1);
     }
 }

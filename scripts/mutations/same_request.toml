@@ -1,0 +1,42 @@
+# Dos peticiones iguales comparten respuesta solo si se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/same_request.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/request_coalescing.rs"
+invariant = "lo guardado caduca"
+before = '''.filter(|(_, kept)| kept.created_at.elapsed() < self.config.cache_ttl)'''
+after = '''.filter(|_| true)'''
+occurrences = 1
+filter = "similar_requests"
+
+[[mutation]]
+id = "M2"
+file = "src/request_coalescing.rs"
+invariant = "parecidas, si se pide"
+before = '''if !self.config.use_semantic_matching {'''
+after = '''if true {'''
+occurrences = 1
+filter = "similar_requests"
+
+[[mutation]]
+id = "M3"
+file = "src/prompt_chaining.rs"
+invariant = "un paso que tarda es un fallo"
+before = '''if duration > config.step_timeout {'''
+after = '''if false {'''
+occurrences = 1
+filter = "prompt_chaining"
+
+[[mutation]]
+id = "M4"
+file = "src/prompt_chaining.rs"
+invariant = "lo hecho se guarda si se dice"
+before = '''kept.filter(|_| config.cache_intermediates)'''
+after = '''kept'''
+occurrences = 1
+filter = "a_chain_that_failed"

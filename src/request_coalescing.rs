@@ -23,7 +23,8 @@ pub struct CoalescingConfig {
     pub coalescing_window: Duration,
     /// Maximum requests to coalesce together
     pub max_batch_size: usize,
-    /// Whether to use semantic similarity for coalescing
+    /// Whether a request that has an embedding shares the answer of a similar one,
+    /// of the same model and parameters
     pub use_semantic_matching: bool,
     /// Similarity threshold for semantic matching (0.0-1.0)
     pub similarity_threshold: f64,
@@ -139,6 +140,7 @@ pub struct RequestCoalescer {
 
 struct CachedResult {
     response: String,
+    embedding: Option<Vec<f32>>,
     created_at: Instant,
 }
 
@@ -182,12 +184,14 @@ impl RequestCoalescer {
     /// Submit a request for potential coalescing
     /// Returns immediately with a receiver for the result
     pub fn submit(&self, request: CoalescableRequest) -> CoalescingHandle {
-        let key = request.coalescing_key();
+        let own = request.coalescing_key();
 
         // Update stats
         if let Ok(mut stats) = self.stats.lock() {
             stats.total_requests += 1;
         }
+
+        let key = self.similar_answer(&request).unwrap_or_else(|| own.clone());
 
         // Check cache first
         if self.config.cache_results {
@@ -209,7 +213,15 @@ impl RequestCoalescer {
 
         {
             let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
-            let group = pending.entry(key.clone()).or_insert_with(|| PendingGroup {
+            let asked = pending
+                .iter()
+                .filter_map(|(key, group)| Some((key, group.requests.first()?.embedding.as_ref())));
+            let key = if pending.contains_key(&own) {
+                own
+            } else {
+                self.most_similar(&request, asked).unwrap_or(own)
+            };
+            let group = pending.entry(key).or_insert_with(|| PendingGroup {
                 requests: Vec::new(),
                 created_at: Instant::now(),
                 result_senders: Vec::new(),
@@ -281,7 +293,7 @@ impl RequestCoalescer {
 
                 // Cache result
                 if self.config.cache_results {
-                    self.cache_result(&key, &response);
+                    self.cache_result(&key, &response, first.embedding.clone());
                 }
 
                 let result = CoalescedResult {
@@ -344,12 +356,46 @@ impl RequestCoalescer {
         }
     }
 
-    fn cache_result(&self, key: &CoalescingKey, response: &str) {
+    /// The key of the answer that is kept for a request like this one, if it is not
+    /// kept for this one.
+    fn similar_answer(&self, request: &CoalescableRequest) -> Option<CoalescingKey> {
+        let cache = self.cache.read().ok()?;
+        if !self.config.cache_results || cache.contains_key(&request.coalescing_key()) {
+            return None;
+        }
+        let fresh = cache
+            .iter()
+            .filter(|(_, kept)| kept.created_at.elapsed() < self.config.cache_ttl)
+            .map(|(key, kept)| (key, kept.embedding.as_ref()));
+        self.most_similar(request, fresh)
+    }
+
+    /// The key whose embedding is the most similar to the one of `request`, among
+    /// the ones of its model and its parameters that reach the threshold.
+    fn most_similar<'a>(
+        &self,
+        request: &CoalescableRequest,
+        others: impl Iterator<Item = (&'a CoalescingKey, Option<&'a Vec<f32>>)>,
+    ) -> Option<CoalescingKey> {
+        let asked = request.embedding.as_ref()?;
+        if !self.config.use_semantic_matching {
+            return None;
+        }
+        others
+            .filter(|(k, _)| k.model == request.model && k.params_hash == request.params_hash)
+            .filter_map(|(key, embedding)| Some((key, similarity(asked, embedding?))))
+            .filter(|(_, close)| *close >= self.config.similarity_threshold)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key.clone())
+    }
+
+    fn cache_result(&self, key: &CoalescingKey, response: &str, embedding: Option<Vec<f32>>) {
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(
                 key.clone(),
                 CachedResult {
                     response: response.to_string(),
+                    embedding,
                     created_at: Instant::now(),
                 },
             );
@@ -360,6 +406,23 @@ impl RequestCoalescer {
 impl Default for RequestCoalescer {
     fn default() -> Self {
         Self::new(CoalescingConfig::default())
+    }
+}
+
+/// The cosine of the angle between two embeddings.
+fn similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let dot = |x: &[f32], y: &[f32]| -> f64 {
+        let pairs = x.iter().zip(y);
+        pairs.map(|(p, q)| f64::from(*p) * f64::from(*q)).sum()
+    };
+    let size = (dot(a, a) * dot(b, b)).sqrt();
+    if size > 0.0 {
+        dot(a, b) / size
+    } else {
+        0.0
     }
 }
 
@@ -877,5 +940,45 @@ mod tests {
         let req3 = CoalescableRequest::new("cached prompt", "model");
         let handle3 = coalescer.submit(req3);
         assert!(!handle3.is_ready());
+    }
+
+    #[test]
+    fn similar_requests_share_an_answer_if_the_configuration_says_so() {
+        let request = |text: &str, model: &str, embedding: [f32; 2]| {
+            CoalescableRequest::new(text, model).with_embedding(embedding.to_vec())
+        };
+        for semantic in [true, false] {
+            let coalescer = RequestCoalescer::new(CoalescingConfig {
+                coalescing_window: Duration::ZERO,
+                use_semantic_matching: semantic,
+                ..Default::default()
+            });
+            coalescer.submit(request("hello there", "m", [1.0, 0.0]));
+            coalescer.submit(request("hi there", "m", [1.0, 0.01]));
+            coalescer.submit(request("hi there", "another", [1.0, 0.01]));
+            coalescer.submit(request("taxes", "m", [0.0, 1.0]));
+            assert_eq!(coalescer.pending_count(), if semantic { 3 } else { 4 });
+            coalescer.process_pending(|prompt, _| Ok(prompt.to_string()));
+
+            let later = coalescer.submit(request("hey there", "m", [1.0, 0.02]));
+            assert_eq!(later.is_ready(), semantic);
+        }
+
+        // One that is no longer good does not hide another that is
+        let coalescer = RequestCoalescer::new(CoalescingConfig {
+            coalescing_window: Duration::ZERO,
+            use_semantic_matching: true,
+            cache_ttl: Duration::from_secs(30),
+            ..Default::default()
+        });
+        let ask = |text: &str, lean: f32| coalescer.submit(request(text, "m", [1.0, lean]));
+        ask("hello there", 0.02);
+        coalescer.process_pending(|prompt, _| Ok(prompt.to_string()));
+        for kept in coalescer.cache.write().unwrap().values_mut() {
+            kept.created_at -= Duration::from_secs(60);
+        }
+        ask("hi there", 0.0);
+        coalescer.process_pending(|prompt, _| Ok(prompt.to_string()));
+        assert!(ask("hey there", 0.02).is_ready());
     }
 }
