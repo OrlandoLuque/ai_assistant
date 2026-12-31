@@ -222,9 +222,9 @@ pub struct RagFeatures {
     pub chunk_granular_scoring: bool,
 
     // === Context Scoring (V74+) ===
-    /// Context scoring mode override — when set, overrides the global
-    /// ContextBudgetConfig.scoring_mode for this tier.
-    /// `None` inherits from ContextBudgetConfig, `Some(mode)` overrides.
+    /// The context scoring mode this tier asks for. The caller hands it over
+    /// with `ContextBudgetConfig::with_scoring_mode_of`; `None` leaves the one
+    /// that was there.
     /// Cost: depends on mode (Static=0, Heuristic=0, LlmEnhanced=1 call)
     pub context_scoring_mode: Option<crate::context_budget::ScoringMode>,
 

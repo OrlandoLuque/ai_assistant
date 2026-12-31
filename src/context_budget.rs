@@ -195,6 +195,18 @@ impl ContextBudgetConfig {
         }
     }
 
+    /// Take the scoring mode a RAG tier asks for
+    /// ([`RagFeatures::context_scoring_mode`](crate::rag_tiers::RagFeatures)),
+    /// if it asks for one. Nothing does it by itself: a RAG pipeline has no
+    /// context budget.
+    #[cfg(feature = "rag")]
+    pub fn with_scoring_mode_of(mut self, features: &crate::rag_tiers::RagFeatures) -> Self {
+        if let Some(mode) = &features.context_scoring_mode {
+            self.scoring_mode = mode.clone();
+        }
+        self
+    }
+
     /// Get the base score for a given source type.
     pub fn base_score_for(&self, source: ContextSourceType) -> f32 {
         // Wildcard arm covers future `#[non_exhaustive]` variants added by
@@ -1676,6 +1688,25 @@ mod tests {
         let result = allocator.build_from_items(items, 1000);
         // Should include items (score=0.0 is valid, just lowest priority)
         assert!(!result.included.is_empty());
+    }
+
+    #[cfg(feature = "rag")]
+    #[test]
+    fn a_rag_tier_can_say_the_scoring_mode() {
+        use crate::rag_tiers::RagFeatures;
+        let mode_with = |asked: Option<ScoringMode>| {
+            let mut features = RagFeatures::default();
+            features.context_scoring_mode = asked;
+            ContextBudgetConfig::default()
+                .with_scoring_mode(ScoringMode::LlmEnhanced)
+                .with_scoring_mode_of(&features)
+                .scoring_mode
+        };
+        assert!(matches!(
+            mode_with(Some(ScoringMode::Heuristic)),
+            ScoringMode::Heuristic
+        ));
+        assert!(matches!(mode_with(None), ScoringMode::LlmEnhanced));
     }
 
     #[test]

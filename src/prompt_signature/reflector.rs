@@ -4,7 +4,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{CompiledPrompt, FieldType, Signature, TrainingExample};
+use super::types::{
+    CompiledPrompt, EvalMetric, FieldType, PromptModel, Signature, TrainingExample, Trials,
+};
+use crate::error::AiError;
 
 // ============================================================================
 // Self-Reflector
@@ -12,10 +15,26 @@ use super::types::{CompiledPrompt, FieldType, Signature, TrainingExample};
 
 /// Analyzes prompt compilation results and suggests improvement rules.
 pub struct SelfReflector {
-    /// Maximum number of reflection iterations
+    /// The most suggestions of a [`reflect`](Self::reflect), and the most
+    /// rounds of an [`improve`](Self::improve).
     pub max_iterations: usize,
-    /// Minimum score improvement to consider a change worthwhile
+    /// How much a round of [`improve`](Self::improve) has to raise the score
+    /// to be kept. Suggesting and applying rules by hand does not look at it.
     pub improvement_threshold: f64,
+}
+
+/// What [`SelfReflector::improve`] ended with.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ReflectionOutcome {
+    /// The signature with the rules that paid off, or as it came.
+    pub signature: Signature,
+    /// The score it came with.
+    pub score_before: f64,
+    /// The score it leaves with.
+    pub score: f64,
+    /// How many rounds were kept.
+    pub rounds_kept: usize,
 }
 
 /// A suggested improvement rule from the self-reflector.
@@ -187,6 +206,48 @@ impl SelfReflector {
         rules.truncate(self.max_iterations);
 
         rules
+    }
+
+    /// Reflect, apply the rules and ask the model with the result, for as long as
+    /// the score goes up by at least `improvement_threshold`. A round that does
+    /// not is thrown away and ends it.
+    pub fn improve(
+        &self,
+        signature: &Signature,
+        examples: &[TrainingExample],
+        metric: &dyn EvalMetric,
+        model: &PromptModel,
+    ) -> Result<ReflectionOutcome, AiError> {
+        let mut trials = Trials::new(
+            "SelfReflector",
+            Some(model),
+            signature,
+            examples,
+            examples.len(),
+        )?;
+        let mut compiled = signature.compile();
+        let score_before = trials.run(compiled.clone(), metric)?;
+        let mut outcome = ReflectionOutcome {
+            signature: signature.clone(),
+            score_before,
+            score: score_before,
+            rounds_kept: 0,
+        };
+        for _ in 0..self.max_iterations {
+            let rules = self.reflect(&outcome.signature, &compiled, examples);
+            let changed = self.apply_rules(&outcome.signature, &rules);
+            let candidate = changed.compile();
+            if candidate.system_prompt == compiled.system_prompt {
+                break; // Nothing it knows how to apply.
+            }
+            let score = trials.run(candidate.clone(), metric)?;
+            if score <= outcome.score || score - outcome.score < self.improvement_threshold {
+                break;
+            }
+            (outcome.signature, outcome.score, compiled) = (changed, score, candidate);
+            outcome.rounds_kept += 1;
+        }
+        Ok(outcome)
     }
 
     /// Apply improvement rules by modifying a signature and recompiling.

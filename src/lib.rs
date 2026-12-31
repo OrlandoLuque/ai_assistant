@@ -2741,7 +2741,8 @@ pub use prompt_signature::{
     GEPAConfig, GEPAOptimizer, GridSearchOptimizer, ImprovementRule, InstructionProposer,
     JsonSchemaAssertion, LengthAssertion, LmAdapter, MIPROv2Config, MIPROv2Optimizer,
     OptimizationResult, ParetoFront, ParetoSolution, PromptAssertion, PromptExample, PromptModel,
-    RandomSearchOptimizer, SelfReflector, Signature, SignatureField, TrainingExample,
+    RandomSearchOptimizer, ReflectionOutcome, SelfReflector, Signature, SignatureField,
+    TrainingExample,
 };
 
 // =============================================================================

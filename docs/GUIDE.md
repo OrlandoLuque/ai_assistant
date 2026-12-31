@@ -6796,6 +6796,8 @@ let optimized = optimizer.optimize(&sig, &training_set, &mut budget)?;
 let reflector = SelfReflector::new(5, 0.05); // max suggestions, improvement threshold
 let suggestions = reflector.reflect(&sig, &optimized.best_prompt, &training_set);
 let improved = reflector.apply_rules(&sig, &suggestions);
+// Or `improve`, with a metric and a model: it applies them, asks, and keeps what raises
+// the score by the threshold.
 ```
 
 **Feature flag**: `prompt-signatures`

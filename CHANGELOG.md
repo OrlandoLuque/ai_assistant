@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v511 (2026-12-31) - V627: el reflector sugeria reglas y nadie miraba si mejoraban algo (0.2.594)
+
+`improvement_threshold` no se leia, ni tampoco `context_scoring_mode` de un nivel de RAG.
+
+### Que cambia
+
+- `SelfReflector::improve` prueba lo que sugiere y se queda solo con lo que sube la nota lo pedido.
+- El modo de puntuacion de un nivel se le puede pasar al reparto de contexto con `with_scoring_mode_of`.
+
+### Lo que NO es
+
+Una tuberia de RAG no tiene reparto de contexto: hay que pasarselo, y asi se dice.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v510 (2026-12-31) - V626: dos versiones de las que no se guardo el contenido salian «identicas» (0.2.593)
 
 Sin contenido no hay nada que comparar, y la comparacion decia que no habia cambios.

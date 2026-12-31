@@ -928,6 +928,42 @@ fn test_self_reflector_generates_rules() {
 }
 
 #[test]
+fn a_reflection_is_kept_when_it_pays_off_enough() {
+    // A model that only answers right when it is told to follow the fields.
+    let told = "Follow the field descriptions carefully.";
+    let signature = make_qa_signature();
+    let examples = make_training_examples();
+    let field = signature.outputs[0].name.clone();
+    let improve = |threshold, right: bool| {
+        let (examples, field) = (examples.clone(), field.clone());
+        let known = examples.clone();
+        let model = model(move |prompt| {
+            let asked = known
+                .iter()
+                .find(|e| e.inputs.values().all(|v| prompt.contains(v.as_str())));
+            match asked {
+                Some(e) if right && prompt.contains(told) => e.expected_outputs[&field].clone(),
+                _ => "no idea".to_string(),
+            }
+        });
+        SelfReflector::new(10, threshold)
+            .improve(&signature, &examples, &ExactMatch, &model)
+            .unwrap()
+    };
+    let kept = improve(0.05, true);
+    assert_eq!(
+        (kept.score_before, kept.score, kept.rounds_kept),
+        (0.0, 1.0, 1)
+    );
+    assert!(kept.signature.instructions.unwrap().contains(told));
+
+    for refused in [improve(1.5, true), improve(0.0, false)] {
+        assert_eq!((refused.score, refused.rounds_kept), (0.0, 0));
+        assert_eq!(refused.signature.instructions, None);
+    }
+}
+
+#[test]
 fn test_self_reflector_no_instructions_rule() {
     let reflector = SelfReflector::new(10, 0.05);
     let sig = Signature::new("test", "Test"); // no instructions
