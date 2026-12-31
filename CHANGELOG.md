@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v512 (2026-12-31) - V628: una red P2P con `require_auth` hablaba con cualquiera (0.2.595)
+
+`require_auth`, `rate_limit_per_minute` y `max_peers` no los leia nadie, y el mensaje de arranque iba en un formato que la escucha no entendia.
+
+### Que cambia
+
+- Con una clave de red cada mensaje va firmado, y el que no lo esta, es viejo o se repite no se oye. Pedir autenticacion sin clave es un error al arrancar.
+- El limite por minuto y el maximo de pares se cumplen.
+
+### Lo que NO es
+
+La clave dice que un par es de la red, no cual es, y no cifra.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v511 (2026-12-31) - V627: el reflector sugeria reglas y nadie miraba si mejoraban algo (0.2.594)
 
 `improvement_threshold` no se leia, ni tampoco `context_scoring_mode` de un nivel de RAG.

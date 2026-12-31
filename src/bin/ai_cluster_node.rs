@@ -15,7 +15,7 @@
 //!
 //! # With P2P knowledge sharing (requires --features p2p)
 //! ai_cluster_node --node-id node1 --port 8091 --quic-port 9001 \
-//!   --enable-p2p --p2p-port 12345
+//!   --enable-p2p --p2p-port 12345   # and AI_P2P_KEY, the same in all of them
 //! ```
 //!
 //! ## Required features
@@ -179,7 +179,9 @@ fn main() -> ExitCode {
     #[cfg(feature = "p2p")]
     let p2p_transport: Option<P2PTransport> = if cli.enable_p2p {
         let p2p_port_val = cli.p2p_port.unwrap_or(12345);
-        let p2p_listen: SocketAddr = match format!("127.0.0.1:{}", p2p_port_val).parse() {
+        // Until V628 it listened on 127.0.0.1, whatever it printed.
+        let host = cli.host.as_deref().unwrap_or("127.0.0.1");
+        let p2p_listen: SocketAddr = match format!("{host}:{p2p_port_val}").parse() {
             Ok(a) => a,
             Err(e) => {
                 eprintln!("Error: invalid P2P address: {}", e);
@@ -203,9 +205,15 @@ fn main() -> ExitCode {
             ..Default::default()
         };
 
-        let mut manager = P2PManager::new(p2p_config);
+        let key = std::env::var("AI_P2P_KEY").unwrap_or_default();
+        if key.is_empty() {
+            eprintln!("Error: --enable-p2p needs AI_P2P_KEY, the secret all the peers share");
+            return ExitCode::FAILURE;
+        }
+        let mut manager = P2PManager::new(p2p_config).with_network_key(key.as_bytes());
         if let Err(e) = manager.start() {
-            eprintln!("Warning: P2P bootstrap failed: {}", e);
+            eprintln!("Error: P2P could not start: {}", e);
+            return ExitCode::FAILURE;
         }
 
         let transport = P2PTransport::new(Arc::new(Mutex::new(manager)), p2p_listen);
@@ -256,8 +264,15 @@ fn main() -> ExitCode {
     // Start P2P transport threads (before entering async context)
     #[cfg(feature = "p2p")]
     if let Some(ref transport) = p2p_transport {
-        transport.start();
-        eprintln!("P2P transport: 0.0.0.0:{}", cli.p2p_port.unwrap_or(12345));
+        if let Err(e) = transport.start() {
+            eprintln!("Error: P2P could not start: {}", e);
+            return ExitCode::FAILURE;
+        }
+        eprintln!(
+            "P2P transport: {}:{}",
+            cli.host.as_deref().unwrap_or("127.0.0.1"),
+            cli.p2p_port.unwrap_or(12345)
+        );
     }
 
     eprintln!("---");
@@ -481,6 +496,8 @@ fn print_usage() {
     eprintln!("  --enable-p2p                Enable P2P knowledge sharing layer");
     eprintln!("  --p2p-port <PORT>           P2P TCP listen port (default: 12345)");
     eprintln!("  --p2p-bootstrap <ADDRS>     Comma-separated P2P bootstrap addresses");
+    eprintln!("                              (P2P listens on --host and needs AI_P2P_KEY,");
+    eprintln!("                              the secret all the peers share)");
     eprintln!();
     eprintln!("General:");
     eprintln!("  --dry-run                   Print config and exit");

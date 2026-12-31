@@ -3,13 +3,15 @@
 //! This module provides P2P functionality for the AI assistant:
 //! - Peer discovery via DHT
 //! - NAT traversal (STUN/TURN/ICE/UPnP)
-//! - Secure peer communication
+//! - Messages signed with the key of the network ([`P2PManager::with_network_key`]);
+//!   signed, not encrypted
 //! - Knowledge sharing between peers
 //! - Reputation system for trust
 //!
 //! This module is optional and gated behind the "p2p" feature flag.
 //! It does NOT affect local functionality when disabled.
 
+use crate::request_signing::{RequestSigner, RequestVerifier, SignatureAlgorithm, SignedRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -89,13 +91,15 @@ pub struct P2PConfig {
     pub listen_port: u16,
 
     // --- Security ---
-    /// Require peer authentication
+    /// Only listen to peers that know the key of the network
+    /// ([`P2PManager::with_network_key`]). Without a key, on is an error at
+    /// start and not an open door.
     pub require_auth: bool,
 
-    /// Maximum peers to connect to
+    /// Maximum peers to connect to. With that many, a new one is not answered.
     pub max_peers: usize,
 
-    /// Rate limit: max messages per minute from a peer
+    /// Rate limit: max messages per minute from a peer. The rest are dropped.
     pub rate_limit_per_minute: usize,
 
     /// Minimum reputation to accept data from peer
@@ -1076,6 +1080,70 @@ pub struct P2PManager {
     outgoing_messages: Vec<(String, PeerMessage)>,
     /// Consensus votes collected per request_id
     consensus_votes: HashMap<String, Vec<bool>>,
+    /// What the messages are signed and checked with.
+    network_key: Option<Arc<NetworkKey>>,
+    /// When the minute of each peer began, and its messages since.
+    message_counts: HashMap<String, (Instant, usize)>,
+}
+
+/// The secret every peer of a network shares.
+struct NetworkKey {
+    signer: RequestSigner,
+    verifier: RequestVerifier,
+}
+
+/// How old a signed message may be, in seconds.
+const MAX_MESSAGE_AGE_SECS: u64 = 60;
+
+/// What travels when the network has a key: a [`WireEnvelope`] in JSON, signed.
+#[derive(Serialize, Deserialize)]
+struct SignedEnvelope {
+    envelope: String,
+    timestamp: u64,
+    nonce: String,
+    signature: String,
+}
+
+/// An envelope as it is sent.
+fn seal(envelope: &WireEnvelope, key: Option<&NetworkKey>) -> Result<Vec<u8>, String> {
+    let sealed = match key {
+        None => serde_json::to_vec(envelope),
+        Some(key) => serde_json::to_string(envelope).and_then(|envelope| {
+            let signed = key.signer.sign(&envelope);
+            serde_json::to_vec(&SignedEnvelope {
+                envelope,
+                timestamp: signed.timestamp,
+                nonce: signed.nonce,
+                signature: signed.signature,
+            })
+        }),
+    };
+    let sealed = sealed.map_err(|e| format!("serialize: {e}"))?;
+    if sealed.len() > MAX_WIRE_PAYLOAD {
+        return Err("payload too large".to_string());
+    }
+    Ok(sealed)
+}
+
+/// The envelope in what was received, if with a key it is signed with it, now
+/// and for the first time.
+fn open(received: &[u8], key: Option<&NetworkKey>) -> Result<WireEnvelope, String> {
+    let malformed = |e: serde_json::Error| format!("malformed message: {e}");
+    let Some(key) = key else {
+        return serde_json::from_slice(received).map_err(malformed);
+    };
+    let signed: SignedEnvelope = serde_json::from_slice(received).map_err(malformed)?;
+    let request = SignedRequest {
+        payload: signed.envelope,
+        signature: signed.signature,
+        timestamp: signed.timestamp,
+        nonce: signed.nonce,
+        algorithm: SignatureAlgorithm::HmacSha256,
+    };
+    key.verifier
+        .verify(&request)
+        .map_err(|e| format!("not signed by this network: {e:?}"))?;
+    serde_json::from_str(&request.payload).map_err(malformed)
 }
 
 impl P2PManager {
@@ -1098,8 +1166,55 @@ impl P2PManager {
             running: false,
             outgoing_messages: Vec::new(),
             consensus_votes: HashMap::new(),
+            network_key: None,
+            message_counts: HashMap::new(),
             config,
         }
+    }
+
+    /// The secret all the peers of this network share. With it every message
+    /// goes signed, and one that is not, or is old or repeated, is not heard.
+    ///
+    /// It says that a peer belongs to the network, not which one it is: any of
+    /// them can sign with another's name. And it does not encrypt.
+    pub fn with_network_key(mut self, key: &[u8]) -> Self {
+        let algorithm = SignatureAlgorithm::HmacSha256;
+        self.network_key = Some(Arc::new(NetworkKey {
+            signer: RequestSigner::new(key, algorithm),
+            verifier: RequestVerifier::new(key, algorithm, MAX_MESSAGE_AGE_SECS),
+        }));
+        self
+    }
+
+    /// An error if the peers have to authenticate and there is nothing to do it
+    /// with.
+    fn check_auth(&self) -> Result<(), String> {
+        if self.config.require_auth && self.network_key.is_none() {
+            return Err(
+                "require_auth is on and there is no network key: set one with \
+                 `with_network_key`, or turn require_auth off to listen to anybody"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Note a message from this peer, and say whether it is within the limit.
+    fn within_rate(&mut self, peer_id: &str, now: Instant) -> bool {
+        let minute = Duration::from_secs(60);
+        if self.message_counts.len() > 10_000 {
+            self.message_counts
+                .retain(|_, (begun, _)| now.duration_since(*begun) < minute);
+        }
+        let (begun, count) = self
+            .message_counts
+            .entry(peer_id.to_string())
+            .or_insert((now, 0));
+        if now.duration_since(*begun) >= minute {
+            (*begun, *count) = (now, 0);
+        }
+        *count += 1;
+        *count <= self.config.rate_limit_per_minute
     }
 
     /// Get the number of pending ICE negotiations.
@@ -1111,6 +1226,9 @@ impl P2PManager {
     pub fn start(&mut self) -> Result<(), String> {
         if !self.config.enabled {
             return Err("P2P is disabled".to_string());
+        }
+        if !self.config.bootstrap_nodes.is_empty() {
+            self.check_auth()?;
         }
 
         // Discover NAT type
@@ -1137,53 +1255,36 @@ impl P2PManager {
                 Err(_) => continue,
             };
 
-            match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
-                Ok(mut stream) => {
-                    use std::io::{Read, Write};
-
-                    // Send a Ping message
-                    let ping = PeerMessage::Ping {
-                        timestamp: SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs(),
+            let ping = WireEnvelope {
+                sender_id: self.local_peer_id.clone(),
+                message: PeerMessage::Ping {
+                    timestamp: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                },
+            };
+            let answer =
+                P2PTransport::send_envelope_with_response(&ping, addr, self.network_key.as_deref());
+            match answer {
+                Ok(Some(WireEnvelope {
+                    message: PeerMessage::Pong { peer_id, .. },
+                    ..
+                })) => {
+                    let conn = PeerConnection {
+                        peer_id: peer_id.clone(),
+                        address: addr,
+                        connected_at: Instant::now(),
+                        last_message: Instant::now(),
+                        ice_agent: None,
+                        messages_sent: 1,
+                        messages_received: 1,
                     };
-                    if let Ok(data) = serde_json::to_vec(&ping) {
-                        let len = (data.len() as u32).to_be_bytes();
-                        let _ = stream.write_all(&len);
-                        let _ = stream.write_all(&data);
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-
-                        // Read response length + data
-                        let mut len_buf = [0u8; 4];
-                        if stream.read_exact(&mut len_buf).is_ok() {
-                            let resp_len = u32::from_be_bytes(len_buf) as usize;
-                            if resp_len <= 65536 {
-                                let mut resp_buf = vec![0u8; resp_len];
-                                if stream.read_exact(&mut resp_buf).is_ok() {
-                                    if let Ok(PeerMessage::Pong { peer_id, .. }) =
-                                        serde_json::from_slice(&resp_buf)
-                                    {
-                                        let conn = PeerConnection {
-                                            peer_id: peer_id.clone(),
-                                            address: addr,
-                                            connected_at: Instant::now(),
-                                            last_message: Instant::now(),
-                                            ice_agent: None,
-                                            messages_sent: 1,
-                                            messages_received: 1,
-                                        };
-                                        self.connections.insert(peer_id.clone(), conn);
-                                        self.reputation.get_or_create(&peer_id).record_success();
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    self.connections.insert(peer_id.clone(), conn);
+                    self.reputation.get_or_create(&peer_id).record_success();
                 }
-                Err(_) => {
-                    // Bootstrap node unreachable, skip
-                }
+                Ok(_) => log::warn!("[P2P] bootstrap node {addr} did not answer the greeting"),
+                Err(e) => log::warn!("[P2P] bootstrap node {addr}: {e}"),
             }
         }
 
@@ -1214,6 +1315,10 @@ impl P2PManager {
 
     /// Handle incoming message from peer
     pub fn handle_message(&mut self, from_peer: &str, message: PeerMessage) -> Option<PeerMessage> {
+        if !self.within_rate(from_peer, Instant::now()) {
+            log::debug!("[P2P] {from_peer} sends too many messages: one dropped");
+            return None;
+        }
         // Check reputation before processing
         if !self.reputation.is_trusted(from_peer) {
             println!("[P2P] Ignoring message from untrusted peer: {}", from_peer);
@@ -1539,7 +1644,7 @@ const MAX_WIRE_PAYLOAD: usize = 65536;
 /// ```ignore
 /// let manager = Arc::new(Mutex::new(P2PManager::new(config)));
 /// let transport = P2PTransport::new(manager.clone(), "0.0.0.0:12345".parse().unwrap());
-/// transport.start(); // spawns background threads
+/// transport.start()?; // spawns background threads
 /// // ... do work ...
 /// transport.shutdown();
 /// ```
@@ -1561,10 +1666,20 @@ impl P2PTransport {
 
     /// Start the transport: listener thread + delivery thread + heartbeat thread.
     /// Returns immediately; threads run in the background.
-    pub fn start(&self) {
-        self.start_listener();
+    ///
+    /// An error, and nothing started, if the address cannot be listened on or
+    /// `require_auth` is on without a network key.
+    pub fn start(&self) -> Result<(), String> {
+        self.manager
+            .lock()
+            .map_err(|_| "the P2P manager is poisoned".to_string())?
+            .check_auth()?;
+        let listener = std::net::TcpListener::bind(self.listen_addr)
+            .map_err(|e| format!("cannot listen on {}: {e}", self.listen_addr))?;
+        self.start_listener(listener);
         self.start_delivery_loop();
         self.start_heartbeat_loop();
+        Ok(())
     }
 
     /// Signal all transport threads to stop.
@@ -1579,19 +1694,12 @@ impl P2PTransport {
     }
 
     /// Start the TCP listener thread that accepts incoming peer connections.
-    fn start_listener(&self) {
+    fn start_listener(&self, listener: std::net::TcpListener) {
         let manager = self.manager.clone();
         let addr = self.listen_addr;
         let shutdown = self.shutdown.clone();
 
         std::thread::spawn(move || {
-            let listener = match std::net::TcpListener::bind(addr) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("[P2P] Failed to bind TCP listener on {}: {}", addr, e);
-                    return;
-                }
-            };
             // Non-blocking accept so we can check shutdown flag
             listener.set_nonblocking(true).ok();
             eprintln!("[P2P] Listening on {}", addr);
@@ -1628,6 +1736,9 @@ impl P2PTransport {
         use std::io::{Read, Write};
         stream.set_read_timeout(Some(Duration::from_secs(30))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+        let Ok(key) = manager.lock().map(|m| m.network_key.clone()) else {
+            return;
+        };
 
         while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
             // Read length prefix (4 bytes big-endian)
@@ -1655,9 +1766,12 @@ impl P2PTransport {
             }
 
             // Deserialize envelope
-            let envelope: WireEnvelope = match serde_json::from_slice(&payload) {
+            let envelope = match open(&payload, key.as_deref()) {
                 Ok(e) => e,
-                Err(_) => continue, // malformed, skip
+                Err(why) => {
+                    log::warn!("[P2P] {peer_addr} is not heard: {why}");
+                    break;
+                }
             };
 
             // Process message
@@ -1667,8 +1781,15 @@ impl P2PTransport {
                     Err(_) => break,
                 };
 
+                if envelope.sender_id == mgr.local_peer_id {
+                    break; // Our own words, sent back.
+                }
                 // Register peer if new, with its address
                 if !mgr.connections.contains_key(&envelope.sender_id) {
+                    if mgr.connections.len() >= mgr.config.max_peers {
+                        log::warn!("[P2P] {peer_addr} is not heard: there are max_peers already");
+                        break;
+                    }
                     mgr.connections.insert(
                         envelope.sender_id.clone(),
                         PeerConnection {
@@ -1700,7 +1821,7 @@ impl P2PTransport {
                     sender_id: local_id,
                     message: resp,
                 };
-                if let Ok(data) = serde_json::to_vec(&resp_envelope) {
+                if let Ok(data) = seal(&resp_envelope, key.as_deref()) {
                     let len = (data.len() as u32).to_be_bytes();
                     if stream.write_all(&len).is_err() || stream.write_all(&data).is_err() {
                         break;
@@ -1720,7 +1841,7 @@ impl P2PTransport {
                 std::thread::sleep(Duration::from_millis(250));
 
                 // Drain outgoing messages and collect peer addresses
-                let (outgoing, local_id, peer_addrs) = {
+                let (outgoing, local_id, peer_addrs, key) = {
                     let mut mgr = match manager.lock() {
                         Ok(g) => g,
                         Err(_) => continue,
@@ -1735,7 +1856,7 @@ impl P2PTransport {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.address))
                         .collect();
-                    (msgs, id, addrs)
+                    (msgs, id, addrs, mgr.network_key.clone())
                 };
 
                 // Send each message (short-lived TCP connections)
@@ -1750,7 +1871,7 @@ impl P2PTransport {
                         message: msg,
                     };
 
-                    if let Err(e) = Self::send_envelope(&envelope, addr) {
+                    if let Err(e) = Self::send_envelope(&envelope, addr, key.as_deref()) {
                         // Record failure in reputation
                         if let Ok(mut mgr) = manager.lock() {
                             mgr.reputation.get_or_create(&peer_id).record_failure();
@@ -1784,7 +1905,7 @@ impl P2PTransport {
                 }
 
                 // Collect peer addresses and our ID
-                let (peers, local_id) = {
+                let (peers, local_id, key) = {
                     let mgr = match manager.lock() {
                         Ok(g) => g,
                         Err(_) => continue,
@@ -1794,7 +1915,7 @@ impl P2PTransport {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.address))
                         .collect();
-                    (addrs, mgr.local_peer_id.clone())
+                    (addrs, mgr.local_peer_id.clone(), mgr.network_key.clone())
                 };
 
                 let now_secs = SystemTime::now()
@@ -1812,7 +1933,7 @@ impl P2PTransport {
                         },
                     };
 
-                    match Self::send_envelope_with_response(&envelope, *addr) {
+                    match Self::send_envelope_with_response(&envelope, *addr, key.as_deref()) {
                         Ok(Some(resp)) => {
                             // Feed response back
                             if let Ok(mut mgr) = manager.lock() {
@@ -1844,13 +1965,14 @@ impl P2PTransport {
     }
 
     /// Send a wire envelope to a peer address (fire-and-forget, no response read).
-    fn send_envelope(envelope: &WireEnvelope, addr: SocketAddr) -> Result<(), String> {
+    fn send_envelope(
+        envelope: &WireEnvelope,
+        addr: SocketAddr,
+        key: Option<&NetworkKey>,
+    ) -> Result<(), String> {
         use std::io::Write;
 
-        let data = serde_json::to_vec(envelope).map_err(|e| format!("serialize: {}", e))?;
-        if data.len() > MAX_WIRE_PAYLOAD {
-            return Err("payload too large".to_string());
-        }
+        let data = seal(envelope, key)?;
         let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("connect: {}", e))?;
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -1869,13 +1991,11 @@ impl P2PTransport {
     fn send_envelope_with_response(
         envelope: &WireEnvelope,
         addr: SocketAddr,
+        key: Option<&NetworkKey>,
     ) -> Result<Option<WireEnvelope>, String> {
         use std::io::{Read, Write};
 
-        let data = serde_json::to_vec(envelope).map_err(|e| format!("serialize: {}", e))?;
-        if data.len() > MAX_WIRE_PAYLOAD {
-            return Err("payload too large".to_string());
-        }
+        let data = seal(envelope, key)?;
         let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("connect: {}", e))?;
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -1914,9 +2034,7 @@ impl P2PTransport {
             .read_exact(&mut resp_buf)
             .map_err(|e| format!("read response body: {}", e))?;
 
-        let resp: WireEnvelope = serde_json::from_slice(&resp_buf)
-            .map_err(|e| format!("deserialize response: {}", e))?;
-        Ok(Some(resp))
+        open(&resp_buf, key).map(Some)
     }
 
     /// Get a reference to the underlying P2PManager (for external access).
@@ -2986,12 +3104,140 @@ mod tests {
         assert!(transport.is_shutdown());
     }
 
+    /// A node listening on this machine, with the settings the test wants.
+    fn listening(key: Option<&[u8]>, set: impl Fn(&mut P2PConfig)) -> (P2PTransport, SocketAddr) {
+        let mut config = P2PConfig {
+            enabled: true,
+            min_reputation: 0.0,
+            ..Default::default()
+        };
+        set(&mut config);
+        let mut manager = P2PManager::new(config);
+        if let Some(key) = key {
+            manager = manager.with_network_key(key);
+        }
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let transport = P2PTransport::new(Arc::new(Mutex::new(manager)), addr);
+        transport.start().unwrap();
+        (transport, addr)
+    }
+
+    fn ping_from(sender: &str) -> WireEnvelope {
+        WireEnvelope {
+            sender_id: sender.to_string(),
+            message: PeerMessage::Ping { timestamp: 1 },
+        }
+    }
+
+    fn key(secret: &[u8]) -> Arc<NetworkKey> {
+        let manager = P2PManager::new(P2PConfig::default()).with_network_key(secret);
+        manager.network_key.clone().unwrap()
+    }
+
+    #[test]
+    fn a_network_with_a_key_only_hears_those_who_have_it() {
+        let (transport, addr) = listening(Some(b"secret"), |_| {});
+        let ask = |key: Option<&NetworkKey>| {
+            P2PTransport::send_envelope_with_response(&ping_from("p"), addr, key)
+        };
+        let answer = ask(Some(&key(b"secret"))).unwrap().expect("a pong");
+        assert!(matches!(answer.message, PeerMessage::Pong { .. }));
+        for stranger in [None, Some(key(b"another"))] {
+            let answer = ask(stranger.as_deref());
+            assert!(!matches!(answer, Ok(Some(_))), "{answer:?}");
+        }
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_signed_message_is_heard_once_and_as_it_was_written() {
+        let (ours, theirs) = (key(b"secret"), key(b"secret"));
+        let sealed = seal(&ping_from("p"), Some(&ours)).unwrap();
+        let altered = String::from_utf8(sealed.clone())
+            .unwrap()
+            .replace("Ping", "Pong");
+        assert!(open(altered.as_bytes(), Some(&theirs)).is_err());
+        assert_eq!(open(&sealed, Some(&theirs)).unwrap().sender_id, "p");
+        assert!(open(&sealed, Some(&theirs)).is_err(), "replayed");
+    }
+
+    #[test]
+    fn to_require_authentication_without_a_key_is_an_error() {
+        let mut manager = P2PManager::new(P2PConfig {
+            enabled: true,
+            stun_servers: Vec::new(),
+            bootstrap_nodes: vec!["127.0.0.1:1".to_string()],
+            ..Default::default()
+        });
+        assert!(manager.start().unwrap_err().contains("network key"));
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let transport = P2PTransport::new(Arc::new(Mutex::new(manager)), addr);
+        assert!(transport.start().unwrap_err().contains("network key"));
+    }
+
+    #[test]
+    fn a_node_finds_its_bootstrap_node() {
+        let (transport, addr) = listening(Some(b"secret"), |_| {});
+        let mut manager = P2PManager::new(P2PConfig {
+            enabled: true,
+            stun_servers: Vec::new(),
+            enable_upnp: false,
+            enable_nat_pmp: false,
+            bootstrap_nodes: vec![addr.to_string()],
+            ..Default::default()
+        })
+        .with_network_key(b"secret");
+        manager.start().unwrap();
+        assert_eq!(manager.peer_count(), 1);
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_node_with_all_its_peers_does_not_hear_another() {
+        let (transport, addr) = listening(None, |c| {
+            c.require_auth = false;
+            c.max_peers = 1;
+        });
+        let heard = |who| {
+            let answer = P2PTransport::send_envelope_with_response(&ping_from(who), addr, None);
+            matches!(answer, Ok(Some(_)))
+        };
+        assert!(heard("first"));
+        assert!(!heard("second"));
+        assert!(heard("first"));
+        transport.shutdown();
+    }
+
+    #[test]
+    fn a_peer_has_so_many_messages_a_minute() {
+        let mut manager = P2PManager::new(P2PConfig {
+            rate_limit_per_minute: 2,
+            ..Default::default()
+        });
+        let begun = Instant::now();
+        let later = begun + Duration::from_secs(60);
+        assert_eq!(
+            [begun, begun, begun, later].map(|now| manager.within_rate("a", now)),
+            [true, true, false, true]
+        );
+        assert!(manager.within_rate("b", begun), "each one has its own");
+        manager.register_peer("c");
+        let mut ping = || manager.handle_message("c", PeerMessage::Ping { timestamp: 1 });
+        assert_eq!(
+            [ping().is_some(), ping().is_some(), ping().is_some()],
+            [true, true, false]
+        );
+    }
+
     #[test]
     fn test_p2p_transport_loopback() {
         // Start a transport, connect to it, send a Ping, get a Pong back
         let manager = Arc::new(Mutex::new(P2PManager::new(P2PConfig {
             enabled: true,
             min_reputation: 0.0, // accept all peers
+            require_auth: false,
             ..Default::default()
         })));
 
@@ -3001,17 +3247,14 @@ mod tests {
         drop(listener); // release so transport can bind
 
         let transport = P2PTransport::new(manager.clone(), addr);
-        transport.start();
-
-        // Give listener time to bind
-        std::thread::sleep(Duration::from_millis(100));
+        transport.start().unwrap();
 
         // Send a Ping via raw TCP
         let envelope = WireEnvelope {
             sender_id: "test_client".to_string(),
             message: PeerMessage::Ping { timestamp: 999 },
         };
-        let result = P2PTransport::send_envelope_with_response(&envelope, addr);
+        let result = P2PTransport::send_envelope_with_response(&envelope, addr, None);
 
         transport.shutdown();
 
@@ -3040,7 +3283,7 @@ mod tests {
         };
         // This should fail at serialize or at the size check
         let addr: SocketAddr = "127.0.0.1:1".parse().unwrap(); // won't connect
-        let result = P2PTransport::send_envelope(&huge_msg, addr);
+        let result = P2PTransport::send_envelope(&huge_msg, addr, None);
         // Either "payload too large" or "connect" error is acceptable
         assert!(result.is_err());
     }

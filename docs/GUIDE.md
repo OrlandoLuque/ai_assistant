@@ -4327,7 +4327,9 @@ let config = P2PConfig {
     ..P2PConfig::default()
 };
 
-let mut manager = P2PManager::new(config);
+// Every message goes signed with the secret all the peers share, and one that is not is
+// not heard. Without a key, `start` is an error unless `require_auth` is false.
+let mut manager = P2PManager::new(config).with_network_key(b"the secret of this network");
 manager.start()?;
 
 println!("Local peer ID: {}", manager.local_peer_id());
