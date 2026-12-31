@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v541 (2026-12-31) - V657: los servidores con HTTPS entraban en panico al arrancar (0.2.624)
+
+Habia dos proveedores de cifrado y nadie decia cual. Ninguna prueba abria una conexion.
+
+### Que cambia
+
+- Se dice cual, y una prueba conecta de verdad en los dos servidores. CI compila y prueba `server-tls`.
+
+**Verificacion:** 6 mutaciones (`https_server`, `node_mutual_tls`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v540 (2026-12-31) - V656: un contenedor cuya imagen habia que descargar arrancaba sin limites (0.2.623)
 
 Se volvia a crear con la configuracion por defecto: sin memoria maxima y con red.

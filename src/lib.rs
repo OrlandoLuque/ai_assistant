@@ -787,7 +787,7 @@ pub use http_client::{
 #[cfg(any(test, feature = "test-utils"))]
 pub use http_client::{CannedHttpClient, FailingHttpClient, MockHttpServer, StallingServer};
 
-#[cfg(feature = "server-tls")]
+#[cfg(any(feature = "server-tls", feature = "server-axum-tls"))]
 pub use server::load_tls_config;
 pub use server::{
     AiServer, AuditEntry as ServerAuditEntry, AuditEventType as ServerAuditEventType,

@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.623"
+version = "0.2.624"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -801,7 +801,9 @@ toml = { version = "0.9", optional = true }
 # V78: parking_lot::Mutex for ai_proxy cache / guardrail pipeline (already transitive).
 parking_lot = { version = "0.12", optional = true }
 # axum TLS server (HTTPS via rustls)
-axum-server = { version = "0.8", optional = true, features = ["tls-rustls"] }
+# Without its provider: rustls comes with `ring` above, and with two of them it
+# chooses none and panics.
+axum-server = { version = "0.8", optional = true, features = ["tls-rustls-no-provider"] }
 # OpenAPI documentation generation from code annotations
 utoipa = { version = "6", optional = true, features = ["axum_extras"] }
 # Swagger UI for interactive API documentation
@@ -1397,6 +1399,8 @@ cbindgen = "0.27"
 
 [dev-dependencies]
 tempfile = "3"
+# Certificates for the tests of the HTTPS servers, made on the spot.
+rcgen = "0.13"
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

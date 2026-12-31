@@ -266,6 +266,23 @@ impl CertificateManager {
     /// Configures mutual TLS: the server presents its cert and requires
     /// clients to present a cert signed by the same CA.
     pub fn make_server_config(identity: &NodeIdentity) -> SecurityResult<quinn::ServerConfig> {
+        let server_crypto = Self::server_tls(identity)?;
+        let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
+                .map_err(|e| format!("Failed to create QUIC server config: {}", e))?,
+        ));
+
+        Ok(server_config)
+    }
+
+    /// Which cryptography is said here: when a program has two compiled in,
+    /// rustls does not choose and panics.
+    fn crypto() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+        std::sync::Arc::new(rustls::crypto::ring::default_provider())
+    }
+
+    /// The server's half: it asks for a certificate of the same CA.
+    fn server_tls(identity: &NodeIdentity) -> SecurityResult<rustls::ServerConfig> {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_der.clone());
         let cert = rustls::pki_types::CertificateDer::from(identity.cert_der.clone());
 
@@ -276,22 +293,19 @@ impl CertificateManager {
             .map_err(|e| format!("Failed to add CA to root store: {}", e))?;
 
         // Build server config with client cert verification
-        let client_verifier =
-            rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(root_store))
-                .build()
-                .map_err(|e| format!("Failed to build client verifier: {}", e))?;
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(root_store),
+            Self::crypto(),
+        )
+        .build()
+        .map_err(|e| format!("Failed to build client verifier: {}", e))?;
 
-        let server_crypto = rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(Self::crypto())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("Failed to build server TLS config: {}", e))?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(vec![cert], key.into())
-            .map_err(|e| format!("Failed to build server TLS config: {}", e))?;
-
-        let server_config = quinn::ServerConfig::with_crypto(std::sync::Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
-                .map_err(|e| format!("Failed to create QUIC server config: {}", e))?,
-        ));
-
-        Ok(server_config)
+            .map_err(|e| format!("Failed to build server TLS config: {}", e))
     }
 
     /// Build a quinn ClientConfig that trusts the cluster's CA.
@@ -299,6 +313,17 @@ impl CertificateManager {
     /// The client presents its own certificate for mutual TLS and
     /// verifies the server's certificate against the CA.
     pub fn make_client_config(identity: &NodeIdentity) -> SecurityResult<quinn::ClientConfig> {
+        let client_crypto = Self::client_tls(identity)?;
+        let client_config = quinn::ClientConfig::new(std::sync::Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
+                .map_err(|e| format!("Failed to create QUIC client config: {}", e))?,
+        ));
+
+        Ok(client_config)
+    }
+
+    /// The client's half: it trusts the CA of the cluster and nobody else.
+    fn client_tls(identity: &NodeIdentity) -> SecurityResult<rustls::ClientConfig> {
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_der.clone());
         let cert = rustls::pki_types::CertificateDer::from(identity.cert_der.clone());
 
@@ -308,17 +333,12 @@ impl CertificateManager {
             .add(ca_cert)
             .map_err(|e| format!("Failed to add CA to root store: {}", e))?;
 
-        let client_crypto = rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(Self::crypto())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("Failed to build client TLS config: {}", e))?
             .with_root_certificates(root_store)
             .with_client_auth_cert(vec![cert], key.into())
-            .map_err(|e| format!("Failed to build client TLS config: {}", e))?;
-
-        let client_config = quinn::ClientConfig::new(std::sync::Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto)
-                .map_err(|e| format!("Failed to create QUIC client config: {}", e))?,
-        ));
-
-        Ok(client_config)
+            .map_err(|e| format!("Failed to build client TLS config: {}", e))
     }
 
     /// Derive a NodeId from the first 20 bytes of a certificate's SHA-256 hash.
@@ -675,6 +695,69 @@ mod tests {
         let (second, is_new2) = CertificateManager::load_or_create(dir.path()).unwrap();
         assert!(!is_new2, "Second call should load existing identity");
         assert_eq!(first.node_id, second.node_id);
+    }
+
+    /// Client and server talk in memory until they agree or one refuses.
+    fn handshake(
+        client: rustls::ClientConfig,
+        server: rustls::ServerConfig,
+    ) -> Result<(), rustls::Error> {
+        let name = "node".try_into().unwrap();
+        let mut client = rustls::ClientConnection::new(client.into(), name)?;
+        let mut server = rustls::ServerConnection::new(server.into())?;
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut wire = wire.as_slice();
+            while !wire.is_empty() {
+                server.read_tls(&mut wire).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut wire = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut wire = wire.as_slice();
+            while !wire.is_empty() {
+                client.read_tls(&mut wire).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_nodes_of_the_same_authority_agree() {
+        let cluster = || CertificateManager::generate_ca().unwrap();
+        let node = |(ca, key): &(Vec<u8>, Vec<u8>)| {
+            CertificateManager::generate_node_cert(ca, key).unwrap()
+        };
+        let (ours, theirs) = (cluster(), cluster());
+        let (a, b, stranger) = (node(&ours), node(&ours), node(&theirs));
+        let server = |id: &NodeIdentity| CertificateManager::server_tls(id).unwrap();
+        let client = |id: &NodeIdentity| CertificateManager::client_tls(id).unwrap();
+        handshake(client(&a), server(&b)).expect("same cluster");
+
+        // The stranger trusts our server: it is our server that refuses.
+        let mut convinced = stranger.clone();
+        convinced.ca_cert_der = ours.0.clone();
+        assert!(handshake(client(&convinced), server(&b)).is_err());
+        // And our client refuses a server of the other cluster.
+        convinced = stranger.clone();
+        convinced.ca_cert_der = ours.0.clone();
+        assert!(handshake(client(&a), server(&convinced)).is_err());
+
+        // Nor is there a way in without a certificate.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ours.0.clone().into()).unwrap();
+        let nameless = rustls::ClientConfig::builder_with_provider(CertificateManager::crypto())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        assert!(handshake(nameless, server(&b)).is_err());
     }
 
     #[test]

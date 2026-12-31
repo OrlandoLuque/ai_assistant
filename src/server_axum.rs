@@ -2578,8 +2578,6 @@ impl AxumServer {
         cert_path: &str,
         key_path: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        use axum_server::tls_rustls::RustlsConfig;
-
         let addr = self.config.bind_address();
         let app = build_router(self.state.clone(), &self.config);
 
@@ -2595,12 +2593,17 @@ impl AxumServer {
             });
         }
 
-        let tls_config = RustlsConfig::from_pem_file(cert_path, key_path).await?;
+        let files = crate::server::TlsConfig::new(cert_path, key_path);
+        let mut tls_config = Arc::unwrap_or_clone(crate::server::load_tls_config(&files)?);
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tls_config = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(tls_config));
 
+        // As without TLS, `localhost` is a host too.
+        let listener = std::net::TcpListener::bind(&addr)?;
+        listener.set_nonblocking(true)?;
         log::info!("AI Assistant axum server listening on https://{}", addr);
 
-        let addr: std::net::SocketAddr = addr.parse()?;
-        axum_server::bind_rustls(addr, tls_config)
+        axum_server::from_tcp_rustls(listener, tls_config)?
             .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
 
@@ -3712,6 +3715,37 @@ mod tests {
         let run = AxumServer::new(config).run();
         let result = tokio::time::timeout(Duration::from_secs(10), run).await;
         assert!(result.expect("it is listening in plain HTTP").is_err());
+    }
+
+    /// It panicked before listening (until V657): rustls had two providers of
+    /// cryptography compiled in and nobody told it which one.
+    #[cfg(feature = "server-axum-tls")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn it_serves_https() {
+        use crate::server::tls_testing::{get_over_tls, Certificate};
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let certificate = Certificate::new();
+        let config = ServerConfig::default()
+            .with_port(address.port())
+            .with_tls(Some(certificate.config()));
+        let server = tokio::spawn(AxumServer::new(config).run());
+        let answer = tokio::task::spawn_blocking(move || {
+            for _ in 0..100 {
+                if std::net::TcpStream::connect(address).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let stranger = get_over_tls(address, None);
+            (get_over_tls(address, Some(&certificate)), stranger)
+        });
+        let (answer, stranger) = answer.await.unwrap();
+        assert!(!server.is_finished(), "{:?}", server.await);
+        server.abort();
+        assert!(answer.unwrap().starts_with("HTTP/1.1 200"));
+        assert!(stranger.is_err());
     }
 
     #[test]

@@ -955,7 +955,8 @@ jobs:
           - "distributed-network,p2p"
           - "distributed-network,gpu-sharing"
           - "server-axum"
-          - "server-axum,server-axum-tls"
+          # With `server-tls`, which until V657 was compiled by no job.
+          - "server-axum,server-axum-tls,server-tls"
           - "server-axum,server-openapi"
           - "server-axum,eval-suite"
           - "server-axum,distributed-network,server-cluster"

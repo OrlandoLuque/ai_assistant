@@ -1,0 +1,46 @@
+# Los nodos del cluster se reconocen por su autoridad en los dos sentidos.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/node_mutual_tls.toml
+
+features = "full,distributed-network"
+filter = "node_security::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/node_security.rs"
+invariant = "el servidor pide certificado de la misma autoridad"
+before = '''            .with_client_cert_verifier(client_verifier)
+'''
+after = '''            .with_client_cert_verifier({ let _ = client_verifier; rustls::server::WebPkiClientVerifier::no_client_auth() })
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/node_security.rs"
+invariant = "un testigo caducado no vale"
+before = '''        if now >= self.expires_at {
+            return false;
+        }
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/node_security.rs"
+invariant = "un testigo gastado no vale"
+before = '''            if self.uses >= max {'''
+after = '''            if self.uses > max {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/node_security.rs"
+invariant = "dos secretos distintos no son iguales"
+before = '''        diff |= x ^ y;
+'''
+after = '''        let _ = x ^ y;
+        diff |= 0;
+'''
+occurrences = 1

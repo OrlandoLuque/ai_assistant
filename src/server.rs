@@ -52,7 +52,7 @@ use crate::assistant::AiAssistant;
 /// Load PEM certificates and private key, returning a rustls `ServerConfig`.
 ///
 /// Returns an error if the cert/key files cannot be read or parsed.
-#[cfg(feature = "server-tls")]
+#[cfg(any(feature = "server-tls", feature = "server-axum-tls"))]
 pub fn load_tls_config(tls: &TlsConfig) -> Result<Arc<rustls::ServerConfig>, String> {
     let cert_data = std::fs::read(&tls.cert_path)
         .map_err(|e| format!("Failed to read cert file '{}': {}", tls.cert_path, e))?;
@@ -72,7 +72,12 @@ pub fn load_tls_config(tls: &TlsConfig) -> Result<Arc<rustls::ServerConfig>, Str
         .map_err(|e| format!("Failed to parse PEM private key: {}", e))?
         .ok_or_else(|| "No private key found in PEM file".to_string())?;
 
-    let config = rustls::ServerConfig::builder()
+    // Which cryptography is said here: when a program has two compiled in, rustls
+    // does not choose and panics.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Failed to build TLS config: {}", e))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("Failed to build TLS config: {}", e))?;
@@ -4369,6 +4374,62 @@ fn handle_openai_models(assistant: &Arc<Mutex<AiAssistant>>) -> (String, String)
 // Tests
 // ============================================================================
 
+/// What the tests of the two HTTPS servers share.
+#[cfg(all(test, any(feature = "server-tls", feature = "server-axum-tls")))]
+pub(crate) mod tls_testing {
+    use super::*;
+
+    /// A certificate of `localhost` made for one test, in its own folder.
+    pub(crate) struct Certificate {
+        dir: tempfile::TempDir,
+        der: rustls::pki_types::CertificateDer<'static>,
+    }
+
+    impl Certificate {
+        pub(crate) fn new() -> Self {
+            let names = vec!["localhost".to_string()];
+            let made = rcgen::generate_simple_self_signed(names).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("cert.pem"), made.cert.pem()).unwrap();
+            std::fs::write(dir.path().join("key.pem"), made.key_pair.serialize_pem()).unwrap();
+            let der = made.cert.der().clone();
+            Self { dir, der }
+        }
+
+        pub(crate) fn config(&self) -> TlsConfig {
+            let path = |name: &str| self.dir.path().join(name).display().to_string();
+            TlsConfig::new(&path("cert.pem"), &path("key.pem"))
+        }
+    }
+
+    /// `GET /health` as a client that trusts `trusted` and nobody else.
+    pub(crate) fn get_over_tls(
+        address: std::net::SocketAddr,
+        trusted: Option<&Certificate>,
+    ) -> std::io::Result<String> {
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(certificate) = trusted {
+            roots.add(certificate.der.clone()).unwrap();
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = "localhost".try_into().unwrap();
+        let client = rustls::ClientConnection::new(Arc::new(client), name).unwrap();
+        let socket = TcpStream::connect(address)?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut stream = rustls::StreamOwned::new(client, socket);
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+        let mut first = vec![0; 12];
+        stream.read_exact(&mut first)?;
+        Ok(String::from_utf8_lossy(&first).into_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5531,7 +5592,31 @@ mod tests {
 
     #[cfg(feature = "server-tls")]
     mod tls_runtime_tests {
+        use super::super::tls_testing::{get_over_tls, Certificate};
         use super::*;
+
+        #[test]
+        fn it_serves_https_and_only_https() {
+            let certificate = Certificate::new();
+            let config = ServerConfig::default()
+                .with_port(0)
+                .with_tls(Some(certificate.config()));
+            let server = AiServer::new(config).start_background().unwrap();
+            assert!(server.url().starts_with("https://"));
+            let answer = get_over_tls(server.address, Some(&certificate)).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+            // Who does not trust the certificate does not go on.
+            assert!(get_over_tls(server.address, None).is_err());
+            // And without TLS there is no answer in the clear.
+            let mut plain = TcpStream::connect(server.address).unwrap();
+            let wait = Some(std::time::Duration::from_secs(5));
+            plain.set_read_timeout(wait).unwrap();
+            plain.write_all(b"GET /health HTTP/1.1\r\n\r\n").unwrap();
+            let mut answer = Vec::new();
+            let _ = plain.read_to_end(&mut answer);
+            assert!(!answer.starts_with(b"HTTP/"), "{answer:?}");
+        }
 
         // Self-signed EC P-256 test cert + key (valid for 10 years, CN=localhost).
         // Generated once, safe to embed in tests.

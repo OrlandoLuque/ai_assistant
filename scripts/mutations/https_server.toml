@@ -1,0 +1,25 @@
+# El servidor HTTPS sirve HTTPS a quien confia en el certificado y a nadie en claro.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/https_server.toml
+
+features = "full,server-tls"
+filter = "server::tests::tls_runtime_tests"
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "con TLS configurado se sirve con TLS"
+before = '''    let mut tls_stream = tls_accept(stream, tls_config)?;'''
+after = '''    let mut tls_stream = stream; let _ = (tls_accept as fn(_, _) -> _, tls_config);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "sin certificados no hay TLS"
+before = '''    if certs.is_empty() {
+        return Err("No certificates found in PEM file".to_string());
+    }
+'''
+after = ''''''
+occurrences = 1
