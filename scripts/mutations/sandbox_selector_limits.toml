@@ -1,0 +1,76 @@
+# Los limites del selector de sandbox se aplican o se rechazan.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/sandbox_selector_limits.toml
+
+features = "full,containers"
+filter = "container_sandbox"
+
+[[mutation]]
+id = "M1"
+file = "src/container_sandbox.rs"
+invariant = "la memoria que no se aplica se rechaza"
+before = '''    if limits.max_memory_mb > 0 {
+'''
+after = '''    if false && limits.max_memory_mb > 0 {
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/container_sandbox.rs"
+invariant = "el procesador que no se aplica se rechaza"
+before = '''    if limits.max_cpu_percent > 0.0 {
+'''
+after = '''    if false && limits.max_cpu_percent > 0.0 {
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/container_sandbox.rs"
+invariant = "quien no promete el tiempo lo rechaza"
+before = '''        if limits.max_runtime_secs > 0 {
+'''
+after = '''        if false && limits.max_runtime_secs > 0 {
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/container_sandbox.rs"
+invariant = "el proceso para en el plazo mas corto"
+before = '''most => self.timeout_secs.min(most)'''
+after = '''_ => self.timeout_secs'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/container_sandbox.rs"
+invariant = "la memoria se dice en bytes"
+before = '''asked.max_memory_mb.saturating_mul(1024 * 1024)'''
+after = '''asked.max_memory_mb'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/container_sandbox.rs"
+invariant = "la cuota es la del porcentaje"
+before = '''((cpu * 1000.0) as i64).max(1000)'''
+after = '''((cpu * 100.0) as i64).max(1000)'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/container_sandbox.rs"
+invariant = "sin permiso no hay red"
+before = '''        .with_default_network_mode(if limits.network {'''
+after = '''        .with_default_network_mode(if !limits.network {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/container_sandbox.rs"
+invariant = "el selector pasa sus limites"
+before = '''backend.execute_within(code, language, &self.config)'''
+after = '''backend.execute(code, language)'''
+occurrences = 1

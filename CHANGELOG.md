@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v543 (2026-12-31) - V659: los limites de memoria y de CPU de `SandboxSelectorConfig` no limitaban nada (0.2.626)
+
+Se pedian 64 MB y el proceso corria sin ellos.
+
+### Que cambia
+
+- Un motor que no puede con un limite lo rechaza y se prueba el siguiente. Hay un motor de Docker detras del nombre, que los aplica todos.
+
+**Verificacion:** 8 mutaciones (`sandbox_selector_limits`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v542 (2026-12-31) - V658: una herramienta de contenedores podia no acabar nunca (0.2.625)
 
 El plazo se leia y no se aplicaba, y un nombre que empezara por guion llegaba a Docker como una opcion.

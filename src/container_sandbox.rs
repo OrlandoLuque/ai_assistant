@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::code_sandbox::{sanitize_env, CodeSandbox, ExecutionResult, Language, SandboxConfig};
 use crate::container_executor::{
-    ContainerConfig, ContainerError, ContainerExecutor, CreateOptions,
+    ContainerConfig, ContainerError, ContainerExecutor, CreateOptions, NetworkMode,
 };
 use crate::shared_folder::SharedFolder;
 
@@ -150,19 +150,27 @@ impl ContainerSandbox {
     /// Execute code in a Docker container.
     /// Returns the same ExecutionResult as CodeSandbox for compatibility.
     pub fn execute(&mut self, language: &Language, code: &str) -> ExecutionResult {
-        if let Some(refusal) = self.config.sandbox_config.refusal(code) {
-            return refusal;
-        }
-        match self.execute_inner(language, code) {
-            Ok(result) => result,
-            Err(e) => ExecutionResult {
+        self.try_execute(language, code)
+            .unwrap_or_else(|e| ExecutionResult {
                 stdout: String::new(),
                 stderr: format!("Container execution failed: {}", e),
                 exit_code: -1,
                 duration: Duration::from_secs(0),
                 timed_out: false,
                 truncated: false,
-            },
+            })
+    }
+
+    /// [`execute`](Self::execute) telling apart the code that failed from the
+    /// code that was not run.
+    fn try_execute(
+        &mut self,
+        language: &Language,
+        code: &str,
+    ) -> Result<ExecutionResult, ContainerError> {
+        match self.config.sandbox_config.refusal(code) {
+            Some(refusal) => Ok(refusal),
+            None => self.execute_inner(language, code),
         }
     }
 
@@ -445,6 +453,24 @@ pub trait SandboxBackend: Send + Sync {
     /// a caller cannot tell from the real thing.
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String>;
 
+    /// [`execute`](Self::execute) within `limits`: memory, processor and time.
+    ///
+    /// What the backend cannot apply it must refuse, and not leave out. The
+    /// provided implementation refuses every limit, because a backend that says
+    /// nothing did not promise any.
+    fn execute_within(
+        &self,
+        code: &str,
+        language: &str,
+        limits: &SandboxSelectorConfig,
+    ) -> Result<SandboxExecutionResult, String> {
+        if limits.max_runtime_secs > 0 {
+            return Err(unlimited(self.name(), "time", "with_max_runtime_secs(0)"));
+        }
+        refuse_memory_and_cpu(self.name(), limits)?;
+        self.execute(code, language)
+    }
+
     /// Whether code run by this backend is kept off the network.
     ///
     /// `false` by default, so a backend that says nothing is not trusted with
@@ -458,6 +484,23 @@ pub trait SandboxBackend: Send + Sync {
     fn cleanup(&self) -> Result<(), String>;
 }
 
+fn unlimited(backend: &str, what: &str, instead: &str) -> String {
+    format!(
+        "The {backend:?} backend does not limit the {what} and the configuration does: the code \
+         was NOT run. Set `{instead}` to accept that, or use a backend that limits it"
+    )
+}
+
+fn refuse_memory_and_cpu(backend: &str, limits: &SandboxSelectorConfig) -> Result<(), String> {
+    if limits.max_memory_mb > 0 {
+        return Err(unlimited(backend, "memory", "with_max_memory_mb(0)"));
+    }
+    if limits.max_cpu_percent > 0.0 {
+        return Err(unlimited(backend, "processor", "with_max_cpu_percent(0.0)"));
+    }
+    Ok(())
+}
+
 /// Result of executing code inside a sandbox backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxExecutionResult {
@@ -469,16 +512,21 @@ pub struct SandboxExecutionResult {
 
 /// Configuration for the [`SandboxSelector`] that governs backend preference
 /// and resource limits.
+///
+/// A limit is applied or the code is not run: [`DockerBackend`] applies them
+/// all, and [`ProcessSandbox`] only the time. `0` is no limit. Until V659
+/// nothing read them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SandboxSelectorConfig {
     /// Preferred backend names in priority order.
     pub preferred_backends: Vec<String>,
-    /// Maximum memory in megabytes.
+    /// Maximum memory in megabytes; 0 for no limit.
     pub max_memory_mb: u64,
-    /// Maximum CPU usage as a percentage (0.0 ..= 100.0).
+    /// Maximum use of the processor, where 100.0 is one whole core; 0.0 for no
+    /// limit.
     pub max_cpu_percent: f64,
-    /// Maximum runtime in seconds.
+    /// Maximum runtime in seconds; 0 for the backend's own.
     pub max_runtime_secs: u64,
     /// Whether network access is allowed inside the sandbox.
     pub network_enabled: bool,
@@ -609,13 +657,143 @@ impl SandboxBackend for WasmSandbox {
     }
 }
 
+/// Docker backend: runs the code in a container through [`ContainerSandbox`],
+/// with no network unless the configuration allows it.
+///
+/// The container of each language is kept for the next execution, and made anew
+/// when the limits change.
+#[derive(Debug, Default)]
+pub struct DockerBackend {
+    config: ContainerSandboxConfig,
+    /// The containers, and the limits they were made with.
+    ready: std::sync::Mutex<Option<(DockerLimits, ContainerSandbox)>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DockerLimits {
+    memory_bytes: u64,
+    cpu_quota: i64,
+    timeout: Duration,
+    network: bool,
+}
+
+impl DockerBackend {
+    /// With the images and the shared folder of `config`. Its timeout is the
+    /// one used when the selector sets none.
+    pub fn new(config: ContainerSandboxConfig) -> Self {
+        Self {
+            config,
+            ready: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn limits(&self, asked: &SandboxSelectorConfig) -> Result<DockerLimits, String> {
+        let cpu = asked.max_cpu_percent;
+        if !(0.0..=100_000.0).contains(&cpu) {
+            return Err(format!("{cpu} is not a percentage of processor"));
+        }
+        Ok(DockerLimits {
+            memory_bytes: asked.max_memory_mb.saturating_mul(1024 * 1024),
+            // Microseconds of each tenth of a second. Docker takes no less than
+            // one thousand.
+            cpu_quota: if cpu > 0.0 {
+                ((cpu * 1000.0) as i64).max(1000)
+            } else {
+                0
+            },
+            timeout: match asked.max_runtime_secs {
+                0 => self.config.sandbox_config.timeout,
+                seconds => Duration::from_secs(seconds),
+            },
+            network: asked.network_enabled,
+        })
+    }
+
+    fn sandbox(&self, limits: &DockerLimits) -> Result<ContainerSandbox, ContainerError> {
+        let mut config = self.config.clone();
+        config.sandbox_config.timeout = limits.timeout;
+        let docker = docker_config(limits);
+        ContainerSandbox::with_executor(ContainerExecutor::new(docker)?, config)
+    }
+}
+
+/// The configuration of the containers that keep `limits`.
+fn docker_config(limits: &DockerLimits) -> ContainerConfig {
+    ContainerConfig::default()
+        .with_default_memory_limit(limits.memory_bytes)
+        .with_default_cpu_quota(limits.cpu_quota)
+        .with_default_network_mode(if limits.network {
+            NetworkMode::Bridge
+        } else {
+            NetworkMode::None
+        })
+}
+
+impl SandboxBackend for DockerBackend {
+    fn name(&self) -> &str {
+        "docker"
+    }
+
+    /// Asks Docker, every time.
+    fn is_available(&self) -> bool {
+        ContainerExecutor::is_docker_available()
+    }
+
+    fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
+        self.execute_within(code, language, &SandboxSelectorConfig::default())
+    }
+
+    fn execute_within(
+        &self,
+        code: &str,
+        language: &str,
+        limits: &SandboxSelectorConfig,
+    ) -> Result<SandboxExecutionResult, String> {
+        let parsed = Language::from_extension(language)
+            .ok_or_else(|| format!("The Docker sandbox does not run {language:?}"))?;
+        let limits = self.limits(limits)?;
+        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = ready.take().filter(|(made_with, _)| *made_with == limits);
+        let sandbox = match kept {
+            Some((_, sandbox)) => sandbox,
+            None => self.sandbox(&limits).map_err(|e| e.to_string())?,
+        };
+        let (_, sandbox) = ready.insert((limits, sandbox));
+        // What did not get to run is an error here, and not an exit code.
+        sandbox
+            .try_execute(&parsed, code)
+            .map(Into::into)
+            .map_err(|e| format!("The code was NOT run: {e}"))
+    }
+
+    fn isolates_network(&self) -> bool {
+        true
+    }
+
+    fn cleanup(&self) -> Result<(), String> {
+        *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+}
+
+impl From<ExecutionResult> for SandboxExecutionResult {
+    fn from(result: ExecutionResult) -> Self {
+        Self {
+            stdout: result.stdout,
+            stderr: result.stderr,
+            exit_code: result.exit_code,
+            duration_ms: u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 /// Process-level backend: runs the code in a child process of this machine,
 /// through [`CodeSandbox`].
 ///
 /// **This is not isolation.** The child has a clean environment, a time limit
 /// and a check for dangerous commands, and it runs with this user's files and
 /// network. [`SandboxSelector::execute`] only uses it when the caller has set
-/// [`SandboxSelectorConfig::network_enabled`].
+/// [`SandboxSelectorConfig::network_enabled`] and no limit but the time.
 ///
 /// Until V577 it ran nothing and answered `exit_code: 0`.
 #[derive(Debug)]
@@ -633,6 +811,20 @@ impl ProcessSandbox {
     pub fn timeout_secs(&self) -> u64 {
         self.timeout_secs
     }
+
+    fn run(
+        &self,
+        code: &str,
+        language: &str,
+        seconds: u64,
+    ) -> Result<SandboxExecutionResult, String> {
+        let parsed = Language::from_extension(language)
+            .ok_or_else(|| format!("The process sandbox does not run {language:?}"))?;
+        let mut config = SandboxConfig::default();
+        config.timeout = Duration::from_secs(seconds);
+        let result = CodeSandbox::with_config(config).execute(&parsed, code);
+        Ok(result.into())
+    }
 }
 
 impl SandboxBackend for ProcessSandbox {
@@ -645,17 +837,22 @@ impl SandboxBackend for ProcessSandbox {
     }
 
     fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
-        let parsed = Language::from_extension(language)
-            .ok_or_else(|| format!("The process sandbox does not run {language:?}"))?;
-        let mut config = SandboxConfig::default();
-        config.timeout = Duration::from_secs(self.timeout_secs);
-        let result = CodeSandbox::with_config(config).execute(&parsed, code);
-        Ok(SandboxExecutionResult {
-            stdout: result.stdout,
-            stderr: result.stderr,
-            exit_code: result.exit_code,
-            duration_ms: u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX),
-        })
+        self.run(code, language, self.timeout_secs)
+    }
+
+    /// Applies the time, the shorter of the two, and refuses the other limits.
+    fn execute_within(
+        &self,
+        code: &str,
+        language: &str,
+        limits: &SandboxSelectorConfig,
+    ) -> Result<SandboxExecutionResult, String> {
+        refuse_memory_and_cpu(self.name(), limits)?;
+        let seconds = match limits.max_runtime_secs {
+            0 => self.timeout_secs,
+            most => self.timeout_secs.min(most),
+        };
+        self.run(code, language, seconds)
     }
 
     fn cleanup(&self) -> Result<(), String> {
@@ -734,7 +931,8 @@ impl SandboxSelector {
     /// With [`SandboxSelectorConfig::network_enabled`] at `false` (the default)
     /// a backend that does not isolate the network is refused instead of used:
     /// the configuration promises no network, and running anyway would break
-    /// that promise in silence.
+    /// that promise in silence. The limits are applied by the backend, or it
+    /// refuses ([`SandboxBackend::execute_within`]).
     pub fn execute(&self, code: &str, language: &str) -> Result<SandboxExecutionResult, String> {
         match self.select_best() {
             Some(backend) if !self.config.network_enabled && !backend.isolates_network() => {
@@ -745,7 +943,7 @@ impl SandboxSelector {
                     backend.name()
                 ))
             }
-            Some(backend) => backend.execute(code, language),
+            Some(backend) => backend.execute_within(code, language, &self.config),
             None => Err("No available sandbox backend".to_string()),
         }
     }
@@ -1292,12 +1490,107 @@ mod tests {
         let err = closed.execute("echo hi", "bash").unwrap_err();
         assert!(err.contains("network"), "{err}");
 
-        let mut open =
-            SandboxSelector::new(SandboxSelectorConfig::default().with_network_enabled(true));
+        let mut open = SandboxSelector::new(
+            SandboxSelectorConfig::default()
+                .with_network_enabled(true)
+                .with_max_memory_mb(0)
+                .with_max_cpu_percent(0.0),
+        );
         open.add_backend(Box::new(ProcessSandbox::new(30)));
         let result = open.execute("echo hi", "bash").unwrap();
         assert_eq!(result.stdout.trim(), "hi", "stderr: {}", result.stderr);
         assert_eq!(result.exit_code, 0);
+    }
+
+    #[test]
+    fn a_limit_that_the_backend_does_not_apply_stops_the_code() {
+        let run = |config: SandboxSelectorConfig, code: &str| {
+            let config = config.with_network_enabled(true);
+            let mut selector = SandboxSelector::new(config);
+            selector.add_backend(Box::new(ProcessSandbox::new(30)));
+            selector.execute(code, "bash")
+        };
+        let config = SandboxSelectorConfig::default();
+        let memory = config.clone().with_max_cpu_percent(0.0);
+        let error = run(memory.clone(), "echo hi").unwrap_err();
+        assert!(
+            error.contains("memory") && error.contains("NOT run"),
+            "{error}"
+        );
+        let error = run(config.with_max_memory_mb(0), "echo hi").unwrap_err();
+        assert!(error.contains("processor"), "{error}");
+
+        // The time it does apply, the shorter one.
+        let time = memory.with_max_memory_mb(0).with_max_runtime_secs(1);
+        let start = std::time::Instant::now();
+        let slow = run(time, "sleep 20").unwrap();
+        assert!(slow.exit_code != 0 && start.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_backend_that_promised_no_limits_refuses_them() {
+        struct Silent;
+        impl SandboxBackend for Silent {
+            fn name(&self) -> &str {
+                "silent"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn execute(&self, _: &str, _: &str) -> Result<SandboxExecutionResult, String> {
+                Err("it ran".to_string())
+            }
+            fn cleanup(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let none = SandboxSelectorConfig::default()
+            .with_max_memory_mb(0)
+            .with_max_cpu_percent(0.0)
+            .with_max_runtime_secs(0);
+        assert_eq!(Silent.execute_within("", "", &none).unwrap_err(), "it ran");
+        for limited in [
+            none.clone().with_max_memory_mb(1),
+            none.clone().with_max_cpu_percent(1.0),
+            none.clone().with_max_runtime_secs(1),
+        ] {
+            let error = Silent.execute_within("", "", &limited).unwrap_err();
+            assert!(error.contains("NOT run"), "{error}");
+        }
+    }
+
+    #[test]
+    fn docker_containers_carry_the_limits() {
+        let backend = DockerBackend::default();
+        let asked = SandboxSelectorConfig::default()
+            .with_max_memory_mb(64)
+            .with_max_cpu_percent(50.0)
+            .with_max_runtime_secs(7);
+        let limits = backend.limits(&asked).unwrap();
+        assert_eq!(limits.timeout, Duration::from_secs(7));
+
+        let server = MockHttpServer::start();
+        created(&server, "one");
+        failure(&server);
+        server.enqueue_text(204, "");
+        let docker = docker_config(&limits).with_docker_host(Some(server.url()));
+        let executor = ContainerExecutor::new(docker).unwrap();
+        let mut sandbox =
+            ContainerSandbox::with_executor(executor, ContainerSandboxConfig::default()).unwrap();
+        assert!(sandbox.try_execute(&Language::Bash, "true").is_err());
+        let body: serde_json::Value = serde_json::from_str(&server.requests()[0].2).unwrap();
+        assert_eq!(body["HostConfig"]["Memory"], 64 * 1024 * 1024);
+        assert_eq!(body["HostConfig"]["CpuQuota"], 50_000);
+        assert_eq!(body["HostConfig"]["NetworkMode"], "none");
+
+        let open = backend.limits(&asked.with_network_enabled(true)).unwrap();
+        assert_eq!(
+            docker_config(&open).default_network_mode,
+            NetworkMode::Bridge
+        );
+        let wrong = SandboxSelectorConfig::default().with_max_cpu_percent(-1.0);
+        assert!(backend.limits(&wrong).is_err());
+        assert!(backend.execute("BEGIN END", "cobol").is_err());
     }
 
     #[test]

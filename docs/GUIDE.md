@@ -9248,7 +9248,7 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
 
 **What**: Sandboxing, deployment descriptions, and developer tooling for agent systems. Code really runs through `ExecutionBackend`: a Docker container (`ContainerSandbox`) when Docker is available, a child process (`CodeSandbox`) when it is not. `DeploymentProfile` describes an agent deployment -- resource limits, health checks, environment variables -- that you can validate and serialize; nothing in the crate deploys it and it has no scaling rules. `AgentDebugger` matches the events you hand it against breakpoints and remembers the hits; it does not pause anything. `ExecutionRecorder` stores the events you give it and serializes them to JSON for replay. `PerformanceProfiler` keeps one `StepProfile` per step, with the duration the caller measured.
 
-> **What runs behind `SandboxSelector`.** `ProcessSandbox` runs the code in a child process of this machine, with a clean environment, a time limit and a check for dangerous commands. It does not isolate files or the network, so `SandboxSelector::execute` refuses it unless you set `with_network_enabled(true)`. `PodmanBackend` and `WasmSandbox` are not implemented: they report themselves unavailable and `execute` is an error. Until V577 all three answered `exit_code: 0` without running anything. For untrusted code use `ExecutionBackend` with Docker available.
+> **What runs behind `SandboxSelector`.** `ProcessSandbox` runs the code in a child process of this machine, with a clean environment, a time limit and a check for dangerous commands. It does not isolate files or the network, nor limit memory or processor, so `SandboxSelector::execute` refuses it unless you set `with_network_enabled(true)`, `with_max_memory_mb(0)` and `with_max_cpu_percent(0.0)`. `DockerBackend` runs it in a container without network and applies the three limits of `SandboxSelectorConfig`. `PodmanBackend` and `WasmSandbox` are not implemented: they report themselves unavailable and `execute` is an error. Until V577 all three answered `exit_code: 0` without running anything. For untrusted code use `DockerBackend`, or `ExecutionBackend` with Docker available.
 
 **Why**: Production agents execute untrusted code (user-provided scripts, LLM-generated code) and need sandboxing to prevent breakouts. Declarative deployment profiles eliminate ad-hoc deployment scripts. Developer tools (debugger, recorder, profiler) are essential for understanding and optimizing complex agent behavior that spans multiple LLM calls, tool invocations, and memory lookups.
 
@@ -9287,8 +9287,9 @@ if let Some(chosen) = selector.select_best() {
     println!("selected: {}", chosen.name());
     assert_eq!(chosen.name(), "process"); // the first available, in order of preference
 }
-// A child process is not kept off the network, and the default configuration
-// promises no network: executing is refused until `with_network_enabled(true)`.
+// A child process is not kept off the network, nor does it have a limit of memory
+// or processor, and the default configuration promises the three: it is refused.
+// `DockerBackend` keeps them.
 assert!(selector.execute("print(2 + 2)", "python").is_err());
 
 // --- Declarative deployment profiles (always available) ---
@@ -9358,7 +9359,7 @@ println!(
 );
 ```
 
-**Key types**: `SandboxBackend` (trait), `PodmanBackend`, `WasmSandbox`, `ProcessSandbox`, `SandboxConfig`, `ExecutionResult`, `DeploymentProfile`, `AgentDebugger`, `Breakpoint` (the enum IS the kind of breakpoint), `DebugEvent`, `DebugEventType`, `ExecutionRecorder`, `ExecutionReplay`, `PerformanceProfiler`, `StepProfile`
+**Key types**: `SandboxBackend` (trait), `DockerBackend`, `PodmanBackend`, `WasmSandbox`, `ProcessSandbox`, `SandboxConfig`, `ExecutionResult`, `DeploymentProfile`, `AgentDebugger`, `Breakpoint` (the enum IS the kind of breakpoint), `DebugEvent`, `DebugEventType`, `ExecutionRecorder`, `ExecutionReplay`, `PerformanceProfiler`, `StepProfile`
 
 **Feature flags**: `containers`, `devtools`
 
