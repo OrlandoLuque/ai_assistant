@@ -386,9 +386,15 @@ impl MemoryStore {
         memories
     }
 
-    /// Add a message for potential summarization
+    /// Add a message for potential summarization.
+    ///
+    /// Whoever uses the store makes the summary, with [`Self::create_summary`]. If nobody
+    /// does, the oldest messages leave: ten times the ones that ask for a summary stay.
     pub fn add_message(&mut self, message: ChatMessage) {
         self.pending_messages.push(message);
+        let most = self.config.summarize_threshold.max(1).saturating_mul(10);
+        let extra = self.pending_messages.len().saturating_sub(most);
+        self.pending_messages.drain(..extra);
     }
 
     /// Check if summarization is needed
@@ -761,7 +767,9 @@ impl MemoryManager {
         }
 
         // Add relevant long-term memories
-        let long_term_context = self.long_term.build_context(query, max_tokens);
+        // They have the room that what goes before leaves: that always goes whole
+        let left = max_tokens.saturating_sub(crate::estimate_tokens(&context));
+        let long_term_context = self.long_term.build_context(query, left);
         if !long_term_context.is_empty() {
             context.push_str("Relevant memories:\n");
             context.push_str(&long_term_context);
@@ -978,11 +986,13 @@ impl ReferenceResolver {
                 msg_lower
                     .split_whitespace()
                     .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-                    .filter(|w| w.len() > 2)
+                    .filter(|w| w.len() > 2 && !["the", "los", "las", "del"].contains(w))
                     .filter(|w| topic_lower.contains(*w) || topic_matches_synonym(&topic_lower, w))
                     .count()
             };
-            match self.tracked_lists.iter().max_by_key(|l| topic_score(l)) {
+            // The newest is the first, and `max_by_key` gives the last of the equal ones.
+            let newest_last = self.tracked_lists.iter().rev();
+            match newest_last.max_by_key(|l| topic_score(l)) {
                 Some(l) if topic_score(l) > 0 => l,
                 _ => &self.tracked_lists[0],
             }
@@ -1056,10 +1066,15 @@ impl ReferenceResolver {
             "la lista",
             "lo anterior",
             "the previous",
+            "the 1st",
+            "the 2nd",
+            "the 3rd",
+            "the 4th",
+            "the 5th",
             "lo de antes",
             "which one",
-            "cuál",
-            "cual",
+            "cuál de ",
+            "cual de ",
         ];
         patterns.iter().any(|p| msg.contains(p))
     }
@@ -1076,7 +1091,7 @@ impl ReferenceResolver {
             ("2nd", 1),
             ("third", 2),
             ("tercer", 2),
-            ("3rd", 3),
+            ("3rd", 2),
             ("fourth", 3),
             ("cuart", 3),
             ("4th", 3),
@@ -1097,8 +1112,12 @@ impl ReferenceResolver {
             ("decim", 9),
         ];
 
-        for (word, idx) in &ordinals {
-            if msg.contains(word) {
+        // As words: «30 seconds» does not ask for the second one. In Spanish they end
+        // in what they talk about.
+        let words = msg.split(|c: char| !c.is_alphanumeric());
+        for word in words {
+            let said = |stem: &str| matches!(word.strip_prefix(stem), Some("" | "o" | "a"));
+            if let Some((_, idx)) = ordinals.iter().find(|(stem, _)| said(stem)) {
                 return Some(*idx);
             }
         }
@@ -1145,6 +1164,93 @@ mod tests {
         let ids: std::collections::HashSet<String> =
             (0..1000).map(|_| generate_memory_id()).collect();
         assert_eq!(ids.len(), 1000);
+    }
+
+    #[test]
+    fn a_reference_is_to_the_item_that_it_says() {
+        let mut lists = ReferenceResolver::new();
+        lists.track_lists_in_message("1. Oak\n2. Pine\n3. Fir\n4. Elm", "the trees", 0);
+        let item = |lists: &ReferenceResolver, message: &str| {
+            let said = lists.resolve_reference(message)?;
+            let (_, item) = said.trim_end_matches(']').rsplit_once(": ")?;
+            Some(item.to_string())
+        };
+        for (message, tree) in [
+            ("the 1st option", "Oak"),
+            ("the 2nd one", "Pine"),
+            ("the 3rd option", "Fir"),
+            ("the 4th", "Elm"),
+            ("la tercera", "Fir"),
+            ("el segundo de la lista", "Pine"),
+            ("option 4, in 30 seconds", "Elm"),
+        ] {
+            assert_eq!(item(&lists, message).as_deref(), Some(tree), "{message}");
+        }
+        // A question is not a reference to the last list that there was
+        assert_eq!(item(&lists, "¿Cuál es la capital de Francia?"), None);
+        assert!(item(&lists, "¿Cuál de ellos crece más?").is_some());
+
+        // Between two lists of the same, the newest; and «the» says nothing
+        lists.track_lists_in_message("- Yew\n- Ash", "more trees", 1);
+        assert_eq!(item(&lists, "the first tree").as_deref(), Some("Yew"));
+        lists.track_lists_in_message("- Iris\n- Rose", "flowers", 2);
+        assert_eq!(item(&lists, "the first one").as_deref(), Some("Iris"));
+    }
+
+    #[test]
+    fn what_was_said_waits_for_its_summary() {
+        let mut memory = MemoryStore::new(MemoryConfig {
+            summarize_threshold: 2,
+            ..MemoryConfig::default()
+        });
+        memory.add_message(ChatMessage::user("I moved to Lugo"));
+        assert!(!memory.needs_summarization());
+        memory.add_message(ChatMessage::assistant("Noted"));
+        assert!(memory.needs_summarization());
+        assert_eq!(memory.get_pending_messages().len(), 2);
+        let id = memory.create_summary("The user moved to Lugo", 0.9);
+        let summary = memory.get(&id).unwrap();
+        assert_eq!(summary.memory_type, MemoryType::Summary);
+        assert!(memory.get_pending_messages().is_empty());
+        assert_eq!(memory.get_top_memories(5).len(), 1);
+        assert_eq!(memory.stats().type_counts[&MemoryType::Summary], 1);
+    }
+
+    #[test]
+    fn cleaning_up_forgets_what_matters_least() {
+        let mut memory = MemoryStore::new(MemoryConfig {
+            max_memories: 2,
+            min_importance: 0.2,
+            ..MemoryConfig::default()
+        });
+        for (text, importance) in [
+            ("alpha", 0.1),
+            ("beta", 0.9),
+            ("gamma", 0.5),
+            ("delta", 0.7),
+        ] {
+            let entry = MemoryEntry::new(text, MemoryType::Fact).with_importance(importance);
+            memory.memories.insert(entry.id.clone(), entry);
+        }
+        memory.cleanup();
+        let kept: Vec<_> = memory.get_top_memories(9);
+        let kept: Vec<_> = kept.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(kept, ["beta", "delta"]);
+    }
+
+    #[test]
+    fn a_message_leaves_its_addresses_and_waits_for_its_summary() {
+        let mut memory = MemoryManager::default();
+        let message = ChatMessage::user("Write to ana@example.com or see https://example.com/a");
+        memory.process_message(&message);
+        assert_eq!(memory.long_term.get_pending_messages().len(), 1);
+        let context = memory.build_context("anything", 100);
+        assert!(context.contains("ana@example.com"), "{context}");
+        assert!(context.contains("https://example.com/a"), "{context}");
+        memory.new_conversation();
+        assert!(!memory
+            .build_context("anything", 100)
+            .contains("ana@example.com"));
     }
 
     #[test]
@@ -1388,5 +1494,35 @@ mod tests {
         store.add(MemoryEntry::new(base, MemoryType::Fact));
         store.add(MemoryEntry::new(base, MemoryType::Goal));
         assert_eq!(store.stats().total_memories, 2);
+    }
+
+    #[test]
+    fn the_messages_that_nobody_summarizes_do_not_grow_without_end() {
+        let mut config = MemoryConfig::default();
+        config.summarize_threshold = 3;
+        let mut store = MemoryStore::new(config);
+        for i in 0..100 {
+            store.add_message(ChatMessage::user(&format!("message {i}")));
+        }
+        assert!(store.needs_summarization());
+        let pending = store.get_pending_messages();
+        assert_eq!(pending.len(), 30);
+        assert_eq!(pending[29].content, "message 99");
+        store.create_summary("They counted", 0.9);
+        assert!(store.get_pending_messages().is_empty());
+    }
+
+    #[test]
+    fn the_memories_have_the_room_that_the_rest_leaves() {
+        let mut manager = MemoryManager::default();
+        manager.remember_fact("The garden has roses and tulips", 0.9);
+        let alone = manager.build_context("garden", 60);
+        assert!(alone.contains("roses"), "{alone}");
+        manager.working.current_topic = Some("garden ".repeat(60));
+        let full = manager.build_context("garden", 60);
+        assert!(
+            full.contains("garden garden") && !full.contains("roses"),
+            "{full}"
+        );
     }
 }

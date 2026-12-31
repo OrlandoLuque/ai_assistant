@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v668 (2027-01-01) - V784: «la 3rd» de una lista era la cuarta (0.2.751)
+
+`ReferenceResolver` traducia mal un ordinal, entre dos listas igual de parecidas elegia la mas vieja, y tomaba cualquier `cual` por una referencia. Y la memoria guardaba para siempre cada mensaje de la conversacion, a la espera de un resumen que solo hace quien usa la biblioteca.
+
+### Que cambia
+
+- Los ordinales van por palabras enteras: `30 seconds` no pide el segundo.
+- Entre dos listas iguales, la mas nueva.
+- Los mensajes sin resumir tienen un tope: diez veces los que hacen falta para pedir el resumen.
+- En `build_context`, los recuerdos ocupan lo que dejan los hechos y el contexto de la conversacion.
+
+### Lo que NO es
+
+Nadie resume por su cuenta: los mensajes mas viejos se van sin resumir si no se llama a `create_summary`.
+
+**Verificacion:** 3 mutaciones en `memory_and_text`, que entra con V790: todas se notan. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v667 (2027-01-01) - V783: sin base de datos, guardar conocimiento contestaba que todo habia ido bien (0.2.750)
 
 Las funciones del conocimiento que devuelven un `Result` contestaban `Ok` con cero, o con nada, cuando no habia base de datos o no se podia abrir. Y al importar sin reemplazar entraba solo el primer trozo de cada documento nuevo.
