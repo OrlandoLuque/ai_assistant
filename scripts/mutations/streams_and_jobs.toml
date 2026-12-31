@@ -1,0 +1,26 @@
+# Un fallo a media respuesta no es una respuesta, y lo que tocaba mientras otro trabajo corria se hace.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/streams_and_jobs.toml
+
+features = "full,scheduler"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/providers.rs"
+invariant = "el error de una linea"
+before = '''            refuse_error(&chunk)?;
+'''
+after = ''''''
+occurrences = 4
+filter = "an_error_in_the_middle"
+
+[[mutation]]
+id = "M2"
+file = "src/bin/ai_jobs.rs"
+invariant = "cada trabajo una vez"
+before = '''            if !due.contains(&job.id) {'''
+after = '''            if true {'''
+occurrences = 1
+filter = "what_was_due_while"
+bin = "ai_jobs"

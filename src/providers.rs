@@ -527,6 +527,15 @@ pub(crate) fn apply_ollama_seed(options: &mut serde_json::Value, config: &AiConf
     }
 }
 
+/// A server that fails when it has already begun to answer says so in a line of the
+/// stream. What had arrived is not the answer.
+fn refuse_error(chunk: &serde_json::Value) -> Result<()> {
+    match chunk.get("error").filter(|error| !error.is_null()) {
+        Some(error) => anyhow::bail!("The model stopped in the middle of the answer: {error}"),
+        None => Ok(()),
+    }
+}
+
 /// Generate streaming response using Ollama API
 pub fn generate_ollama_streaming(
     config: &AiConfig,
@@ -596,6 +605,7 @@ pub fn generate_ollama_streaming_with(
         }
 
         if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&line) {
+            refuse_error(&chunk)?;
             // Ollama format: {"message": {"content": "..."}, "done": false}
             if let Some(content) = chunk
                 .get("message")
@@ -744,6 +754,7 @@ pub fn generate_openai_streaming_with(
         }
 
         if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(json_str) {
+            refuse_error(&chunk)?;
             // OpenAI format: {"choices": [{"delta": {"content": "..."}}]}
             if let Some(content) = chunk
                 .get("choices")
@@ -1599,6 +1610,7 @@ pub fn generate_ollama_streaming_cancellable_with(
         }
 
         if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(&line) {
+            refuse_error(&chunk)?;
             if let Some(content) = chunk
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -1735,6 +1747,7 @@ pub fn generate_openai_streaming_cancellable_with(
         };
 
         if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(json_str) {
+            refuse_error(&chunk)?;
             if let Some(content) = chunk
                 .get("choices")
                 .and_then(|c| c.get(0))
@@ -5142,6 +5155,45 @@ mod images_on_the_wire_tests {
             let error = answer.unwrap_err().to_string();
             assert!(error.contains("does not take a GBNF grammar"), "{error}");
             assert_eq!(client.calls(), 0, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_in_the_middle_of_a_stream_is_not_a_complete_answer() {
+        let ollama =
+            "{\"message\":{\"content\":\"Half\"},\"done\":false}\n{\"error\":\"out of memory\"}\n";
+        let openai = "data: {\"choices\":[{\"delta\":{\"content\":\"Half\"}}]}\n\ndata: {\"error\":{\"message\":\"out of memory\"}}\n\n";
+        for (is_ollama, cancellable) in [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let server = crate::http_client::MockHttpServer::start();
+            server.enqueue_text(200, if is_ollama { ollama } else { openai });
+            let mut config = AiConfig {
+                selected_model: "a-model".to_string(),
+                ollama_url: server.url(),
+                ..AiConfig::default()
+            };
+            config.retry_config.max_retries = 0;
+            if !is_ollama {
+                config.provider = AiProvider::OpenAICompatible {
+                    base_url: server.url(),
+                };
+            }
+            let token = crate::conversation_control::CancellationToken::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = match (is_ollama, cancellable) {
+                (true, false) => generate_ollama_streaming(&config, &[], "", &tx),
+                (true, true) => {
+                    generate_ollama_streaming_cancellable(&config, &[], "", &tx, &token)
+                }
+                (false, false) => generate_openai_streaming(&config, &[], "", &tx),
+                (false, true) => {
+                    generate_openai_streaming_cancellable(&config, &[], "", &tx, &token)
+                }
+            };
+            let error = result.expect_err("half an answer");
+            assert!(error.to_string().contains("out of memory"), "{error}");
+            drop(tx);
+            assert!(!rx.iter().any(|r| matches!(r, AiResponse::Complete(_))));
         }
     }
 }

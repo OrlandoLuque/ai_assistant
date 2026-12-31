@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v600 (2026-12-31) - V716: una respuesta cortada por un error contaba como entera (0.2.683)
+
+Si el modelo fallaba a mitad de la transmision, lo que habia llegado se daba por bueno.
+
+### Que cambia
+
+- El error llega como error, en las cuatro funciones que transmiten.
+- `ai_jobs` hace al terminar un trabajo lo que tocaba mientras corria, una vez.
+
+### Lo que NO es
+
+Lo que tocaba con la maquina suspendida no se recupera.
+
+**Verificacion:** 2 mutaciones (`streams_and_jobs`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v599 (2026-12-31) - V715: el `/mcp` del servidor axum cambiaba una configuracion que no usaba nadie (0.2.682)
 
 Sus herramientas trabajaban sobre una copia con los valores de fabrica, y decian que el cambio estaba hecho.

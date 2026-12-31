@@ -258,6 +258,22 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// The jobs of some minutes, counted from 1970, each one once.
+#[cfg(feature = "scheduler")]
+fn due_in(scheduler: &Scheduler, minutes: impl Iterator<Item = u64>) -> Vec<String> {
+    let mut due = Vec::new();
+    for epoch_minute in minutes {
+        let at = UNIX_EPOCH + std::time::Duration::from_secs(epoch_minute * 60);
+        let (minute, hour, day, month, weekday) = broken_down_time_utc(at);
+        for job in scheduler.due_jobs(minute, hour, day, month, weekday) {
+            if !due.contains(&job.id) {
+                due.push(job.id.clone());
+            }
+        }
+    }
+    due
+}
+
 // =============================================================================
 // Broken-down time helper (no chrono; uses std::time)
 // =============================================================================
@@ -785,23 +801,17 @@ fn cmd_run(path: &str) -> Result<(), String> {
         DEFAULT_TICK_SECS
     );
 
-    let mut last_fired_minute: Option<u64> = None;
+    // The last minute that was looked at, and the one in which its jobs ended
+    let mut last: Option<(u64, u64)> = None;
     while running.load(Ordering::SeqCst) {
-        let now = SystemTime::now();
-        let (minute, hour, day, month, weekday) = broken_down_time_utc(now);
-        let current_minute_epoch = now_ms() / 60_000;
+        let current = now_ms() / 60_000;
 
         // Fire each minute at most once.
-        if last_fired_minute != Some(current_minute_epoch) {
-            last_fired_minute = Some(current_minute_epoch);
-
-            let due_ids: Vec<String> = scheduler
-                .due_jobs(minute, hour, day, month, weekday)
-                .iter()
-                .map(|j| j.id.clone())
-                .collect();
-
-            for id in due_ids {
+        if last.is_none_or(|(looked_at, _)| looked_at != current) {
+            // The jobs run one after another, and what was due meanwhile is done now.
+            // What was due with the machine suspended is not
+            let missed = last.map_or(0..0, |(looked_at, ended)| looked_at + 1..ended + 1);
+            for id in due_in(&scheduler, missed.chain([current])) {
                 let meta = match job_meta.get(&id) {
                     Some(m) => m.clone(),
                     None => continue,
@@ -827,6 +837,7 @@ fn cmd_run(path: &str) -> Result<(), String> {
                 }
                 scheduler.mark_run(&id);
             }
+            last = Some((current, now_ms() / 60_000));
         }
 
         // Sleep in small slices so Ctrl+C is responsive.
@@ -1278,5 +1289,26 @@ mod tests {
         for runtime in [JobRuntime::Embedded, JobRuntime::Delegated] {
             assert!(run_in(runtime, ActionConfig::Workflow { id: "w".into() }).is_err());
         }
+    }
+
+    #[cfg(feature = "scheduler")]
+    #[test]
+    fn what_was_due_while_another_job_ran_is_done_once() {
+        let mut scheduler = Scheduler::new();
+        for (cron, name) in [("7 0 * * *", "at seven"), ("*/5 * * * *", "every five")] {
+            let schedule = CronSchedule::parse(cron).unwrap();
+            let action = ScheduledAction::RunShell {
+                command: "echo".to_string(),
+            };
+            scheduler.add_job(ScheduledJob::new(name, schedule, action));
+        }
+        let names = |minutes: std::ops::Range<u64>| -> Vec<String> {
+            due_in(&scheduler, minutes)
+                .iter()
+                .map(|id| scheduler.get_job(id).unwrap().name.clone())
+                .collect()
+        };
+        assert_eq!(names(6..16), ["at seven", "every five"]);
+        assert!(names(6..7).is_empty());
     }
 }
