@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v562 (2026-12-31) - V678: la domotica decia «hecho» sin que nada saliera de la maquina (0.2.645)
+
+Publicar por MQTT devolvia exito sin conectar, los escuchadores no escuchaban y registrar un aparato no lo registraba.
+
+### Que cambia
+
+- `mqtt_client` habla MQTT 3.1.1: conecta, publica y espera la confirmacion.
+- Lo que no se puede hacer es un error.
+
+### Lo que NO es
+
+Contra un broker de prueba escrito aqui: no se ha probado con uno de verdad ni con Home Assistant.
+
+**Verificacion:** 8 mutaciones (`home_automation_answers`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v561 (2026-12-31) - V677: un fichero de configuracion con una lista de tablas se leia a medias y sin avisar (0.2.644)
 
 El lector de TOML era propio, entendia un trozo del formato y se saltaba lo demas.

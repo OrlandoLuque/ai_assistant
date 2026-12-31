@@ -574,7 +574,7 @@ pub fn register_home_tools(server: &mut McpServer, backend: Arc<Mutex<dyn HomeBa
     }
 }
 
-/// Register 4 additional home tools for event listening, device registration, and discovery.
+/// Register 5 additional home tools for event listening, device registration, and discovery.
 pub fn register_home_management_tools(
     server: &mut McpServer,
     listener_mgr: Arc<Mutex<crate::home_automation::HomeEventListenerManager>>,
@@ -590,6 +590,7 @@ pub fn register_home_management_tools(
             .with_property("backend", "string", "Backend type: ha, openhab, mqtt (required)", true)
             .with_property("url", "string", "Backend URL (e.g., http://ha.local:8123)", true)
             .with_property("token", "string", "Auth token (for HA)", false)
+            .with_property("topic", "string", "Topic to listen to, e.g. 'zigbee2mqtt/+' (required for mqtt)", false)
             .with_annotations(McpToolAnnotation {
                 title: Some("Subscribe to Device Events".into()),
                 read_only_hint: Some(false),
@@ -614,7 +615,11 @@ pub fn register_home_management_tools(
                     },
                     "mqtt" => crate::home_automation::ListenerSource::MqttSubscription {
                         broker_url: url.to_string(),
-                        topics: vec!["#".to_string()], // Subscribe to all — filtered by entity_filter in config
+                        topics: vec![args
+                            .get("topic")
+                            .and_then(|v| v.as_str())
+                            .ok_or("mqtt needs a `topic`, such as \"zigbee2mqtt/+\"")?
+                            .to_string()],
                     },
                     _ => return Err(format!("Unknown backend '{}'. Valid: ha, openhab, mqtt", backend)),
                 };
@@ -622,6 +627,35 @@ pub fn register_home_management_tools(
                 let mut guard = mgr.lock().map_err(|e| format!("Lock error: {}", e))?;
                 let id = guard.subscribe(source)?;
                 Ok(serde_json::json!({ "listener_id": id, "backend": backend, "started": true }))
+            },
+        );
+    }
+
+    // --- home_recent_changes ---
+    {
+        let mgr = listener_mgr.clone();
+        server.register_tool(
+            McpTool::new(
+                "home_recent_changes",
+                "The last state changes of the subscribed backends and registered devices, and whether each listener is connected.",
+            )
+            .with_property("limit", "integer", "How many changes (default: 50)", false)
+            .with_annotations(McpToolAnnotation {
+                title: Some("Recent Device Changes".into()),
+                read_only_hint: Some(true),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(false),
+            }),
+            move |args| {
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let guard = mgr.lock().map_err(|e| format!("Lock error: {}", e))?;
+                let changes = guard.recent_changes();
+                let from = changes.len().saturating_sub(limit);
+                Ok(serde_json::json!({
+                    "changes": &changes[from..],
+                    "listeners": guard.active_listeners(),
+                }))
             },
         );
     }
@@ -664,18 +698,18 @@ pub fn register_home_management_tools(
 
     // --- home_register_device ---
     {
+        let mgr = listener_mgr.clone();
         server.register_tool(
             McpTool::new(
                 "home_register_device",
-                "Register a custom IoT device (MQTT, webhook, or REST-polled). Requires admin permission.",
+                "Register a custom IoT device whose state is read from a REST URL every so often. Its changes appear in home_recent_changes.",
             )
             .with_property("name", "string", "Device name (required)", true)
             .with_property("entity_id", "string", "Entity ID, e.g., 'sensor.my_device' (required)", true)
             .with_property("device_type", "string", "Type: sensor, switch, light, climate, etc. (required)", true)
-            .with_property("state_source_type", "string", "State source: mqtt, webhook, rest_poll (required)", true)
-            .with_property("state_source_value", "string", "MQTT topic, webhook path, or REST URL (required)", true)
-            .with_property("command_target_type", "string", "Command target: mqtt, rest_post (optional)", false)
-            .with_property("command_target_value", "string", "MQTT topic or REST URL for commands", false)
+            .with_property("state_source_type", "string", "State source: rest_poll (required)", true)
+            .with_property("state_source_value", "string", "REST URL (required)", true)
+            .with_property("poll_interval", "integer", "Seconds between reads (default: 60, at least 10)", false)
             .with_annotations(McpToolAnnotation {
                 title: Some("Register IoT Device".into()),
                 read_only_hint: Some(false),
@@ -724,7 +758,9 @@ pub fn register_home_management_tools(
                     alerts: Vec::new(),
                 };
 
-                crate::home_automation::validate_custom_device(&def)?;
+                mgr.lock()
+                    .map_err(|e| format!("Lock error: {}", e))?
+                    .register_device(def)?;
 
                 Ok(serde_json::json!({
                     "registered": true,

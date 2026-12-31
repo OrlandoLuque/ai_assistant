@@ -1,0 +1,70 @@
+# La domotica dice que algo esta hecho cuando el broker lo tiene, y escucha de verdad.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/home_automation_answers.toml
+
+features = "full,home-automation"
+filter = "home_automation::"
+
+[[mutation]]
+id = "M1"
+file = "src/home_automation/mqtt_client.rs"
+invariant = "publicar espera a que el broker diga que lo tiene"
+before = '''        self.wait_for(PUBACK).map(|_| ())'''
+after = '''        Ok(())'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/home_automation/mqtt_client.rs"
+invariant = "un broker que rechaza la entrada es un error"
+before = '''            Some(0) => Ok(connection),'''
+after = '''            Some(_) => Ok(connection),'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/home_automation/mqtt_client.rs"
+invariant = "una longitud de mas de un byte se escribe por partes"
+before = '''packet.push(if length > 0 { digit | 0x80 } else { digit });'''
+after = '''packet.push(digit);'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/home_automation/mqtt_backend.rs"
+invariant = "se publica en el tema que dijo el dispositivo"
+before = '''        let topic = known.unwrap_or_else(|| {'''
+after = '''        let topic = known.filter(|_| false).unwrap_or_else(|| {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/home_automation/mqtt_backend.rs"
+invariant = "nadie puede publicar en un +"
+before = '''                .replace('+', domain)'''
+after = '''                .to_string()'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/home_automation/event_listener.rs"
+invariant = "un patron termina donde dice"
+before = '''    rest.ends_with(last)'''
+after = '''    true'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/home_automation/event_listener.rs"
+invariant = "se deja de intentar cuando se dijo"
+before = '''if attempts > 0 && failed > attempts {'''
+after = '''if attempts > 0 && failed > attempts + 1000 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/home_automation/event_listener.rs"
+invariant = "las alertas que nadie dispara se rechazan"
+before = '''        if !device.alerts.is_empty() {'''
+after = '''        if false {'''
+occurrences = 1

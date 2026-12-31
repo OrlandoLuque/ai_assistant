@@ -10,6 +10,7 @@ pub mod custom_device;
 pub mod discovery;
 pub mod event_listener;
 pub mod mqtt_backend;
+mod mqtt_client;
 pub mod openhab_backend;
 
 pub use backend::{

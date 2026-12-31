@@ -1,12 +1,18 @@
 //! MQTT Home Backend — direct device control via MQTT broker.
 //!
 //! Supports Zigbee2MQTT, Tasmota, and Home Assistant MQTT Discovery conventions.
-//! Auto-discovers devices via bridge topics. State tracked via subscriptions.
+//! Every command opens a connection to the broker and waits until the broker says
+//! it has it; until V678 nothing was sent and the answer said that it was. Over
+//! `mqtt://` only: with `use_tls`, which is the default, a command is an error.
+//!
+//! The devices are the ones in [`MqttHomeBackend::registry`]:
+//! [`MqttHomeBackend::discover`] puts there those that Zigbee2MQTT announces.
 
 use super::backend::{
     validate_backend_url, validate_domain, validate_entity_id, validate_service_name, DeviceState,
     HomeBackend,
 };
+use super::mqtt_client::{Login, MqttConnection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -213,6 +219,7 @@ pub struct MqttHomeBackend {
     registry: Arc<Mutex<DeviceRegistry>>,
     /// Command rate limiter — tracks (timestamp_secs, entity_id) pairs.
     command_history: Arc<Mutex<Vec<(u64, String)>>>,
+    credentials: crate::secure_credentials::CredentialResolver,
 }
 
 impl std::fmt::Debug for MqttHomeBackend {
@@ -248,7 +255,72 @@ impl MqttHomeBackend {
             config,
             registry: Arc::new(Mutex::new(DeviceRegistry::new())),
             command_history: Arc::new(Mutex::new(Vec::new())),
+            credentials: crate::secure_credentials::CredentialResolver::with_env(),
         })
+    }
+
+    /// Where `password_key` is looked up. The environment, if this is not called.
+    pub fn with_credentials(
+        mut self,
+        credentials: crate::secure_credentials::CredentialResolver,
+    ) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    fn connect(&self) -> Result<MqttConnection, String> {
+        if self.config.use_tls {
+            return Err(
+                "MQTT over TLS is not available: nothing was sent. With a broker on your own \
+                 network, set use_tls = false and allow_insecure_mqtt = true"
+                    .to_string(),
+            );
+        }
+        let password = match &self.config.password_key {
+            Some(key) => Some(
+                self.credentials
+                    .resolve_or_error(key)
+                    .map_err(|e| format!("the password of the MQTT broker: {e}"))?,
+            ),
+            None => None,
+        };
+        MqttConnection::open(
+            &self.config.broker_url,
+            &Login {
+                client_id: &self.config.client_id,
+                username: self.config.username.as_deref(),
+                password: password.as_ref().map(|p| p.expose()),
+                keepalive_secs: self.config.keepalive_secs,
+            },
+        )
+    }
+
+    /// Asks Zigbee2MQTT for its devices and registers them. The list is a message
+    /// that the broker keeps, so it arrives at once; after `wait` without it, an
+    /// error. Returns how many there are.
+    pub fn discover(&self, wait: std::time::Duration) -> Result<usize, String> {
+        if !self.config.discovery_enabled {
+            return Err("discovery_enabled is false".to_string());
+        }
+        if !matches!(self.config.topic_convention, TopicConvention::Zigbee2Mqtt) {
+            return Err("only the devices of Zigbee2MQTT can be discovered".to_string());
+        }
+        let topic = self.config.topic_convention.discovery_topic().to_string();
+        let mut connection = self.connect()?;
+        connection.subscribe(&[topic.clone()])?;
+        let (_, list) = connection
+            .next_message(wait)?
+            .ok_or_else(|| format!("nothing arrived on {topic}"))?;
+        let found = Self::parse_z2m_discovery(&String::from_utf8_lossy(&list));
+        let mut registry = self
+            .registry
+            .lock()
+            .map_err(|e| format!("Lock error: {}", e))?;
+        let count = found.len();
+        for entry in found {
+            registry.register(entry);
+        }
+        Ok(count)
     }
 
     /// Get a reference to the device registry.
@@ -482,14 +554,33 @@ impl HomeBackend for MqttHomeBackend {
             _ => data.cloned().unwrap_or(serde_json::json!({})),
         };
 
-        // Get command topic
+        // The device says its own topic if it was discovered: its name may not be
+        // the one in the entity
+        let known = self
+            .registry
+            .lock()
+            .map_err(|e| format!("Lock error: {}", e))?
+            .get(entity_id)
+            .and_then(|e| e.command_topic.clone());
         let device_name = entity_id.split('.').nth(1).unwrap_or(entity_id);
-        let topic = self.config.topic_convention.command_topic(device_name);
+        let topic = known.unwrap_or_else(|| {
+            // Nobody can publish to a `+`: it is where the domain goes
+            self.config
+                .topic_convention
+                .command_topic(device_name)
+                .replace('+', domain)
+        });
         Self::validate_topic(&topic)?;
 
-        // In a real implementation, this would publish to MQTT:
-        // self.client.publish(topic, QoS::AtLeastOnce, false, payload.to_string())
-        // For now, return success with the command details
+        // Tasmota takes the word alone
+        let message = match (&self.config.topic_convention, &payload["state"]) {
+            (TopicConvention::Tasmota, serde_json::Value::String(state)) => state.clone(),
+            (TopicConvention::Tasmota, _) => {
+                return Err(format!("Tasmota has no `{service}` on its POWER topic"))
+            }
+            _ => payload.to_string(),
+        };
+        self.connect()?.publish(&topic, message.as_bytes())?;
         Ok(serde_json::json!({
             "published": true,
             "topic": topic,
@@ -660,6 +751,82 @@ mod tests {
         assert!(backend.check_rate_limit("light.test").is_err());
         // Different device should still work
         assert!(backend.check_rate_limit("switch.other").is_ok());
+    }
+
+    fn over(broker_url: &str, convention: TopicConvention) -> MqttHomeBackend {
+        MqttHomeBackend::new(
+            MqttConfig::default()
+                .with_broker_url(broker_url.to_string())
+                .with_use_tls(false)
+                .with_allow_insecure_mqtt(true)
+                .with_topic_convention(convention),
+        )
+        .expect("a backend")
+    }
+
+    #[test]
+    fn a_command_reaches_the_broker() {
+        use super::super::mqtt_client::fake::Broker;
+        let broker = Broker::start(0, vec![]);
+        let backend = over(&broker.url, TopicConvention::Zigbee2Mqtt);
+        let bright = serde_json::json!({"brightness": 9});
+        let answer = backend.call_service("light", "turn_on", "light.lamp", Some(&bright));
+        assert_eq!(answer.expect("published")["published"], true);
+        over(&broker.url, TopicConvention::Tasmota)
+            .call_service("switch", "turn_off", "switch.plug", None)
+            .expect("published");
+        over(&broker.url, TopicConvention::HomeAssistant)
+            .call_service("light", "toggle", "light.lamp", None)
+            .expect("published");
+        let published = broker.published();
+        assert_eq!(published[0].0, "zigbee2mqtt/lamp/set");
+        let first: serde_json::Value = serde_json::from_str(&published[0].1).expect("json");
+        assert_eq!(first, serde_json::json!({"state": "ON", "brightness": 9}));
+        assert_eq!(published[1], ("cmnd/plug/POWER".into(), "OFF".into()));
+        assert_eq!(published[2].0, "homeassistant/light/lamp/set");
+    }
+
+    #[test]
+    fn a_command_that_goes_nowhere_is_an_error() {
+        // Nobody listens there
+        let nobody = over("mqtt://127.0.0.1:1", TopicConvention::Zigbee2Mqtt);
+        assert!(nobody
+            .call_service("light", "turn_on", "light.lamp", None)
+            .is_err());
+        let tls = MqttHomeBackend::new(MqttConfig::default()).expect("a backend");
+        let error = tls
+            .call_service("light", "turn_on", "light.lamp", None)
+            .unwrap_err();
+        assert!(error.contains("TLS"), "{error}");
+        let config = tls
+            .config
+            .clone()
+            .with_use_tls(false)
+            .with_allow_insecure_mqtt(true);
+        let config = config.with_password_key(Some("NO_SUCH_KEY_IN_THIS_TEST".to_string()));
+        let backend = MqttHomeBackend::new(config).expect("a backend");
+        let error = backend
+            .call_service("light", "turn_on", "light.lamp", None)
+            .unwrap_err();
+        assert!(error.contains("password"), "{error}");
+    }
+
+    #[test]
+    fn the_devices_that_zigbee2mqtt_announces_are_registered() {
+        use super::super::mqtt_client::fake::Broker;
+        let list = r#"[{"friendly_name": "Living Lamp", "type": "Router", "definition": {"description": "LED light bulb"}}]"#;
+        let broker = Broker::start(0, vec![("zigbee2mqtt/bridge/devices", list)]);
+        let backend = over(&broker.url, TopicConvention::Zigbee2Mqtt);
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(backend.discover(wait), Ok(1));
+        assert_eq!(
+            backend.list_devices(None).expect("a list")[0].name,
+            "Living Lamp"
+        );
+        backend
+            .call_service("light", "turn_on", "light.living_lamp", None)
+            .expect("published");
+        assert_eq!(broker.published()[0].0, "zigbee2mqtt/Living Lamp/set");
     }
 
     #[test]
