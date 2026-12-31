@@ -187,7 +187,7 @@ The table below is a selection, not the inventory.
 - **A/B testing**: Experiment framework with Welch's t-test significance
 
 ### Anti-Hallucination & Verification
-- **Anti-hallucination pipeline**: 7 configurable strategies (Omit, Mark, Warn, Footnote, VerifyThenMark, VerifyThenOmit, Ask)
+- **Anti-hallucination checks**: 7 strategies for claims without support (Omit, Mark, Warn, Footnote, VerifyThenMark, VerifyThenOmit, Ask)
 - **Calibrated abstention**: Refuses to answer when confidence < threshold instead of guessing
 - **Faithfulness scoring**: NLI-based (word overlap + LLM) to verify claims against source context
 - **Grounded generation**: Anchor every sentence to source chunks, mark ungrounded claims

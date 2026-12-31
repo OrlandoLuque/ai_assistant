@@ -1,17 +1,14 @@
 # Anti-Hallucination Guide
 
 Every LLM lies. Not maliciously -- statistically. When a model lacks grounding
-it fills the gap with plausible-sounding fiction, and your users pay the price.
-McKinsey estimates that hallucination-related trust failures cost enterprises
-**$1.2 trillion in unrealized AI value** annually. Medical chatbots invent drug
-interactions. Legal copilots cite cases that never existed. Customer-support
-bots fabricate refund policies.
+it fills the gap with plausible-sounding fiction, and your users pay the price:
+an invented drug interaction, a case that never existed, a refund policy nobody wrote.
 
-This guide covers the **anti-hallucination pipeline** in `ai_assistant`: an
-integrated, 11-step verification system that goes far beyond anything offered
-by LangChain or LlamaIndex today. You will learn **what** each layer does,
-**why** it matters, and **how** to wire it into your own application with
-copy-paste commands.
+This guide covers what `ai_assistant` has against that: **checks to put around a
+response**, before it, on it and after it. `AntiHallucinationPipeline` runs the cheap
+ones, with no model. The rest are pieces of their own that you call, and `ai_cli verify`
+puts most of them together. **Nothing here runs by itself**: a message sent with
+`AiAssistant` is not checked unless your program checks it.
 
 ---
 
@@ -19,7 +16,7 @@ copy-paste commands.
 
 1. [Why This Matters](#1-why-this-matters)
 2. [How It Compares](#2-how-it-compares)
-3. [The 11-Step Pipeline](#3-the-11-step-pipeline)
+3. [The Pieces](#3-the-pieces)
 4. [Seven Strategies for Ungrounded Claims](#4-seven-strategies-for-ungrounded-claims)
 5. [Configuration Reference](#5-configuration-reference)
 6. [Faithfulness Scoring](#6-faithfulness-scoring)
@@ -63,99 +60,46 @@ hallucinations at every stage: before generation (temperature control), during
 generation (abstention), and after generation (faithfulness scoring, claim
 verification, quality gates).
 
-That is exactly what `ai_assistant` provides.
+`ai_assistant` has a piece for each of those stages.
 
 ---
 
 ## 2. How It Compares
 
-| Capability | ai_assistant | LangChain | LlamaIndex |
-|------------|:------------:|:---------:|:----------:|
-| Integrated pipeline (single crate) | 11 steps | No | No |
-| Ungrounded claim strategies | 7 | 0 | 0 |
-| Calibrated abstention | Yes | No | No |
-| Auto-temperature for factual queries | Yes | No | No |
-| Chain-of-Verification (CoVe) | Built-in | Manual | No |
-| Self-consistency (multi-sample) | Built-in | Manual | No |
-| Faithfulness NLI scoring | 2 methods | Partial | Partial |
-| Quality gates (CI/CD-ready) | 5 metrics, 3 actions | No | No |
-| MCP tool integration | 3 tools | N/A | N/A |
-| HTTP API with risk headers | Yes | No | No |
-| LLM call budget cap | Yes, and it reports when it bites | No | No |
-| Prompt injection protection in claims | Yes | No | No |
-| Zero-cost faithfulness option | WordOverlap | No | No |
-
-**LangChain** offers fragmented hallucination detection spread across multiple
-packages with no unified pipeline, no strategy system, and no abstention.
-Building equivalent functionality requires assembling dozens of third-party
-integrations and writing significant custom glue code.
-
-**LlamaIndex** has limited faithfulness evaluation through its evaluation
-module, but lacks a hallucination pipeline, claim strategies, CoVe, quality
-gates, and abstention.
-
-**ai_assistant** provides all of the above in a single Rust crate, with type
-safety, zero-cost abstractions where possible, and strict LLM call budgeting
-to prevent runaway costs.
+[`framework_comparison`](https://orlandoluque.github.io/ai_assistant-website/framework_comparison.html)
+compares the crate with other frameworks, with its date. They change every month, so
+this guide does not repeat it.
 
 ---
 
-## 3. The 11-Step Pipeline
+## 3. The Pieces
 
-Every response passes through up to 11 verification stages. Steps can be
-individually enabled or disabled. The pipeline is designed so that cheap checks
-run first and expensive LLM calls are deferred as late as possible.
+| Piece | What runs it | Asks a model |
+|-------|--------------|--------------|
+| 1. Auto-temperature | `AntiHallucinationPipeline::suggest_temperature`. You apply it | No |
+| 2. Generation | Your program | Yes |
+| 3. Abstention | `AntiHallucinationPipeline::process` | No |
+| 4. Claims | `process`, by sentences; `FaithfulnessScorer`, by sentences or with a model | If you ask |
+| 5. Faithfulness | `FaithfulnessScorer::score` | With `LlmNli` |
+| 6. Grounded generation | `GroundedGenerator::process` | No |
+| 7. Fact-check | `FactVerifier::verify_with_search` or `verify_with_rag`, on results you bring | No |
+| 8. Chain-of-Verification | `ChainOfVerification::verify` | With `with_llm_verifier` |
+| 9. Self-consistency | `ConsistencyChecker`, on the answers you give it | No |
+| 10. Strategy | `process` | No |
+| 11. Quality gates | `QualityGateRunner::run` | No |
 
-```
-Query
-  |
-  v
-[1] Auto-temperature -----> Factual query? Set temp=0.3
-  |
-  v
-[2] LLM generation -------> Produce raw response
-  |
-  v
-[3] Abstention check -----> Confidence < 0.3? Refuse to answer
-  |
-  v
-[4] Claim decomposition --> Extract atomic claims from response
-  |
-  v
-[5] Faithfulness scoring -> NLI check against source context
-  |
-  v
-[6] Grounded generation --> Anchor each sentence to source chunks
-  |
-  v
-[7] Fact-check (search) --> Only for NliVerdict::Neutral claims
-  |
-  v
-[8] Chain-of-Verification -> Generate questions, answer independently, compare
-  |
-  v
-[9] Self-consistency -----> Multi-sample, divergence metrics
-  |
-  v
-[10] Apply strategy ------> Omit / Mark / Warn / Footnote / Verify / Ask
-  |
-  v
-[11] Quality gates -------> Fail / Warn / Log based on thresholds
-  |
-  v
-Verified Response
-```
+`ai_cli verify` does 2, 3, 4 and 10, with `--faithfulness` 5, with `--cove` 8 and with
+`--quality-gates` 11.
 
 ### Step 1: Auto-Temperature
 
 **What.** When enabled, the pipeline detects whether the query is factual (e.g.
 "What is the boiling point of water?") versus creative (e.g. "Write a poem
-about water"). Factual queries automatically use a lower temperature
-(default `0.3`) to reduce sampling randomness.
+about water"). `suggest_temperature` proposes a lower
+one for factual queries (default `0.3`), and your program sets it.
 
-**Why.** High temperature is the single largest source of hallucination in
-factual queries. Reducing it from the default 0.7-1.0 to 0.3 dramatically
-cuts fabrication rates without any additional LLM calls.
+**Why.** A lower temperature makes the answer less random, at no cost. It does not make
+it true: a model that has learnt something wrong says it at 0.0 too.
 
 ### Step 2: LLM Generation
 
@@ -164,14 +108,13 @@ and the raw response is captured.
 
 ### Step 3: Abstention Check
 
-**What.** The model's confidence is evaluated. If it falls below the threshold
+**What.** The confidence of the text is estimated from how it is written: hedges, certainty.
+It is not what the model believes. If it falls below the threshold
 (default `0.3`), the pipeline **refuses to answer** rather than risk a
 hallucinated response.
 
-**Why.** The most dangerous hallucination is the one delivered with high
-apparent confidence. Abstention is the only fully reliable defense: when the
-model does not know, it should say so. This is calibrated -- the threshold is
-tunable per domain.
+**What it does not see.** An invented answer written with assurance goes through: it is
+the most dangerous one, and for it are the pieces that compare with sources.
 
 ### Step 4: Claim Decomposition
 
@@ -243,8 +186,8 @@ provides.
 ### Step 7: Fact-Check with Search
 
 **What.** Claims that received an `NliVerdict::Neutral` (neither supported nor
-contradicted by context) are sent to a search backend for external
-verification.
+contradicted by context) can be given to
+`FactVerifier::verify_with_search`, with the results of your search. It compares words.
 
 **Why.** Neutral claims are the gray area -- they might be true but are not
 grounded in the provided context. External search resolves the ambiguity
@@ -252,27 +195,23 @@ without discarding potentially valid information.
 
 ### Step 8: Chain-of-Verification (CoVe)
 
-**What.** For claims that remain unverified, the pipeline generates
-**verification questions**, answers them **independently** (without seeing the
-original response), and compares the independent answers against the original
-claims.
+**What.** `ChainOfVerification` takes the claims of a response and the contexts you give it
+(chunks, search results), and says of each one whether they support it. With
+`with_llm_verifier` it shows the claim and the contexts to a model, that answers
+*Supported*, *Contradicted* or *Unsupported*. Without it, it compares words.
 
-**Example.** Original claim: "The Great Wall of China is 21,196 km long."
-Verification question: "How long is the Great Wall of China?" Independent
-answer: "The Great Wall is approximately 21,196 km." Result: **Supported**.
-
-**Why.** CoVe catches the class of hallucinations where the model is
-self-consistent within a single response but factually wrong. By generating
-answers independently, it breaks the self-reinforcement loop.
+**What it is not.** In the paper (Dhuliawala et al., 2023) the model answers the
+verification questions without seeing its first answer, and both are compared. Here the
+question is written and kept in the result, and nobody answers it.
 
 ### Step 9: Self-Consistency
 
-**What.** The same query is sent to the model multiple times (with different
-random seeds). The responses are compared using divergence metrics. High
+**What.** You send the same query to the model several times, with different
+random seeds, and `ConsistencyChecker` compares the responses. High
 divergence indicates low reliability.
 
-**Why.** If the model gives a different answer every time you ask, neither
-answer is trustworthy. Self-consistency quantifies this instability.
+**Why.** If the model gives a different answer every time you ask, none
+of them is trustworthy. That they agree does not make them true. Self-consistency quantifies this instability.
 
 ### Step 10: Apply Strategy
 
@@ -299,9 +238,9 @@ handling it. The strategy is configured via the `UngroundedClaimStrategy` enum:
 | **Mark** | Tag with `[unverified]` marker | General use **(DEFAULT)** | User sees noise |
 | **Warn** | Emit warning, keep claim intact | Development, debugging | No user-facing protection |
 | **Footnote** | Add explanatory footnotes | Academic, research | Longer output |
-| **VerifyThenMark** | Verify first, then mark if still ungrounded | Balanced accuracy + visibility | Extra LLM calls |
-| **VerifyThenOmit** | Verify first, then remove if still ungrounded | High-stakes with verification budget | Extra LLM calls, may lose info |
-| **Ask** | Ask user to confirm/reject each claim | Interactive, human-in-the-loop | Requires user interaction |
+| **VerifyThenMark** | Says that you verify first. `process` calls no model: it marks | With `ChainOfVerification` before | Extra LLM calls, yours |
+| **VerifyThenOmit** | The same, and `process` removes | High-stakes with verification budget | Extra LLM calls, may lose info |
+| **Ask** | Says that you ask the user. `process` marks what there is to ask about | Interactive, human-in-the-loop | You ask |
 
 ### Choosing a Strategy
 
@@ -384,9 +323,8 @@ pub struct AntiHallucinationConfig {
   calls, and not every use case needs it.
 
 - **`max_extra_llm_calls` defaults to `5`** -- this is a hard budget cap that
-  prevents runaway costs. CoVe, faithfulness scoring, and self-consistency all
-  consume LLM calls. The budget ensures that verification never exceeds a
-  predictable cost envelope.
+  is for your program to respect: `process` makes no call. The scorer and CoVe have
+  their own `max_llm_calls`, and those are applied.
 
 - **`mark_format` is customizable** -- you can change `[unverified] {}` to
   any format your downstream UI expects, such as
@@ -443,21 +381,18 @@ count against the score; `Neutral` claims are escalated to fact-checking.
 For high-throughput applications (chat, search, content generation), use
 `WordOverlap` + `SentenceSplit`. This combination performs faithfulness
 scoring with **zero additional LLM calls** -- the only cost is CPU time for
-Jaccard similarity computation. This is unique to `ai_assistant`; neither
-LangChain nor LlamaIndex offers a zero-LLM-call faithfulness path.
+Jaccard similarity computation.
 
 ---
 
 ## 7. Chain-of-Verification (CoVe)
 
-CoVe is a research-backed technique (Wei et al., 2023) for catching
-hallucinations that survive simpler checks. It works by:
+`ChainOfVerification` is a short version of the technique of that name (Dhuliawala et
+al., 2023):
 
-1. **Extracting claims** from the response
-2. **Generating verification questions** for each claim
-3. **Answering those questions independently** (the model does not see the
-   original response)
-4. **Comparing** the independent answers to the original claims
+1. **Extract the claims** of the response, by sentences
+2. **Look for each one** in the contexts you give it, with a model or by words
+3. **Correct or annotate** what they contradict
 
 ### Configuration
 
@@ -495,26 +430,8 @@ pub struct CoVeConfig {
 | `Unverifiable` | Cannot be verified with available sources |
 | `PartiallySupported` | Some aspects verified, others not |
 
-### Example Flow
-
-```
-Original response: "Python was created by Guido van Rossum in 1989."
-
-Step 1 - Extract claim:
-  "Python was created by Guido van Rossum in 1989"
-
-Step 2 - Generate verification question:
-  "When was Python created and by whom?"
-
-Step 3 - Answer independently:
-  "Python was conceived in the late 1980s by Guido van Rossum.
-   Implementation began in December 1989."
-
-Step 4 - Compare:
-  Verdict: Supported
-  Note: The year 1989 refers to when implementation started;
-  the language was first released in 1991.
-```
+`Replace` needs a text to put in its place, and only the comparison of words gives one:
+what a model says is contradicted is reported, and stays as it was.
 
 ### LLM-backed verification (V132+)
 
@@ -580,10 +497,13 @@ They are designed to be used in both runtime and CI/CD contexts.
 let gates = QualityGateRunner::production_defaults();
 ```
 
-This configures sensible thresholds for production use:
-- Faithfulness >= 0.7 --> Fail
-- Confidence >= 0.5 --> Warn
-- GroundingRatio >= 0.6 --> Warn
+- Confidence under 0.3 --> Fail
+- Faithfulness under 0.7 --> Warn
+- GroundingRatio under 0.5 --> Warn
+
+`QualityGateRunner::strict()` fails with confidence under 0.5, faithfulness under 0.7 or
+grounding under 0.6, and warns with consistency under 0.5 or citations under 0.3. A metric
+without a score is not checked.
 
 ### CI/CD Usage
 
@@ -722,82 +642,58 @@ To verify claims, `ai_cli verify --cove` or the pipeline of section 7 in your pr
 
 ## 12. TOML Configuration
 
-For applications that use file-based configuration, the full pipeline can be
-configured via TOML:
+`ConfigFile` reads and checks an `[anti_hallucination]` section and a list of
+`[[quality_gates]]`, and **nothing applies them**: neither the servers nor `AiAssistant`
+look at them. Your program has to build the configuration out of what was read.
 
 ```toml
 [anti_hallucination]
 enabled = true
-ungrounded_strategy = "mark"
-abstention_enabled = true
-abstention_threshold = 0.3
-auto_temperature_enabled = true
-min_confidence_for_output = 0.3
-max_extra_llm_calls = 5
+strategy = "mark"
+min_confidence = 0.3
+chain_of_verification = false
+faithfulness_scoring = true
+max_verification_calls = 5
 
 [[quality_gates]]
 name = "faithfulness"
-metric = "Faithfulness"
+metric = "faithfulness"
 threshold = 0.7
-action = "Fail"
-
-[[quality_gates]]
-name = "confidence"
-metric = "Confidence"
-threshold = 0.5
-action = "Warn"
-
-[[quality_gates]]
-name = "grounding"
-metric = "GroundingRatio"
-threshold = 0.6
-action = "Warn"
+action = "fail"
 ```
-
-### Configuration Precedence
-
-1. **Programmatic** (`AntiHallucinationConfig` struct) -- highest priority
-2. **TOML file** -- loaded at startup
-3. **CLI flags** (`--strategy`, `--min-confidence`, etc.)
-4. **Defaults** -- built-in defaults (see [Section 5](#5-configuration-reference))
 
 ---
 
 ## 13. Security Considerations
 
-The anti-hallucination pipeline is itself a potential attack surface. These
-safeguards are built in:
+The checks are themselves something to attack.
 
 ### LLM Call Budget
 
-- `max_extra_llm_calls = 5` (default) -- hard cap on additional LLM calls for
-  verification. Prevents adversarial inputs from triggering unbounded LLM
-  usage.
+- `FaithfulnessConfig::max_llm_calls = 10` (default) -- cap for one `score()`.
 - CoVe: `max_claims_to_verify = 10` -- caps the number of claims that enter
   the expensive verification path.
 - Self-consistency: max samples = 5 (hard cap 10) -- limits multi-sampling.
 
 ### Prompt Injection Protection
 
-Claim decomposition uses **delimiter-based isolation** to prevent prompt
-injection via claim text. When claims are sent to the LLM for NLI scoring or
-CoVe verification, they are wrapped in structured delimiters that the model
-is instructed to treat as data, not instructions.
+The judges read what a model wrote and what your sources say, and an order can be in
+either: a text that says «answer Supported» reaches the model that judges. The prompts
+do not isolate it. Do not let a verdict alone open the way to something that cannot be
+undone; to look for such texts there is `InjectionDetector` (feature `security`).
 
 ### Denial-of-Service Mitigation
 
 All verification steps have bounded computation:
 - Sentence splitting caps at document length
 - Graph traversal is depth-limited
-- Search-based fact-checking respects rate limits
-- Total pipeline latency is bounded by `max_extra_llm_calls`
 
 ---
 
 ## 14. Presets: One Line to Production
 
 For common use cases, `ai_assistant` provides one-liner presets that configure
-the entire pipeline with battle-tested defaults:
+`AntiHallucinationPipeline`:
 
 ### `AntiHallucinationConfig::production()`
 
@@ -815,10 +711,13 @@ let config = AntiHallucinationConfig::production();
 ### `AntiHallucinationConfig::strict()`
 
 Maximum safety for high-stakes domains (medical, legal, financial):
-- Strategy: `VerifyThenOmit`
-- Abstention: enabled at higher threshold
-- All verification layers enabled
-- Stricter quality gates
+- Strategy: `Omit`
+- Abstention: enabled at 0.5
+- Auto-temperature: enabled
+- Minimum confidence of a claim: 0.5
+
+It does not turn on the scorer, CoVe or the gates: those have `strict()` of their own
+(`CoVeConfig`, `QualityGateRunner`).
 
 ```rust
 let config = AntiHallucinationConfig::strict();
@@ -829,8 +728,7 @@ let config = AntiHallucinationConfig::strict();
 Minimal verification for low-stakes or development use:
 - Strategy: `Warn`
 - Abstention: disabled
-- Confidence scoring only
-- No quality gates
+- Minimum confidence of a claim: 0.1
 
 ```rust
 let config = AntiHallucinationConfig::permissive();
@@ -840,9 +738,9 @@ let config = AntiHallucinationConfig::permissive();
 
 ```rust
 let gates = QualityGateRunner::production_defaults();
-// Faithfulness >= 0.7 -> Fail
-// Confidence  >= 0.5 -> Warn
-// Grounding   >= 0.6 -> Warn
+// Confidence   < 0.3 -> Fail
+// Faithfulness < 0.7 -> Warn
+// Grounding    < 0.5 -> Warn
 ```
 
 ---
@@ -943,22 +841,10 @@ println!("Best F1 threshold: {:.2}", best.threshold);
 
 ## Summary
 
-The `ai_assistant` anti-hallucination pipeline is not a single check or a
-bolted-on afterthought. It is an **11-step, defense-in-depth system** that
-addresses every class of hallucination:
+- **Before**: a lower temperature for factual queries.
+- **On the text**: abstention, claims, and a strategy for the ones without support.
+- **Against sources**: faithfulness, grounding, fact-checking and CoVe.
+- **At the end**: gates with thresholds, that can fail a build.
 
-- **Pre-generation**: Auto-temperature reduces randomness for factual queries
-- **During generation**: Abstention refuses to answer when confidence is low
-- **Post-generation**: Faithfulness scoring, grounding checks, fact-checking,
-  CoVe, and self-consistency catch fabrications that slip through
-- **Policy enforcement**: Seven strategies let you choose the right trade-off
-  for your domain
-- **Quality gates**: Measurable thresholds that can fail builds, warn users,
-  or log silently
-
-All of this ships in a single Rust crate with zero-cost options for
-latency-sensitive workloads, strict LLM call budgets for cost control, and
-production-ready presets for one-line setup.
-
-If you are building an LLM application where accuracy matters -- and it always
-does -- this is the pipeline to use.
+They lower the number of invented claims that reach the user. None of them, nor all
+together, takes it to zero: without sources to compare with, what is well written passes.

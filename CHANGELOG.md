@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v554 (2026-12-31) - V670: la guia contra las alucinaciones prometia once pasos que nadie encadena (0.2.637)
+
+`AntiHallucinationPipeline::process` da cinco y no llama a ningun modelo; el resto son piezas sueltas. La guia daba ademas otros umbrales que los del codigo, un TOML que nadie aplica y una cifra de una consultora sin fuente.
+
+### Que cambia
+
+- La guia dice que pieza hay para cada cosa, quien la ejecuta y cual pregunta a un modelo.
+- `ai_cli verify --strategy verify-mark`, escrito asi en cinco documentos, se convertia en `mark` sin decirlo. Se entiende, y una estrategia que no existe es un error.
+
+### Lo que NO es
+
+`VerifyThenMark` y `Ask` siguen marcando dentro de `process`: verificar o preguntar es de quien llama, y queda dicho en su documentacion.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v553 (2026-12-31) - V669: dibujar un chat o levantar el servidor axum traia SQLite y todo RAG (0.2.636)
 
 `egui-widgets` y `server-axum` declaraban `rag` porque una parte lo usa.

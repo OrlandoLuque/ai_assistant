@@ -2899,6 +2899,16 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             "--strategy" if i + 1 < args.len() => {
                 i += 1;
                 strategy = args[i].clone();
+                #[cfg(feature = "eval")]
+                if ai_assistant::anti_hallucination::UngroundedClaimStrategy::from_str(&strategy)
+                    .is_none()
+                {
+                    eprintln!(
+                        "Error: no strategy «{strategy}». There are: omit, mark, warn, footnote, \
+                         verify-mark, verify-omit, ask"
+                    );
+                    return ExitCode::from(2);
+                }
             }
             "--min-confidence" if i + 1 < args.len() => {
                 i += 1;
@@ -3132,19 +3142,10 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             AntiHallucinationConfig, AntiHallucinationPipeline,
         };
 
-        let strategy_enum = match strategy.as_str() {
-            "omit" => ai_assistant::anti_hallucination::UngroundedClaimStrategy::Omit,
-            "warn" => ai_assistant::anti_hallucination::UngroundedClaimStrategy::Warn,
-            "footnote" => ai_assistant::anti_hallucination::UngroundedClaimStrategy::Footnote,
-            "verify_then_mark" => {
-                ai_assistant::anti_hallucination::UngroundedClaimStrategy::VerifyThenMark
-            }
-            "verify_then_omit" => {
-                ai_assistant::anti_hallucination::UngroundedClaimStrategy::VerifyThenOmit
-            }
-            "ask" => ai_assistant::anti_hallucination::UngroundedClaimStrategy::Ask,
-            _ => ai_assistant::anti_hallucination::UngroundedClaimStrategy::Mark,
-        };
+        // Already refused above if it is none of them.
+        let strategy_enum =
+            ai_assistant::anti_hallucination::UngroundedClaimStrategy::from_str(&strategy)
+                .unwrap_or_default();
 
         let mut ah_config = AntiHallucinationConfig::production();
         ah_config.ungrounded_strategy = strategy_enum;

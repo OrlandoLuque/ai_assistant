@@ -408,6 +408,11 @@ impl AntiHallucinationPipeline {
     /// * `response` — The LLM-generated text to process.
     /// * `context` — Optional context/sources used for generation (for grounding checks).
     ///
+    /// It calls no model. So [`UngroundedClaimStrategy::VerifyThenMark`] and
+    /// [`UngroundedClaimStrategy::Ask`] do here what `Mark` does, and
+    /// [`UngroundedClaimStrategy::VerifyThenOmit`] what `Omit` does: to verify
+    /// before, use [`ChainOfVerification`](crate::chain_of_verification::ChainOfVerification).
+    ///
     /// # Returns
     ///
     /// An `AntiHallucinationResult` with processed text and claim-level details.
