@@ -645,23 +645,51 @@ async fn mesh_served_by_middleware(req: axum::http::Request<Body>, next: Next) -
     resp
 }
 
+/// The trace a request belongs to: the one its `x-trace-id` header names, if it is
+/// a plain identifier, or a new one.
+#[cfg(feature = "distributed-network")]
+fn trace_of(headers: &axum::http::HeaderMap) -> String {
+    let named = headers.get("x-trace-id").and_then(|v| v.to_str().ok());
+    let plain = |id: &&str| {
+        (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    named
+        .filter(plain)
+        .map_or_else(crate::distributed_log::generate_trace_id, str::to_string)
+}
+
+/// Counts each request and, with `distributed-network`, leaves it in the log of
+/// its trace: the method, the route, the status and the time, never the content.
 async fn metrics_middleware(
     State(state): State<AppState>,
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Response {
     let start = Instant::now();
+    // The route and not the path: a path is whatever the client writes, and each
+    // new one would be another counter for ever.
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("(no route)", |route| route.as_str())
+        .to_string();
     let path = req.uri().path().to_string();
     let method = req.method().to_string();
+    #[cfg(feature = "distributed-network")]
+    let trace = trace_of(req.headers());
 
-    let response = next.run(req).await;
+    #[cfg_attr(not(feature = "distributed-network"), allow(unused_mut))]
+    let mut response = next.run(req).await;
 
     let status = response.status().as_u16();
     let duration = start.elapsed();
     state.metrics.record_request(status, duration);
 
     // Track per-endpoint counts
-    let key = format!("{} {}", method, path);
+    let key = format!("{} {}", method, route);
     state
         .metrics
         .endpoint_counts
@@ -671,6 +699,33 @@ async fn metrics_middleware(
 
     let elapsed_ms = duration.as_secs_f64() * 1000.0;
     log::info!("{} {} → {} ({:.1}ms)", method, path, status, elapsed_ms);
+
+    #[cfg(feature = "distributed-network")]
+    if let Some(collector) = &state.log_collector {
+        // Reading a trace is not part of it.
+        if !route.starts_with("/v1/logs/") {
+            use crate::distributed_log::{DistributedLogEntry, LogLevel};
+            let level = match status {
+                500.. => LogLevel::Error,
+                400.. => LogLevel::Warn,
+                _ => LogLevel::Info,
+            };
+            let mut guard = collector.lock().await;
+            let entry = DistributedLogEntry::new(
+                &trace,
+                guard.node_id(),
+                level,
+                "http.request",
+                &format!("{method} {route}: {status}"),
+            )
+            .with_duration(duration.as_millis() as u64);
+            guard.add_entry(&trace, entry);
+            drop(guard);
+            if let Ok(value) = axum::http::HeaderValue::from_str(&trace) {
+                response.headers_mut().insert("x-trace-id", value);
+            }
+        }
+    }
 
     response
 }
@@ -2329,7 +2384,7 @@ fn default_format() -> String {
     "json".to_string()
 }
 
-/// GET /v1/logs/traces — List active traces with summaries.
+/// GET /v1/logs/traces — The traces this node has now, the most recent first.
 #[cfg(feature = "distributed-network")]
 async fn list_traces_handler(
     State(state): State<AppState>,
@@ -2340,16 +2395,50 @@ async fn list_traces_handler(
         .ok_or_else(|| AppError::ServiceUnavailable("Log collector not enabled".into()))?;
 
     let guard = collector.lock().await;
-    let active = guard.active_trace_count();
-    let total_entries = guard.total_entry_count();
-
     Ok(Json(serde_json::json!({
-        "active_traces": active,
-        "total_entries": total_entries,
+        "active_traces": guard.active_trace_count(),
+        "total_entries": guard.total_entry_count(),
+        "traces": guard.summaries(),
     })))
 }
 
-/// GET /v1/logs/traces/{trace_id} — Get unified log for a trace.
+/// The whole log of a trace, and how many peers of the cluster did not give their
+/// part.
+#[cfg(feature = "distributed-network")]
+async fn whole_trace(
+    state: &AppState,
+    collector: &tokio::sync::Mutex<crate::distributed_log::LogCollector>,
+    trace_id: &str,
+) -> Result<(crate::distributed_log::LogCollector, usize), AppError> {
+    let guard = collector.lock().await;
+    let node = guard.node_id().to_string();
+    let ours: Vec<_> = guard
+        .get_trace_logs(trace_id)
+        .into_iter()
+        .cloned()
+        .collect();
+    // The peers are asked without holding the lock: two nodes that asked each other
+    // at once would wait for each other.
+    drop(guard);
+    let mut whole = crate::distributed_log::LogCollector::new(&node, Default::default());
+    whole.merge_remote_logs(trace_id, ours);
+    #[cfg(feature = "server-cluster")]
+    if let Some(cluster) = state.cluster.clone() {
+        let trace_id = trace_id.to_string();
+        return tokio::task::spawn_blocking(move || {
+            let silent = whole.ask_peers(cluster.network_node(), &trace_id);
+            (whole, silent.len())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()));
+    }
+    #[cfg(not(feature = "server-cluster"))]
+    let _ = state;
+    Ok((whole, 0))
+}
+
+/// GET /v1/logs/traces/{trace_id} — The log of a trace. In a cluster, that of every
+/// node; `x-trace-silent-peers` says how many did not give theirs.
 #[cfg(feature = "distributed-network")]
 async fn get_trace_handler(
     State(state): State<AppState>,
@@ -2360,8 +2449,6 @@ async fn get_trace_handler(
         .log_collector
         .as_ref()
         .ok_or_else(|| AppError::ServiceUnavailable("Log collector not enabled".into()))?;
-
-    let guard = collector.lock().await;
 
     let format: crate::distributed_log::ExportFormat =
         params.format.parse().map_err(AppError::BadRequest)?;
@@ -2376,7 +2463,11 @@ async fn get_trace_handler(
         None => None,
     };
 
-    let body = guard.export_trace_filtered(&trace_id, format, min_level);
+    let (whole, silent) = whole_trace(&state, collector, &trace_id).await?;
+    if whole.total_entry_count() == 0 && silent == 0 {
+        return Err(AppError::NotFound(format!("no trace '{trace_id}'")));
+    }
+    let body = whole.export_trace_filtered(&trace_id, format, min_level);
 
     let content_type = match format {
         crate::distributed_log::ExportFormat::Json => "application/json",
@@ -2387,13 +2478,9 @@ async fn get_trace_handler(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type)
+        .header("x-trace-silent-peers", silent)
         .body(body.into())
-        .unwrap_or_else(|_| {
-            Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body("Internal error".into())
-                .unwrap()
-        }))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()))
 }
 
 // ============================================================================
@@ -2588,6 +2675,24 @@ impl AxumServer {
         Self { config, state }
     }
 
+    /// Serve as a node of a cluster: the log of a request is asked to the peers
+    /// too, and this node gives them its part.
+    #[cfg(feature = "server-cluster")]
+    pub fn with_cluster(mut self, cluster: Arc<crate::cluster::ClusterManager>) -> Self {
+        let collector = Arc::new(tokio::sync::Mutex::new(
+            crate::distributed_log::LogCollector::new(cluster.node_id(), Default::default()),
+        ));
+        // It is called in a thread where waiting is allowed. Weak, because the
+        // cluster would otherwise keep the server's log alive after it.
+        let ours = Arc::downgrade(&collector);
+        cluster
+            .network_node()
+            .set_answers(move |_, question| ours.upgrade()?.blocking_lock().answer(question));
+        self.state.log_collector = Some(collector);
+        self.state.cluster = Some(cluster);
+        self
+    }
+
     /// Get a reference to the server configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
@@ -2714,7 +2819,9 @@ fn build_app_state(config: ServerConfig, assistant: AiAssistant) -> AppState {
         #[cfg(feature = "tools")]
         mcp_server: Some(build_unified_mcp_server()),
         #[cfg(feature = "distributed-network")]
-        log_collector: None,
+        log_collector: Some(Arc::new(tokio::sync::Mutex::new(
+            crate::distributed_log::LogCollector::new(mesh_node_id(), Default::default()),
+        ))),
         #[cfg(feature = "eval")]
         quality_gate_runner: None,
     }
@@ -3214,6 +3321,49 @@ mod tests {
         assert_eq!(ai.conversation[0].content, "mine");
         assert_eq!(ai.config.selected_model, "house");
         assert!(!ai.adaptive_thinking.enabled);
+    }
+
+    #[cfg(feature = "distributed-network")]
+    #[tokio::test]
+    async fn a_request_leaves_its_trace_and_no_path_of_a_client_is_a_counter() {
+        use tower::ServiceExt;
+        let config = ServerConfig::default();
+        let state = build_app_state(config.clone(), AiAssistant::new());
+        let app = build_router(state.clone(), &config);
+        let ask = |path: &str, trace: &str| {
+            let request = axum::http::Request::get(path).header("x-trace-id", trace);
+            app.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let id = |answer: &Response| {
+            let id = answer.headers().get("x-trace-id").unwrap();
+            id.to_str().unwrap().to_string()
+        };
+
+        assert_eq!(id(&ask("/health", "mine-1").await.unwrap()), "mine-1");
+        assert_eq!(id(&ask("/nowhere/7", "mine-1").await.unwrap()), "mine-1");
+        // What is not an identifier is not repeated.
+        assert_ne!(id(&ask("/health", "a b").await.unwrap()), "a b");
+        assert!(state.metrics.endpoint_counts.contains_key("GET (no route)"));
+        assert!(!state
+            .metrics
+            .endpoint_counts
+            .iter()
+            .any(|c| c.key().contains("nowhere")));
+
+        let answer = ask("/v1/logs/traces/mine-1", "other").await.unwrap();
+        assert_eq!(answer.status(), 200);
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let entries: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(entries.as_array().unwrap().len(), 2);
+        assert_eq!(entries[0]["message"], "GET /health: 200");
+        let none = ask("/v1/logs/traces/nobody", "other").await.unwrap();
+        assert_eq!(none.status(), 404);
+        let wrong = ask("/v1/logs/traces/mine-1?format=xml", "other")
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 400);
     }
 
     #[tokio::test]

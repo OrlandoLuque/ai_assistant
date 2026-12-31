@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v587 (2026-12-31) - V703: las trazas del servidor se podian pedir y no las guardaba nadie (0.2.670)
+
+`AppState::log_collector` era siempre `None`, asi que `/v1/logs/traces` contestaba 503 siempre.
+
+### Que cambia
+
+- Cada peticion deja su traza: metodo, ruta, estado y tiempo, nunca el contenido. La cabecera `x-trace-id` dice cual es, y la de la peticion se respeta si es un identificador.
+- En `ai_cluster_node` la traza se pide tambien a los demas nodos, y `x-trace-silent-peers` dice cuantos no la han dado.
+- Los contadores de peticiones van por ruta y no por lo que escribe el cliente: cada direccion nueva era un contador mas para siempre.
+- Un nodo no podia leer las entradas de otro: el formato binario no admite que falte un campo, y los que estaban vacios no se escribian. Ahora se escriben siempre, tambien en JSON.
+
+### Lo que NO es
+
+Las trazas estan en memoria: 100 a la vez y 500 entradas de cada una.
+
+**Verificacion:** 4 mutaciones (`a_trace_of_each_request`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v586 (2026-12-31) - V702: el inventario de investigacion llevaba cuatro meses con las cifras de septiembre (0.2.669)
 
 Y la hoja de trabajo prometia un servidor con mas de cuarenta herramientas, que no hay en ninguna compilacion.

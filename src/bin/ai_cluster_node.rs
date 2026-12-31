@@ -37,8 +37,9 @@ use ai_assistant::{AiAssistant, CertificateManager};
 
 #[cfg(feature = "p2p")]
 use ai_assistant::p2p::{P2PConfig, P2PManager, P2PTransport};
+use std::sync::Arc;
 #[cfg(feature = "p2p")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 // ============================================================================
 // CLI argument types
@@ -202,7 +203,7 @@ fn main() -> ExitCode {
     cluster_config.data_dir = PathBuf::from(&data_dir);
 
     let cluster = match ClusterManager::new(cluster_config) {
-        Ok(c) => c,
+        Ok(c) => Arc::new(c),
         Err(e) => {
             eprintln!("Error: failed to initialize cluster: {}", e);
             return ExitCode::FAILURE;
@@ -276,7 +277,7 @@ fn main() -> ExitCode {
             std::process::exit(1);
         });
 
-    let server = AxumServer::with_assistant(server_config, assistant);
+    let server = AxumServer::with_assistant(server_config, assistant).with_cluster(cluster.clone());
     let addr = server.config().bind_address();
 
     if let Ok(info) = update_rx.try_recv() {

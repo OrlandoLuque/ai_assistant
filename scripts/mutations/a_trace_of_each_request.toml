@@ -1,0 +1,41 @@
+# Cada peticion deja su traza, con el nombre que trae si es un identificador, y se cuenta por ruta.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_trace_of_each_request.toml
+
+features = "full,distributed-network,server-axum"
+filter = "a_request_leaves_its_trace"
+
+[[mutation]]
+id = "M1"
+file = "src/server_axum.rs"
+invariant = "la traza que nombra la peticion es la suya"
+before = '''        .filter(plain)
+        .map_or_else('''
+after = '''        .filter(|_| false)
+        .map_or_else('''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server_axum.rs"
+invariant = "lo que no es un identificador no se repite"
+before = '''        .filter(plain)
+        .map_or_else('''
+after = '''        .map_or_else('''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/server_axum.rs"
+invariant = "se cuenta la ruta y no lo que escribe el cliente"
+before = '''    let key = format!("{} {}", method, route);'''
+after = '''    let key = format!("{} {}", method, path);'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/server_axum.rs"
+invariant = "una traza que no existe no es una traza vacia"
+before = '''    if whole.total_entry_count() == 0 && silent == 0 {'''
+after = '''    if false {'''
+occurrences = 1

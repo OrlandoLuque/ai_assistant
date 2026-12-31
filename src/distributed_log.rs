@@ -56,6 +56,9 @@ impl std::fmt::Display for LogLevel {
 }
 
 /// A log entry that can be correlated across distributed nodes.
+///
+/// Every field is always written: the nodes send each other these entries in a
+/// binary format, which has no way to say that one is missing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DistributedLogEntry {
@@ -66,7 +69,7 @@ pub struct DistributedLogEntry {
     /// Span ID within this node (local operation identifier).
     pub span_id: String,
     /// Parent span ID (for nested operations).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub parent_span_id: Option<String>,
     /// Timestamp in milliseconds since Unix epoch.
     pub timestamp_ms: u64,
@@ -77,10 +80,10 @@ pub struct DistributedLogEntry {
     /// Operation being performed (e.g., "llm.generate", "rag.query").
     pub operation: String,
     /// Duration in milliseconds (set when operation completes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub duration_ms: Option<u64>,
     /// Additional key-value attributes.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub attributes: HashMap<String, String>,
 }
 
@@ -565,6 +568,16 @@ impl LogCollector {
         }
 
         write_entries(&entries, format)
+    }
+
+    /// The name of this node in its entries.
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// The traces it has, the most recent first.
+    pub fn summaries(&self) -> Vec<TraceSummary> {
+        LogReader::summarize(self.entries.values().flatten())
     }
 
     /// Number of active traces being tracked.
