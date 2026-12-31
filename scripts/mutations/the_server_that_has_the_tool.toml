@@ -1,0 +1,15 @@
+# La llamada va al servidor que la tiene.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_server_that_has_the_tool.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_client.rs"
+invariant = "quien la tiene"
+before = '''.find(|(client, _)| Some(client) == server)'''
+after = '''.find(|(_, _)| true)'''
+occurrences = 1
+filter = "the_guides_remote_mcp"

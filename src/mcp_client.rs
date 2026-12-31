@@ -1201,6 +1201,25 @@ impl RemoteToolRegistry {
         None
     }
 
+    /// Call a tool on the server that has it. If two have one with the same name, it
+    /// is that of the last one in [`discover_all`](Self::discover_all).
+    pub fn call_tool(
+        &self,
+        name: &str,
+        arguments: &HashMap<String, serde_json::Value>,
+    ) -> Result<ToolCallResult, McpClientError> {
+        let server = self.tool_index.get(name);
+        let (_, client) = self
+            .clients
+            .iter()
+            .find(|(client, _)| Some(client) == server)
+            .ok_or_else(|| McpClientError::ToolNotFound {
+                server: self.server_names().join(", "),
+                tool_name: name.to_string(),
+            })?;
+        client.call_tool(name, arguments)
+    }
+
     /// Return all tools across all registered servers.
     pub fn all_tools(&self) -> Vec<(&str, &RemoteTool)> {
         let mut result = Vec::new();
@@ -1346,6 +1365,7 @@ mod tests {
         server.enqueue_text(202, ""); // its `notifications/initialized`
         server.enqueue_json(200, tools_list); // client.list_tools
         server.enqueue_json(200, called.clone()); // client.call_tool
+        server.enqueue_json(200, called.clone()); // registry.call_tool
         server.enqueue_json(200, initialized); // pool.get_or_connect
         server.enqueue_text(202, "");
         server.enqueue_json(200, called); // pooled call_tool
@@ -1394,6 +1414,13 @@ mod tests {
         assert_eq!(owner, "search");
         assert_eq!(tool.description, "Search the web");
         assert!(registry.find_tool("no_such_tool").is_none());
+        // One that is not connected and does not have it comes first
+        let other = RemoteMcpClient::new(McpClientConfig::default());
+        registry.clients.insert(0, ("other".to_string(), other));
+        let asked = HashMap::from([("query".to_string(), serde_json::json!("again"))]);
+        assert!(!registry.call_tool("web_search", &asked).unwrap().is_error);
+        assert!(server.last_request().unwrap().2.contains("again"));
+        assert!(registry.call_tool("no_such_tool", &asked).is_err());
 
         let mut pool = McpClientPool::new(4);
         pool.register(
@@ -1411,7 +1438,7 @@ mod tests {
         assert_eq!(pool.connected_count(), 1);
         assert_eq!(
             server.request_count(),
-            7,
+            8,
             "discover_all must reuse the connection and the cached tool list"
         );
     }
