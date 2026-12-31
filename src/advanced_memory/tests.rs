@@ -2112,7 +2112,7 @@ fn test_extraction_config_defaults() {
 fn test_memory_extractor_with_defaults_has_rules() {
     let extractor = MemoryExtractor::with_defaults();
     assert!(extractor.rule_count() > 0);
-    assert_eq!(extractor.rule_count(), 8);
+    assert_eq!(extractor.rule_count(), 9);
 }
 
 #[test]
@@ -3738,4 +3738,37 @@ fn the_guides_memory_os_example_runs() {
         MatchReason::KeywordMatch { keyword, count: 1 } if keyword == "deployment"
     )));
     assert!(engine.search("kubernetes", 5).is_empty());
+}
+
+#[test]
+fn a_procedure_is_its_name_and_its_steps() {
+    let procedures = |config: ExtractionConfig, text: &str| -> Vec<(String, Vec<String>)> {
+        let mut extractor = MemoryExtractor::new(config);
+        let known = MemoryExtractor::with_defaults();
+        for rule in known.rules_for_tests() {
+            extractor.add_rule(rule).unwrap();
+        }
+        let found = extractor.extract(text).into_iter();
+        let found = found.filter_map(|e| match e {
+            MemoryExtraction::NewProcedure { name, steps, .. } => Some((name, steps)),
+            _ => None,
+        });
+        found.collect()
+    };
+    let expected = |name: &str, steps: &[&str]| {
+        let steps = steps.iter().map(|s| s.to_string()).collect();
+        vec![(name.to_string(), steps)]
+    };
+    let on = ExtractionConfig::default();
+    let english = "How to deploy: build it, then copy the file. Finally, restart the server.";
+    let steps = ["build it", "copy the file", "restart the server"];
+    assert_eq!(procedures(on.clone(), english), expected("deploy", &steps));
+    let list = "Para hacer t\u{e9}:\n1. Calienta el agua.\n2. Echa la bolsa.";
+    let steps = ["Calienta el agua", "Echa la bolsa"];
+    assert_eq!(
+        procedures(on.clone(), list),
+        expected("hacer t\u{e9}", &steps)
+    );
+    assert!(procedures(on.clone(), "I am going to say this: no.").is_empty());
+    assert!(procedures(on.with_extract_procedures(false), english).is_empty());
 }

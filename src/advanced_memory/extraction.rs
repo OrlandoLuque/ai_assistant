@@ -5,6 +5,29 @@ use serde::{Deserialize, Serialize};
 
 use super::consolidation::SemanticFact;
 
+/// The name of a procedure, two points and its steps. English and Spanish.
+const HOW_TO: &str =
+    r"(?is)\b(?:how to|to|steps to|cómo|para|pasos para)\s+([^:.!?\n]{3,80}):\s*(.+)";
+
+/// The steps of a text: its lines, or what «then» separates in a single one.
+fn steps_of(text: &str) -> Vec<String> {
+    let text = text.trim();
+    let parts: Vec<&str> = if text.lines().count() > 1 {
+        text.lines().collect()
+    } else {
+        static THEN: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+        let then = r"(?i)[,;.]?\s*\b(?:and then|then|after that|finally|y luego|luego|después|por último)\b,?\s*|;\s*";
+        match THEN.get_or_init(|| regex::Regex::new(then).ok()) {
+            Some(then) => then.split(text).collect(),
+            None => Vec::new(),
+        }
+    };
+    let mark = |c: char| c.is_ascii_digit() || matches!(c, '.' | ')' | '-' | '*' | ' ');
+    let parts = parts.into_iter().map(|p| p.trim().trim_start_matches(mark));
+    let parts = parts.map(|p| p.trim_end_matches(['.', ',']).trim().to_string());
+    parts.filter(|p| !p.is_empty()).collect()
+}
+
 /// A memory extraction result from analyzing conversational text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -44,7 +67,7 @@ pub struct ExtractionConfig {
     pub extract_facts: bool,
     /// Whether to extract entity updates.
     pub extract_entities: bool,
-    /// Whether to extract procedures.
+    /// Whether to extract procedures: «how to X: first this, then that».
     pub extract_procedures: bool,
     /// Whether to extract preferences.
     pub extract_preferences: bool,
@@ -91,6 +114,9 @@ pub enum ExtractionRuleType {
     DatePattern,
     /// Matches name patterns ("my name is X").
     NamePattern,
+    /// Matches procedure patterns ("how to X: Y, then Z"). A rule of yours needs two
+    /// groups: the name and the steps.
+    ProcedurePattern,
 }
 
 impl MemoryExtraction {
@@ -116,6 +142,14 @@ impl MemoryExtraction {
             (Self::Preference { key: a, value: b }, Self::Preference { key: x, value: y }) => {
                 (a, b) == (x, y)
             }
+            (
+                Self::NewProcedure {
+                    name: a, steps: b, ..
+                },
+                Self::NewProcedure {
+                    name: x, steps: y, ..
+                },
+            ) => (a, b) == (x, y),
             _ => false,
         }
     }
@@ -203,6 +237,12 @@ impl MemoryExtractor {
                 confidence: 0.75,
             },
             ExtractionRule {
+                name: "how_to".to_string(),
+                pattern: HOW_TO.to_string(),
+                extraction_type: ExtractionRuleType::ProcedurePattern,
+                confidence: 0.75,
+            },
+            ExtractionRule {
                 name: "email_pattern".to_string(),
                 pattern: r"[\w.+-]+@[\w-]+\.[\w.-]+".to_string(),
                 extraction_type: ExtractionRuleType::EntityPattern,
@@ -260,6 +300,15 @@ impl MemoryExtractor {
             value,
         };
         Some(match &rule.extraction_type {
+            ExtractionRuleType::ProcedurePattern => {
+                // One step is not a procedure
+                let steps = group(2).map(|s| steps_of(&s)).filter(|s| s.len() > 1)?;
+                MemoryExtraction::NewProcedure {
+                    name: first,
+                    steps,
+                    confidence: rule.confidence,
+                }
+            }
             ExtractionRuleType::NamePattern => about_the_user("name", first),
             ExtractionRuleType::EntityPattern => about_the_user(&rule.name, first),
             ExtractionRuleType::PreferencePattern => MemoryExtraction::Preference {
@@ -277,6 +326,11 @@ impl MemoryExtractor {
                 None => fact("user".to_string(), "stated", first),
             },
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rules_for_tests(&self) -> Vec<ExtractionRule> {
+        self.rules.iter().map(|(rule, _)| rule.clone()).collect()
     }
 
     /// Return the number of rules currently loaded.
@@ -316,6 +370,7 @@ impl MemoryExtractor {
                     self.config.extract_entities
                 }
                 ExtractionRuleType::PreferencePattern => self.config.extract_preferences,
+                ExtractionRuleType::ProcedurePattern => self.config.extract_procedures,
             };
             if !enabled {
                 continue;
@@ -353,6 +408,12 @@ impl MemoryExtractor {
         // For patterns that contain capture groups, we extract them manually
         // since we do not pull in the `regex` crate in this module.
         match &rule.extraction_type {
+            ExtractionRuleType::ProcedurePattern => {
+                static PATTERN: std::sync::OnceLock<Option<regex::Regex>> =
+                    std::sync::OnceLock::new();
+                let pattern = PATTERN.get_or_init(|| regex::Regex::new(HOW_TO).ok());
+                Self::apply_pattern(rule, pattern.as_ref()?, text)
+            }
             ExtractionRuleType::NamePattern => {
                 // "my name is X" / "mi nombre es X" / "me llamo X" / "soy X"
                 // English + Spanish name prefixes

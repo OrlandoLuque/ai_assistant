@@ -1,0 +1,15 @@
+# Los lugares y los hechos salen si se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/places_and_facts.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/entities.rs"
+invariant = "los lugares"
+before = '''if self.config.extract_locations {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_places_are_found"

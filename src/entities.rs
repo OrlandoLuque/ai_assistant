@@ -125,7 +125,8 @@ pub struct EntityExtractorConfig {
     pub extract_persons: bool,
     /// Enable organization extraction
     pub extract_organizations: bool,
-    /// Enable location extraction
+    /// Enable location extraction: the name that comes after words like «lives in» or
+    /// «vive en»
     pub extract_locations: bool,
     /// Enable technical terms
     pub extract_technical: bool,
@@ -272,6 +273,10 @@ impl EntityExtractor {
 
         if self.config.extract_organizations {
             entities.extend(self.extract_organizations(text));
+        }
+
+        if self.config.extract_locations {
+            entities.extend(self.extract_locations(text));
         }
 
         // Apply custom patterns
@@ -655,6 +660,74 @@ impl EntityExtractor {
         entities
     }
 
+    /// Extract locations (heuristic): the words with a capital letter after a cue
+    fn extract_locations(&self, text: &str) -> Vec<Entity> {
+        const CUES: [&str; 22] = [
+            "live in",
+            "lives in",
+            "lived in",
+            "living in",
+            "located in",
+            "based in",
+            "born in",
+            "moved to",
+            "travel to",
+            "traveled to",
+            "travelled to",
+            "city of",
+            "town of",
+            "vivo en",
+            "vive en",
+            "viven en",
+            "nací en",
+            "nació en",
+            "viajar a",
+            "ciudad de",
+            "situado en",
+            "situada en",
+        ];
+        const LINKS: [&str; 7] = ["of", "de", "del", "la", "las", "los", "el"];
+        let capital = |word: &str| word.chars().next().is_some_and(char::is_uppercase);
+        let mut entities = Vec::new();
+        for cue in CUES {
+            let mut from = 0;
+            while let Some((start, end)) = crate::text_util::find_ci_range(&text[from..], cue) {
+                let before = text[..from + start].chars().next_back();
+                from += end;
+                let rest = &text[from..];
+                if before.is_some_and(char::is_alphanumeric) || !rest.starts_with(' ') {
+                    continue;
+                }
+                let begin = from + rest.len() - rest.trim_start().len();
+                let (mut name_end, mut at) = (begin, begin);
+                for word in text[begin..].split_inclusive(' ') {
+                    let bare = word
+                        .trim_end()
+                        .trim_end_matches(|c: char| !c.is_alphanumeric());
+                    if capital(bare) {
+                        name_end = at + bare.len();
+                    }
+                    let ends = word.trim_end().len() > bare.len();
+                    if ends || !(capital(bare) || LINKS.contains(&bare)) {
+                        break;
+                    }
+                    at += word.len();
+                }
+                if name_end > begin {
+                    let name = &text[begin..name_end];
+                    entities.push(Entity::new(
+                        name,
+                        EntityType::Location,
+                        0.7,
+                        begin,
+                        name_end,
+                    ));
+                }
+            }
+        }
+        entities
+    }
+
     /// Extract organizations (heuristic)
     fn extract_organizations(&self, text: &str) -> Vec<Entity> {
         let mut entities = Vec::new();
@@ -864,7 +937,8 @@ pub struct FactExtractorConfig {
     pub extract_technical: bool,
     /// Enable goal extraction
     pub extract_goals: bool,
-    /// Maximum facts to store per session
+    /// Maximum facts that [`FactExtractor::store_facts`] leaves in a store from the
+    /// same source
     pub max_facts_per_session: usize,
 }
 
@@ -993,6 +1067,25 @@ impl FactExtractor {
         // Filter by confidence
         facts.retain(|f| f.confidence >= self.config.min_confidence);
         facts
+    }
+
+    /// Extract the facts of a message of a session and put them in `store`, as many as
+    /// `max_facts_per_session` lets. The session is the source of the facts.
+    ///
+    /// A fact that the store has is reinforced, and takes no room. Returns how many
+    /// were left out.
+    pub fn store_facts(&self, store: &mut FactStore, text: &str, session: &str) -> usize {
+        let mut left_out = 0;
+        for fact in self.extract_facts(text, session) {
+            let of_session = store.all_facts().iter().filter(|f| f.source == session);
+            let room = of_session.count() < self.config.max_facts_per_session;
+            if room || store.find_similar_fact(&fact).is_some() {
+                store.add_fact(fact);
+            } else {
+                left_out += 1;
+            }
+        }
+        left_out
     }
 
     fn split_sentences<'a>(&self, text: &'a str) -> Vec<&'a str> {
@@ -1880,5 +1973,40 @@ mod tests {
         for fact in store.all_facts() {
             assert!(fact.reinforcement_count >= 10);
         }
+    }
+
+    #[test]
+    fn the_places_are_found_after_their_cues() {
+        let places = |on: bool, text: &str| -> Vec<String> {
+            let config = EntityExtractorConfig::default().with_extract_locations(on);
+            let found = EntityExtractor::new(config).extract(text);
+            let places = found
+                .iter()
+                .filter(|e| e.entity_type == EntityType::Location);
+            for place in places.clone() {
+                assert_eq!(text[place.start_offset..place.end_offset], place.text);
+            }
+            places.map(|e| e.text.clone()).collect()
+        };
+        let text =
+            "Ana lives in New York, and Luis naci\u{f3} en Palma de Mallorca hace a\u{f1}os.";
+        assert_eq!(places(true, text), ["New York", "Palma de Mallorca"]);
+        assert!(places(false, text).is_empty());
+        assert!(places(true, "He lives in fear. It is based in").is_empty());
+    }
+
+    #[test]
+    fn a_session_leaves_only_as_many_facts_as_it_may() {
+        let config = FactExtractorConfig::default().with_max_facts_per_session(1);
+        let extractor = FactExtractor::new(config);
+        let mut store = FactStore::new();
+        let mut say = |text: &str, session: &str| {
+            let left_out = extractor.store_facts(&mut store, text, session);
+            (left_out, store.len())
+        };
+        assert_eq!(say("I like Rust.", "one"), (0, 1));
+        assert_eq!(say("I like Rust.", "one"), (0, 1));
+        assert_eq!(say("I hate meetings.", "one"), (1, 1));
+        assert_eq!(say("I hate meetings.", "two"), (0, 2));
     }
 }

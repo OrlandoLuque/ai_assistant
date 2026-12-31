@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v630 (2026-12-31) - V746: los lugares no se extraian y una sesion guardaba hechos sin limite (0.2.713)
+
+Las dos opciones existian y nadie las miraba.
+
+### Que cambia
+
+- Los lugares salen por lo que los anuncia (`en`, `in`, `ciudad de`).
+- Una sesion guarda como mucho los hechos que se dicen.
+
+### Lo que NO es
+
+No es un modelo de reconocimiento: un lugar sin nada que lo anuncie no sale.
+
+**Verificacion:** 1 mutaciones (`places_and_facts`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v629 (2026-12-31) - V745: los vectores guardados no se guardaban (0.2.712)
 
 `persist` no escribia nada, y el registro de peticiones no respetaba lo que se le pedia.
