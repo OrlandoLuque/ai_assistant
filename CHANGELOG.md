@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v522 (2026-12-31) - V638: el cliente MCP remoto hablaba con la red por su cuenta (0.2.605)
+
+No se podia probar sin un servidor, y de una negativa se perdia el motivo.
+
+### Que cambia
+
+- Va detras del puerto `HttpClient`. La sesion que da el servidor vuelve en lo que sigue, y el testigo no sale al imprimirlo.
+
+**Verificacion:** 5 mutaciones (`mcp_client_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v521 (2026-12-31) - V637: los procedimientos de guardia nombraban ordenes que no existen (0.2.604)
 
 La puerta de la linea de ordenes no miraba `docs/runbooks/`.

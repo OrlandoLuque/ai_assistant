@@ -421,6 +421,36 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
+/// Why a request got no answer, for whoever has to decide what to do about it:
+/// go somewhere else, or wait longer.
+#[cfg(feature = "tools")]
+#[derive(Debug, PartialEq)]
+pub(crate) enum NoAnswer {
+    /// Nobody took the connection.
+    NotReached(String),
+    /// There was a connection, and the answer did not arrive in time.
+    TimedOut,
+}
+
+/// Reads the error of [`HttpClient::send`]. What it does not recognise, another
+/// implementation's error among it, is [`NoAnswer::NotReached`] with its text.
+///
+/// `Timeout::Connect` is not `TimedOut`: with a closed port `ureq` 3 spends its
+/// time on retries, so a refusal arrives as that one (measured in V422).
+#[cfg(feature = "tools")]
+pub(crate) fn no_answer(error: &anyhow::Error) -> NoAnswer {
+    let known = error.chain().find_map(|e| e.downcast_ref::<ureq::Error>());
+    match known {
+        Some(ureq::Error::Timeout(ureq::Timeout::Connect)) => {
+            NoAnswer::NotReached("connect timed out: nothing accepted the connection".into())
+        }
+        Some(ureq::Error::Timeout(_)) => NoAnswer::TimedOut,
+        Some(ureq::Error::ConnectionFailed) => NoAnswer::NotReached("connection refused".into()),
+        Some(ureq::Error::HostNotFound) => NoAnswer::NotReached("DNS resolution failed".into()),
+        _ => NoAnswer::NotReached(format!("transport error: {error:#}")),
+    }
+}
+
 /// Una respuesta cuyo cuerpo se lee como FLUJO, con su estado delante.
 ///
 /// El estado va aqui y no se descarta por una razon concreta, encontrada

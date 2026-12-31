@@ -4,16 +4,17 @@
 //! including tool discovery, resource reading, connection pooling, and a
 //! multi-server tool registry.
 //!
-//! Uses real HTTP via `ureq` for JSON-RPC 2.0 communication. A server that
-//! cannot be reached is an error. For tests and demos without a server there is
+//! Speaks JSON-RPC 2.0 through the crate's [`HttpClient`]. A server that cannot be reached is an error. For tests and demos without a server there is
 //! a simulated mode, which only [`RemoteMcpClient::connect_simulated`] turns on.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::McpClientError;
+use crate::http_client::{no_answer, HttpClient, HttpRequest, HttpResponse, NoAnswer, UreqClient};
 
 // =============================================================================
 // Configuration types
@@ -190,8 +191,6 @@ pub enum ToolResultContent {
 
 /// Primary client for connecting to a single remote MCP server via Streamable HTTP.
 ///
-/// Uses real HTTP via `ureq` for JSON-RPC 2.0 communication.
-///
 /// Usage:
 /// ```ignore
 /// let mut client = RemoteMcpClient::new(McpClientConfig {
@@ -201,7 +200,6 @@ pub enum ToolResultContent {
 /// client.connect()?;
 /// let tools = client.list_tools()?;
 /// ```
-#[derive(Debug)]
 pub struct RemoteMcpClient {
     config: McpClientConfig,
     session_id: Option<String>,
@@ -213,6 +211,20 @@ pub struct RemoteMcpClient {
     simulated: bool,
     /// Monotonically increasing request ID counter for JSON-RPC requests.
     next_id: AtomicU64,
+    transport: Arc<dyn HttpClient>,
+}
+
+/// Without the configuration, which has the token in it.
+impl std::fmt::Debug for RemoteMcpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteMcpClient")
+            .field("url", &self.config.url)
+            .field("connected", &self.connected)
+            .field("simulated", &self.simulated)
+            .field("tools", &self.tools_cache.len())
+            .field("resources", &self.resources_cache.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RemoteMcpClient {
@@ -229,7 +241,14 @@ impl RemoteMcpClient {
             connected: false,
             simulated: false,
             next_id: AtomicU64::new(1),
+            transport: Arc::new(UreqClient),
         }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.transport = client;
+        self
     }
 
     /// Returns `true` if the client is operating in simulated mode, which only
@@ -261,107 +280,20 @@ impl RemoteMcpClient {
 
     /// Attempt a real MCP initialize handshake over HTTP.
     fn try_real_connect(&mut self) -> Result<(), McpClientError> {
-        let id = self.next_request_id();
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": self.config.protocol_version,
-                "capabilities": {},
-                "clientInfo": {
-                    "name": self.config.client_info.name,
-                    "version": self.config.client_info.version
-                }
+        let params = serde_json::json!({
+            "protocolVersion": self.config.protocol_version,
+            "capabilities": {},
+            "clientInfo": {
+                "name": self.config.client_info.name,
+                "version": self.config.client_info.version
             }
         });
-
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-        let mut req = ureq::post(&self.config.url)
-            .config()
-            .timeout_global(Some(timeout))
-            // MEDIDO: con solo `timeout_global`, ureq 3 ante un puerto cerrado
-            // se gasta TODO el presupuesto reintentando y devuelve
-            // `Timeout(Global)` --- no el ECONNREFUSED. Con eso, "no hay nadie
-            // escuchando" y "el servidor tarda" se vuelven el mismo error, y el
-            // llamante pierde la unica informacion que le sirve para decidir
-            // entre reintentar en otro destino o esperar mas.
-            //
-            // Un plazo de conexion propio, mas corto, restaura la distincion:
-            // un rechazo agota ESTE plazo y llega como `Timeout(Connect)`, que
-            // se mapea a `ConnectionFailed`. ureq 2 lo daba como
-            // `ErrorKind::ConnectionFailed` y hay un test que lo fija.
-            .timeout_connect(Some(timeout.min(Duration::from_millis(500))))
-            // El cuerpo del no-2xx es el mensaje util del servidor MCP, y en
-            // ureq 3 `Error::StatusCode(u16)` NO lo lleva. Asi vuelve como
-            // `Ok` y lo lee `status_error`.
-            .http_status_as_error(false)
-            .build()
-            .header("Content-Type", "application/json");
-
-        // Add authentication header if configured.
-        req = self.apply_auth_header(req);
-
-        let body_str =
-            serde_json::to_string(&body).map_err(|e| McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!("failed to serialize request: {}", e),
-            })?;
-
-        let mut response = req.send(&body_str).map_err(|e| self.map_ureq_error(e))?;
-        if !response.status().is_success() {
-            return Err(self.status_error(&mut response));
-        }
-
-        // Extract session ID from Mcp-Session-Id header.
-        let session_id = response
-            .headers()
-            .get("Mcp-Session-Id")
-            .and_then(|v| v.to_str().ok())
-            .or_else(|| {
-                response
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-            })
-            .map(|s| s.to_string());
-
-        // Parse response body.
-        let resp_text =
-            response
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| McpClientError::ConnectionFailed {
-                    url: self.config.url.clone(),
-                    reason: format!("failed to read response body: {}", e),
-                })?;
-
-        let resp_json: serde_json::Value =
-            serde_json::from_str(&resp_text).map_err(|e| McpClientError::ProtocolMismatch {
-                expected: "valid JSON-RPC response".to_string(),
-                got: format!("parse error: {}", e),
-            })?;
-
-        // Check for JSON-RPC error.
-        if let Some(error) = resp_json.get("error") {
-            let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-            let message = error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("unknown error")
-                .to_string();
-            return Err(McpClientError::ServerError {
-                url: self.config.url.clone(),
-                code,
-                message,
-            });
-        }
-
-        // Parse capabilities from result.
-        let capabilities = if let Some(result) = resp_json.get("result") {
-            self.parse_server_capabilities(result)
-        } else {
+        let (result, response) = self.exchange("initialize", params, None)?;
+        let session_id = response.header("Mcp-Session-Id").map(str::to_string);
+        let capabilities = if result.is_null() {
             ServerCapabilities::default()
+        } else {
+            self.parse_server_capabilities(&result)
         };
 
         self.session_id = session_id;
@@ -800,200 +732,100 @@ impl RemoteMcpClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, McpClientError> {
-        let id = self.next_request_id();
+        let (result, _) = self.exchange(method, params, self.session_id.as_deref())?;
+        Ok(result)
+    }
+
+    /// One JSON-RPC call: the `result` that came (null if none did), and the
+    /// whole answer, for its headers.
+    fn exchange(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        session: Option<&str>,
+    ) -> Result<(serde_json::Value, HttpResponse), McpClientError> {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": id,
+            "id": self.next_request_id(),
             "method": method,
             "params": params
         });
-
         let timeout = Duration::from_millis(self.config.timeout_ms);
-        let mut req = ureq::post(&self.config.url)
-            .config()
-            .timeout_global(Some(timeout))
-            // MEDIDO: con solo `timeout_global`, ureq 3 ante un puerto cerrado
-            // se gasta TODO el presupuesto reintentando y devuelve
-            // `Timeout(Global)` --- no el ECONNREFUSED. Con eso, "no hay nadie
-            // escuchando" y "el servidor tarda" se vuelven el mismo error, y el
-            // llamante pierde la unica informacion que le sirve para decidir
-            // entre reintentar en otro destino o esperar mas.
-            //
-            // Un plazo de conexion propio, mas corto, restaura la distincion:
-            // un rechazo agota ESTE plazo y llega como `Timeout(Connect)`, que
-            // se mapea a `ConnectionFailed`. ureq 2 lo daba como
-            // `ErrorKind::ConnectionFailed` y hay un test que lo fija.
-            .timeout_connect(Some(timeout.min(Duration::from_millis(500))))
-            // El cuerpo del no-2xx es el mensaje util del servidor MCP, y en
-            // ureq 3 `Error::StatusCode(u16)` NO lo lleva. Asi vuelve como
-            // `Ok` y lo lee `status_error`.
-            .http_status_as_error(false)
-            .build()
-            .header("Content-Type", "application/json");
-
-        // Add authentication header.
-        req = self.apply_auth_header(req);
-
-        // Add session ID header if we have one.
-        if let Some(ref session_id) = self.session_id {
-            req = req.header("Mcp-Session-Id", session_id);
+        let mut request = HttpRequest::post_json(&self.config.url, &body)
+            .map_err(|e| self.not_reached(format!("failed to serialize request: {e}")))?
+            .timeout(timeout)
+            // Its own, and shorter: with the total one alone, nobody listening
+            // and a slow server are the same error (measured in V422).
+            .connect_timeout(timeout.min(Duration::from_millis(500)));
+        if let McpClientAuth::BearerToken(token)
+        | McpClientAuth::OAuth {
+            token: Some(token), ..
+        } = &self.config.auth
+        {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
         }
 
-        let body_str =
-            serde_json::to_string(&body).map_err(|e| McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!("failed to serialize request: {}", e),
-            })?;
-
-        let mut response = req.send(&body_str).map_err(|e| self.map_ureq_error(e))?;
-        if !response.status().is_success() {
-            return Err(self.status_error(&mut response));
+        let response = match self.transport.send(&request) {
+            Ok(response) => response,
+            Err(error) => {
+                return Err(match no_answer(&error) {
+                    NoAnswer::NotReached(reason) => self.not_reached(reason),
+                    NoAnswer::TimedOut => McpClientError::Timeout {
+                        url: self.config.url.clone(),
+                        timeout_ms: self.config.timeout_ms,
+                    },
+                })
+            }
+        };
+        if !response.is_success() {
+            return Err(self.status_error(&response));
         }
 
-        let resp_text =
-            response
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| McpClientError::ConnectionFailed {
-                    url: self.config.url.clone(),
-                    reason: format!("failed to read response body: {}", e),
-                })?;
-
-        let resp_json: serde_json::Value =
-            serde_json::from_str(&resp_text).map_err(|e| McpClientError::ProtocolMismatch {
-                expected: "valid JSON-RPC response".to_string(),
-                got: format!("parse error: {}", e),
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|e| {
+                McpClientError::ProtocolMismatch {
+                    expected: "valid JSON-RPC response".to_string(),
+                    got: format!("parse error: {}", e),
+                }
             })?;
-
-        // Check for JSON-RPC error.
-        if let Some(error) = resp_json.get("error") {
-            let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
-            let message = error
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("unknown error")
-                .to_string();
+        if let Some(error) = answer.get("error") {
+            let message = error.get("message").and_then(|m| m.as_str());
             return Err(McpClientError::ServerError {
                 url: self.config.url.clone(),
-                code,
-                message,
+                code: error.get("code").and_then(|c| c.as_i64()).unwrap_or(-1),
+                message: message.unwrap_or("unknown error").to_string(),
             });
         }
-
-        // Return the result field (or null if absent).
-        Ok(resp_json
-            .get("result")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null))
+        let result = answer.get_mut("result").map(serde_json::Value::take);
+        Ok((result.unwrap_or_default(), response))
     }
 
-    /// Apply the configured authentication header to a ureq request.
-    fn apply_auth_header(
-        &self,
-        req: ureq::RequestBuilder<ureq::typestate::WithBody>,
-    ) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
-        match &self.config.auth {
-            McpClientAuth::BearerToken(token) => {
-                req.header("Authorization", &format!("Bearer {}", token))
-            }
-            McpClientAuth::OAuth {
-                token: Some(tok), ..
-            } => req.header("Authorization", &format!("Bearer {}", tok)),
-            _ => req,
+    fn not_reached(&self, reason: String) -> McpClientError {
+        McpClientError::ConnectionFailed {
+            url: self.config.url.clone(),
+            reason,
         }
     }
 
-    /// Convierte un no-2xx en el error correspondiente, **leyendo el cuerpo**.
-    ///
-    /// Vive aparte de [`Self::map_ureq_error`] porque en ureq 3 un codigo de
-    /// estado ya no es un `Error`: las peticiones llevan
-    /// `http_status_as_error(false)` y el no-2xx vuelve como `Ok`. Esa es la
-    /// unica forma de conservar el cuerpo, que es donde el servidor MCP explica
-    /// el rechazo --- `Error::StatusCode(u16)` no lo lleva.
-    fn status_error(&self, resp: &mut ureq::http::Response<ureq::Body>) -> McpClientError {
-        let code = resp.status().as_u16();
-        let message = resp
-            .body_mut()
-            .read_to_string()
-            .unwrap_or_else(|_| "unknown".to_string());
-
-        if code == 401 || code == 403 {
-            McpClientError::AuthFailed {
-                url: self.config.url.clone(),
-                reason: format!("HTTP {}: {}", code, message),
-            }
-        } else if code >= 500 {
-            McpClientError::ServerError {
-                url: self.config.url.clone(),
-                code: code as i64,
+    /// The error of a status that is not a 2xx, with the body, which is where
+    /// the server says why.
+    fn status_error(&self, response: &HttpResponse) -> McpClientError {
+        let url = self.config.url.clone();
+        let message = String::from_utf8_lossy(&response.body).into_owned();
+        match response.status {
+            code @ (401 | 403) => McpClientError::AuthFailed {
+                url,
+                reason: format!("HTTP {code}: {message}"),
+            },
+            code if code >= 500 => McpClientError::ServerError {
+                url,
+                code: i64::from(code),
                 message,
-            }
-        } else {
-            McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!("HTTP {}: {}", code, message),
-            }
-        }
-    }
-
-    /// Mapea un `ureq::Error` --- es decir, un fallo de TRANSPORTE --- al
-    /// `McpClientError` que le corresponde.
-    ///
-    /// En ureq 2 esto tambien recibia los codigos de estado, via
-    /// `Error::Status(code, resp)`, y de ahi leia el cuerpo. En ureq 3 los
-    /// estados no son errores (ver [`Self::status_error`]), asi que aqui solo
-    /// llegan fallos de red. El `StatusCode` se conserva por si alguna peticion
-    /// futura no desactiva `http_status_as_error`: entonces no hay cuerpo que
-    /// leer, y el mensaje lo dice en vez de inventarse uno.
-    fn map_ureq_error(&self, error: ureq::Error) -> McpClientError {
-        match error {
-            ureq::Error::StatusCode(code) => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!(
-                    "HTTP {} (sin cuerpo: la peticion no desactivo http_status_as_error)",
-                    code
-                ),
             },
-            // `ErrorKind::Io` / `ConnectionFailed` / `Dns` de ureq 2 son ahora
-            // variantes del propio `Error`.
-            ureq::Error::Io(ref io) => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!("transport error: {}", io),
-            },
-            ureq::Error::ConnectionFailed => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: "connection refused".to_string(),
-            },
-            ureq::Error::HostNotFound => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: "DNS resolution failed".to_string(),
-            },
-            // ureq 2 no tenia variante de timeout y habia que olfatear el texto
-            // del mensaje ("timed out"). Ahora es explicita, y ADEMAS dice QUE
-            // plazo salto, que es una distincion que importa:
-            //
-            // `Timeout::Connect` significa "no llegue a establecer la conexion".
-            // Para quien llama eso es un fallo de conexion, no "el servidor
-            // tarda en responder": no hay servidor con el que hablar. ureq 2 lo
-            // reportaba como `ErrorKind::ConnectionFailed`, y hay un test que lo
-            // fija (`test_error_mapping_connection_refused`). Colapsar todos los
-            // timeouts en uno cambiaria lo que el llamante decide hacer:
-            // reintentar con otro destino, no esperar mas.
-            ureq::Error::Timeout(ureq::Timeout::Connect) => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: "connect timed out: nothing accepted the connection".to_string(),
-            },
-            // Cualquier otro plazo (`Global`, `PerRead`, `RecvBody`...) si es un
-            // timeout de verdad: la conexion se establecio y lo que falla es la
-            // conversacion.
-            ureq::Error::Timeout(_) => McpClientError::Timeout {
-                url: self.config.url.clone(),
-                timeout_ms: self.config.timeout_ms,
-            },
-            other => McpClientError::ConnectionFailed {
-                url: self.config.url.clone(),
-                reason: format!("transport error: {}", other),
-            },
+            code => self.not_reached(format!("HTTP {code}: {message}")),
         }
     }
 
@@ -1284,6 +1116,7 @@ impl McpClientPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient as Canned;
 
     /// The remote-client example of `docs/GUIDE.md` section 114, as code that
     /// runs. Until it was rewritten the example called
@@ -2054,41 +1887,100 @@ mod tests {
         assert_eq!(body["params"]["arguments"]["key"], "value");
     }
 
+    fn a_client_with(auth: McpClientAuth, answer: (u16, &str)) -> (RemoteMcpClient, Arc<Canned>) {
+        let server = Arc::new(Canned::new(answer.0, answer.1));
+        let config = McpClientConfig {
+            url: "http://mcp.test/mcp".into(),
+            auth,
+            ..Default::default()
+        };
+        let client = RemoteMcpClient::new(config).with_http_client(server.clone());
+        (client, server)
+    }
+
+    const EMPTY_ANSWER: (u16, &str) = (200, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+
     #[test]
-    fn test_auth_bearer_token_header() {
-        // Verify that a bearer token is applied to the request.
-        let client = RemoteMcpClient::new(McpClientConfig {
-            url: "http://localhost:9999/mcp".into(),
-            auth: McpClientAuth::BearerToken("my-secret-token".into()),
+    fn the_token_goes_in_the_request_and_not_in_the_debug_text() {
+        let oauth = |token: Option<&str>| McpClientAuth::OAuth {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            token_url: "https://auth.example.com/token".into(),
+            token: token.map(str::to_string),
+        };
+        for (auth, sent) in [
+            (McpClientAuth::BearerToken("t0k".into()), Some("Bearer t0k")),
+            (oauth(Some("0auth")), Some("Bearer 0auth")),
+            (oauth(None), None),
+            (McpClientAuth::None, None),
+        ] {
+            let (mut client, server) = a_client_with(auth, EMPTY_ANSWER);
+            client.connect().unwrap();
+            let request = server.seen();
+            let mut headers = request.headers.iter();
+            let header = headers.find(|(name, _)| name == "Authorization");
+            assert_eq!(header.map(|(_, value)| value.as_str()), sent);
+            let shown = format!("{client:?}");
+            assert!(
+                !shown.contains("t0k") && !shown.contains("0auth"),
+                "{shown}"
+            );
+            assert!(!shown.contains("csec"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn what_the_server_refuses_keeps_its_reason() {
+        for (status, code) in [
+            (401, "MCP_CLIENT_AUTH_FAILED"),
+            (403, "MCP_CLIENT_AUTH_FAILED"),
+            (404, "MCP_CLIENT_CONNECTION_FAILED"),
+            (500, "MCP_CLIENT_SERVER_ERROR"),
+        ] {
+            let (mut client, _) = a_client_with(McpClientAuth::None, (status, "because of this"));
+            let error = client.connect().unwrap_err();
+            assert_eq!(
+                crate::error_taxonomy::ErrorCode::code(&error),
+                code,
+                "{status}"
+            );
+            assert!(error.to_string().contains("because of this"), "{error}");
+            assert!(!client.is_connected());
+        }
+        let refused = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no such"}}"#;
+        let (mut client, _) = a_client_with(McpClientAuth::None, (200, refused));
+        let error = client.connect().unwrap_err();
+        let McpClientError::ServerError { code, message, .. } = error else {
+            panic!("{error}");
+        };
+        assert_eq!((code, message.as_str()), (-32601, "no such"));
+        let (mut client, _) = a_client_with(McpClientAuth::None, (200, "<html>"));
+        let error = client.connect().unwrap_err();
+        assert!(
+            matches!(error, McpClientError::ProtocolMismatch { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_server_that_takes_the_connection_and_says_nothing_is_a_timeout() {
+        let server = crate::http_client::StallingServer::start();
+        let mut client = RemoteMcpClient::new(McpClientConfig {
+            url: server.url(),
+            timeout_ms: 300,
             ..Default::default()
         });
-
-        // We verify the apply_auth_header method by building a request
-        // and checking it does not panic. The header value cannot be
-        // inspected directly from ureq::Request, but we verify the
-        // method processes the BearerToken variant correctly by calling it.
-        let req = ureq::post("http://localhost:9999/mcp");
-        let _req_with_auth = client.apply_auth_header(req);
-        // If we got here without panic, the bearer token was applied.
-
-        // Also verify OAuth with token.
-        let client_oauth = RemoteMcpClient::new(McpClientConfig {
-            url: "http://localhost:9999/mcp".into(),
-            auth: McpClientAuth::OAuth {
-                client_id: "cid".into(),
-                client_secret: "csec".into(),
-                token_url: "https://auth.example.com/token".into(),
-                token: Some("oauth-tok".into()),
-            },
-            ..Default::default()
-        });
-        let req2 = ureq::post("http://localhost:9999/mcp");
-        let _req2_with_auth = client_oauth.apply_auth_header(req2);
-
-        // Verify None auth does not add header (no panic).
-        let client_none = RemoteMcpClient::new(McpClientConfig::default());
-        let req3 = ureq::post("http://localhost:9999/mcp");
-        let _req3_no_auth = client_none.apply_auth_header(req3);
+        let error = client.connect().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                McpClientError::Timeout {
+                    timeout_ms: 300,
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2136,25 +2028,23 @@ mod tests {
     }
 
     #[test]
-    fn test_session_id_header_sent() {
-        // After connecting in simulated mode, verify the session_id is set
-        // and would be included in subsequent requests.
+    fn the_session_the_server_gives_goes_back_in_what_follows() {
+        let server = crate::http_client::MockHttpServer::start();
+        let session = vec![("mcp-session-id".to_string(), "s-42".to_string())];
+        server.enqueue_with_headers(200, session, EMPTY_ANSWER.1);
+        server.enqueue_text(200, EMPTY_ANSWER.1);
         let mut client = RemoteMcpClient::new(McpClientConfig {
-            url: "http://127.0.0.1:19999/mcp".into(),
-            timeout_ms: 1000,
+            url: server.url(),
             ..Default::default()
         });
-        client.connect_simulated().unwrap();
-
-        // Session ID should be present after connect.
-        let session_id = client.session_id().unwrap();
-        assert!(!session_id.is_empty());
-        assert!(session_id.starts_with("mcp-sess-"));
-
-        // The json_rpc_request method adds the Mcp-Session-Id header when
-        // session_id is Some. Since we cannot inspect ureq headers directly,
-        // we verify the session_id field is set correctly.
-        assert!(client.session_id.is_some());
+        client.connect().unwrap();
+        assert_eq!(client.session_id(), Some("s-42"));
+        let head = |server: &crate::http_client::MockHttpServer| {
+            server.last_request_head().unwrap().to_ascii_lowercase()
+        };
+        assert!(!head(&server).contains("mcp-session-id"));
+        client.refresh_tools().unwrap();
+        assert!(head(&server).contains("mcp-session-id: s-42"));
     }
 
     #[test]

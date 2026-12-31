@@ -1,0 +1,46 @@
+# El cliente MCP remoto detras del puerto HttpClient.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_client_port.toml
+
+features = "full"
+filter = "mcp_client::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_client.rs"
+invariant = "la sesion que da el servidor vuelve en lo que sigue"
+before = '''self.exchange(method, params, self.session_id.as_deref())?'''
+after = '''self.exchange(method, params, None)?'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_client.rs"
+invariant = "un 401 y un 403 son de credenciales"
+before = '''            code @ (401 | 403) =>'''
+after = '''            code @ 401 =>'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/http_client.rs"
+invariant = "tardar no es lo mismo que no estar"
+before = '''        Some(ureq::Error::Timeout(_)) => NoAnswer::TimedOut,'''
+after = '''        Some(ureq::Error::Timeout(_)) => NoAnswer::NotReached("slow".into()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/http_client.rs"
+invariant = "que nadie acepte la conexion no es tardar"
+before = '''        Some(ureq::Error::Timeout(ureq::Timeout::Connect)) => {'''
+after = '''        Some(ureq::Error::Timeout(ureq::Timeout::Resolve)) => {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/mcp_client.rs"
+invariant = "el token OAuth se manda igual que el otro"
+before = '''            request = request.header("Authorization", format!("Bearer {token}"));'''
+after = '''            request = request.header("X-Token", format!("Bearer {token}"));'''
+occurrences = 1
