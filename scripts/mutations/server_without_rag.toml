@@ -1,0 +1,22 @@
+# Un servidor compilado sin RAG no arranca si se le pide.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/server_without_rag.toml
+
+features = "full"
+filter = "server::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "pedirlo sin tenerlo se rechaza"
+before = '''(!has_rag && config.enrichment.enable_rag)'''
+after = '''(has_rag && config.enrichment.enable_rag)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "solo si se pide"
+before = '''(!has_rag && config.enrichment.enable_rag)'''
+after = '''(!has_rag)'''
+occurrences = 1

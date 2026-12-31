@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.635"
+version = "0.2.636"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -169,12 +169,10 @@ tabular-polars = ["polars"]
 # BibTeX, literature review, and the bridge that ingests found papers into the RAG index.
 research = []
 
-# egui widgets for chat UI
-# V574: `widgets.rs` draws the metrics, sentiment, rate-limit, tool and RAG-tier
-# widgets, whose types are behind `analytics`, `security`, `tools` and `rag`
-# (which brings the first and the third). Alone, this gave 8 errors and then two
-# more behind them, and so did `audio-io` and `video-io`, which bring it.
-egui-widgets = ["egui", "security", "rag"]
+# The widgets. The panels that show the types of `analytics`, `tools`,
+# `embeddings` and `rag` are there with each of those features (V669): until then
+# this one brought all of them, SQLite included, to draw a chat.
+egui-widgets = ["egui", "security"]
 
 # V102: GGUF weight auto-downloader (resume, progress, SHA256, HF token).
 # Generic — usable by any local provider that loads GGUF (llama.cpp,
@@ -552,7 +550,7 @@ gui-pro = [
 
 # axum-based HTTP server: production-ready async, HTTP/2, native WS/SSE, tower middleware
 # Not in 'full' — opt-in. Replaces std::net::TcpListener server with axum framework.
-server-axum = ["dep:axum", "dep:axum-extra", "dep:tower", "dep:tower-http", "dep:tokio", "dep:async-stream", "dep:futures-core", "dep:futures", "dep:reqwest", "dep:toml", "dep:parking_lot", "dep:bytes", "adapters", "security", "rag"]
+server-axum = ["dep:axum", "dep:axum-extra", "dep:tower", "dep:tower-http", "dep:tokio", "dep:async-stream", "dep:futures-core", "dep:futures", "dep:reqwest", "dep:toml", "dep:parking_lot", "dep:bytes", "adapters", "security"]
 
 # axum TLS (HTTPS via rustls, separate from server-tls which is for the std server)
 server-axum-tls = ["server-axum", "dep:axum-server", "dep:rustls", "dep:rustls-pemfile"]

@@ -2506,8 +2506,10 @@ pub fn provider_config_panel(
 
 // === Metrics Display Widgets ===
 
+#[cfg(feature = "analytics")]
 use crate::metrics::{MessageMetrics, RagQualityMetrics, SessionMetrics};
 
+#[cfg(feature = "analytics")]
 /// Render compact session metrics
 pub fn session_metrics_compact(ui: &mut Ui, metrics: &SessionMetrics) {
     ui.horizontal(|ui| {
@@ -2532,6 +2534,7 @@ pub fn session_metrics_compact(ui: &mut Ui, metrics: &SessionMetrics) {
     });
 }
 
+#[cfg(feature = "analytics")]
 /// Render detailed session metrics panel
 pub fn session_metrics_panel(ui: &mut Ui, metrics: &SessionMetrics) {
     egui::CollapsingHeader::new(
@@ -2586,6 +2589,7 @@ pub fn session_metrics_panel(ui: &mut Ui, metrics: &SessionMetrics) {
     });
 }
 
+#[cfg(feature = "analytics")]
 /// Render RAG quality metrics
 pub fn rag_quality_metrics_panel(ui: &mut Ui, metrics: &RagQualityMetrics) {
     egui::CollapsingHeader::new(RichText::new("RAG Quality Metrics").size(12.0))
@@ -2637,6 +2641,7 @@ pub fn rag_quality_metrics_panel(ui: &mut Ui, metrics: &RagQualityMetrics) {
         });
 }
 
+#[cfg(feature = "analytics")]
 /// Render a single message metrics display
 pub fn message_metrics_inline(ui: &mut Ui, metrics: &MessageMetrics) {
     ui.horizontal(|ui| {
@@ -2669,8 +2674,10 @@ pub fn message_metrics_inline(ui: &mut Ui, metrics: &MessageMetrics) {
 
 // === Test Results Widget ===
 
+#[cfg(feature = "analytics")]
 use crate::metrics::{TestCaseResult, TestSuiteResults};
 
+#[cfg(feature = "analytics")]
 /// Render test suite results panel
 pub fn test_results_panel(ui: &mut Ui, results: &TestSuiteResults) {
     let pass_color = if results.pass_rate >= 0.8 {
@@ -2711,6 +2718,7 @@ pub fn test_results_panel(ui: &mut Ui, results: &TestSuiteResults) {
     });
 }
 
+#[cfg(feature = "analytics")]
 fn test_case_result_row(ui: &mut Ui, result: &TestCaseResult) {
     let (icon, color) = if result.passed {
         ("✓", Color32::LIGHT_GREEN)
@@ -2767,8 +2775,10 @@ fn test_case_result_row(ui: &mut Ui, result: &TestCaseResult) {
 
 // === Sentiment Analysis Widget ===
 
+#[cfg(feature = "analytics")]
 use crate::analysis::{Sentiment, SentimentAnalysis, SessionSummary};
 
+#[cfg(feature = "analytics")]
 /// Display sentiment indicator badge
 pub fn sentiment_badge(ui: &mut Ui, sentiment: &Sentiment) {
     let (icon, color, label) = match sentiment {
@@ -2785,6 +2795,7 @@ pub fn sentiment_badge(ui: &mut Ui, sentiment: &Sentiment) {
     });
 }
 
+#[cfg(feature = "analytics")]
 /// Display full sentiment analysis with score and indicators
 pub fn sentiment_analysis_panel(ui: &mut Ui, analysis: &SentimentAnalysis) {
     egui::CollapsingHeader::new(
@@ -2863,8 +2874,10 @@ pub fn sentiment_analysis_panel(ui: &mut Ui, analysis: &SentimentAnalysis) {
 
 // === Topic Detection Widget ===
 
+#[cfg(feature = "analytics")]
 use crate::analysis::Topic;
 
+#[cfg(feature = "analytics")]
 /// Display detected topics as tags
 pub fn topics_panel(ui: &mut Ui, topics: &[Topic]) {
     if topics.is_empty() {
@@ -2897,6 +2910,7 @@ pub fn topics_panel(ui: &mut Ui, topics: &[Topic]) {
         });
 }
 
+#[cfg(feature = "analytics")]
 fn topic_color(topic: &str) -> Color32 {
     // Generate consistent color from topic name
     let hash: u32 = topic
@@ -2911,6 +2925,7 @@ fn topic_color(topic: &str) -> Color32 {
 
 // === Session Summary Widget ===
 
+#[cfg(feature = "analytics")]
 /// Display session summary
 pub fn session_summary_panel(ui: &mut Ui, summary: &SessionSummary) {
     egui::CollapsingHeader::new(
@@ -3274,8 +3289,10 @@ fn format_bytes(bytes: u64) -> String {
 
 // === Tool Calling Widget ===
 
+#[cfg(feature = "tools")]
 use crate::tools::{ToolCall, ToolDefinition, ToolResult};
 
+#[cfg(feature = "tools")]
 /// Display available tools
 pub fn tools_panel(ui: &mut Ui, tools: &[ToolDefinition]) {
     egui::CollapsingHeader::new(
@@ -3330,6 +3347,7 @@ pub fn tools_panel(ui: &mut Ui, tools: &[ToolDefinition]) {
     });
 }
 
+#[cfg(feature = "tools")]
 /// Display a tool call in the chat
 pub fn tool_call_bubble(ui: &mut Ui, call: &ToolCall, result: Option<&ToolResult>) {
     egui::Frame::none()
@@ -3393,8 +3411,10 @@ pub fn tool_call_bubble(ui: &mut Ui, call: &ToolCall, result: Option<&ToolResult
 
 // === Hybrid Search Widget ===
 
+#[cfg(feature = "embeddings")]
 use crate::embeddings::HybridSearchResult;
 
+#[cfg(feature = "embeddings")]
 /// Display hybrid search results
 pub fn hybrid_search_results(ui: &mut Ui, results: &[HybridSearchResult]) {
     if results.is_empty() {
@@ -3513,6 +3533,7 @@ pub fn variant_selector(
 
 // === Advanced Metrics Panel ===
 
+#[cfg(feature = "analytics")]
 /// Extended metrics panel with charts
 pub fn advanced_metrics_panel(ui: &mut Ui, metrics_history: &[MessageMetrics]) {
     egui::CollapsingHeader::new(
@@ -4227,8 +4248,10 @@ pub fn knowledge_selection_external(
 // RAG Tier Selection Widgets
 // ============================================================================
 
+#[cfg(feature = "rag")]
 use crate::rag_tiers::{RagFeatures, RagTier, RagTierConfig};
 
+#[cfg(feature = "rag")]
 /// Colors for RAG tier UI elements
 #[derive(Clone)]
 pub struct RagTierColors {
@@ -4250,6 +4273,7 @@ pub struct RagTierColors {
     pub unselected_text: Color32,
 }
 
+#[cfg(feature = "rag")]
 impl Default for RagTierColors {
     fn default() -> Self {
         Self {
@@ -4265,6 +4289,7 @@ impl Default for RagTierColors {
     }
 }
 
+#[cfg(feature = "rag")]
 impl RagTierColors {
     /// Get color for a specific tier
     pub fn for_tier(&self, tier: RagTier) -> Color32 {
@@ -4280,6 +4305,7 @@ impl RagTierColors {
     }
 }
 
+#[cfg(feature = "rag")]
 /// Response from RAG tier selection widgets
 #[derive(Debug, Clone, Default)]
 pub struct RagTierResponse {
@@ -4291,6 +4317,7 @@ pub struct RagTierResponse {
     pub hovered_tier: Option<RagTier>,
 }
 
+#[cfg(feature = "rag")]
 impl RagTierResponse {
     /// Check if any change occurred
     pub fn changed(&self) -> bool {
@@ -4298,6 +4325,7 @@ impl RagTierResponse {
     }
 }
 
+#[cfg(feature = "rag")]
 /// Render a compact RAG tier selector as a dropdown
 ///
 /// Shows the current tier with an emoji indicator and allows selection from all tiers.
@@ -4338,6 +4366,7 @@ pub fn rag_tier_dropdown(ui: &mut Ui, current_tier: &mut RagTier, label: &str) -
     response
 }
 
+#[cfg(feature = "rag")]
 /// Render a horizontal button bar for RAG tier selection
 ///
 /// Shows all standard tiers as clickable buttons with visual indicators.
@@ -4411,6 +4440,7 @@ pub fn rag_tier_button_bar(
     response
 }
 
+#[cfg(feature = "rag")]
 /// Render a vertical tier selector with descriptions
 ///
 /// Shows each tier as a radio-button-like selection with full descriptions.
@@ -4488,6 +4518,7 @@ pub fn rag_tier_radio_list(
     response
 }
 
+#[cfg(feature = "rag")]
 /// Render a slider-based tier selector
 ///
 /// Shows tiers on a horizontal slider, useful for quick adjustment.
@@ -4529,6 +4560,7 @@ pub fn rag_tier_slider(ui: &mut Ui, current_tier: &mut RagTier, label: &str) -> 
     response
 }
 
+#[cfg(feature = "rag")]
 /// Render a tier info panel showing current configuration details
 ///
 /// Displays the features enabled for the current tier and requirements.
@@ -4611,6 +4643,7 @@ pub fn rag_tier_info_panel(ui: &mut Ui, tier: RagTier, config: Option<&RagTierCo
         });
 }
 
+#[cfg(feature = "rag")]
 /// Render a compact tier badge for display in headers/status bars
 pub fn rag_tier_badge(ui: &mut Ui, tier: RagTier, colors: &RagTierColors) {
     let bg_color = colors.for_tier(tier);
@@ -4628,6 +4661,7 @@ pub fn rag_tier_badge(ui: &mut Ui, tier: RagTier, colors: &RagTierColors) {
         });
 }
 
+#[cfg(feature = "rag")]
 /// Combined RAG tier selector widget with info panel
 ///
 /// Provides a full tier selection interface with dropdown, description,
@@ -4666,6 +4700,7 @@ pub fn rag_tier_selector_full(
     response
 }
 
+#[cfg(feature = "rag")]
 /// Render feature toggles for custom RAG configuration
 ///
 /// Allows enabling/disabling individual RAG features when using Custom tier.
@@ -4851,9 +4886,12 @@ pub fn rag_features_editor(ui: &mut Ui, features: &mut RagFeatures) -> bool {
 // V102: Curated-model picker
 // ====================================================================
 
+#[cfg(feature = "rag")]
 use crate::config::AiProvider;
+#[cfg(feature = "rag")]
 use crate::curated_models::{suggested_models_for, CuratedModel};
 
+#[cfg(feature = "rag")]
 /// Response from the curated-model picker.
 pub struct CuratedModelPickerResponse {
     /// True when the user clicked "Use this model" on an entry.
@@ -4862,6 +4900,7 @@ pub struct CuratedModelPickerResponse {
     pub model_id: Option<String>,
 }
 
+#[cfg(feature = "rag")]
 /// Render a vertical picker listing curated models for a given
 /// provider. Each entry shows name, params, size, quantization, and —
 /// when set — a `requirements` banner (e.g. "needs PrismML-Eng fork"
@@ -4898,6 +4937,7 @@ pub fn curated_model_picker(ui: &mut Ui, provider: &AiProvider) -> CuratedModelP
     out
 }
 
+#[cfg(feature = "rag")]
 fn render_curated_entry(ui: &mut Ui, m: &CuratedModel, out: &mut CuratedModelPickerResponse) {
     egui::Frame::group(ui.style())
         .fill(Color32::from_rgb(32, 38, 48))
@@ -4937,6 +4977,7 @@ fn render_curated_entry(ui: &mut Ui, m: &CuratedModel, out: &mut CuratedModelPic
         });
 }
 
+#[cfg(feature = "rag")]
 fn pill(ui: &mut Ui, text: &str, bg: Color32) {
     let _ = ui.add(
         egui::Label::new(

@@ -81,9 +81,9 @@ file = "src/server.rs"
 filter = "server::tests::a_server_asked_for_tls_it_cannot_serve_does_not_start"
 invariant = "con TLS pedido y sin poder servirlo, el servidor no arranca"
 before = '''    pub fn start_background(self) -> std::io::Result<ServerHandle> {
-        self.refuse_without_tls()?;'''
+        self.refuse_what_is_missing()?;'''
 after = '''    pub fn start_background(self) -> std::io::Result<ServerHandle> {
-        let _ = self.refuse_without_tls();'''
+        let _ = self.refuse_what_is_missing();'''
 occurrences = 1
 
 [[mutation]]

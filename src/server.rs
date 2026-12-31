@@ -772,7 +772,7 @@ fn default_output_violation_message() -> String {
 /// `true` in the second slot means the caller must report
 /// `finish_reason: "content_filter"` — the value an OpenAI-compatible client
 /// already knows how to handle.
-#[cfg(feature = "security")]
+#[cfg(all(feature = "security", feature = "adapters"))]
 pub(crate) fn apply_output_guardrails(
     enrichment: &EnrichmentConfig,
     pipeline: Option<&Arc<Mutex<crate::guardrail_pipeline::GuardrailPipeline>>>,
@@ -2008,6 +2008,20 @@ fn tls_unavailable(config: &ServerConfig) -> Option<String> {
     })
 }
 
+/// Why a server that was asked for RAG cannot start, when this build has none.
+/// Until V669 `AiServer` answered as if there were no knowledge, and said nothing.
+pub(crate) fn rag_unavailable(config: &ServerConfig) -> Option<&'static str> {
+    rag_unavailable_if(cfg!(feature = "rag"), config)
+}
+
+/// [`rag_unavailable`], for a build that has RAG or has not.
+fn rag_unavailable_if(has_rag: bool, config: &ServerConfig) -> Option<&'static str> {
+    (!has_rag && config.enrichment.enable_rag).then_some(
+        "`enrichment.enable_rag` is set and this build has no RAG: compile with the `rag` \
+         feature, or turn it off",
+    )
+}
+
 impl AiServer {
     /// Create a new server with the given configuration.
     ///
@@ -2051,14 +2065,13 @@ impl AiServer {
         self.tls_error.as_deref()
     }
 
-    /// An error when the configuration asks for TLS and it cannot be served.
-    fn refuse_without_tls(&self) -> std::io::Result<()> {
-        match self.tls_error {
-            Some(ref e) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                e.clone(),
-            )),
-            None => Ok(()),
+    /// An error when the configuration asks for TLS, or for RAG, and there is none.
+    fn refuse_what_is_missing(&self) -> std::io::Result<()> {
+        let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+        match (&self.tls_error, rag_unavailable(&self.config)) {
+            (Some(why), _) => refuse(why),
+            (None, Some(why)) => refuse(why),
+            (None, None) => Ok(()),
         }
     }
 
@@ -2171,7 +2184,7 @@ impl AiServer {
     /// Each connection is handled in its own thread. The server checks
     /// the internal shutdown flag and exits cleanly when it is set.
     pub fn run_blocking(&self) -> std::io::Result<()> {
-        self.refuse_without_tls()?;
+        self.refuse_what_is_missing()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
         // Non-blocking accept so we can poll the shutdown flag
@@ -2254,7 +2267,7 @@ impl AiServer {
     /// The returned `ServerHandle` can be used to get the actual bound address
     /// (useful when binding to port 0 for automatic allocation).
     pub fn start_background(self) -> std::io::Result<ServerHandle> {
-        self.refuse_without_tls()?;
+        self.refuse_what_is_missing()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
         listener.set_nonblocking(true)?;
@@ -7013,6 +7026,19 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             assert!(err.to_string().contains("TLS"), "{err}");
         }
         assert!(AiServer::new(ServerConfig::default()).tls_error().is_none());
+    }
+
+    #[test]
+    fn a_server_asked_for_rag_it_does_not_have_does_not_start() {
+        let mut config = ServerConfig::default().with_port(0);
+        assert!(rag_unavailable(&config).is_none());
+        config.enrichment.enable_rag = true;
+        let started = AiServer::new(config.clone()).start_background();
+        assert_eq!(started.is_ok(), cfg!(feature = "rag"));
+        assert!(rag_unavailable_if(true, &config).is_none());
+        assert!(rag_unavailable_if(false, &config).is_some());
+        config.enrichment.enable_rag = false;
+        assert!(rag_unavailable_if(false, &config).is_none());
     }
 
     #[test]

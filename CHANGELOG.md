@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v553 (2026-12-31) - V669: dibujar un chat o levantar el servidor axum traia SQLite y todo RAG (0.2.636)
+
+`egui-widgets` y `server-axum` declaraban `rag` porque una parte lo usa.
+
+### Que cambia
+
+- Cada panel esta con la feature de los datos que pinta, y el servidor axum se compila sin RAG.
+- Pedir `enable_rag` a un servidor compilado sin RAG es un error al arrancar: `AiServer` contestaba sin contexto y no lo decia.
+- `redis-backend` no compilaba sola desde que usa un plazo de tokio, y lo declara.
+
+### Lo que NO es
+
+Quien active `egui-widgets` a solas y use los paneles de metricas, analisis, herramientas, busqueda o niveles de RAG tiene que activar tambien su feature.
+
+**Verificacion:** 2 mutaciones (`server_without_rag`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v552 (2026-12-31) - V668: el inventario de capacidades no decia que prueba demuestra cada una (0.2.635)
 
 Una fila podia decir «hecho» sin que nada lo comprobara.

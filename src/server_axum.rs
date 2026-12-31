@@ -1481,10 +1481,12 @@ async fn openai_completions_handler(
         // Spawn blocking enrichment + LLM call — sends chunks through channel
         tokio::task::spawn_blocking(move || {
             // RAG enrichment
+            #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
             let mut knowledge_context = String::new();
             {
                 let mut ass = assistant.blocking_lock();
                 apply_enrichment_config(&mut ass, &enrichment);
+                #[cfg(feature = "rag")]
                 if enrichment.enable_rag {
                     let rconf = &enrichment.rag;
                     apply_rag_config(&mut ass, rconf);
@@ -1644,10 +1646,12 @@ async fn openai_completions_handler(
     // ── Non-streaming path (unchanged logic) ──
     let result = tokio::task::spawn_blocking(move || {
         // RAG enrichment
+        #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
         let mut knowledge_context = String::new();
         {
             let mut ass = assistant.blocking_lock();
             apply_enrichment_config(&mut ass, &enrichment);
+            #[cfg(feature = "rag")]
             if enrichment.enable_rag {
                 let rconf = &enrichment.rag;
                 apply_rag_config(&mut ass, rconf);
@@ -1769,6 +1773,7 @@ fn apply_enrichment_config(ass: &mut AiAssistant, enrichment: &crate::server::En
 }
 
 /// Apply RAG enrichment config fields to the assistant.
+#[cfg(feature = "rag")]
 fn apply_rag_config(ass: &mut AiAssistant, rconf: &crate::server::RagEnrichmentConfig) {
     ass.rag_config_mut().knowledge_rag_enabled = rconf.knowledge_rag;
     ass.rag_config_mut().conversation_rag_enabled = rconf.conversation_rag;
@@ -2531,6 +2536,9 @@ impl AxumServer {
     /// `server-axum-tls` feature that is an error. Until V578 the setting was
     /// ignored and the server spoke plain HTTP.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(why) = crate::server::rag_unavailable(&self.config) {
+            return Err(why.into());
+        }
         if let Some(tls) = self.config.tls.clone() {
             #[cfg(feature = "server-axum-tls")]
             return self.run_tls(&tls.cert_path, &tls.key_path).await;
@@ -2578,6 +2586,9 @@ impl AxumServer {
         cert_path: &str,
         key_path: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(why) = crate::server::rag_unavailable(&self.config) {
+            return Err(why.into());
+        }
         let addr = self.config.bind_address();
         let app = build_router(self.state.clone(), &self.config);
 
