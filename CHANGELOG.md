@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v618 (2026-12-31) - V734: `/v1/chat/completions` con `stream: true` esperaba a tener la respuesta entera (0.2.701)
+
+El cliente veia los trozos todos juntos al final.
+
+### Que cambia
+
+- Cada trozo sale cuando el modelo lo escribe, y si el cliente se va el modelo para.
+- Con `enable_guardrails` se espera a la respuesta entera: tapan lo que encuentran, y para eso hace falta toda.
+
+**Verificacion:** 2 mutaciones (`a_live_answer`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v617 (2026-12-31) - V733: el banco de pruebas no aplicaba `top_p` ni `max_tokens` (0.2.700)
 
 El agente los pedia y no llegaban al modelo, y la temperatura de una tarea se quedaba para la siguiente.

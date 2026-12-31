@@ -29,6 +29,6 @@ file = "src/server.rs"
 filter = "server::tests"
 invariant = "despues del primer trozo un fallo es un evento"
 before = '''            started = true;
-            if let Err(e) = send(event) {'''
-after = '''            if let Err(e) = send(event) {'''
+            let event = '''
+after = '''            let event = '''
 occurrences = 1

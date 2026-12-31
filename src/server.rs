@@ -1719,7 +1719,7 @@ fn maybe_compress_response(body: &str, accept_encoding: Option<&str>) -> (Vec<u8
 // SSE Streaming (item 1.1)
 // ============================================================================
 
-/// Longest silence of the model that `/chat/stream` waits through.
+/// Longest silence of the model that a stream waits through.
 const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Handle a POST /chat/stream request: `send` gets each Server-Sent Event as
@@ -1784,24 +1784,71 @@ fn handle_chat_stream(
 
     let mut answer = AnswerStream::new(&config.enrichment);
     let mut started = false;
+    let end = stream_the_answer(&mut ass, &cancel, &mut answer, &mut |tokens| {
+        for token in tokens {
+            started = true;
+            let event = serde_json::json!({ "token": token });
+            send(&format!("data: {event}\n\n"))?;
+        }
+        Ok(())
+    });
+    drop(ass);
+    match end {
+        StreamEnd::Answered(_) => {
+            if let Err(e) = send("data: [DONE]\n\n") {
+                log::debug!("the client of a stream left: {e}");
+            }
+            Ok(())
+        }
+        StreamEnd::ClientLeft => Ok(()),
+        // The same event whether or not something went out before.
+        StreamEnd::Withheld => {
+            stream_failure(true, "", "response withheld by content policy", send)
+        }
+        StreamEnd::Failed(status, error) => stream_failure(started, &status, &error, send),
+    }
+}
+
+/// How an answer that goes out as it is written ended.
+enum StreamEnd {
+    /// All of it went out. This is its text, which only the route of OpenAI looks at.
+    #[cfg_attr(not(feature = "adapters"), allow(dead_code))]
+    Answered(String),
+    /// The guards stopped it.
+    Withheld,
+    /// The client stopped listening, and the model was told to stop.
+    ClientLeft,
+    /// The status and the reason.
+    Failed(String, String),
+}
+
+/// Hand `out` the tokens of the message just sent, as `answer` lets them go.
+fn stream_the_answer(
+    ass: &mut AiAssistant,
+    cancel: &crate::conversation_control::CancellationToken,
+    answer: &mut AnswerStream,
+    out: &mut dyn FnMut(&[String]) -> std::io::Result<()>,
+) -> StreamEnd {
     let mut last_word = Instant::now();
     loop {
-        let (tokens, ended) = match ass.poll_response() {
-            Some(crate::messages::AiResponse::Chunk(token)) => (answer.token(token), false),
+        let (tokens, whole) = match ass.poll_response() {
+            Some(crate::messages::AiResponse::Chunk(token)) => (answer.token(token), None),
             Some(crate::messages::AiResponse::Complete(text))
-            | Some(crate::messages::AiResponse::Cancelled(text)) => (answer.finish(&text), true),
+            | Some(crate::messages::AiResponse::Cancelled(text)) => {
+                (answer.finish(&text), Some(text))
+            }
             Some(crate::messages::AiResponse::Error(e)) => {
-                return stream_failure(started, &status_of_failure(&e), &e, send);
+                return StreamEnd::Failed(status_of_failure(&e), e);
             }
             Some(_) => continue,
             None if !ass.is_generating => {
                 let e = "the model ended without an answer";
-                return stream_failure(started, "500 Internal Server Error", e, send);
+                return StreamEnd::Failed("500 Internal Server Error".into(), e.into());
             }
             None if last_word.elapsed() > STREAM_STALL => {
                 cancel.cancel();
                 let e = format!("no word from the model in {}s", STREAM_STALL.as_secs());
-                return stream_failure(started, "504 Gateway Timeout", &e, send);
+                return StreamEnd::Failed("504 Gateway Timeout".into(), e);
             }
             None => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1812,27 +1859,15 @@ fn handle_chat_stream(
 
         let Some(tokens) = tokens else {
             cancel.cancel();
-            let e = "response withheld by content policy";
-            // The same event whether or not something went out before.
-            return stream_failure(true, "", e, send);
+            return StreamEnd::Withheld;
         };
-        let mut events: Vec<String> = tokens
-            .iter()
-            .map(|token| format!("data: {}\n\n", serde_json::json!({ "token": token })))
-            .collect();
-        if ended {
-            events.push("data: [DONE]\n\n".to_string());
+        if let Err(e) = out(&tokens) {
+            log::debug!("the client of a stream left: {e}");
+            cancel.cancel();
+            return StreamEnd::ClientLeft;
         }
-        for event in &events {
-            started = true;
-            if let Err(e) = send(event) {
-                log::debug!("the client of a stream left: {e}");
-                cancel.cancel();
-                return Ok(());
-            }
-        }
-        if ended {
-            return Ok(());
+        if let Some(text) = whole {
+            return StreamEnd::Answered(text);
         }
     }
 }
@@ -1864,7 +1899,7 @@ fn sse_head(extra_headers: &str) -> String {
 }
 
 /// Format SSE data that is already complete into a full SSE HTTP response.
-#[cfg(any(test, feature = "adapters"))]
+#[cfg(test)]
 fn build_sse_response(sse_body: &str, extra_headers: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Content-Length: {}\r\n\r\n{}",
@@ -2857,9 +2892,17 @@ fn handle_connection(
 
     #[cfg(feature = "adapters")]
     if is_openai_stream {
-        match handle_openai_chat_completions_stream(&request, assistant, config) {
-            Ok(sse_body) => {
-                let response = build_sse_response(&sse_body, &extra_headers);
+        let mut started = false;
+        let mut send = |event: &str| {
+            if !started {
+                stream.write_all(sse_head(&extra_headers).as_bytes())?;
+                started = true;
+            }
+            stream.write_all(event.as_bytes())?;
+            stream.flush()
+        };
+        match handle_openai_chat_completions_stream(&request, assistant, config, &mut send) {
+            Ok(()) => {
                 log::info!(
                     "[{}] {} {} → 200 SSE OpenAI ({:.1}ms)",
                     request_id,
@@ -2868,8 +2911,6 @@ fn handle_connection(
                     start.elapsed().as_secs_f64() * 1000.0
                 );
                 metrics.record_request("200", start.elapsed());
-                stream.write_all(response.as_bytes())?;
-                stream.flush()?;
             }
             Err((status, body)) => {
                 let status_code = status.split_whitespace().next().unwrap_or("500");
@@ -3738,6 +3779,7 @@ fn openai_answer(
     request: &IncomingRequest,
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
+    live: Option<&mut dyn FnMut(&str, &[String]) -> std::io::Result<()>>,
 ) -> Result<OpenAIAnswer, (String, String)> {
     let oai_req: OpenAIChatRequest = match serde_json::from_str(&request.body) {
         Ok(r) => r,
@@ -3848,9 +3890,27 @@ fn openai_answer(
             ass.config.max_reply_tokens = u32::try_from(limit).ok();
         }
         let knowledge = apply_enrichment(ass, &config.enrichment, &user_message);
-        ass.send_message_with_notes(user_message.clone(), &knowledge, &system_prompt, "");
-        let answer = wait_for_the_answer(ass);
-        (answer, ass.config.selected_model.clone(), knowledge)
+        let model = ass.config.selected_model.clone();
+        let answer = if let Some(live) = live {
+            let cancel = ass.send_message_cancellable_with_notes(
+                user_message.clone(),
+                &knowledge,
+                &system_prompt,
+                "",
+            );
+            // The guards that this route has look at whole answers
+            let mut answer = AnswerStream::new(&EnrichmentConfig::default());
+            let mut out = |tokens: &[String]| live(&model, tokens);
+            match stream_the_answer(ass, &cancel, &mut answer, &mut out) {
+                StreamEnd::Answered(text) => Ok(text),
+                StreamEnd::ClientLeft | StreamEnd::Withheld => Ok(String::new()),
+                StreamEnd::Failed(status, error) => Err((status, error)),
+            }
+        } else {
+            ass.send_message_with_notes(user_message.clone(), &knowledge, &system_prompt, "");
+            wait_for_the_answer(ass)
+        };
+        (answer, model, knowledge)
     });
     drop(ass); // release assistant lock before output guardrails
     let response_text = answer.map_err(|(status, e)| {
@@ -3898,7 +3958,7 @@ fn handle_openai_chat_completions(
         content_filtered,
         model,
         prompt_tokens,
-    } = match openai_answer(request, assistant, config) {
+    } = match openai_answer(request, assistant, config, None) {
         Ok(answer) => answer,
         Err(refused) => return refused,
     };
@@ -3945,101 +4005,92 @@ fn handle_openai_chat_completions(
     )
 }
 
-/// Handle `POST /v1/chat/completions` with `stream: true` — returns SSE body.
+/// Handle `POST /v1/chat/completions` with `stream: true`: `send` gets each event
+/// as the model writes it. With guardrails it is when the answer is whole: they
+/// redact what they find, and that needs all of it.
+///
+/// `Err` is a status and a body, and only while nothing has been sent. After the
+/// first event a failure is one more event, `{"error": ...}`, and there is no
+/// `[DONE]`.
 #[cfg(feature = "adapters")]
 fn handle_openai_chat_completions_stream(
     request: &IncomingRequest,
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
-) -> Result<String, (String, String)> {
-    let OpenAIAnswer {
-        text: full_text,
-        content_filtered,
-        model,
-        ..
-    } = openai_answer(request, assistant, config)?;
-
+    send: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), (String, String)> {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let id = format!("chatcmpl-{:016x}", created);
-
-    let mut sse_body = String::new();
-
-    // First chunk: role announcement
-    let first_chunk = crate::openai_adapter::StreamChunk {
-        id: Some(id.clone()),
-        object: Some("chat.completion.chunk".to_string()),
-        created: Some(created),
-        model: Some(model.clone()),
-        choices: vec![crate::openai_adapter::StreamChoice {
-            index: Some(0),
-            delta: crate::openai_adapter::StreamDelta {
-                role: Some("assistant".to_string()),
-                content: None,
-            },
-            finish_reason: None,
-        }],
-    };
-    sse_body.push_str(&format!(
-        "data: {}\n\n",
-        serde_json::to_string(&first_chunk).unwrap_or_default()
-    ));
-
-    // Content chunks: one per word
-    for word in words(&full_text) {
+    let event = |model: &str, role: Option<&str>, content: Option<&str>, finish: Option<&str>| {
         let chunk = crate::openai_adapter::StreamChunk {
-            id: Some(id.clone()),
+            id: Some(format!("chatcmpl-{created:016x}")),
             object: Some("chat.completion.chunk".to_string()),
             created: Some(created),
-            model: Some(model.clone()),
+            model: Some(model.to_string()),
             choices: vec![crate::openai_adapter::StreamChoice {
                 index: Some(0),
                 delta: crate::openai_adapter::StreamDelta {
-                    role: None,
-                    content: Some(word.to_string()),
+                    role: role.map(str::to_string),
+                    content: content.map(str::to_string),
                 },
-                finish_reason: None,
+                finish_reason: finish.map(str::to_string),
             }],
         };
-        sse_body.push_str(&format!(
-            "data: {}\n\n",
-            serde_json::to_string(&chunk).unwrap_or_default()
-        ));
-    }
-
-    // Final chunk: finish_reason stop
-    let stop_chunk = crate::openai_adapter::StreamChunk {
-        id: Some(id),
-        object: Some("chat.completion.chunk".to_string()),
-        created: Some(created),
-        model: Some(model),
-        choices: vec![crate::openai_adapter::StreamChoice {
-            index: Some(0),
-            delta: crate::openai_adapter::StreamDelta {
-                role: None,
-                content: None,
-            },
-            finish_reason: Some(
-                if content_filtered {
-                    "content_filter"
-                } else {
-                    "stop"
-                }
-                .to_string(),
-            ),
-        }],
+        let chunk = serde_json::to_string(&chunk).unwrap_or_default();
+        format!("data: {chunk}\n\n")
     };
-    sse_body.push_str(&format!(
-        "data: {}\n\n",
-        serde_json::to_string(&stop_chunk).unwrap_or_default()
-    ));
 
-    // Terminator
-    sse_body.push_str("data: [DONE]\n\n");
-
-    Ok(sse_body)
+    let mut started = false;
+    let mut left = false;
+    let mut write = |model: &str, tokens: &[String]| {
+        let mut write = || {
+            if !started {
+                started = true;
+                send(&event(model, Some("assistant"), None, None))?;
+            }
+            for token in tokens {
+                send(&event(model, None, Some(token), None))?;
+            }
+            Ok(())
+        };
+        let written: std::io::Result<()> = write();
+        left = written.is_err();
+        written
+    };
+    let answer = if config.enrichment.enable_guardrails {
+        openai_answer(request, assistant, config, None).inspect(|answer| {
+            let words: Vec<String> = words(&answer.text).map(str::to_string).collect();
+            // Whether it went well is in `left`
+            let _ = write(&answer.model, &words);
+        })
+    } else {
+        openai_answer(request, assistant, config, Some(&mut write))
+    };
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(refused) if !started => return Err(refused),
+        Err((_, body)) => {
+            if let Err(e) = send(&format!("data: {body}\n\n")) {
+                log::debug!("the client of a stream left: {e}");
+            }
+            return Ok(());
+        }
+    };
+    if left {
+        return Ok(());
+    }
+    let finish = if answer.content_filtered {
+        "content_filter"
+    } else {
+        "stop"
+    };
+    let last = event(&answer.model, None, None, Some(finish));
+    if let Err(e) = send(&last).and_then(|()| send("data: [DONE]\n\n")) {
+        log::debug!("the client of a stream left: {e}");
+    }
+    Ok(())
 }
 
 /// Handle `GET /v1/models` — OpenAI-compatible model listing.
@@ -7201,6 +7252,112 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
         assert!(models.starts_with("HTTP/1.1 401"), "{models}");
     }
 
+    /// All the events of `/v1/chat/completions` with `stream: true`, together.
+    #[cfg(feature = "adapters")]
+    fn openai_events(
+        request: &IncomingRequest,
+        assistant: &Arc<Mutex<AiAssistant>>,
+        config: &ServerConfig,
+    ) -> Result<String, (String, String)> {
+        let mut events = String::new();
+        handle_openai_chat_completions_stream(request, assistant, config, &mut |event| {
+            events.push_str(event);
+            Ok(())
+        })?;
+        Ok(events)
+    }
+
+    /// Writes until it is told to stop, for two seconds at most.
+    #[cfg(feature = "adapters")]
+    struct Writer(std::sync::mpsc::Sender<bool>);
+
+    #[cfg(feature = "adapters")]
+    impl crate::LlmProvider for Writer {
+        fn generate(&self, _: &[crate::ChatMessage], _: &str) -> anyhow::Result<String> {
+            Ok("one".to_string())
+        }
+        fn generate_streaming(
+            &self,
+            _: &[crate::ChatMessage],
+            _: &str,
+            _: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("this one is told to stop")
+        }
+        fn generate_streaming_cancellable(
+            &self,
+            _: &[crate::ChatMessage],
+            _: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+            cancel: &crate::conversation_control::CancellationToken,
+        ) -> anyhow::Result<()> {
+            for _ in 0..200 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let _ = tx.send(crate::messages::AiResponse::Chunk("one ".to_string()));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            self.0.send(cancel.is_cancelled())?;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn a_client_that_leaves_stops_the_model() {
+        let (stopped, was_it) = std::sync::mpsc::channel();
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(Writer(stopped)));
+        let assistant = Arc::new(Mutex::new(ai));
+        let request = IncomingRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![],
+            body: openai_chat_body(&[("user", "x")], true),
+        };
+        let config = ServerConfig::default();
+        let gone = &mut |_: &str| Err(std::io::ErrorKind::BrokenPipe.into());
+        assert!(handle_openai_chat_completions_stream(&request, &assistant, &config, gone).is_ok());
+        assert_eq!(
+            was_it.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn a_client_that_leaves_stops_the_answer_of_v1_and_loses_nothing_of_the_next() {
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("one two three")));
+        let assistant = Arc::new(Mutex::new(ai));
+        let request = IncomingRequest {
+            method: "POST".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![],
+            body: openai_chat_body(&[("user", "x")], true),
+        };
+        let config = ServerConfig::default();
+        let mut events = 0;
+        let ended =
+            handle_openai_chat_completions_stream(&request, &assistant, &config, &mut |_| {
+                events += 1;
+                if events < 2 {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                }
+            });
+        assert!(ended.is_ok());
+        // The role and the first word: nothing is written to who is not there
+        assert_eq!(events, 2);
+        let next = openai_events(&request, &assistant, &config).unwrap();
+        assert!(
+            next.contains("one") && next.ends_with("data: [DONE]\n\n"),
+            "{next}"
+        );
+    }
+
     #[cfg(feature = "adapters")]
     #[test]
     fn the_pieces_of_an_answer_are_the_answer() {
@@ -7215,9 +7372,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             body: r#"{"messages": [{"role": "user", "content": "x"}], "stream": true}"#.to_string(),
         };
         let assistant = Arc::new(Mutex::new(ai));
-        let sent =
-            handle_openai_chat_completions_stream(&request, &assistant, &ServerConfig::default())
-                .unwrap();
+        let sent = openai_events(&request, &assistant, &ServerConfig::default()).unwrap();
         let received: String = sent
             .lines()
             .filter_map(|line| serde_json::from_str(line.strip_prefix("data: ")?).ok())
@@ -7850,7 +8005,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: openai_chat_body(&[("user", "Hello")], true),
         };
-        match handle_openai_chat_completions_stream(&request, &assistant, &config) {
+        match openai_events(&request, &assistant, &config) {
             Ok(sse_body) => {
                 // Every data line should be valid JSON with object=chat.completion.chunk
                 for line in sse_body.lines() {
@@ -7879,7 +8034,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: openai_chat_body(&[("user", "Hello")], true),
         };
-        match handle_openai_chat_completions_stream(&request, &assistant, &config) {
+        match openai_events(&request, &assistant, &config) {
             Ok(sse_body) => {
                 assert!(sse_body.trim_end().ends_with("data: [DONE]"));
             }
@@ -7899,7 +8054,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: openai_chat_body(&[("user", "Hello")], true),
         };
-        match handle_openai_chat_completions_stream(&request, &assistant, &config) {
+        match openai_events(&request, &assistant, &config) {
             Ok(sse_body) => {
                 let first_data = sse_body
                     .lines()
@@ -7922,7 +8077,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: openai_chat_body(&[("user", "Hello")], true),
         };
-        match handle_openai_chat_completions_stream(&request, &assistant, &config) {
+        match openai_events(&request, &assistant, &config) {
             Ok(sse_body) => {
                 let data_lines: Vec<&str> = sse_body
                     .lines()
