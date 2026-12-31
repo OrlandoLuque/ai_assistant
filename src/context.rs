@@ -69,6 +69,8 @@ impl ContextUsage {
 
 /// Estimate token count from text
 ///
+/// How far off it is, in [`crate::token_counter`].
+///
 /// ASCII text uses word + punctuation evidence (BPE splits on words and
 /// emits punctuation as separate tokens), floored by a chars/4.5 bound so
 /// long single words ("internationalization") aren't undercounted. Code
@@ -88,19 +90,31 @@ pub fn estimate_tokens(text: &str) -> usize {
     // "." isn't billed as both a word and a punctuation token.
     let words = text
         .split_whitespace()
-        .filter(|w| w.chars().any(|c| c.is_ascii_alphanumeric()))
+        .filter(|w| w.chars().any(|c| c.is_ascii_alphabetic()))
         .count();
+    // Digits go in groups of three at most, and the space before a number is a
+    // token of its own. Counted as words (until V671), a column of figures came
+    // out at 40 % of the real count.
+    let numbers: usize = text
+        .split_whitespace()
+        .filter(|w| !w.chars().any(|c| c.is_ascii_alphabetic()))
+        .map(|w| {
+            let groups = w.split(|c: char| !c.is_ascii_digit());
+            let groups: usize = groups.map(|digits| digits.len().div_ceil(3)).sum();
+            groups + usize::from(groups > 0)
+        })
+        .sum();
     let punct = text.chars().filter(|c| c.is_ascii_punctuation()).count();
-    let by_words = (words as f64 * 1.3 + punct as f64 * 0.5).round() as usize;
+    let by_words = (words as f64 * 1.3 + punct as f64 * 0.5).round() as usize + numbers;
     let by_chars = (text.len() as f64 / 4.5).ceil() as usize;
     by_words.max(by_chars)
 }
 
 /// Estimate tokens using the best available method for the given model.
 ///
-/// For cloud/known models (GPT, Claude, Gemini, Mistral, DeepSeek), uses
-/// byte-level BPE counting for higher accuracy. For local/unknown models,
-/// falls back to the ~3.5 chars/token heuristic.
+/// The model's own tokenizer for OpenAI models with the `precise-tokens` feature,
+/// and [`estimate_tokens`] for every other. Until V671 the cloud models were
+/// counted with a table of 200 merges, about three times too many.
 ///
 /// Uses a thread-local `ProviderTokenCounter` to avoid allocation per call.
 pub fn estimate_tokens_for_model(text: &str, model: &str) -> usize {
@@ -385,11 +399,10 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_for_model_gpt() {
-        // GPT models should use BPE counter
         let text = "The quick brown fox jumps over the lazy dog.";
-        let bpe_count = estimate_tokens_for_model(text, "gpt-4o");
-        assert!(bpe_count > 0);
-        assert!(bpe_count < text.len());
+        let count = estimate_tokens_for_model(text, "gpt-4o");
+        assert!(count > 0);
+        assert!(count < text.len());
     }
 
     #[test]
@@ -416,18 +429,11 @@ mod tests {
     }
 
     #[test]
-    fn test_bpe_differs_from_approx() {
-        // BPE should produce different counts than the heuristic on most text
-        let text = "Artificial intelligence is transforming the way we interact with technology, \
-                    enabling new possibilities in healthcare, education, and creative fields.";
-        let bpe_count = estimate_tokens_for_model(text, "gpt-4o");
-        let approx_count = estimate_tokens(text);
-        // They should both be reasonable but typically differ
-        assert!(bpe_count > 0);
-        assert!(approx_count > 0);
-        // Both should be significantly less than byte count
-        assert!(bpe_count < text.len());
-        assert!(approx_count < text.len());
+    fn figures_are_counted_by_groups_of_three_digits() {
+        // " ", "158", "38", ".", "02" for each: 5 tokens in the real tokenizers.
+        let text = ["15838.02"; 100].join(" ");
+        let count = estimate_tokens(&text);
+        assert!((400..=600).contains(&count), "{count}");
     }
 
     #[test]
@@ -435,9 +441,7 @@ mod tests {
         let text = "Testing Gemini model routing.";
         let count = estimate_tokens_for_model(text, "gemini-1.5-pro");
         assert!(count > 0);
-        // Gemini should use BPE. Compare against another BPE-routed model
-        // (claude is BPE under both default and `precise-tokens` features —
-        // tiktoken routing only fires for gpt-*/o-* models).
+        // Neither has a tokenizer here: both are estimated.
         let claude_count = estimate_tokens_for_model(text, "claude-3-opus");
         assert_eq!(count, claude_count);
     }
@@ -446,8 +450,8 @@ mod tests {
     fn test_estimate_tokens_for_model_code() {
         let code =
             "fn main() {\n    let x: Vec<i32> = vec![1, 2, 3];\n    println!(\"{:?}\", x);\n}";
-        let bpe_count = estimate_tokens_for_model(code, "gpt-4o");
-        assert!(bpe_count > 0);
-        assert!(bpe_count < code.len());
+        let count = estimate_tokens_for_model(code, "gpt-4o");
+        assert!(count > 0);
+        assert!(count < code.len());
     }
 }

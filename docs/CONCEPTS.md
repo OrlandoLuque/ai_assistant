@@ -3764,15 +3764,17 @@ Each `ButlerRecommendation` includes: `category` (OptimizationCategory), `priori
 
 ## 165. Unified BPE Tokenizer
 
-**The fundamental idea**: Different LLM families use different tokenization schemes (GPT's tiktoken, Claude's SentencePiece-derived BPE, Gemini's SentencePiece, Mistral/DeepSeek variants). The `UnifiedBpeTokenizer` provides model-aware tokenization behind a single API — you can count tokens, split text, and estimate costs without making an API call.
+**The fundamental idea**: Each family of models cuts text its own way, so the same sentence is a different number of tokens for GPT, Claude and Gemini. Byte Pair Encoding starts from bytes and joins the most frequent pairs until its table has no more; the table is what differs, and it has from 100,000 to 200,000 entries.
 
-**How it works**:
-- **Model registry** — maps model IDs (gpt-4o, claude-3-opus, gemini-1.5-pro, etc.) to their tokenizer configuration (vocabulary, merge rules, special tokens)
-- **Byte Pair Encoding** — iteratively merges the most frequent byte pairs using the model's merge table, producing token IDs identical to the provider's own tokenizer
-- **Token counting** — `count_tokens(model, text) -> usize` gives exact counts for context window management, cost estimation, and chunking decisions
-- **Fallback heuristic** — for unknown models, estimates ~4 characters per token (widely accepted approximation)
+**What there is here**:
+- **The exact count, for OpenAI models**: `TiktokenCounter`, with the `precise-tokens` feature. It brings the two tables, about 5 MB.
+- **An estimate, for the rest**: `ApproximateCounter`, from words, punctuation and digits.
+- **Choosing by name**: `ProviderTokenCounter::for_model("gpt-4o")` gives the exact one if the build has it, and the estimate if not. `precision_for_model` says which.
+- **A small BPE to learn from**: `BpeTokenCounter`, about 200 merges. It counts about three times too many.
 
-**Why it matters**: Context window management, cost budgeting, and intelligent chunking all depend on accurate token counts. Without a local tokenizer, you either over-estimate (waste context) or under-estimate (get truncated).
+There is no single tokenizer that gives every provider's identifiers.
+
+**Why it matters**: The count decides what fits in the context and what a request will cost. Counting too many wastes context; counting too few gets the request refused or cut.
 
 **Related concepts**: [2. Tokens](#2-tokens-the-atoms-of-language), [3. Context Window](#3-the-context-window-memory-limits), [8. Chunking](#8-chunking-breaking-documents-into-pieces)
 
@@ -4314,7 +4316,7 @@ Comprehensive security audit with 51 identified attack vectors across 11 iterati
 
 ## 234. Precise Tokenization
 
-Model-aware token counting with 3 precision levels: `TokenPrecision::Approximate` (~3.5 chars/token, ±15-20%, reserve 20%), `TokenPrecision::Bpe` (200-rule BPE, ±10-15%, reserve 15%), `TokenPrecision::Precise` (tiktoken exact, ±0-1%, reserve 10%). `ProviderTokenCounter` dispatches automatically: OpenAI models use tiktoken (if `precise-tokens` feature), all cloud models use BPE, local/unknown use heuristic. `AiAssistant::estimate_tokens_for_current_model()` and `token_precision()` provide the API. `build_allocated_context()` uses model-aware counting for all budget decisions with dynamic response reserve. Feature flag: `precise-tokens` (optional, adds ~4MB for tiktoken vocabulary tables). Security: max 1MB input for tiktoken (DoS prevention), OnceCell caching per model family.
+`ProviderTokenCounter` picks the counter by the name of the model and says how good it is with `TokenPrecision`: `Precise` (the tokenizer of the OpenAI models, with the `precise-tokens` feature) or `Approximate` (an estimate, within 20 % of the real count in what was measured; [the table is in the guide](GUIDE.md#77-cost-tracking--multi-modal-rag)). The part of the context kept for the answer depends on it: 10 % or 20 %. `AiAssistant::estimate_tokens_for_current_model()` and `token_precision()` are the API, and `build_allocated_context()` uses them. A text of more than 1 MB is always estimated.
 
 ## 235. Topic-Aware RAG Relevance
 

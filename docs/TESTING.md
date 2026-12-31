@@ -140,7 +140,7 @@ Unit tests live inside each source file in `crates/ai_assistant/src/` using `#[c
 - `ab_testing.rs` - ExperimentManager, VariantAssigner (FNV-1a), SignificanceCalculator (Welch's t-test, chi-square), EarlyStopping (20 tests)
 
 **Token Counting, Cost Integration & Multi-Modal RAG** (Phase 10):
-- `token_counter.rs` - TokenCounter trait, BpeTokenCounter (pure Rust BPE), ApproximateCounter, ProviderTokenCounter, TokenBudget, TokenAllocation (15 tests)
+- `token_counter.rs` - TokenCounter trait, BpeTokenCounter (a small BPE), ApproximateCounter, ProviderTokenCounter, TokenBudget, TokenAllocation (15 tests)
 - `cost_integration.rs` - CostDashboard, CostMiddleware, DefaultCostMiddleware, CostAwareConfig, RequestCostEntry, RequestType, CostDecision (12 tests)
 - `multimodal_rag.rs` - ModalityType, MultiModalChunk, MultiModalDocument, MultiModalRetriever, MultiModalPipeline, MultiModalResult, ImageCaptionExtractor (15 tests)
 

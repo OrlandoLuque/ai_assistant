@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.637"
+version = "0.2.638"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -341,7 +341,7 @@ home-automation = []
 coap = []
 
 # Precise token counting via tiktoken (OpenAI exact tokenizer). Adds ~4MB to binary.
-# Without this, uses BPE-200 (±10-15% error) or heuristic (±15-20%).
+# Without this, an estimate, within 20 % in what was measured (`src/token_counter.rs`).
 precise-tokens = ["dep:tiktoken-rs"]
 
 # Event-driven workflow engine with checkpointing, time-travel, breakpoints

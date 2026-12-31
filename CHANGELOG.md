@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v555 (2026-12-31) - V671: los tokens de GPT, Claude y Gemini se contaban por el triple (0.2.638)
+
+El contador que se llamaba preciso era una tabla de 200 fusiones. Medido contra el tokenizador de verdad de `gpt-4` y `gpt-4o`, cuenta entre un 78 % y un 213 % de mas, y con eso se calculaban costes y contexto.
+
+### Que cambia
+
+- Se cuentan con el tokenizador si la compilacion lo trae (`precise-tokens`, OpenAI), y si no con la estimacion, que en lo medido se queda a menos de un 20 %. Una columna de cifras salia al 40 % de lo real y ahora al 90 %.
+- El concepto 165 describia un `UnifiedBpeTokenizer` que no existe. Las cifras medidas estan en la documentacion del modulo y una prueba las repite.
+
+### Lo que NO es
+
+Para los modelos que no son de OpenAI no hay aqui un tokenizador con el que medir.
+
+**Verificacion:** 3 mutaciones (`tokens_estimate`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v554 (2026-12-31) - V670: la guia contra las alucinaciones prometia once pasos que nadie encadena (0.2.637)
 
 `AntiHallucinationPipeline::process` da cinco y no llama a ningun modelo; el resto son piezas sueltas. La guia daba ademas otros umbrales que los del codigo, un TOML que nadie aplica y una cifra de una consultora sin fuente.

@@ -7074,18 +7074,18 @@ Nuevos metodos en `AiAssistant`:
 
 ### Resumen
 
-Phase 10 anade tres modulos nuevos: un tokenizador BPE puro Rust para conteo preciso de tokens, un sistema de tracking de costes en tiempo real con dashboard y middleware, y un pipeline de RAG multi-modal para indexacion y busqueda sobre documentos con multiples modalidades (texto, imagenes, tablas, codigo, audio).
+Phase 10 anade tres modulos nuevos: un conteo de tokens, un sistema de tracking de costes en tiempo real con dashboard y middleware, y un pipeline de RAG multi-modal para indexacion y busqueda sobre documentos con multiples modalidades (texto, imagenes, tablas, codigo, audio).
 
 ### Modulos Nuevos
 
-#### BPE Token Counter (`token_counter.rs`)
+#### Conteo de tokens (`token_counter.rs`)
 
-Tokenizador BPE (Byte Pair Encoding) implementado en Rust puro sin dependencias externas, compatible con tokenizadores GPT.
+Cuantos tokens ocupa un texto antes de enviarlo: exacto para los modelos de OpenAI con `precise-tokens`, estimado para los demas. Lo que se desvia cada uno esta medido en la documentacion del modulo.
 
 - `TokenCounter` trait: interfaz comun para diferentes estrategias de conteo
-- `BpeTokenCounter`: tokenizador BPE completo con vocabulario base, merge rules y encoding/decoding
-- `ApproximateCounter`: estimacion rapida basada en heuristica de palabras (~75% precision)
-- `ProviderTokenCounter`: conteo ajustado por ratio especifico del proveedor (OpenAI, Anthropic, etc.)
+- `BpeTokenCounter`: BPE de unas 200 fusiones, para ver como funciona; cuenta unas tres veces de mas
+- `ApproximateCounter`: estimacion por palabras, signos y cifras
+- `ProviderTokenCounter`: elige por el nombre del modelo entre el exacto y la estimacion
 - `TokenBudget`: gestion de presupuesto de tokens por request
 - `TokenAllocation`: distribucion de tokens entre system prompt, user message y response
 - Feature: `full` (no requiere feature adicional)

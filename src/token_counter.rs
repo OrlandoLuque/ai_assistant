@@ -1,14 +1,31 @@
-//! BPE token counter for precise token counting
+//! Counting tokens before asking a model
 //!
-//! Provides a pure-Rust byte-level BPE tokenizer alongside the existing
-//! approximate character-based estimation from [`crate::context::estimate_tokens`].
+//! Exact counts need the provider's own tokenizer. This crate carries one, for
+//! OpenAI models, behind the `precise-tokens` feature; for the rest it estimates.
 //!
 //! # Overview
 //!
-//! - [`ApproximateCounter`] — wraps the existing ~3.5 chars/token heuristic
-//! - [`BpeTokenCounter`] — byte-level BPE with the top ~200 merge rules
-//! - [`ProviderTokenCounter`] — dispatches to the right counter based on model name
-//! - [`TokenBudget`] / [`TokenAllocation`] — helpers for allocating tokens across prompt parts
+//! - [`ApproximateCounter`] — an estimate from words, punctuation and digits
+//! - [`ProviderTokenCounter`] — the exact counter where there is one, and the
+//!   estimate everywhere else
+//! - [`BpeTokenCounter`] — a teaching-size BPE; it counts about three times too many
+//!
+//! # How far off they are
+//!
+//! Against the tokenizers of `gpt-4` and `gpt-4o`, over texts of this repository
+//! (measured 2026-12-31; the test `the_estimate_stays_near_the_real_tokenizer`
+//! repeats it). In each cell, first `gpt-4` and then `gpt-4o`:
+//!
+//! | text | [`ApproximateCounter`] | [`BpeTokenCounter`] |
+//! |---|---|---|
+//! | English | -5 %, -4 % | +195 %, +196 % |
+//! | Spanish | +7 %, +16 % | +165 %, +188 % |
+//! | Rust | +14 %, +13 % | +210 %, +209 % |
+//! | JSON | -15 %, -16 % | +213 %, +209 % |
+//! | columns of figures | -10 %, -10 % | +78 %, +78 % |
+//!
+//! For the models of other providers there is no tokenizer here to measure with.
+//! [`TokenBudget`] and [`TokenAllocation`] share a context out among the parts of a prompt.
 
 /// Trait for counting tokens in text.
 ///
@@ -111,8 +128,8 @@ pub fn estimate_image_tokens(model_family: &str, width: u32, height: u32) -> usi
 // ApproximateCounter
 // =============================================================================
 
-/// A fast, approximate token counter that delegates to
-/// [`crate::context::estimate_tokens`] (~3.5 chars/token).
+/// A fast estimate: [`crate::context::estimate_tokens`]. How far off it is, in the
+/// [module documentation](self).
 #[derive(Debug)]
 pub struct ApproximateCounter;
 
@@ -378,10 +395,13 @@ const BPE_MERGES: &[MergeRule] = &[
 // BpeTokenCounter
 // =============================================================================
 
-/// A pure-Rust byte-level BPE tokenizer.
+/// A byte-level Byte Pair Encoding with about 200 merges.
 ///
-/// Uses the top ~200 most common BPE merge rules to approximate the
-/// token counts produced by GPT-4-class tokenizers (cl100k_base).
+/// It shows how BPE works. **It does not count like any model**: the real tables
+/// have from 100,000 to 200,000 entries, and with 200 a word is broken into many
+/// more pieces, so it counts about three times too many (see the
+/// [module documentation](self)). Until V671 GPT, Claude, Gemini and others were
+/// counted with it.
 #[derive(Debug)]
 pub struct BpeTokenCounter {
     /// Precomputed merge table: for each merge rule, the (left, right) byte
@@ -471,11 +491,12 @@ impl TokenCounter for BpeTokenCounter {
 /// Used to adjust safety margins dynamically (#10, #11).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TokenPrecision {
-    /// ~3.5 chars/token heuristic. Error: ±15-20%. Reserve: 20%.
+    /// An estimate, within 20 % of the real count in what was measured. Reserve: 20%.
     Approximate,
-    /// 200-rule BPE (pure Rust). Error: ±10-15%. Reserve: 15%.
+    /// [`BpeTokenCounter`]. No model is counted with it since V671, so nothing
+    /// returns this. Reserve: 15%.
     Bpe,
-    /// Exact tokenizer (tiktoken). Error: ±0-1%. Reserve: 10%.
+    /// The model's own tokenizer (tiktoken). Reserve: 10%.
     Precise,
 }
 
@@ -577,13 +598,10 @@ impl TokenCounter for TiktokenCounter {
 
 /// Dispatches to the correct [`TokenCounter`] based on model name.
 ///
-/// Priority order:
-/// 1. TiktokenCounter (if `precise-tokens` feature, OpenAI models only)
-/// 2. BpeTokenCounter (cloud/known models)
-/// 3. ApproximateCounter (local/unknown models)
+/// 1. `TiktokenCounter`, for OpenAI models and with the `precise-tokens` feature.
+/// 2. [`ApproximateCounter`], for every other model.
 #[derive(Debug)]
 pub struct ProviderTokenCounter {
-    bpe: BpeTokenCounter,
     approximate: ApproximateCounter,
     #[cfg(feature = "precise-tokens")]
     tiktoken_o200k: Option<TiktokenCounter>,
@@ -594,7 +612,6 @@ pub struct ProviderTokenCounter {
 impl ProviderTokenCounter {
     pub fn new() -> Self {
         Self {
-            bpe: BpeTokenCounter::new(),
             approximate: ApproximateCounter::new(),
             #[cfg(feature = "precise-tokens")]
             tiktoken_o200k: tiktoken_rs::o200k_base().ok().map(|e| TiktokenCounter {
@@ -609,82 +626,38 @@ impl ProviderTokenCounter {
         }
     }
 
-    /// Return the appropriate counter for `model`.
-    pub fn for_model(&self, model: &str) -> &dyn TokenCounter {
+    /// The tokenizer of `model`, if this build has it.
+    #[cfg(feature = "precise-tokens")]
+    fn exact(&self, model: &str) -> Option<&TiktokenCounter> {
         let name = model.to_lowercase();
-
-        // 1. Try tiktoken (precise, OpenAI only)
-        #[cfg(feature = "precise-tokens")]
-        {
-            if name.contains("gpt-4o")
-                || name.starts_with("o1")
-                || name.starts_with("o3")
-                || name.starts_with("o4")
-            {
-                if let Some(ref counter) = self.tiktoken_o200k {
-                    return counter;
-                }
-            }
-            if name.contains("gpt-4") || name.contains("gpt-3.5") || name.contains("gpt4") {
-                if let Some(ref counter) = self.tiktoken_cl100k {
-                    return counter;
-                }
-            }
-        }
-
-        // 2. BPE for cloud/known models
-        if name.starts_with("gpt-")
-            || name.starts_with("gpt4")
-            || name.starts_with("o1")
-            || name.starts_with("o3")
-            || name.starts_with("o4")
-            || name.starts_with("claude-")
-            || name.starts_with("claude3")
-            || name.starts_with("claude4")
-            || name.contains("gemini")
-            || name.contains("mistral")
-            || name.contains("deepseek")
-            || name.contains("command-r")
-        {
-            &self.bpe
+        let is = |starts: &str| name.starts_with(starts);
+        if name.contains("gpt-4o") || is("o1") || is("o3") || is("o4") {
+            self.tiktoken_o200k.as_ref()
+        } else if name.contains("gpt-4") || name.contains("gpt-3.5") || name.contains("gpt4") {
+            self.tiktoken_cl100k.as_ref()
         } else {
-            // 3. Approximate for local/unknown
-            &self.approximate
+            None
         }
     }
 
-    /// Get the precision level for a given model.
-    pub fn precision_for_model(&self, model: &str) -> TokenPrecision {
-        let name = model.to_lowercase();
-
+    /// Return the appropriate counter for `model`.
+    #[cfg_attr(not(feature = "precise-tokens"), allow(unused_variables))]
+    pub fn for_model(&self, model: &str) -> &dyn TokenCounter {
         #[cfg(feature = "precise-tokens")]
-        {
-            if (name.contains("gpt-4o")
-                || name.starts_with("o1")
-                || name.starts_with("o3")
-                || name.starts_with("o4"))
-                && self.tiktoken_o200k.is_some()
-            {
-                return TokenPrecision::Precise;
-            }
-            if (name.contains("gpt-4") || name.contains("gpt-3.5") || name.contains("gpt4"))
-                && self.tiktoken_cl100k.is_some()
-            {
-                return TokenPrecision::Precise;
-            }
+        if let Some(exact) = self.exact(model) {
+            return exact;
         }
+        &self.approximate
+    }
 
-        if name.starts_with("gpt-")
-            || name.starts_with("claude-")
-            || name.contains("gemini")
-            || name.contains("mistral")
-            || name.contains("deepseek")
-            || name.contains("command-r")
-        {
-            TokenPrecision::Bpe
-        } else {
-            TokenPrecision::Approximate
+    /// Get the precision level for a given model.
+    #[cfg_attr(not(feature = "precise-tokens"), allow(unused_variables))]
+    pub fn precision_for_model(&self, model: &str) -> TokenPrecision {
+        #[cfg(feature = "precise-tokens")]
+        if self.exact(model).is_some() {
+            return TokenPrecision::Precise;
         }
+        TokenPrecision::Approximate
     }
 }
 
@@ -766,22 +739,15 @@ mod tests {
     fn the_guides_token_counter_example_runs() {
         let text = "Hello, world!";
 
-        let bpe = BpeTokenCounter::new();
-        let bpe_count = bpe.count(text);
-        assert!(bpe_count > 0 && bpe_count <= text.len(), "got {bpe_count}");
-
         let approx = ApproximateCounter::new();
         let approx_count = approx.count(text);
         assert_eq!(approx_count, crate::context::estimate_tokens(text));
 
         let provider = ProviderTokenCounter::new();
         assert!(provider.for_model("gpt-4o").count(text) > 0);
-        // The name decides: a known cloud family gets BPE, anything else the estimate.
-        assert_eq!(provider.for_model("claude-3-haiku").count(text), bpe_count);
-        assert_eq!(
-            provider.for_model("my-local-model").count(text),
-            approx_count
-        );
+        for estimated in ["claude-3-haiku", "my-local-model"] {
+            assert_eq!(provider.for_model(estimated).count(text), approx_count);
+        }
 
         let budget = TokenBudget::new(4096);
         let allocation = budget.allocate(0.10, 0.40, 0.30);
@@ -911,37 +877,36 @@ mod tests {
         assert!(count <= text.len());
     }
 
-    // 10. ProviderTokenCounter routes OpenAI to BPE (or Tiktoken with precise-tokens)
+    // 10. The names of cloud models are not counted with the 200 merges, which
+    // count three times too many: with the tokenizer, or with the estimate.
     #[test]
-    fn test_provider_counter_openai() {
+    fn a_cloud_model_is_not_counted_with_the_small_table() {
         let provider = ProviderTokenCounter::new();
-        let text = "Test sentence for token counting.";
-
-        let counter = provider.for_model("gpt-4o");
-        let got = counter.count(text);
-
-        #[cfg(feature = "precise-tokens")]
-        {
-            // Under precise-tokens, gpt-4o routes to o200k tiktoken — must match it.
-            if let Some(tk) = TiktokenCounter::for_model("gpt-4o") {
-                assert_eq!(got, tk.count(text));
-                return;
-            }
+        let text = "Another test sentence, for counting the tokens of a model.";
+        let estimate = ApproximateCounter::new().count(text);
+        for model in [
+            "claude-3-opus",
+            "gemini-1.5-pro",
+            "mistral-large",
+            "deepseek-chat",
+        ] {
+            assert_eq!(provider.for_model(model).count(text), estimate, "{model}");
+            assert_eq!(
+                provider.precision_for_model(model),
+                TokenPrecision::Approximate
+            );
         }
-        // Fallback: routing returns BPE.
-        let bpe = BpeTokenCounter::new();
-        assert_eq!(got, bpe.count(text));
-    }
-
-    // 11. ProviderTokenCounter routes Claude to BPE
-    #[test]
-    fn test_provider_counter_claude() {
-        let provider = ProviderTokenCounter::new();
-        let bpe = BpeTokenCounter::new();
-        let text = "Another test sentence.";
-
-        let counter = provider.for_model("claude-3-opus");
-        assert_eq!(counter.count(text), bpe.count(text));
+        for model in ["gpt-4o", "gpt-4", "o3-mini", "o4-mini"] {
+            #[cfg(not(feature = "precise-tokens"))]
+            let (count, precision) = (estimate, TokenPrecision::Approximate);
+            #[cfg(feature = "precise-tokens")]
+            let (count, precision) = (
+                TiktokenCounter::for_model(model).unwrap().count(text),
+                TokenPrecision::Precise,
+            );
+            assert_eq!(provider.for_model(model).count(text), count, "{model}");
+            assert_eq!(provider.precision_for_model(model), precision, "{model}");
+        }
     }
 
     // 12. ProviderTokenCounter routes Ollama/local to Approximate
@@ -1008,60 +973,6 @@ mod tests {
 
         // Overhead = 4 tokens per message * 2 messages = 8
         assert_eq!(total, content_only + 8);
-    }
-
-    // 16. ProviderTokenCounter routes Gemini to BPE
-    #[test]
-    fn test_provider_counter_gemini() {
-        let provider = ProviderTokenCounter::new();
-        let bpe = BpeTokenCounter::new();
-        let text = "Gemini model routing test.";
-        assert_eq!(
-            provider.for_model("gemini-1.5-pro").count(text),
-            bpe.count(text)
-        );
-    }
-
-    // 17. ProviderTokenCounter routes DeepSeek to BPE
-    #[test]
-    fn test_provider_counter_deepseek() {
-        let provider = ProviderTokenCounter::new();
-        let bpe = BpeTokenCounter::new();
-        let text = "DeepSeek routing test.";
-        assert_eq!(
-            provider.for_model("deepseek-v2").count(text),
-            bpe.count(text)
-        );
-    }
-
-    // 18. ProviderTokenCounter routes Mistral to BPE
-    #[test]
-    fn test_provider_counter_mistral() {
-        let provider = ProviderTokenCounter::new();
-        let bpe = BpeTokenCounter::new();
-        let text = "Mistral routing test.";
-        assert_eq!(
-            provider.for_model("mistral-large").count(text),
-            bpe.count(text)
-        );
-    }
-
-    // 19. ProviderTokenCounter routes o4-* to BPE (or Tiktoken with precise-tokens)
-    #[test]
-    fn test_provider_counter_o4() {
-        let provider = ProviderTokenCounter::new();
-        let text = "o4-mini model test.";
-        let got = provider.for_model("o4-mini").count(text);
-
-        #[cfg(feature = "precise-tokens")]
-        {
-            if let Some(tk) = TiktokenCounter::for_model("o4-mini") {
-                assert_eq!(got, tk.count(text));
-                return;
-            }
-        }
-        let bpe = BpeTokenCounter::new();
-        assert_eq!(got, bpe.count(text));
     }
 
     // ----- Image-token estimation (Batch 73) -----
@@ -1137,5 +1048,49 @@ mod tests {
             total,
             counter.count_messages(messages) + expected_image_part
         );
+    }
+    /// Texts of this repository, one of each kind.
+    #[cfg(feature = "precise-tokens")]
+    fn samples() -> Vec<(&'static str, String)> {
+        fn sentences(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(s) => out.push(s.clone()),
+                serde_json::Value::Object(o) => o.values().for_each(|v| sentences(v, out)),
+                serde_json::Value::Array(a) => a.iter().for_each(|v| sentences(v, out)),
+                _ => {}
+            }
+        }
+        let prose = |json: &str| {
+            let mut out = Vec::new();
+            sentences(&serde_json::from_str(json).unwrap(), &mut out);
+            out.join("\n")
+        };
+        let numbers: Vec<String> = (1..2_000u64)
+            .map(|n| format!("{}.{:02}", n * 7_919 % 100_000, n % 100))
+            .collect();
+        vec![
+            ("English", prose(include_str!("../errors/en.json"))),
+            ("Spanish", prose(include_str!("../errors/es.json"))),
+            ("Rust", include_str!("context.rs").to_string()),
+            ("JSON", include_str!("../errors/en.json").to_string()),
+            ("numbers", numbers.join(" ")),
+        ]
+    }
+
+    /// The figures of the module documentation, against the real tokenizers.
+    #[cfg(feature = "precise-tokens")]
+    #[test]
+    fn the_estimate_stays_near_the_real_tokenizer() {
+        for model in ["gpt-4", "gpt-4o"] {
+            let tokenizer = TiktokenCounter::for_model(model).unwrap();
+            for (kind, text) in samples() {
+                let real = tokenizer.count(&text) as f64;
+                let off = |count: usize| (count as f64 / real - 1.0) * 100.0;
+                let estimate = off(ApproximateCounter::new().count(&text));
+                let small_table = off(BpeTokenCounter::new().count(&text));
+                println!("{model} {kind}: {real}, {estimate:+.0} %, {small_table:+.0} %");
+                assert!(estimate.abs() <= 20.0, "{model} {kind}: {estimate:+.0} %");
+            }
+        }
     }
 }

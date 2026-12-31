@@ -5255,31 +5255,26 @@ if let Some(manager) = assistant.experiment_manager_mut() {
 
 ## 77. Cost Tracking & Multi-Modal RAG
 
-**Phase 10** adds three modules: a pure-Rust BPE token counter, a real-time cost tracking dashboard with middleware, and a multi-modal RAG pipeline for handling text, images, and other modalities.
+**Phase 10** adds three modules: token counting, a real-time cost tracking dashboard with middleware, and a multi-modal RAG pipeline for handling text, images, and other modalities.
 
-### BPE Token Counter (`token_counter.rs`)
+### Counting tokens (`token_counter.rs`)
 
-**What**: Token counting in pure Rust with no external dependencies. `BpeTokenCounter` is a byte-level Byte Pair Encoding with a built-in table of about 200 merges: it approximates the cl100k tokenizer, it is not it. Exact counts exist only with the `precise-tokens` feature (`TiktokenCounter`), and only for OpenAI model names.
+**What**: How many tokens a text will take, before sending it. Exact counts exist only with the `precise-tokens` feature (`TiktokenCounter`), and only for OpenAI model names. Every other model is estimated from words, punctuation and digits.
 
-**Why**: Accurate token counting is essential for cost estimation, context window management, and budget allocation. A characters-per-token estimate is the cheapest answer and the BPE table a closer one; when the count decides a bill, use the provider's own tokenizer.
+**Why**: The count decides what fits in the context and what a request will cost. When it decides a bill, use the count the provider returns with its answer.
 
 **How**:
 
 ```rust
 use ai_assistant::token_counter::{
-    ApproximateCounter, BpeTokenCounter, ProviderTokenCounter, TokenBudget, TokenCounter,
+    ApproximateCounter, ProviderTokenCounter, TokenBudget, TokenCounter,
 };
 
-// Byte-level BPE with a built-in table of ~200 merges (approximates cl100k)
-let bpe = BpeTokenCounter::new();
-let count = bpe.count("Hello, world!");
-
-// Fast approximate counter (~3.5 characters per token)
+// An estimate, from words, punctuation and digits
 let approx = ApproximateCounter::new();
 let count = approx.count("Hello, world!");
 
-// Picks a counter from the model name: BPE for known cloud families,
-// the approximate one for local or unknown models
+// The model's own tokenizer where this build has it, the estimate where not
 let provider = ProviderTokenCounter::new();
 let count = provider.for_model("gpt-4o").count("Hello, world!");
 
@@ -5290,11 +5285,17 @@ let allocation = budget.allocate(0.10, 0.40, 0.30);
 // allocation.system_tokens, .knowledge_tokens, .history_tokens, .response_reserve
 ```
 
-| Counter | Speed | Accuracy | Use Case |
-|---------|-------|----------|----------|
-| `BpeTokenCounter` | Medium | Approximate BPE (~200 merges) | Estimation for cloud models |
-| `ApproximateCounter` | Fast | ~3.5 characters per token heuristic | Quick checks, UI display |
-| `ProviderTokenCounter` | Fast | Whatever counter the model name selects (exact for OpenAI names with `precise-tokens`) | Model-aware estimation |
+How far off each one is, against the tokenizers of `gpt-4` and `gpt-4o` over texts of this repository (measured 2026-12-31 with `cargo test --features "full,precise-tokens" --lib the_estimate_stays_near -- --nocapture`). In each cell, first `gpt-4` and then `gpt-4o`:
+
+| Text | `ApproximateCounter` | `BpeTokenCounter` |
+|------|----------------------|-------------------|
+| English | -5 %, -4 % | +195 %, +196 % |
+| Spanish | +7 %, +16 % | +165 %, +188 % |
+| Rust | +14 %, +13 % | +210 %, +209 % |
+| JSON | -15 %, -16 % | +213 %, +209 % |
+| columns of figures | -10 %, -10 % | +78 %, +78 % |
+
+`BpeTokenCounter` is a table of about 200 merges that shows how BPE works. Until 0.2.638 GPT, Claude, Gemini, Mistral and DeepSeek were counted with it, and so their costs and their use of the context came out about three times too high. There is no tokenizer here for the models that are not from OpenAI, so their error is not measured.
 
 ### Cost Integration (`cost_integration.rs`)
 

@@ -321,8 +321,7 @@ impl AiAssistant {
 
     /// Estimate tokens using the best available method for the current model.
     ///
-    /// Uses tiktoken (if `precise-tokens` feature + OpenAI model), BPE-200
-    /// (cloud models), or ~3.5 chars/token heuristic (local/unknown).
+    /// See [`crate::context::estimate_tokens_for_model`].
     pub fn estimate_tokens_for_current_model(&self, text: &str) -> usize {
         crate::context::estimate_tokens_for_model(text, &self.config.selected_model)
     }

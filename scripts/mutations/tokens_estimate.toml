@@ -1,0 +1,36 @@
+# Los tokens se cuentan con el tokenizador del modelo o con la estimacion medida.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/tokens_estimate.toml
+
+features = "full"
+filter = "token"
+
+[[mutation]]
+id = "M1"
+file = "src/context.rs"
+invariant = "las cifras van en grupos de tres"
+before = '''digits.len().div_ceil(3)'''
+after = '''digits.len().div_ceil(9)'''
+occurrences = 1
+filter = "context::"
+
+[[mutation]]
+id = "M2"
+file = "src/context.rs"
+invariant = "el espacio antes de un numero cuenta"
+before = '''            groups + usize::from(groups > 0)
+'''
+after = '''            groups
+'''
+occurrences = 1
+filter = "context::"
+
+[[mutation]]
+id = "M3"
+file = "src/token_counter.rs"
+invariant = "sin tokenizador la cuenta es aproximada y se dice"
+before = '''        TokenPrecision::Approximate
+    }'''
+after = '''        TokenPrecision::Bpe
+    }'''
+occurrences = 1
