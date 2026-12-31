@@ -1,0 +1,42 @@
+# Un modelo sin precio lo dice, y el nombre mas largo gana.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/model_prices.toml
+
+features = "full"
+filter = "cost::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/cost.rs"
+filter = "cost::tests"
+invariant = "gana el patron mas largo"
+before = '''        .max_by_key(|p| pattern(p).len())'''
+after = '''        .next()'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/cost.rs"
+filter = "cost::tests"
+invariant = "gpt-4.1 no es gpt-4"
+before = '''            Some('.') => !after.next().is_some_and(|c| c.is_ascii_digit()),'''
+after = '''            Some('.') => true,'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/cost_integration.rs"
+filter = "cost_integration"
+invariant = "un limite en dolares rechaza lo que no tiene precio"
+before = '''        if limited && !estimate.is_priced() {'''
+after = '''        if limited && estimate.cost < 0.0 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/cost.rs"
+filter = "cost::tests"
+invariant = "las peticiones sin precio no entran en la media"
+before = '''        let priced = self.request_count.saturating_sub(self.unpriced_requests);'''
+after = '''        let priced = self.request_count;'''
+occurrences = 1

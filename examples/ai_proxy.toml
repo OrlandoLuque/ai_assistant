@@ -71,6 +71,9 @@ enable_budget = false
 # cost_snapshot_path = "/var/lib/ai_proxy/cost_snapshot.json"
 monthly_budget_usd = 1000.0
 per_request_limit_usd = 0.50
+# With a budget, a model with no known price is refused. Give prices in USD per
+# million tokens: zero for a local model, "*" for every model not listed.
+# model_prices = { "llama3.2" = { input = 0.0, output = 0.0 }, "*" = { input = 3.0, output = 15.0 } }
 
 # --- Response cache (LRU, skipped for requests containing PII) ---
 enable_cache = true

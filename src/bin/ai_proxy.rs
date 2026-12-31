@@ -1250,6 +1250,11 @@ struct MiddlewareSection {
     monthly_budget_usd: Option<f64>,
     #[serde(default)]
     per_request_limit_usd: Option<f64>,
+    /// USD per million tokens, by model; `"*"` is for the models not listed.
+    /// With a budget, a model that has no price here nor in the built-in table
+    /// is refused.
+    #[serde(default)]
+    model_prices: std::collections::BTreeMap<String, ModelPrice>,
 
     #[serde(default)]
     enable_cache: bool,
@@ -1257,6 +1262,14 @@ struct MiddlewareSection {
     cache_max_entries: Option<usize>,
     #[serde(default)]
     cache_ttl_secs: Option<u64>,
+}
+
+/// What a model charges, in USD per million tokens.
+#[derive(Debug, Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+struct ModelPrice {
+    input: f64,
+    output: f64,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -1306,6 +1319,16 @@ fn load_config(path: &Path) -> Result<ProxyConfig, String> {
         .map_err(|e| format!("Failed to read '{}': {}", canonical.display(), e))?;
     let config: ProxyConfig = toml::from_str(&text)
         .map_err(|e| format!("Failed to parse TOML '{}': {}", canonical.display(), e))?;
+    for (model, price) in &config.middleware.model_prices {
+        if ![price.input, price.output]
+            .iter()
+            .all(|p| p.is_finite() && *p >= 0.0)
+        {
+            return Err(format!(
+                "model_prices.\"{model}\" must be zero or more, in USD per million tokens"
+            ));
+        }
+    }
     Ok(config)
 }
 
@@ -1963,6 +1986,7 @@ mod budget {
     use ai_assistant::cost_integration::{
         CostAwareConfig, CostDecision, CostMiddleware, DefaultCostMiddleware,
     };
+    use ai_assistant::ModelPricing;
     use parking_lot::Mutex;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1997,9 +2021,22 @@ mod budget {
     }
 
     impl BudgetGate {
-        pub fn new(config: CostAwareConfig, snapshot_path: Option<PathBuf>) -> Self {
+        pub fn new(
+            config: CostAwareConfig,
+            prices: &std::collections::BTreeMap<String, super::ModelPrice>,
+            snapshot_path: Option<PathBuf>,
+        ) -> Self {
+            let mut middleware = DefaultCostMiddleware::new(config);
+            for (model, price) in prices {
+                let price = ModelPricing::new(model, price.input, price.output);
+                if model == "*" {
+                    middleware.dashboard_mut().set_default_pricing(price);
+                } else {
+                    middleware.dashboard_mut().add_pricing(price);
+                }
+            }
             Self {
-                inner: Mutex::new(DefaultCostMiddleware::new(config)),
+                inner: Mutex::new(middleware),
                 snapshot_path,
             }
         }
@@ -2050,7 +2087,11 @@ mod budget {
     pub(super) fn build_gate(m: &super::MiddlewareSection) -> Option<Arc<BudgetGate>> {
         let config = config_from_middleware(m)?;
         let snap_path = m.cost_snapshot_path.as_ref().map(PathBuf::from);
-        Some(Arc::new(BudgetGate::new(config, snap_path)))
+        Some(Arc::new(BudgetGate::new(
+            config,
+            &m.model_prices,
+            snap_path,
+        )))
     }
 }
 
@@ -5259,6 +5300,33 @@ mod tests {
             BudgetCheck::Allow | BudgetCheck::Warn(_) => {}
             BudgetCheck::Block(r) => panic!("expected allow, got Block({r})"),
         }
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn a_budget_refuses_a_model_with_no_price_until_the_config_gives_it_one() {
+        use super::budget::{build_gate, BudgetCheck};
+        let gate = |toml: &str| {
+            let m: MiddlewareSection = toml::from_str(toml).expect("valid section");
+            build_gate(&m).expect("gate should be built")
+        };
+        let limits = "enable_budget = true\nper_request_limit_usd = 1.0\n";
+        let check = gate(limits).pre_request("house-model", 100);
+        assert!(matches!(check, BudgetCheck::Block(_)), "{check:?}");
+
+        let priced = gate(&format!(
+            "{limits}[model_prices]\n\"house-model\" = {{ input = 0.0, output = 0.0 }}\n"
+        ));
+        let check = priced.pre_request("house-model", 100);
+        assert!(matches!(check, BudgetCheck::Allow), "{check:?}");
+
+        let rest = gate(&format!(
+            "{limits}[model_prices]\n\"*\" = {{ input = 10.0, output = 10.0 }}\n"
+        ));
+        let check = rest.pre_request("any-other", 100);
+        assert!(matches!(check, BudgetCheck::Allow), "{check:?}");
+        let check = rest.pre_request("any-other", 1_000_000);
+        assert!(matches!(check, BudgetCheck::Block(_)), "{check:?}");
     }
 
     #[cfg(feature = "security")]

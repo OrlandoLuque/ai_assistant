@@ -1901,10 +1901,15 @@ let mut tracker = CostTracker::new();
 
 // Estimate cost for a request
 let estimate = estimator.estimate("gpt-4", "openai", 1000, 500);
-println!("Cost: {}", estimate.format()); // $0.0450 USD
+println!("Cost: {}", estimate.format()); // $0.06 USD (1000 in / 500 out)
 
 tracker.add(estimate);
 println!("{}", tracker.summary());
+
+// A model that is not in the price table has no price, and says so. It is not
+// charged at somebody else's: add yours with `add_pricing`.
+let unknown = estimator.estimate("brand-new-model", "openai", 1000, 500);
+assert!(!unknown.is_priced());
 
 // Budget limits
 let budget = BudgetManager::new()
@@ -7600,7 +7605,7 @@ assert!(annotated.annotations.needs_confirmation());
 
 ## 106. OTel GenAI Semantic Conventions
 
-**What**: Standardized telemetry following the OpenTelemetry GenAI semantic conventions. `GenAiAttributes` builds attribute sets with standard keys (`gen_ai.system`, `gen_ai.request.model`, `gen_ai.request.temperature`, token counts, finish reasons) for any LLM provider. `AgentTracer` creates hierarchical spans for multi-turn agent sessions: a root session span, child turn spans, and nested LLM call spans with full GenAI attributes. `PricingTable` holds per-model cost rates, and `CostAttributor` tracks per-scope spend with budget enforcement and alerts.
+**What**: Standardized telemetry following the OpenTelemetry GenAI semantic conventions. `GenAiAttributes` builds attribute sets with standard keys (`gen_ai.system`, `gen_ai.request.model`, `gen_ai.request.temperature`, token counts, finish reasons) for any LLM provider. `AgentTracer` creates hierarchical spans for multi-turn agent sessions: a root session span, child turn spans, and nested LLM call spans with full GenAI attributes. `PricingTable` holds per-model cost rates (the longest matching name wins, so `gpt-4o-mini` is not charged as `gpt-4o`), and `CostAttributor` tracks per-scope spend with budget enforcement and alerts. A model with no price in the table is refused with an error, not counted as free.
 
 **Why**: Observability is critical in production. Standard OTel attributes mean your traces are compatible with any OTel-capable backend (Jaeger, Grafana Tempo, Datadog). Hierarchical agent tracing lets you see exactly which LLM call within which turn caused latency or errors. Cost attribution prevents runaway spend.
 

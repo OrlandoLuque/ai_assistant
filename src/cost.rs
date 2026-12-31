@@ -80,12 +80,45 @@ impl ModelPricing {
         base_cost + image_cost
     }
 
-    /// Check if this pricing matches a model name
+    /// Whether this price is for `model_name`: the pattern appears in it as a
+    /// whole name, in any case. `gpt-4` is for `gpt-4-0613` and
+    /// `openai/gpt-4`, and not for `gpt-4o` or `gpt-4.1`, which are other
+    /// models with other prices.
     pub fn matches(&self, model_name: &str) -> bool {
-        model_name
-            .to_lowercase()
-            .contains(&self.model_pattern.to_lowercase())
+        names_the_model(&self.model_pattern, model_name)
     }
+}
+
+/// Whether `pattern` appears in `model` as a whole name: no letter or digit on
+/// either side of it, nor a `.` and a digit after it (`gpt-4` in `gpt-4.1`).
+pub(crate) fn names_the_model(pattern: &str, model: &str) -> bool {
+    let (pattern, model) = (pattern.to_lowercase(), model.to_lowercase());
+    if pattern.is_empty() {
+        return false;
+    }
+    model.match_indices(&pattern).any(|(at, found)| {
+        let mut after = model[at + found.len()..].chars();
+        let ends = match after.next() {
+            Some('.') => !after.next().is_some_and(|c| c.is_ascii_digit()),
+            Some(c) => !c.is_alphanumeric(),
+            None => true,
+        };
+        ends && !model[..at].ends_with(char::is_alphanumeric)
+    })
+}
+
+/// The price for `model`: of the ones that name it, the longest pattern, so
+/// `gpt-4o-mini` is not charged as `gpt-4o`. Between equals, the last added,
+/// so a price of yours replaces the built-in one.
+pub(crate) fn price_for<'a, T>(
+    prices: &'a [T],
+    pattern: impl Fn(&T) -> &str,
+    model: &str,
+) -> Option<&'a T> {
+    prices
+        .iter()
+        .filter(|p| names_the_model(pattern(p), model))
+        .max_by_key(|p| pattern(p).len())
 }
 
 /// Estimate Anthropic vision input tokens for an image of given pixel
@@ -123,10 +156,24 @@ pub struct CostEstimate {
     pub pricing_tier: Option<String>,
 }
 
+/// `pricing_tier` of an estimate for a model with no known price.
+const UNPRICED: &str = "unpriced";
+
 impl CostEstimate {
+    /// Whether the model had a price. If not, `cost` is 0 because nothing is
+    /// known, not because the request is free.
+    pub fn is_priced(&self) -> bool {
+        self.pricing_tier.as_deref() != Some(UNPRICED)
+    }
+
     /// Format as human-readable string
     pub fn format(&self) -> String {
-        if self.cost < 0.01 {
+        if !self.is_priced() {
+            format!(
+                "no known price for {} ({} in / {} out)",
+                self.model, self.input_tokens, self.output_tokens
+            )
+        } else if self.cost < 0.01 {
             format!(
                 "${:.4} {} ({} in / {} out)",
                 self.cost, self.currency, self.input_tokens, self.output_tokens
@@ -141,7 +188,9 @@ impl CostEstimate {
 
     /// Format as short string
     pub fn format_short(&self) -> String {
-        if self.cost < 0.01 {
+        if !self.is_priced() {
+            "no price".to_string()
+        } else if self.cost < 0.01 {
             format!("${:.4}", self.cost)
         } else if self.cost < 1.0 {
             format!("${:.3}", self.cost)
@@ -188,6 +237,10 @@ pub struct CostTracker {
     /// Number of requests that included at least one image.
     #[serde(default)]
     pub vision_request_count: usize,
+    /// Number of requests to a model with no known price. They are not in
+    /// `total_cost`.
+    #[serde(default)]
+    pub unpriced_requests: usize,
 }
 
 impl CostTracker {
@@ -206,6 +259,9 @@ impl CostTracker {
         self.total_images += estimate.images;
         self.total_cost += estimate.cost;
         self.request_count += 1;
+        if !estimate.is_priced() {
+            self.unpriced_requests += 1;
+        }
 
         if estimate.vision_cost > 0.0 || estimate.images > 0 {
             self.vision_cost += estimate.vision_cost;
@@ -220,12 +276,13 @@ impl CostTracker {
         self.history.push(estimate);
     }
 
-    /// Get average cost per request
+    /// Get average cost per request, over the ones whose price is known
     pub fn average_cost(&self) -> f64 {
-        if self.request_count == 0 {
+        let priced = self.request_count.saturating_sub(self.unpriced_requests);
+        if priced == 0 {
             0.0
         } else {
-            self.total_cost / self.request_count as f64
+            self.total_cost / priced as f64
         }
     }
 
@@ -260,14 +317,21 @@ impl CostTracker {
 
     /// Format summary
     pub fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "Total: ${:.4} | Requests: {} | Avg: ${:.4}/req | Tokens: {} in / {} out",
             self.total_cost,
             self.request_count,
             self.average_cost(),
             self.total_input_tokens,
             self.total_output_tokens
-        )
+        );
+        if self.unpriced_requests > 0 {
+            summary.push_str(&format!(
+                " | {} with no known price, not in the total",
+                self.unpriced_requests
+            ));
+        }
+        summary
     }
 }
 
@@ -276,8 +340,10 @@ impl CostTracker {
 pub struct CostEstimator {
     /// Pricing database
     pricing: Vec<ModelPricing>,
-    /// Default pricing for unknown models
-    default_pricing: ModelPricing,
+    /// Price for the models that are not in `pricing`, if one was given
+    default_pricing: Option<ModelPricing>,
+    /// What `get_pricing` answers for a model with no price
+    unpriced: ModelPricing,
     /// Local models are free
     local_models_free: bool,
 }
@@ -287,7 +353,8 @@ impl CostEstimator {
     pub fn new() -> Self {
         let mut estimator = Self {
             pricing: Vec::new(),
-            default_pricing: ModelPricing::new("default", 1.0, 2.0),
+            default_pricing: None,
+            unpriced: ModelPricing::new(UNPRICED, 0.0, 0.0),
             local_models_free: true,
         };
 
@@ -303,6 +370,8 @@ impl CostEstimator {
                 .with_provider("openai")
                 .with_image_cost(0.00255),
         );
+        self.pricing
+            .push(ModelPricing::new("gpt-4o-mini", 0.15, 0.60).with_provider("openai"));
         self.pricing
             .push(ModelPricing::new("gpt-4-turbo", 10.00, 30.00).with_provider("openai"));
         self.pricing
@@ -339,14 +408,15 @@ impl CostEstimator {
             .push(ModelPricing::new("groq", 0.05, 0.08).with_provider("groq"));
     }
 
-    /// Add custom pricing
+    /// Add custom pricing. It replaces a built-in price with the same pattern.
     pub fn add_pricing(&mut self, pricing: ModelPricing) {
         self.pricing.push(pricing);
     }
 
-    /// Set default pricing for unknown models
+    /// Set a price for the models that have none. Without this call they have
+    /// no price, and their estimates say so.
     pub fn set_default_pricing(&mut self, pricing: ModelPricing) {
-        self.default_pricing = pricing;
+        self.default_pricing = Some(pricing);
     }
 
     /// Set whether local models (Ollama, LM Studio) are free
@@ -354,20 +424,33 @@ impl CostEstimator {
         self.local_models_free = free;
     }
 
-    /// Get pricing for a model
+    /// The price of a model: the longest pattern that names it, else the one
+    /// given to [`set_default_pricing`](Self::set_default_pricing), else `None`.
+    pub fn find_pricing(&self, model_name: &str) -> Option<&ModelPricing> {
+        price_for(&self.pricing, |p| p.model_pattern.as_str(), model_name)
+            .or(self.default_pricing.as_ref())
+    }
+
+    /// Get pricing for a model. For one with no price it answers an entry at
+    /// zero whose pattern is `unpriced`; [`find_pricing`](Self::find_pricing)
+    /// answers `None`, which is harder to mistake for a free model.
     pub fn get_pricing(&self, model_name: &str) -> &ModelPricing {
-        self.pricing
-            .iter()
-            .find(|p| p.matches(model_name))
-            .unwrap_or(&self.default_pricing)
+        self.find_pricing(model_name).unwrap_or(&self.unpriced)
     }
 
     /// Check if a model is considered local/free
     pub fn is_local_model(&self, model_name: &str, provider: &str) -> bool {
-        let local_providers = ["ollama", "lm-studio", "localai", "kobold", "text-gen"];
-        local_providers
-            .iter()
-            .any(|p| provider.to_lowercase().contains(p))
+        // Letters and digits only: «LM Studio», «lm-studio» and «lmstudio» are one.
+        let provider: String = provider
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        [
+            "ollama", "lmstudio", "localai", "kobold", "textgen", "llamacpp", "vllm",
+        ]
+        .iter()
+        .any(|p| provider.contains(p))
             || model_name.to_lowercase().contains("local")
     }
 
@@ -804,6 +887,17 @@ mod tests {
     fn test_pricing_patterns() {
         let estimator = CostEstimator::new();
 
+        // The mini is another model, and a longer name wins over a shorter one.
+        let pattern = |model| {
+            estimator
+                .find_pricing(model)
+                .map(|p| p.model_pattern.as_str())
+        };
+        assert_eq!(pattern("gpt-4o-mini-2024-07-18"), Some("gpt-4o-mini"));
+        assert_eq!(pattern("openai/GPT-4o"), Some("gpt-4o"));
+        assert_eq!(pattern("gpt-4-turbo"), Some("gpt-4-turbo"));
+        assert_eq!(pattern("gpt-4.1"), None, "4.1 is not 4");
+
         // Should match GPT-4 pricing
         let pricing = estimator.get_pricing("gpt-4-0125-preview");
         assert!(pricing.input_cost_per_million > 0.0);
@@ -811,6 +905,38 @@ mod tests {
         // Should match Claude
         let pricing = estimator.get_pricing("claude-3-sonnet-20240229");
         assert_eq!(pricing.provider, "anthropic");
+    }
+
+    #[test]
+    fn a_model_with_no_price_says_so_and_costs_nothing_invented() {
+        let mut estimator = CostEstimator::new();
+        let unknown = estimator.estimate("brand-new-model", "openai", 1_000_000, 1_000_000);
+        assert!(!unknown.is_priced());
+        assert_eq!(unknown.cost, 0.0);
+        assert!(unknown.format().contains("no known price"));
+
+        // Free is a price; not knowing is not.
+        let local = estimator.estimate("brand-new-model", "LM Studio", 1000, 1000);
+        assert!(local.is_priced());
+        assert_eq!(local.cost, 0.0);
+
+        let mut tracker = CostTracker::new();
+        tracker.add(unknown);
+        tracker.add(estimator.estimate("gpt-4", "openai", 1000, 1000));
+        assert_eq!(tracker.unpriced_requests, 1);
+        assert!((tracker.average_cost() - 0.09).abs() < 1e-9);
+        assert!(tracker.summary().contains("1 with no known price"));
+
+        // Prices of one's own: for that model, and for all the rest.
+        estimator.add_pricing(ModelPricing::new("gpt-4", 1.0, 1.0));
+        assert_eq!(
+            estimator.estimate("gpt-4", "openai", 1_000_000, 0).cost,
+            1.0
+        );
+        estimator.set_default_pricing(ModelPricing::new("other", 3.0, 0.0));
+        let priced = estimator.estimate("brand-new-model", "openai", 1_000_000, 0);
+        assert!(priced.is_priced());
+        assert_eq!(priced.cost, 3.0);
     }
 
     #[test]

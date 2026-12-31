@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::cost::{BudgetManager, BudgetStatus, CostEstimator};
+use crate::cost::{BudgetManager, BudgetStatus, CostEstimator, ModelPricing};
 
 // ---------------------------------------------------------------------------
 // Security constants
@@ -108,6 +108,15 @@ pub struct RequestCostEntry {
     pub cost_usd: f64,
     /// Type of the request.
     pub request_type: RequestType,
+    /// Whether the model had a price. If not, `cost_usd` is 0 because nothing
+    /// is known, and the totals say how many are like this.
+    #[serde(default = "yes")]
+    pub priced: bool,
+}
+
+/// Entries written before `priced` existed all carried a price.
+fn yes() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +156,19 @@ impl CostDashboard {
         }
     }
 
+    // -- Prices -------------------------------------------------------------
+
+    /// Add the price of a model, or replace the built-in one.
+    pub fn add_pricing(&mut self, pricing: ModelPricing) {
+        self.estimator.add_pricing(pricing);
+    }
+
+    /// Set a price for the models that have none. Without it they are recorded
+    /// with no price, and a budget refuses them.
+    pub fn set_default_pricing(&mut self, pricing: ModelPricing) {
+        self.estimator.set_default_pricing(pricing);
+    }
+
     // -- Recording ----------------------------------------------------------
 
     /// Record a completed request.
@@ -173,6 +195,7 @@ impl CostDashboard {
             output_tokens,
             cost_usd: cost,
             request_type,
+            priced: estimate.is_priced(),
         };
 
         self.entries.push(entry);
@@ -231,12 +254,20 @@ impl CostDashboard {
         sorted
     }
 
-    /// Average cost per request (returns 0.0 when no entries exist).
+    /// Number of recorded requests whose model had no known price. They are
+    /// not in [`total_cost`](Self::total_cost).
+    pub fn unpriced_requests(&self) -> usize {
+        self.entries.iter().filter(|e| !e.priced).count()
+    }
+
+    /// Average cost per request, over the ones whose price is known (returns
+    /// 0.0 when there are none).
     pub fn average_cost_per_request(&self) -> f64 {
-        if self.entries.is_empty() {
+        let priced = self.entries.len() - self.unpriced_requests();
+        if priced == 0 {
             0.0
         } else {
-            self.total_cost() / self.entries.len() as f64
+            self.total_cost() / priced as f64
         }
     }
 
@@ -277,6 +308,12 @@ impl CostDashboard {
         lines.push(format!("Session start: {}", self.session_start));
         lines.push(format!("Total requests: {}", self.total_requests()));
         lines.push(format!("Total cost: ${:.4}", self.total_cost()));
+        let unpriced = self.unpriced_requests();
+        if unpriced > 0 {
+            lines.push(format!(
+                "No known price: {unpriced} requests, not in the total"
+            ));
+        }
         lines.push(format!(
             "Average cost/request: ${:.4}",
             self.average_cost_per_request()
@@ -349,17 +386,22 @@ impl CostDashboard {
     /// Export all entries as CSV (header + data rows).
     ///
     /// All fields are sanitized to prevent CSV formula injection (S1 mitigation).
+    /// `cost_usd` is left empty for a model with no known price.
     pub fn export_csv(&self) -> String {
         let mut csv =
             String::from("timestamp,model,input_tokens,output_tokens,cost_usd,request_type\n");
         for e in &self.entries {
             csv.push_str(&format!(
-                "{},{},{},{},{:.6},{}\n",
+                "{},{},{},{},{},{}\n",
                 sanitize_csv_field(&e.timestamp),
                 sanitize_csv_field(&e.model),
                 e.input_tokens,
                 e.output_tokens,
-                e.cost_usd,
+                if e.priced {
+                    format!("{:.6}", e.cost_usd)
+                } else {
+                    String::new()
+                },
                 sanitize_csv_field(e.request_type.as_str())
             ));
         }
@@ -385,13 +427,14 @@ impl CostDashboard {
         Some(self.entries.len() as f64 / hours)
     }
 
-    /// Projected daily cost based on current session rate and average cost.
+    /// Projected daily cost: what has been spent, at the session's pace.
+    /// Requests with no known price are not in it.
     ///
     /// Returns `None` if no requests have been recorded yet.
     pub fn projected_daily_cost(&self) -> Option<f64> {
         let rph = self.requests_per_hour()?;
-        let avg = self.average_cost_per_request();
-        Some(validate_cost(rph * 24.0 * avg))
+        let hours = self.entries.len() as f64 / rph;
+        Some(validate_cost(self.total_cost() / hours * 24.0))
     }
 
     /// Projected monthly cost (daily * 30).
@@ -703,6 +746,17 @@ impl CostMiddleware for DefaultCostMiddleware {
             estimated_input_tokens,
         );
 
+        // A limit in dollars cannot be kept for a model whose price is unknown.
+        let limited = self.config.per_request_limit.is_some()
+            || self.config.daily_budget.is_some()
+            || self.config.monthly_budget.is_some();
+        if limited && !estimate.is_priced() {
+            return CostDecision::Block(format!(
+                "There is a budget and no known price for model '{model}': \
+                 give it one (zero if it is free)"
+            ));
+        }
+
         // Check per-request limit from config.
         if let Some(limit) = self.config.per_request_limit {
             if estimate.cost > limit {
@@ -831,6 +885,7 @@ pub fn register_cost_tools(
                     "projected_monthly_usd": projected_monthly,
                     "total_cost_usd": guard.total_cost(),
                     "total_requests": guard.total_requests(),
+                    "unpriced_requests": guard.unpriced_requests(),
                     "budget_status": status,
                 }))
             },
@@ -860,6 +915,7 @@ pub fn register_cost_tools(
                     "average_cost_per_request_usd": avg,
                     "cost_by_model": guard.cost_by_model(),
                     "cost_by_type": guard.cost_by_type(),
+                    "unpriced_requests": guard.unpriced_requests(),
                 }))
             },
         );
@@ -1181,6 +1237,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_model_with_no_price_is_counted_apart_and_a_budget_refuses_it() {
+        let mut dash = make_dashboard();
+        dash.record("gpt-4", 1000, 1000, RequestType::Chat);
+        dash.record("brand-new-model", 1000, 1000, RequestType::Chat);
+        assert_eq!(dash.unpriced_requests(), 1);
+        assert!((dash.total_cost() - 0.09).abs() < 1e-9);
+        assert!((dash.average_cost_per_request() - 0.09).abs() < 1e-9);
+        assert!(dash.format_report().contains("No known price: 1 requests"));
+        assert!(dash
+            .export_csv()
+            .contains("brand-new-model,1000,1000,,Chat"));
+
+        let without_limits = DefaultCostMiddleware::new(CostAwareConfig::default());
+        let decision = without_limits.pre_request("brand-new-model", 100);
+        assert!(matches!(decision, CostDecision::Allow), "{decision:?}");
+
+        let mut mw = DefaultCostMiddleware::new(CostAwareConfig {
+            monthly_budget: Some(100.0),
+            ..Default::default()
+        });
+        let decision = mw.pre_request("brand-new-model", 100);
+        assert!(matches!(decision, CostDecision::Block(_)), "{decision:?}");
+        mw.dashboard_mut()
+            .add_pricing(ModelPricing::new("brand-new-model", 0.0, 0.0));
+        let decision = mw.pre_request("brand-new-model", 100);
+        assert!(matches!(decision, CostDecision::Allow), "{decision:?}");
+    }
+
     // ── V75: Snapshot tests ──
 
     #[test]
@@ -1213,6 +1298,7 @@ mod tests {
                     input_tokens: 100,
                     output_tokens: 50,
                     cost_usd: f64::NAN,
+                    priced: true,
                     request_type: RequestType::Chat,
                 },
                 RequestCostEntry {
@@ -1221,6 +1307,7 @@ mod tests {
                     input_tokens: 200,
                     output_tokens: 100,
                     cost_usd: -99.0,
+                    priced: true,
                     request_type: RequestType::Chat,
                 },
             ],

@@ -1553,7 +1553,7 @@ let mut tracker = CostTracker::new();
 
 // Estimate cost
 let estimate = estimator.estimate("gpt-4", "openai", 1000, 500);
-println!("Cost: {}", estimate.format());  // $0.0450 USD
+println!("Cost: {}", estimate.format());  // $0.06 USD (1000 in / 500 out)
 
 // Track spending
 tracker.add(estimate);

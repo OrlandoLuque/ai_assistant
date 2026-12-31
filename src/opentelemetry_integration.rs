@@ -1653,7 +1653,8 @@ impl AgentTracer {
 /// Pricing information for a specific model pattern.
 #[derive(Debug, Clone)]
 pub struct ModelPricing {
-    /// Pattern to match model names (substring match)
+    /// The model's name, or the start of it: `gpt-4o` is for
+    /// `gpt-4o-2024-08-06` and not for `gpt-4` or `gpt-4.1`
     pub model_pattern: String,
     /// Cost per 1,000 input tokens (USD)
     pub input_cost_per_1k: f64,
@@ -1702,14 +1703,14 @@ impl PricingTable {
         });
     }
 
-    /// Find pricing for a model by substring match.
+    /// Find pricing for a model: of the entries that name it, the one with the
+    /// longest pattern, so `gpt-4o-mini` is not charged as `gpt-4o`.
     pub fn find_pricing(&self, model: &str) -> Option<&ModelPricing> {
-        self.entries
-            .iter()
-            .find(|e| model.contains(&e.model_pattern))
+        crate::cost::price_for(&self.entries, |e| e.model_pattern.as_str(), model)
     }
 
-    /// Calculate the cost for a given model and token usage.
+    /// Calculate the cost for a given model and token usage. `None` when the
+    /// table has no price for the model.
     pub fn get_cost(&self, model: &str, input_tokens: usize, output_tokens: usize) -> Option<f64> {
         self.find_pricing(model).map(|p| {
             (input_tokens as f64 / 1000.0) * p.input_cost_per_1k
@@ -1731,6 +1732,12 @@ pub enum BudgetCheckResult {
         budget: f64,
         current: f64,
         requested: f64,
+    },
+    /// The scope has a budget and the model has no price, so there is no
+    /// telling whether it fits
+    NoPrice {
+        /// The model
+        model: String,
     },
 }
 
@@ -1888,7 +1895,9 @@ impl CostAttributor {
     }
 
     /// Attribute a cost to a scope. Returns the calculated cost.
-    /// Returns an error if the budget is exceeded.
+    /// Returns an error, and records nothing, if the budget is exceeded or the
+    /// pricing table has no price for the model. A free model needs an entry
+    /// at zero.
     pub fn attribute_cost(
         &mut self,
         scope: &str,
@@ -1899,7 +1908,7 @@ impl CostAttributor {
         let cost = self
             .pricing
             .get_cost(model, input_tokens, output_tokens)
-            .unwrap_or(0.0);
+            .ok_or_else(|| format!("No price for model '{model}': add one to the pricing table"))?;
 
         // Check budget if one exists
         if let Some(budget) = self.budgets.get(scope) {
@@ -1952,13 +1961,17 @@ impl CostAttributor {
         estimated_input: usize,
         estimated_output: usize,
     ) -> BudgetCheckResult {
-        let cost = self
+        let Some(budget) = self.budgets.get(scope) else {
+            return BudgetCheckResult::Allowed;
+        };
+        match self
             .pricing
             .get_cost(model, estimated_input, estimated_output)
-            .unwrap_or(0.0);
-        match self.budgets.get(scope) {
-            Some(budget) => budget.check_budget(cost),
-            None => BudgetCheckResult::Allowed,
+        {
+            Some(cost) => budget.check_budget(cost),
+            None => BudgetCheckResult::NoPrice {
+                model: model.to_string(),
+            },
         }
     }
 
@@ -3593,6 +3606,27 @@ mod tests {
         let report = attributor.get_cost_report("unbounded").unwrap();
         assert!(report.budget_max.is_none());
         assert!(report.budget_remaining.is_none());
+    }
+
+    #[test]
+    fn the_mini_is_not_charged_as_the_big_one_and_the_unknown_is_not_free() {
+        let table = PricingTable::with_defaults();
+        let mini = table.get_cost("gpt-4o-mini-2024-07-18", 1000, 0).unwrap();
+        assert!((mini - 0.00015).abs() < 1e-12, "{mini}");
+
+        let mut attributor = CostAttributor::new(table);
+        attributor.set_budget("team", 1.0);
+        let refused = attributor
+            .attribute_cost("team", "brand-new-model", 1000, 1000)
+            .unwrap_err();
+        assert!(refused.contains("brand-new-model"), "{refused}");
+        assert!(attributor.get_cost_report("team").is_none());
+        assert_eq!(
+            attributor.check_budget("team", "brand-new-model", 1000, 1000),
+            BudgetCheckResult::NoPrice {
+                model: "brand-new-model".to_string()
+            }
+        );
     }
 
     #[test]

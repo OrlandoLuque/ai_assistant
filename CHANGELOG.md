@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v481 (2026-12-31) - V597: un modelo desconocido se cobraba al precio de otro, y gpt-4o-mini al de gpt-4o (0.2.564)
+
+El precio se buscaba con «contiene»: `gpt-4o-mini` encontraba antes `gpt-4o` y salia
+dieciseis veces mas caro, y `gpt-4.1` se cobraba como `gpt-4`. Lo que no estaba en la
+tabla costaba 1 y 2 dolares por millon, una cifra inventada, o cero en el atribuidor de
+costes, que es peor: parece gratis.
+
+### Que cambia
+
+- El patron tiene que ser el nombre entero del modelo o su comienzo, y gana el mas largo.
+- Un modelo sin precio **no tiene precio, y se dice**: `CostEstimate::is_priced`,
+  `find_pricing` devuelve `None`, los totales cuentan aparte cuantas peticiones son y el
+  CSV deja la casilla vacia.
+- `CostAttributor` rechaza un modelo sin precio, y `check_budget` contesta `NoPrice`.
+- El intermediario de costes no deja pasar un modelo sin precio si hay un limite en
+  dolares: no hay forma de respetarlo.
+- `ai_proxy` lee los precios de `model_prices`; `"*"` vale para los que no se nombran.
+- «LM Studio», llama.cpp y vLLM cuentan como locales.
+
+### Cambio que se nota
+
+Un `ai_proxy` con presupuesto y un modelo que no este en la tabla contesta que falta el
+precio. Para uno local se pone a cero.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v480 (2026-12-31) - V596: la herramienta de mutaciones decia «ninguna prueba lo distingue» cuando no se habia ejecutado ninguna (0.2.563)
 
 Al comprobar V585 y V590, seis mutaciones salieron SURVIVED. En las seis el filtro
