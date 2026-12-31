@@ -450,7 +450,8 @@ fn builtin_agent_profiles() -> Vec<AgentProfile> {
             ),
             tools: vec!["read_file".to_string()],
             mcp_servers: Vec::new(),
-            mode: OperationMode::Chat,
+            // Not `Chat`: that mode runs no tool, and this one may read.
+            mode: OperationMode::Assistant,
             tags: vec!["security".to_string(), "restricted".to_string()],
         },
         // 9. opencode-build — emulates sst/opencode `build` mode (full access).
@@ -1004,7 +1005,7 @@ mod tests {
         assert_eq!(profile.policy.max_iterations, 10);
         assert!(profile.policy.max_cost_usd <= 0.10 + f64::EPSILON);
         assert_eq!(profile.policy.max_runtime_secs, 120);
-        assert_eq!(profile.mode, OperationMode::Chat);
+        assert_eq!(profile.mode, OperationMode::Assistant);
         // No shell commands allowed
         assert!(!profile.policy.can_run_command("ls"));
         // No internet

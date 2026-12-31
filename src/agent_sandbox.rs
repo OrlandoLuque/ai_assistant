@@ -202,15 +202,23 @@ impl SandboxValidator {
         self.total_cost
     }
 
-    /// Check if within budget and time limits.
-    fn check_limits(&self) -> Result<(), String> {
+    /// Count the running time from now. An agent calls it at the start of each
+    /// run, so `max_runtime_secs` limits a run and not the time since the
+    /// sandbox was built (V590). The cost is not reset: it is the sandbox's.
+    pub fn restart_clock(&mut self) {
+        self.start_time = now_millis();
+    }
+
+    /// Whether the cost and the running time are still within the policy's
+    /// limits; the error says which one is not.
+    pub fn check_limits(&self) -> Result<(), String> {
         if self.total_cost > self.policy.max_cost_usd {
             return Err(format!(
                 "Cost limit exceeded: ${:.2} > ${:.2}",
                 self.total_cost, self.policy.max_cost_usd
             ));
         }
-        let elapsed_secs = (now_millis() - self.start_time) / 1000;
+        let elapsed_secs = now_millis().saturating_sub(self.start_time) / 1000;
         if elapsed_secs > self.policy.max_runtime_secs {
             return Err(format!(
                 "Runtime limit exceeded: {}s > {}s",

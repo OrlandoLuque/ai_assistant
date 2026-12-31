@@ -41,6 +41,31 @@ pub fn register_os_tools(registry: &mut ToolRegistry, sandbox: Arc<RwLock<Sandbo
 // Filesystem Tools
 // ============================================================================
 
+/// `path` as the policy places it: relative to its working directory, if any.
+fn placed(sandbox: &RwLock<SandboxValidator>, path: &str) -> Result<String, ToolError> {
+    let guard = sandbox
+        .read()
+        .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?;
+    let path = guard.policy().resolve_path(std::path::Path::new(path));
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Give a command the policy's working directory and environment variables.
+fn in_policy_environment(
+    sandbox: &RwLock<SandboxValidator>,
+    command: &mut std::process::Command,
+) -> Result<(), ToolError> {
+    let guard = sandbox
+        .read()
+        .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?;
+    let policy = guard.policy();
+    command.envs(&policy.env_vars);
+    if let Some(dir) = &policy.working_directory {
+        command.current_dir(dir);
+    }
+    Ok(())
+}
+
 fn register_read_file(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxValidator>>) {
     let def = ToolBuilder::new("read_file", "Read the contents of a file")
         .param(ParamSchema::string("path", "Absolute path to the file"))
@@ -53,6 +78,8 @@ fn register_read_file(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVa
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path = placed(&sandbox, path)?;
+        let path = path.as_str();
 
         sandbox
             .write()
@@ -81,6 +108,8 @@ fn register_write_file(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxV
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path = placed(&sandbox, path)?;
+        let path = path.as_str();
         let content = call
             .arguments
             .get("content")
@@ -120,6 +149,8 @@ fn register_list_dir(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVal
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path = placed(&sandbox, path)?;
+        let path = path.as_str();
 
         sandbox
             .write()
@@ -165,6 +196,8 @@ fn register_create_dir(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxV
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path = placed(&sandbox, path)?;
+        let path = path.as_str();
 
         sandbox
             .write()
@@ -196,6 +229,8 @@ fn register_delete_file(registry: &mut ToolRegistry, sandbox: Arc<RwLock<Sandbox
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path_str = placed(&sandbox, path_str)?;
+        let path_str = path_str.as_str();
 
         {
             use crate::agent_policy::{ActionDescriptor, ActionType};
@@ -228,6 +263,8 @@ fn register_file_info(registry: &mut ToolRegistry, sandbox: Arc<RwLock<SandboxVa
             .get("path")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::MissingParameter("path".into()))?;
+        let path_str = placed(&sandbox, path_str)?;
+        let path_str = path_str.as_str();
 
         sandbox
             .write()
@@ -311,9 +348,10 @@ fn register_run_command(registry: &mut ToolRegistry, sandbox: Arc<RwLock<Sandbox
             return Err(ToolError::ExecutionFailed("Empty command".into()));
         }
 
-        let output = std::process::Command::new(parts[0])
-            .args(&parts[1..])
-            .env_clear() // Security: don't leak parent env vars (API keys, secrets)
+        let mut command = std::process::Command::new(parts[0]);
+        command.args(&parts[1..]).env_clear(); // Security: don't leak parent env vars (API keys, secrets)
+        in_policy_environment(&sandbox, &mut command)?;
+        let output = command
             .output()
             .map_err(|e| ToolError::ExecutionFailed(format!("Command failed: {}", e)))?;
 
@@ -353,8 +391,10 @@ fn run_git(args: &[&str], sandbox: &Arc<RwLock<SandboxValidator>>) -> Result<Str
         .validate_command(&cmd)
         .map_err(|e| ToolError::ExecutionFailed(e.message))?;
 
-    let output = std::process::Command::new("git")
-        .args(args)
+    let mut command = std::process::Command::new("git");
+    command.args(args);
+    in_policy_environment(sandbox, &mut command)?;
+    let output = command
         .output()
         .map_err(|e| ToolError::ExecutionFailed(format!("git failed: {}", e)))?;
 
@@ -847,5 +887,52 @@ mod tests {
                 "expected SSRF block for {url}, got {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_policy_says_where_an_agent_works_and_with_what_variables() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("here.txt"), "from the working directory").expect("write");
+        let policy = AgentPolicyBuilder::new()
+            .working_directory(dir.path())
+            .env_var("GIT_CEILING_DIRECTORIES", dir.path().to_string_lossy())
+            .env_var("GIT_AUTHOR_NAME", "from the policy")
+            .env_var("GIT_AUTHOR_EMAIL", "policy@example.com")
+            .allow_command("git")
+            .build();
+        let sandbox = Arc::new(RwLock::new(SandboxValidator::with_approval(
+            policy,
+            Arc::new(AutoApproveAll),
+        )));
+        let mut registry = ToolRegistry::new();
+        register_os_tools(&mut registry, sandbox);
+        let run = |tool: &str, key: &str, value: &str| {
+            registry.execute(&ToolCall::new(
+                tool,
+                HashMap::from([(key.to_string(), serde_json::json!(value))]),
+            ))
+        };
+
+        // A relative path is under the working directory, for reading and for
+        // writing, and one that climbs out of it is refused.
+        assert_eq!(
+            run("read_file", "path", "here.txt").expect("read").content,
+            "from the working directory"
+        );
+        run("create_dir", "path", "made").expect("made");
+        assert!(dir.path().join("made").is_dir());
+        assert!(run("read_file", "path", "../here.txt").is_err());
+
+        // A command starts there, with the policy's variables.
+        run("run_command", "command", "git init").expect("git ran");
+        assert!(dir.path().join(".git").is_dir());
+        let ident = run("run_command", "command", "git var GIT_AUTHOR_IDENT").expect("git ran");
+        assert!(
+            ident
+                .content
+                .contains("from the policy <policy@example.com>"),
+            "{}",
+            ident.content
+        );
     }
 }

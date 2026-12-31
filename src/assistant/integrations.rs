@@ -9,6 +9,38 @@ use super::*;
 #[cfg(feature = "autonomous")]
 use std::sync::Arc;
 
+/// Leave an agent the tools its profile names and no other (V590): until then
+/// a profile that named `read_file` alone had `delete_file` too. One that names
+/// none keeps them all. A name that is not a tool of the system (a web search,
+/// say) is for the caller to register, and is said in the log.
+#[cfg(feature = "autonomous")]
+fn keep_the_profiles_tools(
+    registry: &mut crate::unified_tools::ToolRegistry,
+    profile: &crate::agent_profiles::AgentProfile,
+) {
+    if profile.tools.is_empty() {
+        return;
+    }
+    let extra: Vec<String> = registry
+        .list()
+        .iter()
+        .map(|def| def.name.clone())
+        .filter(|name| !profile.tools.contains(name))
+        .collect();
+    for name in &extra {
+        registry.unregister(name);
+    }
+    for name in &profile.tools {
+        if registry.get(name).is_none() {
+            log::warn!(
+                "agent profile `{}` names the tool `{}`, which is not one of the system tools",
+                profile.name,
+                name
+            );
+        }
+    }
+}
+
 impl AiAssistant {
     // =========================================================================
     // AUTONOMOUS AGENT INTEGRATION
@@ -89,10 +121,6 @@ impl AiAssistant {
             builder = builder.system_prompt(prompt.clone());
         }
 
-        if let Some(ref max_iter) = Some(profile.policy.max_iterations) {
-            builder = builder.max_iterations(*max_iter);
-        }
-
         // Register OS tools into the agent's tool registry. Their sandbox
         // asks the person behind the assistant's interaction manager, if one
         // was configured (V568); with none, what the profile's policy marks
@@ -111,6 +139,7 @@ impl AiAssistant {
         let sandbox = Arc::new(RwLock::new(validator));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
+        keep_the_profiles_tools(&mut registry, profile);
         builder = builder.tool_registry(registry).sandbox(sandbox);
 
         if let Some(ref im) = self.interaction_manager {
@@ -150,6 +179,7 @@ impl AiAssistant {
         )));
         let mut registry = crate::unified_tools::ToolRegistry::new();
         register_os_tools(&mut registry, sandbox.clone());
+        keep_the_profiles_tools(&mut registry, profile);
 
         let mut builder = AutonomousAgentBuilder::new(&profile.name, response_generator)
             .policy(profile.policy.clone())

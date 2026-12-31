@@ -412,6 +412,7 @@ impl AgentPolicy {
     /// Uses canonicalization when both paths exist on disk; otherwise
     /// falls back to raw `starts_with` comparison.
     pub fn can_access_path(&self, path: &Path) -> bool {
+        let path = &self.resolve_path(path);
         // Reject any path containing ".." components (traversal attack)
         for component in path.components() {
             if component == std::path::Component::ParentDir {
@@ -458,6 +459,16 @@ impl AgentPolicy {
             }
         }
         false
+    }
+
+    /// Where a path an agent names is: a relative one is under
+    /// `working_directory` when the policy has one, not under the directory the
+    /// program happened to start in.
+    pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        match &self.working_directory {
+            Some(wd) if path.is_relative() => wd.join(path),
+            _ => path.to_path_buf(),
+        }
     }
 
     /// Check if the agent can run a shell command.

@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v474 (2026-12-31) - V590: los limites que un agente llevaba escritos en su politica no se aplicaban (0.2.557)
+
+| lo que dice la politica | lo que pasaba |
+|---|---|
+| `max_iterations` | el constructor del agente usaba siempre las suyas |
+| coste maximo | no contaba lo que cuesta el modelo |
+| tiempo maximo | contaba desde que se creo el agente, no desde que empezo a trabajar |
+| carpeta de trabajo y variables de entorno | las herramientas del sistema no las miraban |
+| modo Chat | ejecutaba herramientas igual |
+| las herramientas que nombra un perfil | tenia todas: uno con solo `read_file` podia borrar |
+
+### Que cambia
+
+- Las seis se aplican. Los limites se miran antes de cada llamada al modelo.
+- `CostConfig::model_cost` dice cuanto cuesta el modelo. **Sin ese precio el coste
+  del modelo sigue sin contar**: no se inventa.
+- El perfil «paranoid» pasa al modo `Assistant`: en `Chat`, ahora que se respeta,
+  no podria usar ninguna herramienta.
+
+### Cambio que se nota
+
+Un agente hecho desde un perfil tiene solo las herramientas que el perfil nombra.
+Si nombra una que no es del sistema, se dice en el log y hay que registrarla.
+
+**Verificacion:** 5 pruebas nuevas; las 5 mutaciones de `scripts/mutations/agent_limits.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v473 (2026-12-31) - V589: pedir aprobacion para un mensaje consultaba a alguien que lo aprueba todo (0.2.556)
 
 `send_message_with_approval(mensaje, false)` creaba una puerta que dice que si a

@@ -136,12 +136,21 @@ pub struct CostConfig {
     pub tool_costs: HashMap<String, f64>,
     /// Optional callback to compute cost dynamically.
     pub cost_callback: Option<Arc<dyn Fn(&str, &HashMap<String, String>) -> f64 + Send + Sync>>,
+    /// What one answer of the model cost, in USD, from the conversation it was
+    /// given and the text it returned (V590). `None` counts nothing: the loop
+    /// gets text back and cannot know a price, so without this
+    /// `max_cost_usd` limits the tools alone.
+    pub model_cost: Option<ModelCost>,
 }
+
+/// Prices one answer of the model: the conversation it was given, its text.
+pub type ModelCost = Arc<dyn Fn(&[LoopMessage], &str) -> f64 + Send + Sync>;
 
 with_setters!(CostConfig {
     with_default_cost_per_call -> default_cost_per_call: f64,
     with_tool_costs -> tool_costs: HashMap<String, f64>,
     with_cost_callback -> cost_callback: Option<Arc<dyn Fn(&str, &HashMap<String, String>) -> f64 + Send + Sync>>,
+    with_model_cost -> model_cost: Option<ModelCost>,
 });
 
 impl CostConfig {
@@ -150,6 +159,7 @@ impl CostConfig {
             default_cost_per_call: 0.001,
             tool_costs: HashMap::new(),
             cost_callback: None,
+            model_cost: None,
         }
     }
 
@@ -513,6 +523,9 @@ impl AutonomousAgent {
         self.total_cost = 0.0;
         self.start_time = now_millis();
         self.tools_called_log.clear();
+        if let Ok(mut sandbox) = self.sandbox.write() {
+            sandbox.restart_clock();
+        }
 
         #[cfg(feature = "self-correction")]
         {
@@ -559,6 +572,17 @@ impl AutonomousAgent {
             if self.iteration >= self.config.max_iterations {
                 self.state = AgentState::Failed("Max iterations reached".into());
                 return Err("Max iterations reached".into());
+            }
+
+            // The policy's cost and time, before each call to the model: an
+            // agent that calls no tool has them too.
+            let within = match self.sandbox.read() {
+                Ok(sandbox) => sandbox.check_limits(),
+                Err(_) => Err("Sandbox lock poisoned".into()),
+            };
+            if let Err(reason) = within {
+                self.state = AgentState::Failed(reason.clone());
+                return Err(reason);
             }
 
             // Check cancellation token
@@ -740,6 +764,13 @@ impl AutonomousAgent {
 
         // 1. Generate response
         let response = (self.response_generator)(&self.conversation, &self.config.sampling);
+        if let Some(price) = &self.config.cost_config.model_cost {
+            let cost = price(&self.conversation, &response);
+            self.total_cost += cost;
+            if let Ok(mut sandbox) = self.sandbox.write() {
+                sandbox.record_cost(cost);
+            }
+        }
 
         // Remove the temporary knowledge context message to avoid accumulation
         if let Some(idx) = knowledge_msg_idx {
@@ -816,6 +847,24 @@ impl AutonomousAgent {
                 }
             }
             return IterationOutcome::Done(response);
+        }
+
+        // `Chat` is a conversation without tools, so a call is answered and not
+        // run (V590): the model hears why and can answer in words.
+        if self.mode == OperationMode::Chat {
+            let names: Vec<&str> = parsed.iter().map(|tc| tc.name.as_str()).collect();
+            self.conversation.push(LoopMessage {
+                role: LoopRole::Tool,
+                content: format!(
+                    "Not run: {}. This agent is in chat mode, which has no tools; answer in text.",
+                    names.join(", ")
+                ),
+                tool_calls: None,
+                tool_results: None,
+                #[cfg(feature = "vision")]
+                images: Vec::new(),
+            });
+            return IterationOutcome::Continue;
         }
 
         // 5. Process each tool call
@@ -1842,7 +1891,7 @@ fn extract_arguments(val: Option<&serde_json::Value>) -> HashMap<String, String>
 /// Builder for constructing an `AutonomousAgent` with a fluent API.
 pub struct AutonomousAgentBuilder {
     name: String,
-    max_iterations: usize,
+    max_iterations: Option<usize>,
     system_prompt: String,
     cost_config: CostConfig,
     sampling: SamplingParams,
@@ -1872,7 +1921,7 @@ impl AutonomousAgentBuilder {
     pub fn new(name: impl Into<String>, response_generator: AgentGenerator) -> Self {
         Self {
             name: name.into(),
-            max_iterations: 50,
+            max_iterations: None,
             system_prompt: String::new(),
             cost_config: CostConfig::default(),
             sampling: SamplingParams::default(),
@@ -1942,8 +1991,10 @@ impl AutonomousAgentBuilder {
         self
     }
 
+    /// How many turns the loop may take. Not set, it is the policy's
+    /// `max_iterations`.
     pub fn max_iterations(mut self, n: usize) -> Self {
-        self.max_iterations = n;
+        self.max_iterations = Some(n);
         self
     }
 
@@ -2066,7 +2117,7 @@ impl AutonomousAgentBuilder {
         AutonomousAgent {
             config: AutonomousAgentConfig {
                 name: self.name,
-                max_iterations: self.max_iterations,
+                max_iterations: self.max_iterations.unwrap_or(self.policy.max_iterations),
                 system_prompt: self.system_prompt,
                 cost_config: self.cost_config,
                 sampling: self.sampling,
@@ -3253,6 +3304,7 @@ Let me process the results."#;
         let config = CostConfig {
             default_cost_per_call: 0.001,
             tool_costs: HashMap::new(),
+            model_cost: None,
             cost_callback: Some(Arc::new(
                 |name: &str, _args: &HashMap<String, String>| {
                     if name == "gpt4" {
@@ -4313,5 +4365,73 @@ mod string_state_tests {
             parse_tool_calls(input).is_empty(),
             "if this ever passes, someone added brace balancing: read the V498 entry first"
         );
+    }
+
+    #[test]
+    fn chat_mode_runs_no_tool() {
+        for (mode, runs) in [(OperationMode::Chat, 0), (OperationMode::Autonomous, 2)] {
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&ran);
+            let mut registry = ToolRegistry::new();
+            registry.register(
+                crate::unified_tools::ToolBuilder::new("ping", "Ping").build(),
+                Arc::new(move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(crate::unified_tools::ToolOutput::text("pong"))
+                }),
+            );
+            // Told no once, a model may ask again.
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let model: AgentGenerator = Arc::new(move |_, _| {
+                if asked.fetch_add(1, Ordering::Relaxed) < 2 {
+                    r#"[{"name": "ping", "arguments": {}}]"#.to_string()
+                } else {
+                    "done".to_string()
+                }
+            });
+            let mut agent = AutonomousAgentBuilder::new("a", model)
+                .tool_registry(registry)
+                .mode(mode)
+                .build();
+            assert_eq!(agent.run("go").expect("ran").output, "done");
+            assert_eq!(ran.load(Ordering::Relaxed), runs, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_policy_limits_the_turns_unless_the_builder_says_otherwise() {
+        let turns = |explicit: Option<usize>| {
+            let policy = crate::agent_policy::AgentPolicyBuilder::new()
+                .max_iterations(3)
+                .build();
+            // Never answers: asks for a tool that does not exist, for ever.
+            let model: AgentGenerator =
+                Arc::new(|_, _| r#"[{"name": "nothing", "arguments": {}}]"#.to_string());
+            let mut builder = AutonomousAgentBuilder::new("a", model).policy(policy);
+            if let Some(n) = explicit {
+                builder = builder.max_iterations(n);
+            }
+            let mut agent = builder.build();
+            let _ = agent.run("go");
+            agent.iteration()
+        };
+        assert_eq!(turns(None), 3);
+        assert_eq!(turns(Some(2)), 2);
+    }
+
+    #[test]
+    fn what_the_model_costs_counts_towards_the_limit() {
+        let policy = crate::agent_policy::AgentPolicyBuilder::new()
+            .max_cost(0.25)
+            .build();
+        let model: AgentGenerator =
+            Arc::new(|_, _| r#"[{"name": "nothing", "arguments": {}}]"#.to_string());
+        let mut agent = AutonomousAgentBuilder::new("a", model)
+            .policy(policy)
+            .with_cost_config(CostConfig::new().with_model_cost(Some(Arc::new(|_, _| 0.10))))
+            .build();
+        let error = agent.run("go").expect_err("over the limit");
+        assert!(error.contains("Cost limit exceeded"), "{error}");
+        assert_eq!(agent.iteration(), 3, "0.30 is the first total over 0.25");
     }
 }

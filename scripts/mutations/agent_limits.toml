@@ -1,0 +1,57 @@
+# La politica del agente se aplica entera (V590).
+#
+# Vueltas, coste del modelo, modo Chat, carpeta de trabajo y herramientas del perfil.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_limits.toml
+
+features = "full"
+filter = "autonomous_loop::string_state_tests"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::string_state_tests::chat_mode_runs_no_tool"
+invariant = "el modo Chat no ejecuta herramientas"
+before = '''        if self.mode == OperationMode::Chat {'''
+after = '''        if self.mode == OperationMode::Chat && self.iteration == 0 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::string_state_tests::what_the_model_costs_counts_towards_the_limit"
+invariant = "lo que cuesta el modelo cuenta para el limite"
+before = '''                sandbox.record_cost(cost);
+            }
+        }'''
+after = '''                sandbox.record_cost(cost * 0.0);
+            }
+        }'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop::string_state_tests::the_policy_limits_the_turns_unless_the_builder_says_otherwise"
+invariant = "las vueltas son las de la politica si no se dicen otras"
+before = '''self.max_iterations.unwrap_or(self.policy.max_iterations)'''
+after = '''self.max_iterations.unwrap_or(50)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_policy.rs"
+filter = "os_tools::tests::the_policy_says_where_an_agent_works_and_with_what_variables"
+invariant = "una ruta relativa esta bajo la carpeta de trabajo"
+before = '''            Some(wd) if path.is_relative() => wd.join(path),'''
+after = '''            Some(wd) if path.is_relative() && wd.as_os_str().is_empty() => wd.join(path),'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/assistant/integrations.rs"
+filter = "assistant::tests::an_agent_has_the_tools_its_profile_names_and_no_other"
+invariant = "el agente no tiene mas herramientas que las del perfil"
+before = '''        registry.unregister(name);'''
+after = '''        let _ = name;'''
+occurrences = 1

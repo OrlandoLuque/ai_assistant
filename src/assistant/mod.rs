@@ -1068,6 +1068,28 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).expect("written"), "hello");
     }
 
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn an_agent_has_the_tools_its_profile_names_and_no_other() {
+        for (tools, writes) in [(vec!["read_file"], false), (vec!["write_file"], true)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("out.txt");
+            let mut ai = an_assistant_with_a_writer(dir.path());
+            let mut profile = ai
+                .profiles_mut()
+                .get_agent_profile("writer")
+                .expect("profile exists")
+                .clone();
+            profile.tools = tools.iter().map(|t| t.to_string()).collect();
+            ai.profiles_mut().register_agent_profile(profile);
+            let mut agent = ai
+                .create_agent_headless("writer", a_model_that_writes(&file))
+                .expect("profile exists");
+            agent.run("write the file").expect("ran");
+            assert_eq!(file.exists(), writes, "with {tools:?}");
+        }
+    }
+
     #[test]
     fn test_fallback_configure() {
         let mut ai = AiAssistant::new();
