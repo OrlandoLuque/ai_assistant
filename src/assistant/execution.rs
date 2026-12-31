@@ -155,8 +155,10 @@ impl AiAssistant {
     /// Enroll a voice for cloning using the specified provider.
     ///
     /// # Arguments
-    /// * `provider_name` - Clone provider: "elevenlabs" or "xtts"
-    /// * `audio` - Raw PCM16 audio bytes (min 3 seconds)
+    /// * `provider_name` - Clone provider: "elevenlabs" (key in the variable
+    ///   `ELEVENLABS_API_KEY`) or "xtts" (a server on this machine; the voice
+    ///   lasts as long as this assistant)
+    /// * `audio` - Raw PCM16 mono audio at 16 kHz (min 3 seconds)
     /// * `name` - Name for the cloned voice
     #[cfg(feature = "audio")]
     pub fn enroll_voice_clone(
@@ -165,35 +167,8 @@ impl AiAssistant {
         audio: &[u8],
         name: &str,
     ) -> AiResult<String> {
-        use crate::speech::VoiceCloneProvider;
-        let (quality, warnings) = crate::speech::assess_enrollment_quality(audio, 16000);
-        if quality < 0.3 {
-            return Err(AiError::Other(format!(
-                "Audio quality too low ({:.0}%): {}",
-                quality * 100.0,
-                warnings.join("; ")
-            )));
-        }
-        match provider_name {
-            "elevenlabs" => {
-                let provider = crate::speech::ElevenLabsCloneProvider::from_env()?;
-                provider
-                    .enroll(audio, crate::speech::AudioFormat::Pcm, name, 16000)
-                    .map_err(AiError::from)
-            }
-            "xtts" => {
-                let provider = crate::speech::XttsCloneProvider::local();
-                provider
-                    .enroll(audio, crate::speech::AudioFormat::Pcm, name, 16000)
-                    .map_err(AiError::from)
-            }
-            _ => {
-                return Err(AiError::Other(format!(
-                    "Unknown clone provider '{}'. Available: elevenlabs, xtts",
-                    provider_name
-                )))
-            }
-        }
+        let format = crate::speech::AudioFormat::Pcm;
+        self.with_clone_provider(provider_name, |p| p.enroll(audio, format, name, 16000))
     }
 
     /// Synthesize speech using a cloned voice.
@@ -204,27 +179,30 @@ impl AiAssistant {
         text: &str,
         voice_id: &str,
     ) -> AiResult<crate::speech::SynthesisResult> {
-        use crate::speech::VoiceCloneProvider;
         let options = crate::speech::SynthesisOptions::default();
-        match provider_name {
-            "elevenlabs" => {
-                let provider = crate::speech::ElevenLabsCloneProvider::from_env()?;
-                provider
-                    .synthesize_cloned(text, &voice_id.to_string(), &options)
-                    .map_err(AiError::from)
-            }
-            "xtts" => {
-                let provider = crate::speech::XttsCloneProvider::local();
-                provider
-                    .synthesize_cloned(text, &voice_id.to_string(), &options)
-                    .map_err(AiError::from)
-            }
+        let voice_id = voice_id.to_string();
+        self.with_clone_provider(provider_name, |p| {
+            p.synthesize_cloned(text, &voice_id, &options)
+        })
+    }
+
+    #[cfg(feature = "audio")]
+    fn with_clone_provider<T>(
+        &self,
+        name: &str,
+        ask: impl FnOnce(&dyn crate::speech::VoiceCloneProvider) -> anyhow::Result<T>,
+    ) -> AiResult<T> {
+        let answer = match name {
+            "elevenlabs" => ask(&crate::speech::ElevenLabsCloneProvider::from_env()?),
+            "xtts" => ask(self
+                .xtts_voices
+                .get_or_init(crate::speech::XttsCloneProvider::local)),
             _ => {
                 return Err(AiError::Other(format!(
-                    "Unknown clone provider '{}'",
-                    provider_name
+                    "Unknown clone provider '{name}'. Available: elevenlabs, xtts"
                 )))
             }
-        }
+        };
+        answer.map_err(AiError::from)
     }
 }

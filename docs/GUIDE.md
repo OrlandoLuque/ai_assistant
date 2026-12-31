@@ -13332,10 +13332,10 @@ let provider = ElevenLabsCloneProvider::from_env()?;
 let voice_id = provider.enroll(&audio_bytes, AudioFormat::Wav, "My Voice", 16000)?;
 let result = provider.synthesize_cloned("Hello world", &voice_id, &options)?;
 
-// Coqui XTTS v2 (local): a server on http://localhost:5002
-let mut xtts = XttsCloneProvider::local();
+// Coqui XTTS v2 (local): `xtts-api-server` on this machine, at http://localhost:8020.
+// The provider keeps the recording: it lasts as long as the provider does.
+let xtts = XttsCloneProvider::local().with_language("en");
 let voice_id = xtts.enroll(&audio_bytes, AudioFormat::Wav, "Local Voice", 16000)?;
-xtts.store_reference(&voice_id, audio_bytes)?;
 let result = xtts.synthesize_cloned("Hello", &voice_id, &options)?;
 ```
 

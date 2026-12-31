@@ -166,7 +166,7 @@ pub struct SynthesisResult {
     pub audio: Vec<u8>,
     /// Audio format of the returned data.
     pub format: AudioFormat,
-    /// Estimated duration in seconds.
+    /// Estimated duration in seconds; 0.0 when it is not known.
     pub duration_secs: f64,
     /// Sample rate in Hz.
     pub sample_rate: u32,
@@ -1651,11 +1651,14 @@ pub struct ClonedVoiceProfile {
     pub provider: String,
     /// Human-readable name for this voice.
     pub name: String,
-    /// When the clone was created.
+    /// When the clone was created; 1970-01-01 when the provider does not say.
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Quality score from enrollment assessment (0.0 to 1.0).
+    /// Quality score from enrollment assessment (0.0 to 1.0); 0.0 when it was
+    /// not assessed.
     pub quality_score: f32,
-    /// Whether the user has given consent for this clone.
+    /// Whether the user has given consent for this clone. The providers of this
+    /// crate say `false`: they do not ask, so they do not know. Until V660 they
+    /// all said `true`.
     pub consent_given: bool,
 }
 
@@ -1668,7 +1671,8 @@ pub trait VoiceCloneProvider: Send + Sync {
     /// Enroll a new voice from audio samples.
     ///
     /// Returns the cloned voice ID that can be used for synthesis.
-    /// The audio should be clean speech, minimum 3 seconds.
+    /// The audio should be clean speech, minimum 3 seconds. `sample_rate` is
+    /// that of [`AudioFormat::Pcm`], 16-bit mono; the others say their own.
     fn enroll(
         &self,
         audio: &[u8],
@@ -1696,6 +1700,54 @@ pub trait VoiceCloneProvider: Send + Sync {
 
     /// Provider name for diagnostics.
     fn clone_provider_name(&self) -> &str;
+}
+
+/// A WAV file with 16-bit mono samples: raw ones say neither their rate nor
+/// what they are.
+fn wav_of_pcm16(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let size = pcm.len() as u32;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + size).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // One channel
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&size.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
+
+/// The sample rate and the seconds of a WAV file with the usual header.
+fn wav_facts(audio: &[u8]) -> Option<(u32, f64)> {
+    if !audio.starts_with(b"RIFF") || audio.get(8..16)? != b"WAVEfmt " {
+        return None;
+    }
+    let number = |at: usize| {
+        let bytes = audio.get(at..at + 4)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let (rate, bytes_per_second) = (number(24)?, number(28)?);
+    let seconds = audio.len().saturating_sub(44) as f64 / f64::from(bytes_per_second);
+    (rate > 0 && bytes_per_second > 0).then_some((rate, seconds))
+}
+
+/// Refuses a recording that no voice can be made from.
+fn check_enrollment(audio: &[u8], sample_rate: u32) -> Result<f32> {
+    let (quality, warnings) = assess_enrollment_quality(audio, sample_rate);
+    if quality < 0.3 {
+        anyhow::bail!(
+            "Audio quality too low ({:.0}%): {}",
+            quality * 100.0,
+            warnings.join("; ")
+        );
+    }
+    Ok(quality)
 }
 
 /// Assess enrollment audio quality.
@@ -1756,10 +1808,10 @@ pub fn assess_enrollment_quality(audio_bytes: &[u8], sample_rate: u32) -> (f32, 
         }
 
         // Check for too much silence (>50% of frames below threshold)
-        let silence_threshold = 200i16;
+        let silence_threshold = 200u16;
         let silent_count = samples
             .iter()
-            .filter(|&&s| s.abs() < silence_threshold)
+            .filter(|s| s.unsigned_abs() < silence_threshold)
             .count();
         let silence_ratio = silent_count as f32 / samples.len() as f32;
         if silence_ratio > 0.7 {
@@ -1816,10 +1868,21 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
     fn enroll(
         &self,
         audio: &[u8],
-        _format: AudioFormat,
+        format: AudioFormat,
         name: &str,
-        _sample_rate: u32,
+        sample_rate: u32,
     ) -> Result<ClonedVoiceId> {
+        let wrapped;
+        let (audio, format) = match format {
+            AudioFormat::Pcm => {
+                check_enrollment(audio, sample_rate)?;
+                wrapped = wav_of_pcm16(audio, sample_rate);
+                (wrapped.as_slice(), AudioFormat::Wav)
+            }
+            other => (audio, other),
+        };
+        let extension = format.extension();
+
         // ElevenLabs "Add Voice" API uses multipart form upload
         let url = format!("{}/voices/add", self.base_url);
 
@@ -1845,10 +1908,12 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
 
         // Audio file field
         body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
-        body.extend_from_slice(
-            b"Content-Disposition: form-data; name=\"files\"; filename=\"sample.wav\"\r\n",
+        let part = format!(
+            "Content-Disposition: form-data; name=\"files\"; filename=\"sample.{extension}\"\r\n\
+             Content-Type: {}\r\n\r\n",
+            format.mime_type()
         );
-        body.extend_from_slice(b"Content-Type: audio/wav\r\n\r\n");
+        body.extend_from_slice(part.as_bytes());
         body.extend_from_slice(audio);
         body.extend_from_slice(b"\r\n");
 
@@ -1885,12 +1950,16 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
         &self,
         text: &str,
         voice_id: &ClonedVoiceId,
-        _options: &SynthesisOptions,
+        options: &SynthesisOptions,
     ) -> Result<SynthesisResult> {
+        if options.format != AudioFormat::Mp3 || options.sample_rate.is_some_and(|r| r != 44100) {
+            anyhow::bail!("ElevenLabs is asked for MP3 at 44100 Hz here, and for nothing else");
+        }
         // Use the standard ElevenLabs TTS endpoint with the cloned voice_id
-        let url = format!("{}/text-to-speech/{}", self.base_url, voice_id);
+        let voice = urlencoding::encode(voice_id);
+        let url = format!("{}/text-to-speech/{voice}", self.base_url);
 
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "text": text,
             "model_id": "eleven_multilingual_v2",
             "voice_settings": {
@@ -1900,6 +1969,9 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
                 "use_speaker_boost": true,
             }
         });
+        if options.speed != 1.0 {
+            body["voice_settings"]["speed"] = options.speed.into();
+        }
 
         let request = HttpRequest::post_json(&url, &body)?
             .header("xi-api-key", &self.api_key)
@@ -1940,29 +2012,36 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
             .context("Failed to list ElevenLabs voices")?;
 
         let json: serde_json::Value = response.json()?;
-        let voices = json["voices"]
+        let listed = json["voices"]
             .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        Some(ClonedVoiceProfile {
-                            voice_id: v["voice_id"].as_str()?.to_string(),
-                            provider: "elevenlabs".to_string(),
-                            name: v["name"].as_str().unwrap_or("Unknown").to_string(),
-                            created_at: chrono::Utc::now(), // API doesn't always return this
-                            quality_score: 0.8,             // ElevenLabs doesn't expose quality
-                            consent_given: true,
-                        })
-                    })
-                    .collect()
+            .context("ElevenLabs answered without a list of voices")?;
+        // The ones it offers to everybody come in the same list.
+        let ours = |v: &&serde_json::Value| {
+            !matches!(v["category"].as_str(), Some("premade" | "generated"))
+        };
+        let voices = listed
+            .iter()
+            .filter(ours)
+            .filter_map(|v| {
+                let created = v["created_at_unix"].as_i64();
+                Some(ClonedVoiceProfile {
+                    voice_id: v["voice_id"].as_str()?.to_string(),
+                    provider: "elevenlabs".to_string(),
+                    name: v["name"].as_str().unwrap_or("Unknown").to_string(),
+                    created_at: created
+                        .and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
+                        .unwrap_or(chrono::DateTime::UNIX_EPOCH),
+                    quality_score: 0.0,
+                    consent_given: false,
+                })
             })
-            .unwrap_or_default();
+            .collect();
 
         Ok(voices)
     }
 
     fn delete_cloned_voice(&self, voice_id: &ClonedVoiceId) -> Result<()> {
-        let url = format!("{}/voices/{}", self.base_url, voice_id);
+        let url = format!("{}/voices/{}", self.base_url, urlencoding::encode(voice_id));
 
         // El `?` de `.call()` hacia que un no-2xx fuera error, y eso NO se
         // puede perder: un borrado que contesta 404 y devuelve `Ok(())` es la
@@ -1992,35 +2071,127 @@ impl VoiceCloneProvider for ElevenLabsCloneProvider {
 // Coqui XTTS v2 Voice Cloning (local HTTP server)
 // ============================================================================
 
-/// Voice cloning via Coqui XTTS v2 local server.
+/// The recording that a voice is made from.
+struct VoiceReference {
+    /// What it was called when it was enrolled.
+    name: String,
+    /// A WAV file, or whatever [`XttsCloneProvider::store_reference`] was given.
+    audio: Vec<u8>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    /// 0.0 if it was not assessed.
+    quality: f32,
+}
+
+/// Voice cloning with XTTS v2, on a server of **this machine** that speaks the
+/// API of `xtts-api-server` (`POST /tts_to_audio/`).
 ///
-/// XTTS provides reference-based voice cloning: you pass a reference audio
-/// sample at synthesis time, and the model generates speech in that voice.
-/// No separate enrollment step is needed — the reference audio IS the voice.
+/// XTTS clones from a reference recording that it needs with every text.
+/// [`enroll`](VoiceCloneProvider::enroll) keeps the recording in memory, and
+/// each synthesis leaves it in a temporary file for the server to read and
+/// deletes it afterwards. What is enrolled is gone with the provider.
 ///
-/// Requires the Coqui TTS server running locally with XTTS v2 model loaded.
+/// Tested against a double and not against the real server. Until V660 it sent
+/// the recording inside a request to `/api/tts` that neither that server nor
+/// Coqui's own reads, and `enroll` threw it away.
 pub struct XttsCloneProvider {
     base_url: String,
-    /// Stored reference audio per voice name (in-memory cache).
-    /// In production, these should be encrypted at rest.
-    voice_references: std::collections::HashMap<String, Vec<u8>>,
+    language: String,
+    voices: std::sync::Mutex<std::collections::BTreeMap<String, VoiceReference>>,
     /// Maximum total bytes for reference cache (default 100MB).
     max_cache_bytes: usize,
+}
+
+/// A file that goes away with the value.
+struct TemporaryFile(std::path::PathBuf);
+
+impl TemporaryFile {
+    fn new(extension: &str, content: &[u8]) -> std::io::Result<Self> {
+        let tag = crate::unique_name::tag_at(crate::unique_name::now_nanos());
+        let path = std::env::temp_dir().join(format!("ai_voice_{tag}.{extension}"));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let file_of = Self(path);
+        std::io::Write::write_all(&mut file, content)?;
+        Ok(file_of)
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            log::warn!("A voice recording was left in {:?}: {e}", self.0);
+        }
+    }
 }
 
 impl XttsCloneProvider {
     /// Create with server URL.
     pub fn new(base_url: &str) -> Self {
         Self {
-            base_url: base_url.to_string(),
-            voice_references: std::collections::HashMap::new(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            language: "en".to_string(),
+            voices: Default::default(),
             max_cache_bytes: 100 * 1024 * 1024, // 100MB default
         }
     }
 
-    /// Create with default local URL (http://localhost:5002).
+    /// Create with the default URL of `xtts-api-server` (http://localhost:8020).
     pub fn local() -> Self {
-        Self::new("http://localhost:5002")
+        Self::new("http://localhost:8020")
+    }
+
+    /// The language of the texts, as XTTS writes it: `en` if it is not said,
+    /// `es`, `fr`, `de`...
+    pub fn with_language(mut self, language: &str) -> Self {
+        self.language = language.to_string();
+        self
+    }
+
+    fn voices(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, VoiceReference>> {
+        self.voices.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn keep(&self, voice_id: &str, voice: VoiceReference) -> Result<()> {
+        let mut voices = self.voices();
+        let others = voices.iter().filter(|(id, _)| id.as_str() != voice_id);
+        let total: usize = others.map(|(_, v)| v.audio.len()).sum();
+        if total + voice.audio.len() > self.max_cache_bytes {
+            anyhow::bail!(
+                "Reference cache full ({:.1}MB / {:.1}MB). Remove a voice first.",
+                total as f64 / 1_048_576.0,
+                self.max_cache_bytes as f64 / 1_048_576.0
+            );
+        }
+        voices.insert(voice_id.to_string(), voice);
+        Ok(())
+    }
+
+    /// Store the reference recording of a voice, a WAV file, under an
+    /// identifier of your own. [`enroll`](VoiceCloneProvider::enroll) already
+    /// does it for the voices it returns.
+    pub fn store_reference(&mut self, voice_id: &str, audio: Vec<u8>) -> Result<()> {
+        let known = self.voices().get(voice_id).map(|v| v.name.clone());
+        let voice = VoiceReference {
+            name: known.unwrap_or_else(|| voice_id.to_string()),
+            audio,
+            created_at: chrono::Utc::now(),
+            quality: 0.0,
+        };
+        self.keep(voice_id, voice)
+    }
+
+    /// Remove stored reference audio.
+    pub fn remove_reference(&mut self, voice_id: &str) -> bool {
+        self.voices().remove(voice_id).is_some()
+    }
+
+    /// Check if a reference is stored for a voice.
+    pub fn has_reference(&self, voice_id: &str) -> bool {
+        self.voices().contains_key(voice_id)
     }
 }
 
@@ -2028,29 +2199,29 @@ impl VoiceCloneProvider for XttsCloneProvider {
     fn enroll(
         &self,
         audio: &[u8],
-        _format: AudioFormat,
+        format: AudioFormat,
         name: &str,
-        _sample_rate: u32,
+        sample_rate: u32,
     ) -> Result<ClonedVoiceId> {
-        // XTTS doesn't have a separate enrollment — we store the reference
-        // audio locally and use it at synthesis time. The "voice_id" is
-        // just the name, and we keep the audio in memory.
-
-        // We can't mutate self here (trait is &self), so we return
-        // the name as voice_id. The caller should store the audio via
-        // store_reference() after enrollment.
+        let (audio, quality) = match format {
+            AudioFormat::Pcm => {
+                let quality = check_enrollment(audio, sample_rate)?;
+                (wav_of_pcm16(audio, sample_rate), quality)
+            }
+            AudioFormat::Wav => (audio.to_vec(), 0.0),
+            other => anyhow::bail!("XTTS takes the reference recording as WAV, and not {other:?}"),
+        };
         let voice_id = format!("xtts_{}", name.replace(' ', "_").to_lowercase());
-
-        // Validate audio quality
-        let (quality, warnings) = assess_enrollment_quality(audio, 16000);
-        if quality < 0.3 {
-            anyhow::bail!(
-                "Audio quality too low ({:.0}%): {}",
-                quality * 100.0,
-                warnings.join("; ")
-            );
+        if self.has_reference(&voice_id) {
+            anyhow::bail!("There is already a voice '{voice_id}': delete it first");
         }
-
+        let voice = VoiceReference {
+            name: name.to_string(),
+            audio,
+            created_at: chrono::Utc::now(),
+            quality,
+        };
+        self.keep(&voice_id, voice)?;
         Ok(voice_id)
     }
 
@@ -2058,114 +2229,78 @@ impl VoiceCloneProvider for XttsCloneProvider {
         &self,
         text: &str,
         voice_id: &ClonedVoiceId,
-        _options: &SynthesisOptions,
+        options: &SynthesisOptions,
     ) -> Result<SynthesisResult> {
-        // Get stored reference audio
-        let reference = self.voice_references.get(voice_id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "No reference audio for voice '{}'. Call store_reference() first.",
-                voice_id
-            )
-        })?;
-
-        // XTTS v2 API: POST /api/tts with speaker_wav as base64
-        let url = format!("{}/api/tts", self.base_url);
-
-        let reference_b64 = base64_encode(reference);
-
+        if options.speed != 1.0 || options.sample_rate.is_some() {
+            anyhow::bail!("XTTS answers a WAV at its own speed and sample rate, and takes neither");
+        }
+        let reference = {
+            let voices = self.voices();
+            let voice = voices.get(voice_id).ok_or_else(|| {
+                anyhow::anyhow!("There is no voice '{voice_id}': it has to be enrolled first")
+            })?;
+            TemporaryFile::new("wav", &voice.audio).context("Failed to write the reference")?
+        };
         let body = serde_json::json!({
             "text": text,
-            "speaker_wav": reference_b64,
-            "language": "en"
+            "speaker_wav": reference.0,
+            "language": self.language,
         });
 
-        let request = HttpRequest::post_json(&url, &body)?.timeout(Duration::from_secs(60));
+        let url = format!("{}/tts_to_audio/", self.base_url);
+        let request = HttpRequest::post_json(&url, &body)?.timeout(Duration::from_secs(300));
         let mut response = UreqClient
             .send_streaming(&request)
-            .context("Failed to call XTTS v2 TTS API")?;
+            .context("Failed to call the XTTS server")?;
         response
             .error_for_status()
-            .context("Failed to call XTTS v2 TTS API")?;
+            .context("Failed to call the XTTS server")?;
 
         let mut audio = Vec::new();
         response
             .body
             .read_to_end(&mut audio)
             .context("Failed to read XTTS audio response")?;
+        let (sample_rate, duration_secs) =
+            wav_facts(&audio).context("The XTTS server did not answer with a WAV file")?;
 
         Ok(SynthesisResult {
             audio,
             format: AudioFormat::Wav,
-            duration_secs: 0.0,
-            sample_rate: 22050,
+            duration_secs,
+            sample_rate,
         })
     }
 
     fn list_cloned_voices(&self) -> Result<Vec<ClonedVoiceProfile>> {
-        Ok(self
-            .voice_references
-            .keys()
-            .map(|id| ClonedVoiceProfile {
-                voice_id: id.clone(),
-                provider: "xtts".to_string(),
-                name: id.replace("xtts_", "").replace('_', " "),
-                created_at: chrono::Utc::now(),
-                quality_score: 0.7,
-                consent_given: true,
-            })
-            .collect())
+        let voices = self.voices();
+        let profiles = voices.iter().map(|(id, voice)| ClonedVoiceProfile {
+            voice_id: id.clone(),
+            provider: "xtts".to_string(),
+            name: voice.name.clone(),
+            created_at: voice.created_at,
+            quality_score: voice.quality,
+            consent_given: false,
+        });
+        Ok(profiles.collect())
     }
 
-    fn delete_cloned_voice(&self, _voice_id: &ClonedVoiceId) -> Result<()> {
-        // Can't mutate self in trait method — deletion should be done
-        // via remove_reference() on the concrete type
-        Ok(())
+    fn delete_cloned_voice(&self, voice_id: &ClonedVoiceId) -> Result<()> {
+        match self.voices().remove(voice_id) {
+            Some(_) => Ok(()),
+            None => anyhow::bail!("There is no voice '{voice_id}' to delete"),
+        }
     }
 
     fn is_available(&self) -> bool {
-        // Eran DOS peticiones unidas por `||`, y el `||` existia solo porque
-        // con `ureq` un 404 era `Err`: si `/api/tts` contestaba 404 --- que es
-        // lo normal ante un GET --- habia que preguntarle a la raiz por si
-        // acaso. Detras del puerto el 404 es un `Ok`, asi que la primera ya
-        // responde la pregunta y la segunda no puede decir nada nuevo.
-        //
-        // Una peticion menos por sondeo, y una rama menos que mantener.
-        UreqClient
-            .send(
-                &HttpRequest::get(format!("{}/api/tts", self.base_url))
-                    .timeout(Duration::from_secs(2)),
-            )
-            .is_ok()
+        let request = HttpRequest::get(format!("{}/speakers_list", self.base_url))
+            .timeout(Duration::from_secs(2));
+        // Another server on that port answers too, and it is not this one.
+        UreqClient.send(&request).is_ok_and(|r| r.is_success())
     }
 
     fn clone_provider_name(&self) -> &str {
         "Coqui XTTS v2 (local)"
-    }
-}
-
-impl XttsCloneProvider {
-    /// Store reference audio for a voice (call after enroll()).
-    pub fn store_reference(&mut self, voice_id: &str, audio: Vec<u8>) -> Result<()> {
-        let total: usize = self.voice_references.values().map(|v| v.len()).sum();
-        if total + audio.len() > self.max_cache_bytes {
-            anyhow::bail!(
-                "Reference cache full ({:.1}MB / {:.1}MB). Remove a voice first.",
-                total as f64 / 1_048_576.0,
-                self.max_cache_bytes as f64 / 1_048_576.0
-            );
-        }
-        self.voice_references.insert(voice_id.to_string(), audio);
-        Ok(())
-    }
-
-    /// Remove stored reference audio.
-    pub fn remove_reference(&mut self, voice_id: &str) -> bool {
-        self.voice_references.remove(voice_id).is_some()
-    }
-
-    /// Check if a reference is stored for a voice.
-    pub fn has_reference(&self, voice_id: &str) -> bool {
-        self.voice_references.contains_key(voice_id)
     }
 }
 
@@ -3162,6 +3297,125 @@ mod tests {
         let result = provider.enroll(&bytes, AudioFormat::Pcm, "Good Voice", 16000);
         assert!(result.is_ok());
         assert!(result.unwrap().starts_with("xtts_"));
+    }
+
+    /// Five seconds of something loud enough, in raw samples.
+    fn recording() -> Vec<u8> {
+        let samples = (0..80000).map(|i| ((i % 100) as i16 * 300) - 15000);
+        samples.flat_map(i16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn an_enrolled_voice_speaks() {
+        let server = crate::http_client::MockHttpServer::start();
+        let xtts = XttsCloneProvider::new(&server.url()).with_language("es");
+        let pcm = recording();
+        let id = xtts
+            .enroll(&pcm, AudioFormat::Pcm, "Ana Mar", 16000)
+            .unwrap();
+        // Half a second of answer, at a rate that the double can write as text.
+        let answer = wav_of_pcm16(&[0; 8224], 8224);
+        server.enqueue_text(200, std::str::from_utf8(&answer).unwrap());
+        let options = SynthesisOptions::default();
+        let said = xtts.synthesize_cloned("hola", &id, &options).unwrap();
+        assert_eq!((said.sample_rate, said.duration_secs), (8224, 0.5));
+        assert_eq!(said.format, AudioFormat::Wav);
+
+        let (method, path, body) = server.last_request().unwrap();
+        assert_eq!((method.as_str(), path.as_str()), ("POST", "/tts_to_audio/"));
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (&body["text"], &body["language"]),
+            (&"hola".into(), &"es".into())
+        );
+        let file = std::path::Path::new(body["speaker_wav"].as_str().unwrap());
+        assert!(file.is_absolute() && file.extension().is_some_and(|e| e == "wav"));
+        assert!(!file.exists(), "the recording was left behind");
+
+        let voices = xtts.list_cloned_voices().unwrap();
+        assert_eq!(voices[0].name, "Ana Mar");
+        assert!(voices[0].quality_score > 0.3 && !voices[0].consent_given);
+        assert!(xtts
+            .enroll(&pcm, AudioFormat::Pcm, "ana mar", 16000)
+            .is_err());
+        xtts.delete_cloned_voice(&id).unwrap();
+        assert!(xtts.delete_cloned_voice(&id).is_err());
+        assert!(xtts.synthesize_cloned("hola", &id, &options).is_err());
+    }
+
+    #[test]
+    fn what_xtts_does_not_apply_or_answer_is_an_error() {
+        let server = crate::http_client::MockHttpServer::start();
+        let xtts = XttsCloneProvider::new(&server.url());
+        assert!(!xtts.is_available(), "a 404 is another server");
+        let id = xtts
+            .enroll(&recording(), AudioFormat::Pcm, "a", 16000)
+            .unwrap();
+        let fast = SynthesisOptions::default().with_speed(1.5);
+        assert!(xtts.synthesize_cloned("hi", &id, &fast).is_err());
+        assert!(xtts.enroll(b"ID3", AudioFormat::Mp3, "b", 16000).is_err());
+        server.enqueue_text(200, "{\"error\":\"no model\"}");
+        let options = SynthesisOptions::default();
+        assert!(xtts.synthesize_cloned("hi", &id, &options).is_err());
+    }
+
+    #[test]
+    fn samples_are_uploaded_as_the_file_they_are_said_to_be() {
+        let server = crate::http_client::MockHttpServer::start();
+        let labs = ElevenLabsCloneProvider::new("k").with_base_url(&server.url());
+        server.enqueue_text(200, r#"{"voice_id":"v1"}"#);
+        let id = labs
+            .enroll(&recording(), AudioFormat::Pcm, "Ana", 16000)
+            .unwrap();
+        assert_eq!(id, "v1");
+        let (_, _, body) = server.last_request().unwrap();
+        assert!(body.contains("sample.wav") && body.contains("WAVEfmt "));
+        server.enqueue_text(200, r#"{"voice_id":"v2"}"#);
+        labs.enroll(b"ID3", AudioFormat::Mp3, "Ana", 0).unwrap();
+        let (_, _, body) = server.last_request().unwrap();
+        assert!(body.contains("sample.mp3") && !body.contains("audio/wav"));
+
+        // An identifier is one step of the address, whatever it says.
+        server.enqueue_text(200, "audio");
+        let fast = SynthesisOptions::default().with_speed(1.1);
+        let evil = "../voices/v1".to_string();
+        labs.synthesize_cloned("hi", &evil, &fast).unwrap();
+        let (_, path, body) = server.last_request().unwrap();
+        assert_eq!(path, "/text-to-speech/..%2Fvoices%2Fv1");
+        assert!(body.contains("\"speed\":1.1"), "{body}");
+        let wav = SynthesisOptions::default().with_format(AudioFormat::Wav);
+        assert!(labs.synthesize_cloned("hi", &id, &wav).is_err());
+    }
+
+    #[test]
+    fn a_list_says_what_the_provider_says_and_no_more() {
+        let server = crate::http_client::MockHttpServer::start();
+        let labs = ElevenLabsCloneProvider::new("k").with_base_url(&server.url());
+        let list = serde_json::json!({"voices": [
+            {"voice_id": "a", "name": "Rachel", "category": "premade"},
+            {"voice_id": "b", "name": "Ana", "category": "cloned", "created_at_unix": 1_700_000_000},
+            {"voice_id": "c", "name": "Eva", "category": "cloned"},
+        ]});
+        server.enqueue_json(200, list);
+        let voices = labs.list_cloned_voices().unwrap();
+        let ids: Vec<_> = voices.iter().map(|v| v.voice_id.as_str()).collect();
+        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(voices[0].created_at.timestamp(), 1_700_000_000);
+        assert_eq!(voices[1].created_at.timestamp(), 0);
+        assert!(voices
+            .iter()
+            .all(|v| v.quality_score == 0.0 && !v.consent_given));
+        server.enqueue_text(200, "{}");
+        assert!(labs.list_cloned_voices().is_err());
+    }
+
+    #[test]
+    fn the_loudest_sample_can_be_assessed() {
+        let bytes: Vec<u8> = [i16::MIN; 100]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        assess_enrollment_quality(&bytes, 16000);
     }
 
     #[test]

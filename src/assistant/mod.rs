@@ -477,6 +477,10 @@ pub struct AiAssistant {
     #[cfg(feature = "advanced-memory")]
     procedural: ProceduralMemory,
 
+    /// The voices enrolled with XTTS, which has no memory of its own.
+    #[cfg(feature = "audio")]
+    xtts_voices: std::sync::OnceLock<crate::speech::XttsCloneProvider>,
+
     /// Optional LLM enhancer for improving pipeline quality.
     /// When set, modules like intent classification, entity extraction,
     /// and response quality scoring can use LLM calls for better results.
@@ -719,6 +723,8 @@ impl AiAssistant {
             #[cfg(feature = "advanced-memory")]
             procedural: ProceduralMemory::new(),
 
+            #[cfg(feature = "audio")]
+            xtts_voices: std::sync::OnceLock::new(),
             llm_enhancer: None,
 
             context_budget_config: crate::context_budget::ContextBudgetConfig::default(),

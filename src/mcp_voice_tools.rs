@@ -331,7 +331,7 @@ pub fn register_voice_clone_tools(
                             "voice_id": v.voice_id,
                             "name": v.name,
                             "provider": v.provider,
-                            "quality_score": v.quality_score,
+                            "quality_score": (v.quality_score > 0.0).then_some(v.quality_score),
                         })
                     })
                     .collect();

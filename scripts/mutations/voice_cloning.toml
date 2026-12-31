@@ -1,0 +1,101 @@
+# El clonado de voz guarda la voz, habla con un servidor que existe y no inventa.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/voice_cloning.toml
+
+features = "full,audio"
+filter = "speech::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/speech.rs"
+invariant = "la voz inscrita se guarda"
+before = '''        self.keep(&voice_id, voice)?;
+'''
+after = '''        let _ = voice;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/speech.rs"
+invariant = "la grabacion no se queda en el disco"
+before = '''if let Err(e) = std::fs::remove_file(&self.0) {'''
+after = '''if let Err(e) = std::fs::metadata(&self.0) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/speech.rs"
+invariant = "borrar lo que no esta es un error"
+before = '''            None => anyhow::bail!("There is no voice '{voice_id}' to delete"),'''
+after = '''            None => Ok(()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/speech.rs"
+invariant = "un nombre repetido no pisa la voz"
+before = '''        if self.has_reference(&voice_id) {
+            anyhow::bail!("There is already'''
+after = '''        if false {
+            anyhow::bail!("There is already'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/speech.rs"
+invariant = "las muestras se suben como WAV"
+before = '''                (wrapped.as_slice(), AudioFormat::Wav)'''
+after = '''                (audio, AudioFormat::Wav)'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/speech.rs"
+invariant = "el identificador es un solo paso de la ruta"
+before = '''let voice = urlencoding::encode(voice_id);
+'''
+after = '''let voice = voice_id;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/speech.rs"
+invariant = "la velocidad se manda"
+before = '''            body["voice_settings"]["speed"] = options.speed.into();
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/speech.rs"
+invariant = "las voces de todos no son clonadas"
+before = '''Some("premade" | "generated")'''
+after = '''Some("generated")'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/speech.rs"
+invariant = "otro servidor en el puerto no es este"
+before = '''UreqClient.send(&request).is_ok_and(|r| r.is_success())'''
+after = '''UreqClient.send(&request).is_ok()'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/speech.rs"
+invariant = "la muestra mas fuerte no rompe la cuenta"
+before = '''.filter(|s| s.unsigned_abs() < silence_threshold)'''
+after = '''.filter(|s| (s.abs() as u16) < silence_threshold)'''
+occurrences = 1
+
+[[mutation]]
+id = "M11"
+file = "src/speech.rs"
+invariant = "lo que no es un WAV no es una voz"
+before = '''wav_facts(&audio).context("The XTTS server did not answer with a WAV file")?'''
+after = '''wav_facts(&audio).unwrap_or((24000, 0.0))'''
+occurrences = 1

@@ -4324,7 +4324,7 @@ Solves the "Mordor vs Alps" problem: keyword-relevant but topic-irrelevant chunk
 
 ## 237. Voice Cloning Infrastructure
 
-`VoiceCloneProvider` trait abstracts voice cloning across providers: `enroll(audio, name) → ClonedVoiceId`, `synthesize_cloned(text, voice_id, options) → SynthesisResult`, `list_cloned_voices()`, `delete_cloned_voice()`. Two implementations: `ElevenLabsCloneProvider` (cloud, Instant Voice Clone API with multipart upload, ~1min audio needed) and `XttsCloneProvider` (local Coqui XTTS v2 HTTP server, reference audio at synthesis time, ~6s audio needed). `assess_enrollment_quality()` checks duration (min 3s), RMS level, silence ratio — rejects below 30% quality. `ClonedVoiceProfile` stores voice_id, provider, name, creation time, quality score, consent flag.
+`VoiceCloneProvider` trait abstracts voice cloning across providers: `enroll(audio, name) → ClonedVoiceId`, `synthesize_cloned(text, voice_id, options) → SynthesisResult`, `list_cloned_voices()`, `delete_cloned_voice()`. Two implementations: `ElevenLabsCloneProvider` (cloud, Instant Voice Clone API with multipart upload, ~1min audio needed) and `XttsCloneProvider` (`xtts-api-server` on the same machine, which reads the reference recording at each synthesis; ~6s audio needed; tested against a double, not against the real server). `assess_enrollment_quality()` checks duration (min 3s), RMS level, silence ratio — rejects below 30% quality. `ClonedVoiceProfile` stores voice_id, provider, name, creation time, quality score, consent flag; what the provider does not say is 1970, 0.0 and `false`, and not a guess.
 
 ## 238. Speaker Diarization
 
