@@ -61,6 +61,7 @@ const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_TICK_SECS: u64 = 30;
 
 /// Max iterations of inner embedded-poll loop before giving up.
+#[cfg(feature = "full")]
 const EMBEDDED_MAX_POLL_SECS: u64 = 600;
 
 // =============================================================================
@@ -74,6 +75,8 @@ struct JobsFile {
     jobs: Vec<JobConfig>,
 }
 
+// Only the embedded runtime uses it, and it has to be read in any build.
+#[cfg_attr(not(feature = "full"), allow(dead_code))]
 #[derive(Debug, Deserialize, Clone)]
 struct AssistantConfig {
     provider: String,
@@ -576,13 +579,7 @@ mod embedded {
 // Stub so the non-full build compiles uniformly.
 #[cfg(not(feature = "full"))]
 mod embedded {
-    use super::*;
     pub struct EmbeddedRuntime;
-    impl EmbeddedRuntime {
-        pub fn new(_cfg: &AssistantConfig) -> Result<Self, String> {
-            Err("embedded runtime requires --features full".to_string())
-        }
-    }
 }
 
 // =============================================================================
@@ -755,6 +752,7 @@ fn cmd_run(path: &str) -> Result<(), String> {
     for jc in file.jobs {
         let meta = JobMeta {
             runtime: jc.runtime,
+            #[cfg(feature = "full")]
             session_id: jc.session_id.clone(),
             timeout_secs: jc.timeout_secs.unwrap_or(DEFAULT_SHELL_TIMEOUT_SECS),
             action: jc.action.clone(),
@@ -861,6 +859,7 @@ fn cmd_run(_path: &str) -> Result<(), String> {
 #[derive(Clone)]
 struct JobMeta {
     runtime: JobRuntime,
+    #[cfg(feature = "full")]
     session_id: Option<String>,
     timeout_secs: u64,
     action: ActionConfig,

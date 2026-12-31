@@ -6,7 +6,7 @@
 
 #[cfg(test)]
 mod tests {
-    use super::super::agent_config::{EvalAgentConfig, MultiModelGenerator};
+    use super::super::agent_config::MultiModelGenerator;
     use super::super::dataset::*;
     use super::super::runner::ModelIdentifier;
     use super::super::scoring::{DefaultScorer, ProblemScorer};
@@ -108,27 +108,6 @@ mod tests {
                 ),
             ],
         )
-    }
-
-    fn make_categorized_problems() -> (BenchmarkDataset, HashMap<String, Subtask>) {
-        let ds = make_mixed_dataset();
-        let mut tags = HashMap::new();
-        for i in 1..=3 {
-            tags.insert(format!("fc/know/{}", i), Subtask::InformationGathering);
-        }
-        for i in 1..=3 {
-            tags.insert(format!("fc/math/{}", i), Subtask::ReasoningChain);
-        }
-        for i in 1..=2 {
-            tags.insert(format!("fc/code/{}", i), Subtask::CodeGeneration);
-        }
-        for i in 1..=2 {
-            tags.insert(
-                format!("fc/entity/{}", i),
-                Subtask::Custom("EntityQuery".into()),
-            );
-        }
-        (ds, tags)
     }
 
     /// Mock generator that returns appropriate answers based on prompt content.
@@ -1910,6 +1889,7 @@ mod tests {
         feature = "embeddings"
     ))]
     mod full_stack_tests {
+        use super::super::super::agent_config::EvalAgentConfig;
         use super::*;
         use crate::advanced_memory::{Episode, EpisodicStore, ProceduralStore, Procedure};
         use crate::embeddings::{EmbeddingConfig, LocalEmbedder};
@@ -1920,6 +1900,27 @@ mod tests {
             Agent, AgentOrchestrator, AgentRole, OrchestrationStrategy, SharedContext,
         };
         use crate::vector_db::{DistanceMetric, InMemoryVectorDb, VectorDb, VectorDbConfig};
+
+        fn make_categorized_problems() -> (BenchmarkDataset, HashMap<String, Subtask>) {
+            let ds = make_mixed_dataset();
+            let mut tags = HashMap::new();
+            for i in 1..=3 {
+                tags.insert(format!("fc/know/{}", i), Subtask::InformationGathering);
+            }
+            for i in 1..=3 {
+                tags.insert(format!("fc/math/{}", i), Subtask::ReasoningChain);
+            }
+            for i in 1..=2 {
+                tags.insert(format!("fc/code/{}", i), Subtask::CodeGeneration);
+            }
+            for i in 1..=2 {
+                tags.insert(
+                    format!("fc/entity/{}", i),
+                    Subtask::Custom("EntityQuery".into()),
+                );
+            }
+            (ds, tags)
+        }
 
         #[test]
         fn test_full_stack_integration() {
