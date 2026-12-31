@@ -1,8 +1,7 @@
 //! `ai_skills` — Skill Forge auditor CLI.
 //!
 //! Inspect, verify, and audit skills registered by the Skill Forge subsystem.
-//! All operations are read-only — this binary never mutates the skill store
-//! (see feedback memory `feedback_auditable_subsystems`).
+//! All operations are read-only — this binary never mutates the skill store.
 //!
 //! # Usage
 //!

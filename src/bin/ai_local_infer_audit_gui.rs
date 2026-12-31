@@ -5,7 +5,7 @@
 //!
 //! Read-only audit of JSONL log files written by `ai_local_infer`.
 //! Shows: list of log files, per-record table, SLO summary panel.
-//! Per memory rule `feedback_auditable_subsystems`.
+//! What keeps records has a program to look at them.
 
 #![cfg(feature = "gui-local-inference")]
 

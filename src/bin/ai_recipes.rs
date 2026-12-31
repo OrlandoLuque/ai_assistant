@@ -1,8 +1,7 @@
 //! `ai_recipes` — Recipes auditor CLI.
 //!
 //! Inspect, validate, and audit recipe definitions discovered under the
-//! standard recipe roots. Read-only — never mutates recipes
-//! (per memory rule `feedback_auditable_subsystems`).
+//! standard recipe roots. Read-only — never mutates recipes.
 //!
 //! # Usage
 //!

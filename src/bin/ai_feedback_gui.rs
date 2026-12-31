@@ -4,7 +4,7 @@
 //! replays events into per-sink + drop-reason aggregates, and shows ledger
 //! chain integrity at a glance.
 //!
-//! Read-only by design (see `feedback_auditable_subsystems`).
+//! Read-only by design: an auditor changes nothing.
 //!
 //! Build: `cargo build --release --bin ai_feedback_gui \
 //!   --features "feedback-loop gui-pro"`.

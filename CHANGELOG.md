@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v673 (2027-01-01) - V789: los comentarios citaban notas que nadie mas puede abrir (0.2.756)
+
+Trece ficheros de codigo y uno de documentacion remitian a la memoria privada de quien los escribio.
+
+### Que cambia
+
+- Dicen la regla en lugar del nombre de la nota.
+
+### Lo que NO es
+
+No cambia ningun comportamiento. Los documentos historicos `IMPROVEMENTS_V*` se dejan como estan.
+
+**Verificacion:** El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v672 (2027-01-01) - V788: quien decia que no estaba contento contaba como contento (0.2.755)
 
 Una palabra negada valia la mitad, y la mitad bastaba para ganar. Las negaciones eran solo inglesas, y del espanol habia pocas palabras y solo en masculino.

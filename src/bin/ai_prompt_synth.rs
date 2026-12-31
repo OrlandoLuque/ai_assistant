@@ -1,7 +1,7 @@
 //! `ai_prompt_synth` — Prompt Synthesis auditor CLI.
 //!
 //! Inspect the fragment-synthesis ledger produced by `FragmentLedger`.
-//! Read-only by design (see `feedback_auditable_subsystems`).
+//! Read-only by design: an auditor changes nothing.
 //!
 //! # Usage
 //!

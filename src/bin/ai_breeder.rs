@@ -1,6 +1,6 @@
 //! `ai_breeder` — PromptBreeder V97 auditor CLI.
 //!
-//! Read-only by design (see `feedback_auditable_subsystems`). Inspects the
+//! Read-only by design: an auditor changes nothing. Inspects the
 //! checkpoint files (`*.ckpt`) and ledger JSONL files produced by a
 //! `PromptBreeder` run.
 //!

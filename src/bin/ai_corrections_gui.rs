@@ -5,8 +5,7 @@
 //!
 //! The companion to `ai_corrections`. Shows the work the engine could **not**
 //! make correct: why each attempt failed, and the artifact exactly as produced.
-//! Per memory rule `feedback_auditable_subsystems`, and promised by the
-//! `self_correction` module docs since V98.
+//! The `self_correction` module docs had promised it since V98.
 //!
 //! Read-mostly: the only mutation is resolving an item, which moves it to
 //! `resolved/` rather than deleting it — the record of what an agent could not

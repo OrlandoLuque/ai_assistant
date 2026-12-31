@@ -5,7 +5,7 @@
 //!
 //! Read-only audit of recipes discovered under a chosen directory.
 //! Shows: list, metadata, steps, sub-recipe call graph, validation
-//! results. Per memory rule `feedback_auditable_subsystems`.
+//! results.
 
 use ai_assistant::{
     discover_recipes, validate_recipe, Recipe, RecipeConfig, RecipeRegistry, StepKind,

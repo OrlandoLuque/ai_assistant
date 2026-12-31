@@ -10,9 +10,8 @@
 * **Minor / major releases** — only when a documented breaking
   change is shipped, following `docs/FEATURE_LIFECYCLE.md`.
 
-The default policy in this repo is patch-level bumps (see
-`memory/feedback_versioning.md`); skip minor/major unless the
-change actually warrants it.
+The default policy in this repo is patch-level bumps; skip
+minor/major unless the change actually warrants it.
 
 ## Pre-flight
 
@@ -57,8 +56,7 @@ If you skipped the V cycle's CHANGELOG update, do that first.
    - `ai_assistant-vX.Y.Z-x86_64-pc-windows-msvc.zip` (+ sidecars)
    - `ai_assistant.cdx.json`, `ai_assistant.cdx.xml`
 
-   Per `memory/feedback_release_always_include_binaries.md`, a
-   release without the binary archives + SHA-256 sidecars is **not
+   A release without the binary archives + SHA-256 sidecars is **not
    shipped** — re-run the workflow.
 
 ## Verifying a release

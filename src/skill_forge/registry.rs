@@ -58,8 +58,8 @@ impl fmt::Display for SkillVersion {
 // Execution mode
 // =============================================================================
 
-/// How a skill is executed. Two modes only — no additional runtime by design
-/// (see feedback memory `feedback_minimize_execution_modes`).
+/// How a skill is executed. Two modes only, by design: one more runtime for a rare case
+/// is one more to keep and to secure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SkillMode {

@@ -1,6 +1,6 @@
 //! `ai_feedback` — Feedback-Loop auditor CLI.
 //!
-//! Read-only by design (see `feedback_auditable_subsystems`). Inspects the
+//! Read-only by design: an auditor changes nothing. Inspects the
 //! `DispatchLedger` / `RetractionLedger` JSONL files produced by the
 //! `FeedbackDispatcher`.
 //!

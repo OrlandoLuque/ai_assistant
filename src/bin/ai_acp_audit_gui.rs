@@ -5,7 +5,7 @@
 //!
 //! Read-only audit of JSONL log files written by `ai_acp serve`.
 //! Shows: list of log files, per-record table, SLO summary panel,
-//! per-session aggregates. Per memory rule `feedback_auditable_subsystems`.
+//! per-session aggregates. What keeps records has a program to look at them.
 
 #![cfg(feature = "gui-acp")]
 

@@ -4,7 +4,7 @@
 //! ledger JSONL file, displays run summary, population table, lineage DAG
 //! sizing, ledger chain integrity, and a tail of raw events.
 //!
-//! Read-only by design (see `feedback_auditable_subsystems`).
+//! Read-only by design: an auditor changes nothing.
 //!
 //! Build: `cargo build --release --bin ai_breeder_gui \
 //!   --features "prompt-breeder gui-pro"`.

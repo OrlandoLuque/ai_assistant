@@ -4,7 +4,7 @@
 //! file, replays the event stream into a per-cluster + per-arm summary, and
 //! renders it alongside ledger chain integrity.
 //!
-//! Read-only by design (see `feedback_auditable_subsystems`).
+//! Read-only by design: an auditor changes nothing.
 //!
 //! Build: `cargo build --release --bin ai_prompt_synth_gui \
 //!   --features "prompt-synthesis gui-pro"`.
