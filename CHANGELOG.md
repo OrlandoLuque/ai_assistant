@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v590 (2026-12-31) - V706: el cliente MCP no reintentaba, no pedia el token y tomaba por inofensiva una herramienta que no lo es (0.2.673)
+
+`max_retries` se aplica cuando no contesta nadie o la respuesta es 429, 502, 503 o 504. Una llamada a una herramienta no se repite nunca: puede haberse hecho.
+
+### Que cambia
+
+- Con credenciales OAuth y sin token, `connect` lo pide a `token_url`. Si no se lo dan es un error: antes se conectaba sin credencial.
+- Los avisos de una herramienta se leian con otro nombre (`readOnly` en vez de `readOnlyHint`), asi que ninguna salia como destructiva. Sin aviso vale lo peor, como dice el protocolo.
+- Tambien manda `notifications/initialized`, lee las respuestas en `text/event-stream` y rechaza una version que no conoce.
+
+### Lo que NO es
+
+La version por defecto era `2025-11-05`, que no se ha publicado nunca: ahora es la del servidor de la biblioteca.
+
+**Verificacion:** 8 mutaciones (`mcp_client_as_declared`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v589 (2026-12-31) - V705: las sondas de salud del cluster estaban en la documentacion y en ninguna ruta (0.2.672)
 
 `/health/ready`, `/health/live` y `/debug/cluster` no existian: una sonda apuntada ahi veia un 404. Ahora estan en `ai_cluster_node`.

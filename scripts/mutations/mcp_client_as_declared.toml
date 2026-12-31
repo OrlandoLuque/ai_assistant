@@ -1,0 +1,72 @@
+# El cliente MCP repite lo que se puede repetir, pide el token que le falta y lee los avisos de cada herramienta.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_client_as_declared.toml
+
+features = "full"
+filter = "mcp_client"
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_client.rs"
+invariant = "una herramienta no se repite"
+before = '''        let repeats = if method == "tools/call" {
+            0'''
+after = '''        let repeats = if method == "tools/call" {
+            self.config.max_retries'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_client.rs"
+invariant = "un 503 se repite"
+before = '''matches!(response.status, 429 | 502 | 503 | 504)'''
+after = '''matches!(response.status, 429)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_client.rs"
+invariant = "sin token no hay conexion"
+before = '''        self.granted = self.ask_for_token()?;'''
+after = '''        self.granted = self.ask_for_token().ok().flatten();'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/mcp_client.rs"
+invariant = "el token dado se usa"
+before = '''token.as_ref().or(self.granted.as_ref())'''
+after = '''token.as_ref()'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/mcp_client.rs"
+invariant = "otra version no es la nuestra"
+before = '''theirs.filter(|version| !ours.contains(version))'''
+after = '''theirs.filter(|_| false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/mcp_client.rs"
+invariant = "la respuesta es la de su peticion"
+before = '''        .find(|message| message.get("id") == Some(id))'''
+after = '''        .next()'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/mcp_client.rs"
+invariant = "sin aviso puede destruir"
+before = '''hint("destructiveHint", true)'''
+after = '''hint("destructiveHint", false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/mcp_client.rs"
+invariant = "se dice que ha empezado"
+before = '''        match said.and_then(|request| self.send(&request)) {'''
+after = '''        match said.map(|_| HttpResponse { status: 202, headers: Vec::new(), body: Vec::new() }) {'''
+occurrences = 1

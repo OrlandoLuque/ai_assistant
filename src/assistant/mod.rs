@@ -2765,6 +2765,10 @@ ws ::= " "*"#;
         for (id, result) in answers.into_iter().enumerate() {
             let answer = serde_json::json!({ "jsonrpc": "2.0", "id": id + 1, "result": result });
             server.enqueue_json(200, answer);
+            if id == 0 {
+                // The client says it has started, and that has no answer.
+                server.enqueue_text(202, "");
+            }
         }
         server
     }

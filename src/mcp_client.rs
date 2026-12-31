@@ -14,7 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::McpClientError;
-use crate::http_client::{no_answer, HttpClient, HttpRequest, HttpResponse, NoAnswer, UreqClient};
+use crate::http_client::{
+    no_answer, HttpClient, HttpMethod, HttpRequest, HttpResponse, NoAnswer, UreqClient,
+};
+use crate::mcp_protocol::{MCP_VERSION, MCP_VERSION_PREVIOUS};
 
 // =============================================================================
 // Configuration types
@@ -28,7 +31,8 @@ pub enum McpClientAuth {
     None,
     /// Bearer token authentication (e.g. API key).
     BearerToken(String),
-    /// OAuth 2.0 client credentials flow.
+    /// OAuth 2.0 client credentials flow. Without `token`, each
+    /// [`connect`](RemoteMcpClient::connect) asks `token_url` for one.
     OAuth {
         client_id: String,
         client_secret: String,
@@ -69,7 +73,9 @@ pub struct McpClientConfig {
     pub auth: McpClientAuth,
     /// Request timeout in milliseconds.
     pub timeout_ms: u64,
-    /// Maximum number of retry attempts for recoverable errors.
+    /// How many times a request is repeated when nobody answered it, or when the
+    /// answer was 429, 502, 503 or 504. A tool call is never repeated: it may have
+    /// been carried out, and only its answer lost.
     pub max_retries: usize,
     /// MCP protocol version to negotiate.
     pub protocol_version: String,
@@ -93,7 +99,7 @@ impl Default for McpClientConfig {
             auth: McpClientAuth::None,
             timeout_ms: 30000,
             max_retries: 3,
-            protocol_version: "2025-11-05".to_string(),
+            protocol_version: MCP_VERSION.to_string(),
             client_info: ClientInfo::default(),
         }
     }
@@ -298,6 +304,22 @@ pub struct RemoteMcpClient {
     /// Monotonically increasing request ID counter for JSON-RPC requests.
     next_id: AtomicU64,
     transport: Arc<dyn HttpClient>,
+    /// The token `token_url` gave in the last connection.
+    granted: Option<String>,
+}
+
+/// The answer to the request `id` among the events of a stream, where the server may
+/// put messages of its own before it.
+fn answer_in_events(body: &[u8], id: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let text = String::from_utf8_lossy(body).replace("\r\n", "\n");
+    text.split("\n\n")
+        .filter_map(|event| {
+            let lines = event.lines().filter_map(|line| line.strip_prefix("data:"));
+            let data: Vec<_> = lines.map(|l| l.strip_prefix(' ').unwrap_or(l)).collect();
+            serde_json::from_str::<serde_json::Value>(&data.join("\n")).ok()
+        })
+        .find(|message| message.get("id") == Some(id))
+        .ok_or_else(|| "a stream of events without the answer".to_string())
 }
 
 /// Without the configuration, which has the token in it.
@@ -328,6 +350,7 @@ impl RemoteMcpClient {
             simulated: false,
             next_id: AtomicU64::new(1),
             transport: Arc::new(UreqClient),
+            granted: None,
         }
     }
 
@@ -366,6 +389,7 @@ impl RemoteMcpClient {
 
     /// Attempt a real MCP initialize handshake over HTTP.
     fn try_real_connect(&mut self) -> Result<(), McpClientError> {
+        self.granted = self.ask_for_token()?;
         let params = serde_json::json!({
             "protocolVersion": self.config.protocol_version,
             "capabilities": {},
@@ -375,6 +399,18 @@ impl RemoteMcpClient {
             }
         });
         let (result, response) = self.exchange("initialize", params, None)?;
+        let theirs = result.get("protocolVersion").and_then(|v| v.as_str());
+        let ours = [
+            self.config.protocol_version.as_str(),
+            MCP_VERSION,
+            MCP_VERSION_PREVIOUS,
+        ];
+        if let Some(theirs) = theirs.filter(|version| !ours.contains(version)) {
+            return Err(McpClientError::ProtocolMismatch {
+                expected: ours.join(", "),
+                got: theirs.to_string(),
+            });
+        }
         let session_id = response.header("Mcp-Session-Id").map(str::to_string);
         let capabilities = if result.is_null() {
             ServerCapabilities::default()
@@ -386,6 +422,17 @@ impl RemoteMcpClient {
         self.server_capabilities = Some(capabilities);
         self.connected = true;
         self.simulated = false;
+        // The protocol wants it before any other request. A server that does not
+        // take it still answers the rest, so it is not an error here.
+        let ready = serde_json::json!({
+            "jsonrpc": "2.0", "method": "notifications/initialized"
+        });
+        let said = self.request(&ready, self.session_id.as_deref());
+        match said.and_then(|request| self.send(&request)) {
+            Ok(answer) if answer.is_success() => {}
+            Ok(answer) => log::warn!("{}", self.status_error(&answer)),
+            Err(error) => log::warn!("MCP `notifications/initialized` not sent: {error}"),
+        }
         log::info!(
             "MCP client connected: url={}, session_id={:?}",
             self.config.url,
@@ -446,6 +493,7 @@ impl RemoteMcpClient {
     pub fn disconnect(&mut self) {
         log::info!("MCP client disconnecting: url={}", self.config.url);
         self.session_id = None;
+        self.granted = None;
         self.server_capabilities = None;
         self.tools_cache.clear();
         self.resources_cache.clear();
@@ -836,47 +884,40 @@ impl RemoteMcpClient {
             "method": method,
             "params": params
         });
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-        let mut request = HttpRequest::post_json(&self.config.url, &body)
-            .map_err(|e| self.not_reached(format!("failed to serialize request: {e}")))?
-            .timeout(timeout)
-            // Its own, and shorter: with the total one alone, nobody listening
-            // and a slow server are the same error (measured in V422).
-            .connect_timeout(timeout.min(Duration::from_millis(500)));
-        if let McpClientAuth::BearerToken(token)
-        | McpClientAuth::OAuth {
-            token: Some(token), ..
-        } = &self.config.auth
-        {
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-        if let Some(session) = session {
-            request = request.header("Mcp-Session-Id", session);
-        }
-
-        let response = match self.transport.send(&request) {
-            Ok(response) => response,
-            Err(error) => {
-                return Err(match no_answer(&error) {
-                    NoAnswer::NotReached(reason) => self.not_reached(reason),
-                    NoAnswer::TimedOut => McpClientError::Timeout {
-                        url: self.config.url.clone(),
-                        timeout_ms: self.config.timeout_ms,
-                    },
-                })
+        let request = self.request(&body, session)?;
+        let repeats = if method == "tools/call" {
+            0
+        } else {
+            self.config.max_retries
+        };
+        let mut tried = 0;
+        let response = loop {
+            let answer = self.send(&request);
+            let worth_it = match &answer {
+                Ok(response) => matches!(response.status, 429 | 502 | 503 | 504),
+                Err(error) => matches!(error, McpClientError::ConnectionFailed { .. }),
+            };
+            if !worth_it || tried >= repeats {
+                break answer?;
             }
+            // 100 ms, 200, 400... up to 5 s.
+            std::thread::sleep(Duration::from_millis((100 << tried.min(6)).min(5000)));
+            tried += 1;
         };
         if !response.is_success() {
             return Err(self.status_error(&response));
         }
 
-        let mut answer: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|e| {
-                McpClientError::ProtocolMismatch {
-                    expected: "valid JSON-RPC response".to_string(),
-                    got: format!("parse error: {}", e),
-                }
-            })?;
+        let kind = response.header("Content-Type").unwrap_or_default();
+        let answer = if kind.starts_with("text/event-stream") {
+            answer_in_events(&response.body, &body["id"])
+        } else {
+            serde_json::from_slice(&response.body).map_err(|e| format!("parse error: {e}"))
+        };
+        let mut answer = answer.map_err(|got| McpClientError::ProtocolMismatch {
+            expected: "valid JSON-RPC response".to_string(),
+            got,
+        })?;
         if let Some(error) = answer.get("error") {
             let message = error.get("message").and_then(|m| m.as_str());
             return Err(McpClientError::ServerError {
@@ -887,6 +928,85 @@ impl RemoteMcpClient {
         }
         let result = answer.get_mut("result").map(serde_json::Value::take);
         Ok((result.unwrap_or_default(), response))
+    }
+
+    /// A message for the server, with the credential and the session.
+    fn request(
+        &self,
+        body: &serde_json::Value,
+        session: Option<&str>,
+    ) -> Result<HttpRequest, McpClientError> {
+        let mut request = HttpRequest::post_json(&self.config.url, body)
+            .map_err(|e| self.not_reached(format!("failed to serialize request: {e}")))?
+            .header("Accept", "application/json, text/event-stream");
+        let token = match &self.config.auth {
+            McpClientAuth::None => None,
+            McpClientAuth::BearerToken(token) => Some(token),
+            McpClientAuth::OAuth { token, .. } => token.as_ref().or(self.granted.as_ref()),
+        };
+        if let Some(token) = token {
+            request = request.header("Authorization", format!("Bearer {token}"));
+        }
+        if let Some(session) = session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        Ok(request)
+    }
+
+    /// Sends a request once, with the time limits of the configuration.
+    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, McpClientError> {
+        let timeout = Duration::from_millis(self.config.timeout_ms);
+        let request = request
+            .clone()
+            .timeout(timeout)
+            // Its own, and shorter: with the total one alone, nobody listening
+            // and a slow server are the same error (measured in V422).
+            .connect_timeout(timeout.min(Duration::from_millis(500)));
+        self.transport
+            .send(&request)
+            .map_err(|error| match no_answer(&error) {
+                NoAnswer::NotReached(reason) => self.not_reached(reason),
+                NoAnswer::TimedOut => McpClientError::Timeout {
+                    url: request.url.clone(),
+                    timeout_ms: self.config.timeout_ms,
+                },
+            })
+    }
+
+    /// A token from `token_url`, when the credentials came without one (RFC 6749,
+    /// section 4.4).
+    fn ask_for_token(&self) -> Result<Option<String>, McpClientError> {
+        let McpClientAuth::OAuth {
+            client_id,
+            client_secret,
+            token_url,
+            token: None,
+        } = &self.config.auth
+        else {
+            return Ok(None);
+        };
+        let form = format!(
+            "grant_type=client_credentials&client_id={}&client_secret={}",
+            urlencoding::encode(client_id),
+            urlencoding::encode(client_secret)
+        );
+        let request = HttpRequest::new(HttpMethod::Post, token_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .body(form.into_bytes());
+        let refused = |reason: String| McpClientError::AuthFailed {
+            url: token_url.clone(),
+            reason,
+        };
+        let answer = self.send(&request).map_err(|e| refused(e.to_string()))?;
+        if !answer.is_success() {
+            return Err(refused(format!("no token: HTTP {}", answer.status)));
+        }
+        serde_json::from_slice::<serde_json::Value>(&answer.body)
+            .ok()
+            .and_then(|answer| Some(answer.get("access_token")?.as_str()?.to_string()))
+            .map(Some)
+            .ok_or_else(|| refused("the answer has no `access_token`".to_string()))
     }
 
     fn not_reached(&self, reason: String) -> McpClientError {
@@ -940,26 +1060,20 @@ impl RemoteMcpClient {
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
-                let annotations = tool_val
-                    .get("annotations")
-                    .map(|ann| RemoteToolAnnotations {
-                        read_only: ann
-                            .get("readOnly")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        destructive: ann
-                            .get("destructive")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        idempotent: ann
-                            .get("idempotent")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                        open_world: ann
-                            .get("openWorld")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
-                    });
+                let annotations = tool_val.get("annotations").map(|ann| {
+                    // Without a hint, the worst of the two: it is what the
+                    // protocol says each one is when it is not there.
+                    let hint = |name: &str, absent: bool| {
+                        ann.get(name).and_then(|v| v.as_bool()).unwrap_or(absent)
+                    };
+                    let read_only = hint("readOnlyHint", false);
+                    RemoteToolAnnotations {
+                        read_only,
+                        destructive: !read_only && hint("destructiveHint", true),
+                        idempotent: hint("idempotentHint", false),
+                        open_world: hint("openWorldHint", true),
+                    }
+                });
 
                 self.tools_cache.push(RemoteTool {
                     name,
@@ -1229,9 +1343,11 @@ mod tests {
             "result": { "content": [{ "type": "text", "text": "3 results" }], "isError": false }
         });
         server.enqueue_json(200, initialized.clone()); // client.connect
+        server.enqueue_text(202, ""); // its `notifications/initialized`
         server.enqueue_json(200, tools_list); // client.list_tools
         server.enqueue_json(200, called.clone()); // client.call_tool
         server.enqueue_json(200, initialized); // pool.get_or_connect
+        server.enqueue_text(202, "");
         server.enqueue_json(200, called); // pooled call_tool
 
         let config = McpClientConfig::default()
@@ -1295,7 +1411,7 @@ mod tests {
         assert_eq!(pool.connected_count(), 1);
         assert_eq!(
             server.request_count(),
-            5,
+            7,
             "discover_all must reuse the connection and the cached tool list"
         );
     }
@@ -1308,7 +1424,7 @@ mod tests {
         assert!(cfg.url.is_empty());
         assert_eq!(cfg.timeout_ms, 30000);
         assert_eq!(cfg.max_retries, 3);
-        assert_eq!(cfg.protocol_version, "2025-11-05");
+        assert_eq!(cfg.protocol_version, MCP_VERSION);
         assert_eq!(cfg.client_info.name, "ai_assistant");
         assert!(!cfg.client_info.version.is_empty());
         match cfg.auth {
@@ -1574,6 +1690,7 @@ mod tests {
                     "result": { "capabilities": { "tools": {} } }
                 }),
             );
+            server.enqueue_text(202, "");
         }
         server
     }
@@ -1997,7 +2114,6 @@ mod tests {
         for (auth, sent) in [
             (McpClientAuth::BearerToken("t0k".into()), Some("Bearer t0k")),
             (oauth(Some("0auth")), Some("Bearer 0auth")),
-            (oauth(None), None),
             (McpClientAuth::None, None),
         ] {
             let (mut client, server) = a_client_with(auth, EMPTY_ANSWER);
@@ -2013,6 +2129,115 @@ mod tests {
             );
             assert!(!shown.contains("csec"), "{shown}");
         }
+    }
+
+    fn a_client_of(auth: McpClientAuth, answers: &[(u16, &str)]) -> (RemoteMcpClient, Arc<Canned>) {
+        let answers = answers
+            .iter()
+            .map(|(s, body)| (*s, body.as_bytes().to_vec()));
+        let server = Arc::new(Canned::sequence(answers.collect()));
+        let config = McpClientConfig::default()
+            .with_url("http://mcp.test/mcp".into())
+            .with_auth(auth);
+        let client = RemoteMcpClient::new(config).with_http_client(server.clone());
+        (client, server)
+    }
+
+    #[test]
+    fn credentials_without_a_token_ask_for_it() {
+        let auth = || McpClientAuth::OAuth {
+            client_id: "me&you".into(),
+            client_secret: "s".into(),
+            token_url: "https://auth.test/token".into(),
+            token: None,
+        };
+        let given = r#"{"access_token":"g1ven","token_type":"bearer"}"#;
+        let (mut client, server) = a_client_of(auth(), &[(200, given), EMPTY_ANSWER]);
+        client.connect().unwrap();
+        let sent = server.seen();
+        assert_eq!(sent.url, "http://mcp.test/mcp");
+        assert!(sent
+            .headers
+            .iter()
+            .any(|(_, value)| value == "Bearer g1ven"));
+        // Without a token there is no connection, instead of one without credentials.
+        for refused in [(401, "{}"), (200, "{}")] {
+            let (mut client, server) = a_client_of(auth(), &[refused]);
+            let error = client.connect().unwrap_err();
+            assert!(
+                matches!(error, McpClientError::AuthFailed { .. }),
+                "{error}"
+            );
+            let form = String::from_utf8(server.seen().body.unwrap()).unwrap();
+            assert!(form.contains("client_id=me%26you"), "{form}");
+        }
+    }
+
+    #[test]
+    fn what_can_be_repeated_is_and_a_tool_call_is_not() {
+        let busy = (503, "busy");
+        let (mut client, server) = a_client_of(McpClientAuth::None, &[busy, EMPTY_ANSWER]);
+        client.connect().unwrap();
+        // The refused one, the good one and the notification.
+        assert_eq!(server.calls(), 3);
+        let (mut client, server) =
+            a_client_of(McpClientAuth::None, &[EMPTY_ANSWER, (202, ""), busy]);
+        client.connect().unwrap();
+        assert!(client.call_tool("pay", &HashMap::new()).is_err());
+        assert_eq!(server.calls(), 3);
+    }
+
+    #[test]
+    fn the_version_the_server_speaks_is_one_of_ours() {
+        let with = |version: &str| {
+            let answer =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{version}"}}}}"#);
+            a_client_of(McpClientAuth::None, &[(200, &answer)])
+                .0
+                .connect()
+        };
+        assert!(with(MCP_VERSION_PREVIOUS).is_ok());
+        let error = with("1999-01-01").unwrap_err();
+        assert!(
+            matches!(error, McpClientError::ProtocolMismatch { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_answer_is_found_among_the_events() {
+        let events = b"event: message\r\ndata: {\"method\":\"notifications/progress\"}\r\n\r\n\
+            data: {\"id\": 7,\r\ndata: \"result\": {}}\r\n\r\n";
+        let seven = serde_json::json!(7);
+        assert_eq!(answer_in_events(events, &seven).unwrap()["id"], 7);
+        assert!(answer_in_events(events, &serde_json::json!(8)).is_err());
+    }
+
+    #[test]
+    fn a_tool_that_does_not_say_what_it_does_may_destroy() {
+        let tools = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[
+            {"name":"read","annotations":{"readOnlyHint":true}},
+            {"name":"quiet","annotations":{}},
+            {"name":"add","annotations":{"destructiveHint":false,"openWorldHint":false}}]}}"#;
+        let (mut client, _) = a_client_of(
+            McpClientAuth::None,
+            &[EMPTY_ANSWER, (202, ""), (200, tools)],
+        );
+        client.connect().unwrap();
+        let tools = client.list_tools().unwrap();
+        let said: Vec<_> = tools
+            .iter()
+            .map(|tool| tool.annotations.as_ref().unwrap())
+            .map(|a| (a.read_only, a.destructive, a.open_world))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (true, false, true),
+                (false, true, true),
+                (false, false, false)
+            ]
+        );
     }
 
     #[test]
@@ -2118,6 +2343,7 @@ mod tests {
         let server = crate::http_client::MockHttpServer::start();
         let session = vec![("mcp-session-id".to_string(), "s-42".to_string())];
         server.enqueue_with_headers(200, session, EMPTY_ANSWER.1);
+        server.enqueue_text(202, "");
         server.enqueue_text(200, EMPTY_ANSWER.1);
         let mut client = RemoteMcpClient::new(McpClientConfig {
             url: server.url(),
@@ -2128,7 +2354,7 @@ mod tests {
         let head = |server: &crate::http_client::MockHttpServer| {
             server.last_request_head().unwrap().to_ascii_lowercase()
         };
-        assert!(!head(&server).contains("mcp-session-id"));
+        assert!(head(&server).contains("mcp-session-id: s-42"));
         client.refresh_tools().unwrap();
         assert!(head(&server).contains("mcp-session-id: s-42"));
     }
