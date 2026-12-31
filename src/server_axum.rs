@@ -930,6 +930,10 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
             state.clone(),
             rate_limit_middleware,
         ))
+        .layer(middleware::from_fn_with_state(
+            Duration::from_millis(config.body_read_timeout_ms),
+            body_in_time_middleware,
+        ))
         .layer(cors_layer)
         .layer(CompressionLayer::new())
         .layer(RequestBodyLimitLayer::new(config.max_body_size))
@@ -940,6 +944,27 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
         .with_state(state);
 
     app
+}
+
+/// Read the whole body before anything else, in the time it is given.
+async fn body_in_time_middleware(
+    State(allowed): State<Duration>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    // How big it may be is said by the layer outside this one.
+    match tokio::time::timeout(allowed, axum::body::to_bytes(body, usize::MAX)).await {
+        Ok(Ok(body)) => {
+            let request = axum::extract::Request::from_parts(parts, Body::from(body));
+            next.run(request).await
+        }
+        Ok(Err(e)) => {
+            log::debug!("the body of a request could not be read: {e}");
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
+        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+    }
 }
 
 /// Build a `CorsLayer` from the `CorsConfig`.

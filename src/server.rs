@@ -307,7 +307,9 @@ pub struct ServerConfig {
     pub max_headers: usize,
     /// Maximum length of a single header line in bytes (default: 8192).
     pub max_header_line: usize,
-    /// Timeout for reading the request body in milliseconds (default: 30000).
+    /// The most the whole body of a request may take to arrive, in milliseconds
+    /// (default: 30000). `read_timeout_secs` is for each read, so a client that
+    /// sends a byte now and then is stopped by this one.
     pub body_read_timeout_ms: u64,
     /// Maximum message length in characters (default: 100_000).
     pub max_message_length: usize,
@@ -2891,7 +2893,26 @@ fn parse_request(stream: &mut dyn Read, config: &ServerConfig) -> std::io::Resul
     if content_length > 0 {
         let read_size = content_length.min(config.max_body_size);
         let mut buf = vec![0u8; read_size];
-        reader.read_exact(&mut buf)?;
+        let allowed = std::time::Duration::from_millis(config.body_read_timeout_ms);
+        let begun = Instant::now();
+        let mut read = 0;
+        while read < read_size {
+            match reader.read(&mut buf[read..]) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => read += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+            if read < read_size && begun.elapsed() >= allowed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "the body did not arrive in {} ms",
+                        config.body_read_timeout_ms
+                    ),
+                ));
+            }
+        }
         body = String::from_utf8_lossy(&buf).to_string();
     }
 
@@ -5008,6 +5029,39 @@ mod tests {
         assert_eq!(config.max_headers, 100);
         assert_eq!(config.max_header_line, 8192);
         assert_eq!(config.body_read_timeout_ms, 30_000);
+    }
+
+    #[test]
+    fn a_body_that_trickles_in_is_not_waited_for_ever() {
+        /// The head at once, and then a byte at a time.
+        struct Trickle(std::io::Cursor<Vec<u8>>, u64);
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let most = if self.0.position() < self.1 {
+                    self.1
+                } else {
+                    1
+                };
+                let most = (most as usize).min(buf.len());
+                self.0.read(&mut buf[..most])
+            }
+        }
+        let head = "POST /chat HTTP/1.1\r\nContent-Length: 40\r\n\r\n";
+        let sent = format!("{head}{}", "x".repeat(40));
+        let read = |body_read_timeout_ms| {
+            let mut client = Trickle(
+                std::io::Cursor::new(sent.clone().into_bytes()),
+                head.len() as u64,
+            );
+            let config = ServerConfig {
+                body_read_timeout_ms,
+                ..Default::default()
+            };
+            parse_request(&mut client, &config).map(|request| request.body)
+        };
+        assert_eq!(read(20).unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(read(60_000).unwrap(), "x".repeat(40));
     }
 
     #[test]
