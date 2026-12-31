@@ -559,7 +559,7 @@ impl ModelRouter {
 
         let mut score = 50u32; // Base score
 
-        if let Some(profile) = profile {
+        if let Some(profile) = &profile {
             // Task-specific score
             if let Some(task_type) = requirements.task_type {
                 score = profile.get_task_score(task_type);
@@ -604,11 +604,20 @@ impl ModelRouter {
             }
         }
 
+        // Nobody has said what this one can do: it is only for when no other does
+        let asks_for_something = requirements.requires_vision
+            || requirements.requires_functions
+            || requirements.requires_streaming
+            || requirements.min_context_size.is_some();
+        if profile.is_none() && asks_for_something {
+            return 1;
+        }
+
         // Provider preference bonus
         if !requirements.preferred_providers.is_empty() {
             for (idx, provider) in requirements.preferred_providers.iter().enumerate() {
                 if &model.provider == provider {
-                    score = score.saturating_add((10 - idx as u32 * 2).max(2));
+                    score = score.saturating_add(10usize.saturating_sub(idx * 2).max(2) as u32);
                     break;
                 }
             }
@@ -685,7 +694,12 @@ impl ModelRouter {
         ];
         let code_score: usize = code_keywords
             .iter()
-            .filter(|kw| msg_lower.contains(*kw))
+            .filter(|kw| {
+                // From the start of a word: «rapid» is not about an API
+                msg_lower
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.starts_with(*kw))
+            })
             .count();
 
         // Review keywords
@@ -702,9 +716,16 @@ impl ModelRouter {
         }
 
         // Creative keywords
-        let creative_keywords = ["write", "story", "poem", "creative", "imagine", "fiction"];
+        let creative_keywords = ["story", "poem", "creative", "imagine", "fiction"];
         if creative_keywords.iter().any(|kw| msg_lower.contains(kw)) {
             return TaskType::Creative;
+        }
+        if msg_lower.contains("write") {
+            return if code_score > 0 {
+                TaskType::Coding
+            } else {
+                TaskType::Creative
+            };
         }
 
         // Translation
@@ -818,6 +839,28 @@ mod tests {
             ModelInfo::new("phi-3-mini", AiProvider::Ollama),
             ModelInfo::new("codellama-13b", AiProvider::Ollama),
         ]
+    }
+
+    #[test]
+    fn what_is_asked_for_decides_and_an_unknown_model_goes_last() {
+        for (message, task) in [
+            ("Write code to sort an array", TaskType::Coding),
+            ("Write a story about an error", TaskType::Creative),
+            ("Write a rapid note about the capital", TaskType::Creative),
+        ] {
+            assert_eq!(ModelRouter::detect_task_type(message), task, "{message}");
+        }
+        let router = ModelRouter::new();
+        let sees = ModelRequirements::default().with_vision();
+        let model = |name: &str| ModelInfo::new(name, AiProvider::Ollama);
+        let models = [model("nobody-knows"), model("codellama"), model("gemma3")];
+        assert_eq!(router.select_best(&models, &sees).unwrap().name, "gemma3");
+        let ranked = router.rank_models(&models, &sees);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(
+            (ranked[1].0.name.as_str(), ranked[1].1),
+            ("nobody-knows", 1)
+        );
     }
 
     #[test]

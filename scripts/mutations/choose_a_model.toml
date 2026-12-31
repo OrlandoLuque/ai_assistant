@@ -1,0 +1,33 @@
+# Un modelo que nadie conoce va el ultimo, y escribir codigo es programar.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/choose_a_model.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/routing.rs"
+invariant = "lo desconocido al final"
+before = '''        if profile.is_none() && asks_for_something {'''
+after = '''        if false && asks_for_something {'''
+occurrences = 1
+filter = "what_is_asked_for_decides"
+
+[[mutation]]
+id = "M2"
+file = "src/routing.rs"
+invariant = "palabras enteras"
+before = '''.any(|word| word.starts_with(*kw))'''
+after = '''.any(|word| word.contains(*kw))'''
+occurrences = 1
+filter = "what_is_asked_for_decides"
+
+[[mutation]]
+id = "M3"
+file = "src/routing.rs"
+invariant = "write code es programar"
+before = '''            return if code_score > 0 {'''
+after = '''            return if code_score > 9 {'''
+occurrences = 1
+filter = "what_is_asked_for_decides"

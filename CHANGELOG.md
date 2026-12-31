@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v605 (2026-12-31) - V721: un modelo que nadie conoce se elegia para ver imagenes (0.2.688)
+
+Sin ficha no se comprobaba ningun requisito.
+
+### Que cambia
+
+- Va el ultimo: solo cuando ningun otro sirve.
+- «Write code to sort an array» es programar, y «rapid» no habla de una API.
+- Con siete proveedores preferidos la resta se salia por debajo de cero.
+
+**Verificacion:** 3 mutaciones (`choose_a_model`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v604 (2026-12-31) - V720: cualquiera en la red podia contestar por un aparato CoAP (0.2.687)
 
 Se aceptaba el primer datagrama que llegara, fuera de quien fuera y contestara a lo que contestara.
