@@ -60,22 +60,9 @@ pub const MDNS_SERVICES: &[(&str, DiscoveredServiceType)] = &[
 /// no connections are made. The user must validate and explicitly
 /// connect to any discovered service (#23: mDNS spoofing defense).
 ///
-/// Note: In the current implementation, this returns an empty list
-/// unless the `mdns-sd` crate is available and a real network scan
-/// is performed. The function signature is stable for when the crate
-/// is wired in.
-pub fn discover_services(timeout_secs: u64) -> Vec<DiscoveredService> {
-    let _ = timeout_secs;
-    // TODO: Wire mdns-sd crate when home-automation feature includes it.
-    // For now, return empty — the MCP tool `home_discover` will report
-    // "No services found (mDNS scan not available in this build)".
-    //
-    // When wired:
-    // let daemon = mdns_sd::ServiceDaemon::new().ok()?;
-    // for (service_type, discovered_type) in MDNS_SERVICES {
-    //     let receiver = daemon.browse(service_type).ok()?;
-    //     // Collect for timeout_secs...
-    // }
+/// **This build cannot scan**: it carries no mDNS client, and the list is always
+/// empty. The MCP tool `home_discover` answers with an error for that reason.
+pub fn discover_services(_timeout_secs: u64) -> Vec<DiscoveredService> {
     Vec::new()
 }
 

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v604 (2026-12-31) - V720: cualquiera en la red podia contestar por un aparato CoAP (0.2.687)
+
+Se aceptaba el primer datagrama que llegara, fuera de quien fuera y contestara a lo que contestara.
+
+### Que cambia
+
+- Solo cuenta el que viene del aparato y lleva la marca de la peticion, que ahora es aleatoria.
+- Un 4.04 del aparato es un error, y no una lectura.
+- Buscar aparatos dice por que no ha podido.
+
+### Lo que NO es
+
+CoAP sin DTLS sigue sin cifrar: quien este en medio de la red puede leerlo. Probado contra un aparato simulado.
+
+**Verificacion:** 2 mutaciones (`coap_answers`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v603 (2026-12-31) - V719: quitar los modelos privados de un automata dejaba las flechas apuntando a otro sitio (0.2.686)
 
 Los estados se identifican por su posicion, y al quitar uno los demas se movian.

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // Configuration
@@ -315,97 +315,101 @@ impl CoapBackend {
         Ok(())
     }
 
-    /// Send a CoAP GET request with retransmission.
     fn coap_get(&self, addr: &str, port: u16, path: &str) -> Result<String, String> {
-        self.check_rate_limit()?;
-
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind error: {}", e))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(self.config.default_timeout_ms)))
-            .map_err(|e| format!("Timeout error: {}", e))?;
-
-        let target: SocketAddr = format!("{}:{}", addr, port)
-            .parse()
-            .map_err(|e| format!("Address parse error: {}", e))?;
-
-        let msg_id = self.next_message_id();
-        let token = generate_token();
-        let request = CoapMessage::new(CoapType::Confirmable, CoapCode::Get, msg_id)
-            .with_token(token)
-            .with_uri_path(path);
-        let data = request.encode();
-
-        // Send with retransmission (CoAP spec: ACK_TIMEOUT * 2^retransmit)
-        let mut timeout_ms = self.config.default_timeout_ms;
-        for attempt in 0..=self.config.max_retransmissions {
-            socket
-                .send_to(&data, target)
-                .map_err(|e| format!("UDP send error: {}", e))?;
-
-            let mut buf = [0u8; 1500];
-            match socket.recv_from(&mut buf) {
-                Ok((len, _from)) => {
-                    if let Some(response) = CoapMessage::decode(&buf[..len]) {
-                        let payload = String::from_utf8_lossy(&response.payload).to_string();
-                        return Ok(payload);
-                    }
-                    return Err("Invalid CoAP response".into());
-                }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    if attempt < self.config.max_retransmissions {
-                        timeout_ms = (timeout_ms as f64 * 1.5) as u64; // Random factor ~1.5
-                        socket
-                            .set_read_timeout(Some(Duration::from_millis(timeout_ms)))
-                            .ok();
-                    }
-                }
-                Err(e) => return Err(format!("UDP recv error: {}", e)),
-            }
-        }
-
-        Err("CoAP request timed out after retransmissions".into())
+        let request = self.request(CoapCode::Get).with_uri_path(path);
+        self.ask(addr, port, &request)
     }
 
-    /// Send a CoAP PUT request.
     fn coap_put(&self, addr: &str, port: u16, path: &str, payload: &str) -> Result<String, String> {
-        self.check_rate_limit()?;
-
-        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind error: {}", e))?;
-        socket
-            .set_read_timeout(Some(Duration::from_millis(self.config.default_timeout_ms)))
-            .map_err(|e| format!("Timeout error: {}", e))?;
-
-        let target: SocketAddr = format!("{}:{}", addr, port)
-            .parse()
-            .map_err(|e| format!("Address parse error: {}", e))?;
-
-        let msg_id = self.next_message_id();
-        let token = generate_token();
-        let request = CoapMessage::new(CoapType::Confirmable, CoapCode::Put, msg_id)
-            .with_token(token)
+        let request = self
+            .request(CoapCode::Put)
             .with_uri_path(path)
             .with_payload(payload.as_bytes().to_vec());
-        let data = request.encode();
+        self.ask(addr, port, &request)
+    }
 
+    fn request(&self, code: CoapCode) -> CoapMessage {
+        CoapMessage::new(CoapType::Confirmable, code, self.next_message_id())
+            .with_token(generate_token())
+    }
+
+    /// Send a request, again if nobody answers, and wait for its answer: it comes
+    /// from the device and carries the token of the request. Anything else that
+    /// arrives is not looked at.
+    fn ask(&self, addr: &str, port: u16, request: &CoapMessage) -> Result<String, String> {
+        self.check_rate_limit()?;
+        let target: SocketAddr = format!("{}:{}", addr, port)
+            .parse()
+            .map_err(|e| format!("Address parse error: {}", e))?;
+        let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind error: {}", e))?;
+        // From here on the system only hands over what the device sends
         socket
-            .send_to(&data, target)
-            .map_err(|e| format!("UDP send error: {}", e))?;
-
-        let mut buf = [0u8; 1500];
-        match socket.recv_from(&mut buf) {
-            Ok((len, _)) => {
-                if let Some(response) = CoapMessage::decode(&buf[..len]) {
-                    Ok(String::from_utf8_lossy(&response.payload).to_string())
-                } else {
-                    Err("Invalid CoAP response".into())
+            .connect(target)
+            .map_err(|e| format!("UDP connect error: {}", e))?;
+        let data = request.encode();
+        let mut wait = Duration::from_millis(self.config.default_timeout_ms);
+        for _ in 0..=self.config.max_retransmissions {
+            socket
+                .send(&data)
+                .map_err(|e| format!("UDP send error: {}", e))?;
+            let until = Instant::now() + wait;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                socket
+                    .set_read_timeout(Some(left))
+                    .map_err(|e| format!("Timeout error: {}", e))?;
+                let mut buf = [0u8; 1500];
+                match socket.recv(&mut buf) {
+                    Ok(len) => {
+                        let answer = &buf[..len];
+                        if let Some(result) = answer_to(request, answer) {
+                            if CoapMessage::decode(answer)
+                                .is_some_and(|m| m.msg_type == CoapType::Confirmable)
+                            {
+                                // An empty acknowledgement, so it is not sent again
+                                let _ = socket.send(&[0x60, 0, answer[2], answer[3]]);
+                            }
+                            return result;
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(e) => return Err(format!("UDP recv error: {}", e)),
                 }
             }
-            Err(e) => Err(format!("CoAP PUT error: {}", e)),
+            wait = wait.mul_f32(1.5);
         }
+        Err("CoAP request timed out after retransmissions".into())
     }
+}
+
+/// What a datagram answers to a request, or `None` if it is not its answer.
+fn answer_to(request: &CoapMessage, datagram: &[u8]) -> Option<Result<String, String>> {
+    let message = CoapMessage::decode(datagram)?;
+    if message.msg_type == CoapType::Reset && message.message_id == request.message_id {
+        return Some(Err("The device refused the CoAP request".into()));
+    }
+    // The first three bits of the code are its class: 2 is done, 4 and 5 are errors
+    let (class, detail) = (datagram[1] >> 5, datagram[1] & 0x1F);
+    if message.token != request.token || class < 2 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&message.payload).to_string();
+    Some(match class {
+        2 => Ok(text),
+        _ => Err(format!("The device answered {class}.{detail:02} {text}")
+            .trim_end()
+            .to_string()),
+    })
 }
 
 impl HomeBackend for CoapBackend {
@@ -521,19 +525,10 @@ fn format_epoch(epoch: u64) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// Generate a random 4-byte token (#40 — CSPRNG-quality).
+/// Four random bytes. With the time in them, whoever wants to answer in the place
+/// of the device could guess them.
 fn generate_token() -> Vec<u8> {
-    use std::time::SystemTime;
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    vec![
-        (nanos & 0xFF) as u8,
-        ((nanos >> 8) & 0xFF) as u8,
-        ((nanos >> 16) & 0xFF) as u8,
-        ((nanos >> 24) & 0xFF) as u8,
-    ]
+    uuid::Uuid::new_v4().as_bytes()[..4].to_vec()
 }
 
 // ============================================================================
@@ -660,5 +655,42 @@ mod tests {
         let result = backend.call_service("switch", "set", "switch.test", Some(&huge));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("too large"));
+    }
+
+    #[test]
+    fn only_the_answer_of_the_device_to_this_request_is_an_answer() {
+        let device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = device.local_addr().unwrap().port();
+        let backend = CoapBackend::new(CoapConfig {
+            default_timeout_ms: 2000,
+            max_retransmissions: 1,
+            ..Default::default()
+        });
+        std::thread::spawn(move || {
+            for refuse in [false, true] {
+                let mut buf = [0u8; 1500];
+                let (len, from) = device.recv_from(&mut buf).unwrap();
+                let asked = CoapMessage::decode(&buf[..len]).unwrap();
+                let answer = |token: Vec<u8>, text: &str| {
+                    CoapMessage::new(
+                        CoapType::Acknowledgement,
+                        CoapCode::Content,
+                        asked.message_id,
+                    )
+                    .with_token(token)
+                    .with_payload(text.as_bytes().to_vec())
+                    .encode()
+                };
+                device.send_to(&answer(vec![1], "false"), from).unwrap();
+                let mut good = answer(asked.token.clone(), "21.5");
+                if refuse {
+                    good[1] = (4 << 5) | 4;
+                }
+                device.send_to(&good, from).unwrap();
+            }
+        });
+        let read = || backend.coap_get("127.0.0.1", port, "/temperature");
+        assert_eq!(read().unwrap(), "21.5");
+        assert!(read().unwrap_err().contains("4.04"));
     }
 }
