@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v617 (2026-12-31) - V733: el banco de pruebas no aplicaba `top_p` ni `max_tokens` (0.2.700)
+
+El agente los pedia y no llegaban al modelo, y la temperatura de una tarea se quedaba para la siguiente.
+
+### Que cambia
+
+- Llegan los tres, y la configuracion vuelve a ser la del banco despues de cada llamada.
+
+### Lo que NO es
+
+Las notas publicadas no cambian: ninguna medida pedia esos dos valores.
+
+**Verificacion:** El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v616 (2026-12-31) - V732: los cambios de escena de un video se inventaban (0.2.699)
 
 `compute_frame_timestamps` daba momentos a la misma distancia sin haber abierto el video.

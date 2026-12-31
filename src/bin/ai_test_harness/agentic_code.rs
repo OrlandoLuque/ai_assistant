@@ -437,11 +437,14 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
             Err(poisoned) => poisoned.into_inner(),
         };
         a.clear_conversation();
-        // The temperature an agent asks for is the one this call uses (V572).
-        // It is the only sampling value the assistant's configuration has:
-        // `top_p` and `max_tokens` have nowhere to go on this path yet.
+        // What an agent asks for is for its calls, not for the ones of the next.
+        let of_the_bench = a.config.clone();
         if let Some(temperature) = sampling.temperature {
             a.config.temperature = temperature;
+        }
+        a.config.top_p = sampling.top_p.or(a.config.top_p);
+        if let Some(tokens) = sampling.max_tokens {
+            a.config.max_reply_tokens = u32::try_from(tokens).ok();
         }
         // AGENTIC_TRACE fingerprints each exchange so two runs can be compared
         // turn by turn. A pinned seed only makes generation reproducible for an
@@ -450,7 +453,9 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
         // back different (the seed is not reaching the backend).
         let trace = std::env::var("AGENTIC_TRACE").is_ok();
         let prompt_fp = if trace { fingerprint(&prompt) } else { 0 };
-        let reply = match a.generate_sync(prompt, "") {
+        let reply = a.generate_sync(prompt, "");
+        a.config = of_the_bench;
+        let reply = match reply {
             Ok(reply) => reply,
             Err(e) => return format!("{BACKEND_FAILURE_MARKER}{e}"),
         };
