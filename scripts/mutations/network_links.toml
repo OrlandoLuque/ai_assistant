@@ -50,3 +50,12 @@ after = '''                    let _ = stable_id;
                 }
                 if !self'''
 occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_program_that_does_not_read_its_events_does_not_stop_its_node"
+invariant = "lo que se pierde se cuenta"
+before = '''        if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(event) {'''
+after = '''        if let Err(mpsc::error::TrySendError::Closed(_)) = self.queue.try_send(event) {'''
+occurrences = 1

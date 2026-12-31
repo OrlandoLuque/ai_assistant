@@ -3565,7 +3565,9 @@ let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
 config.discovery.enable_broadcast = false; // this example stays on this machine
 let node = NetworkNode::new(config)?;
 
-// Poll for cluster events. It does not wait: a node with no peers has none yet
+// Poll for cluster events. It does not wait: a node with no peers has none yet.
+// 256 are kept; if nobody reads them the next are dropped, and `dropped_events()`
+// says how many
 for event in node.poll_events() {
     match event {
         NetworkEvent::PeerConnected(id, addr) => println!("Connected: {} at {}", id, addr),

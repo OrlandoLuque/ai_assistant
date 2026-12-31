@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v479 (2026-12-31) - V595: un programa que no leia los eventos de la red se quedaba colgado al guardar el valor 257 (0.2.562)
+
+El nodo deja sus eventos en una cola de 256 y esperaba a que hubiera sitio. Quien
+usa la red solo para guardar y leer no llama a `poll_events`, asi que la cola se
+llenaba, `store` no volvia nunca y el nodo dejaba de contestar a los demas. Desde V594
+el nodo que conecta tambien escucha, y le habria pasado igual.
+
+### Que cambia
+
+- El nodo no espera nunca por sus eventos. Con la cola llena, el evento se pierde y
+  se cuenta: `NetworkNode::dropped_events()`, y un aviso en el log la primera vez.
+
+### Lo que NO es
+
+Los mensajes entre nodos no se pierden: se atienden igual. Lo que se pierde es el
+aviso a la aplicacion, asi que una que conteste mensajes a partir de
+`NetworkEvent::MessageReceived` tiene que leer la cola a tiempo.
+
+**Verificacion:** 1 prueba nueva, con 300 valores en cada sentido; la mutacion M5 de `scripts/mutations/network_links.toml` muere. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v478 (2026-12-31) - V594: la red distribuida solo escuchaba en un sentido, y el testigo de entrada no lo presentaba nadie (0.2.561)
 
 Dos nodos conectados tienen una conexion en la que cualquiera puede escribir. Solo

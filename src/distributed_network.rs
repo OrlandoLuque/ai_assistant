@@ -300,6 +300,33 @@ pub enum NetworkEvent {
     Error(String),
 }
 
+/// How many events wait for [`NetworkNode::poll_events`].
+const EVENT_QUEUE: usize = 256;
+
+/// Where the node leaves its events. It never waits: with the queue full, the
+/// event is dropped and counted.
+///
+/// Until V595 it waited, so a program that stored 256 values without reading
+/// its events was left hanging in the next one, and its node with it.
+#[derive(Clone)]
+struct EventSender {
+    queue: mpsc::Sender<NetworkEvent>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl EventSender {
+    fn emit(&self, event: NetworkEvent) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.queue.try_send(event) {
+            let before = self
+                .dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if before == 0 {
+                log::warn!("nobody is reading the network events: from here on they are dropped");
+            }
+        }
+    }
+}
+
 /// Internal commands sent to the async event loop.
 enum NetworkCommand {
     /// Connect to a peer at the given address.
@@ -397,6 +424,7 @@ pub struct NetworkNode {
     /// Channel to send commands to the event loop.
     command_tx: mpsc::Sender<NetworkCommand>,
     /// Channel to receive events from the event loop.
+    dropped_events: Arc<std::sync::atomic::AtomicU64>,
     event_rx: Mutex<mpsc::Receiver<NetworkEvent>>,
     /// The local address the QUIC endpoint is bound to.
     local_addr: SocketAddr,
@@ -676,7 +704,12 @@ impl NetworkNode {
 
         // Create channels
         let (command_tx, command_rx) = mpsc::channel::<NetworkCommand>(256);
-        let (event_tx, event_rx) = mpsc::channel::<NetworkEvent>(256);
+        let (queue, event_rx) = mpsc::channel::<NetworkEvent>(EVENT_QUEUE);
+        let dropped_events = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let event_tx = EventSender {
+            queue,
+            dropped: dropped_events.clone(),
+        };
 
         // Start event loop
         let event_loop = EventLoop {
@@ -718,6 +751,7 @@ impl NetworkNode {
             identity,
             rt: Some(rt),
             command_tx,
+            dropped_events,
             event_rx: Mutex::new(event_rx),
             local_addr,
             peers,
@@ -800,6 +834,13 @@ impl NetworkNode {
         let (tx, rx) = oneshot::channel();
         self.send_command(NetworkCommand::Delete(key.to_string(), tx))?;
         self.recv_response(rx)?
+    }
+
+    /// How many events have been lost because [`poll_events`](Self::poll_events)
+    /// was not called in time: 256 wait, and the ones after them are dropped.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped_events
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Poll for pending network events (non-blocking).
@@ -1021,7 +1062,7 @@ struct Link {
     config_join_token: Option<String>,
     messages_received: Arc<std::sync::atomic::AtomicU64>,
     message_timeout: Duration,
-    event_tx: mpsc::Sender<NetworkEvent>,
+    event_tx: EventSender,
     link_tx: mpsc::Sender<LinkEvent>,
 }
 
@@ -1049,11 +1090,7 @@ struct EventLoop {
 impl EventLoop {
     /// Main event loop: processes commands, accepts connections, sends heartbeats,
     /// runs anti-entropy sync, peer exchange, and optionally LAN discovery.
-    async fn run(
-        mut self,
-        mut command_rx: mpsc::Receiver<NetworkCommand>,
-        event_tx: mpsc::Sender<NetworkEvent>,
-    ) {
+    async fn run(mut self, mut command_rx: mpsc::Receiver<NetworkCommand>, event_tx: EventSender) {
         let (link_tx, mut link_rx) = mpsc::channel::<LinkEvent>(64);
         let link = Link {
             node_id: self.node_id,
@@ -1213,7 +1250,7 @@ impl EventLoop {
                     let _ = reply.send(Err(e));
                 }
                 (Err(e), None) => {
-                    let _ = link.event_tx.send(NetworkEvent::Error(e)).await;
+                    link.event_tx.emit(NetworkEvent::Error(e));
                 }
             }
         });
@@ -1238,10 +1275,8 @@ impl EventLoop {
 
         self.connections.insert(peer_id, connection);
 
-        let _ = link
-            .event_tx
-            .send(NetworkEvent::PeerConnected(peer_id, addr))
-            .await;
+        link.event_tx
+            .emit(NetworkEvent::PeerConnected(peer_id, addr));
 
         // Deliver any hinted handoffs queued for this peer while it was
         // unreachable — without this the handoff queue only ever grows.
@@ -1254,13 +1289,10 @@ impl EventLoop {
     async fn handle_incoming(&mut self, incoming: quinn::Incoming, link: &Link) {
         let current_connections = self.connections.len();
         if current_connections >= self.config.max_connections {
-            let _ = link
-                .event_tx
-                .send(NetworkEvent::Error(format!(
-                    "Rejecting connection: at max capacity ({}/{})",
-                    current_connections, self.config.max_connections
-                )))
-                .await;
+            link.event_tx.emit(NetworkEvent::Error(format!(
+                "Rejecting connection: at max capacity ({}/{})",
+                current_connections, self.config.max_connections
+            )));
             // Drop the incoming connection by not awaiting it
             return;
         }
@@ -1280,10 +1312,8 @@ impl EventLoop {
                     return;
                 }
                 self.register_peer(connection, peer_id, addr, link).await;
-                let _ = link
-                    .event_tx
-                    .send(NetworkEvent::JoinRequestReceived(peer_id, addr))
-                    .await;
+                link.event_tx
+                    .emit(NetworkEvent::JoinRequestReceived(peer_id, addr));
             }
             LinkEvent::Connected(connection, peer_id, addr, reply) => {
                 self.register_peer(connection, peer_id, addr, link).await;
@@ -1301,10 +1331,7 @@ impl EventLoop {
                     self.connections.remove(&peer_id);
                 }
                 if !self.connections.contains_key(&peer_id) {
-                    let _ = link
-                        .event_tx
-                        .send(NetworkEvent::PeerDisconnected(peer_id))
-                        .await;
+                    link.event_tx.emit(NetworkEvent::PeerDisconnected(peer_id));
                 }
             }
             LinkEvent::Discovered(addr) => {
@@ -1748,7 +1775,7 @@ impl EventLoop {
         key: &str,
         value: Vec<u8>,
         ttl: Option<Duration>,
-        event_tx: &mpsc::Sender<NetworkEvent>,
+        event_tx: &EventSender,
     ) -> Result<(), String> {
         // Store locally (our own write — LOCAL_OWNER, quota-exempt).
         let stored = StoredValue::new(value.clone(), ttl);
@@ -1795,12 +1822,10 @@ impl EventLoop {
             }
         }
 
-        let _ = event_tx
-            .send(NetworkEvent::ReplicationComplete(
-                key.to_string(),
-                replicated_count,
-            ))
-            .await;
+        event_tx.emit(NetworkEvent::ReplicationComplete(
+            key.to_string(),
+            replicated_count,
+        ));
 
         if self.config.replication.write_mode == WriteMode::Synchronous
             && replicated_count < self.config.replication.write_quorum
@@ -1913,7 +1938,7 @@ impl EventLoop {
     }
 
     /// Send heartbeats to all connected peers and check failure detectors.
-    async fn send_heartbeats(&mut self, event_tx: &mpsc::Sender<NetworkEvent>) {
+    async fn send_heartbeats(&mut self, event_tx: &EventSender) {
         let peer_ids: Vec<NodeId> = self.connections.keys().copied().collect();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1943,7 +1968,7 @@ impl EventLoop {
                         .unwrap_or_else(|e| e.into_inner())
                         .check_node(&peer_id);
                     if let NodeStatus::Dead(phi) = status {
-                        let _ = event_tx.send(NetworkEvent::PeerFailed(peer_id, phi)).await;
+                        event_tx.emit(NetworkEvent::PeerFailed(peer_id, phi));
                     }
                 }
             }
@@ -1951,16 +1976,14 @@ impl EventLoop {
     }
 
     /// Check for dead peers and emit events.
-    async fn check_dead_peers(&self, event_tx: &mpsc::Sender<NetworkEvent>) {
+    async fn check_dead_peers(&self, event_tx: &EventSender) {
         let dead_nodes = self
             .heartbeat_mgr
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get_dead_nodes();
         for node_id in dead_nodes {
-            let _ = event_tx
-                .send(NetworkEvent::PeerFailed(node_id, f64::MAX))
-                .await;
+            event_tx.emit(NetworkEvent::PeerFailed(node_id, f64::MAX));
         }
     }
 
@@ -2182,7 +2205,7 @@ impl EventLoop {
     /// Checks each locally stored key and ensures it's replicated to
     /// at least `min_copies` nodes. If under-replicated, sends Replicate
     /// messages to additional nodes determined by the hash ring.
-    async fn enforce_min_copies(&mut self, event_tx: &mpsc::Sender<NetworkEvent>) {
+    async fn enforce_min_copies(&mut self, event_tx: &EventSender) {
         let min_copies = self.config.replication.min_copies;
         if min_copies <= 1 || self.connections.is_empty() {
             return;
@@ -2254,9 +2277,7 @@ impl EventLoop {
             if pending > 0 {
                 self.replication_pending
                     .fetch_add(pending, std::sync::atomic::Ordering::Relaxed);
-                let _ = event_tx
-                    .send(NetworkEvent::ReplicationComplete(key, pending + 1))
-                    .await;
+                event_tx.emit(NetworkEvent::ReplicationComplete(key, pending + 1));
             }
         }
     }
@@ -2399,16 +2420,16 @@ impl Link {
     /// Look after a connection somebody has opened: find out who it is, ask for
     /// the token if one is needed, tell the event loop and listen until it ends.
     async fn receive(self, incoming: quinn::Incoming) {
-        let error = |text: String| self.event_tx.send(NetworkEvent::Error(text));
+        let error = |text: String| self.event_tx.emit(NetworkEvent::Error(text));
         let addr = incoming.remote_address();
         let connection = match tokio::time::timeout(self.message_timeout, incoming).await {
             Ok(Ok(connection)) => connection,
             Ok(Err(e)) => {
-                let _ = error(format!("Failed to accept connection: {e}")).await;
+                error(format!("Failed to accept connection: {e}"));
                 return;
             }
             Err(_) => {
-                let _ = error(format!("Connection from {addr} timed out")).await;
+                error(format!("Connection from {addr} timed out"));
                 return;
             }
         };
@@ -2416,7 +2437,7 @@ impl Link {
         let peer_id = match admitted.unwrap_or_else(|_| Err("timed out".to_string())) {
             Ok(peer_id) => peer_id,
             Err(e) => {
-                let _ = error(format!("{addr} was not admitted: {e}")).await;
+                error(format!("{addr} was not admitted: {e}"));
                 connection.close(2u32.into(), b"not admitted");
                 return;
             }
@@ -2550,10 +2571,8 @@ impl Link {
             }
 
             // Forward to event channel
-            let _ = self
-                .event_tx
-                .send(NetworkEvent::MessageReceived(peer_id, msg))
-                .await;
+            self.event_tx
+                .emit(NetworkEvent::MessageReceived(peer_id, msg));
         }
         connection.close(0u32.into(), b"done");
         let closed = LinkEvent::Closed(peer_id, connection.stable_id());
@@ -3258,6 +3277,22 @@ mod tests {
         eventually("connected", || accepts.peer_count() == 1);
         assert_eq!(accepts.store("k", b"v".to_vec()), Ok(()));
         assert_eq!(connects.local_get("k"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_its_events_does_not_stop_its_node() {
+        let ([a, b], _dirs) = a_cluster([|c| c, |c| c]);
+        b.connect(a.local_addr()).unwrap();
+        // More on each side than the queue holds, and nobody reads either.
+        for n in 0..300 {
+            a.store(&format!("a{n}"), vec![0]).unwrap();
+            b.store(&format!("b{n}"), vec![0]).unwrap();
+        }
+        eventually("each has all of the other's", || {
+            a.local_key_count() == 600 && b.local_key_count() == 600
+        });
+        assert!(a.dropped_events() > 0);
+        assert_eq!(a.poll_events().len(), EVENT_QUEUE);
     }
 
     #[test]
