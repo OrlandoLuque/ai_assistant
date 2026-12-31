@@ -4451,7 +4451,7 @@ Asking a model costs time and money, so it is worth asking less. `CachedLlmEnhan
 
 ## 245. Multilingual Heuristics & Enhanced Emotion Detection
 
-Entity extraction, intent classification, and emotion detection now support Spanish alongside English. Entity: "mi nombre es", "me llamo", "prefiero", "recuerda que", Spanish weekdays/relative dates. Intent: 15 categories with Spanish keywords including previously-empty Opinion ("creo que", "I think") and Chitchat ("qué tal", "how are you"). Emotion: triple punctuation (!!! → intensity boost, ??? → confused boost), CAPS detection (>80% uppercase → angry boost), emoji map (12 emojis → categories), negation handling ("not angry" halves confidence), Spanish emotion words ("feliz", "triste", "enfadado"). Embedding-based topic clustering via `cluster_topics_by_embedding()` uses LocalEmbedder TF-IDF with cosine similarity grouping, no LLM needed.
+Entity extraction, intent classification, and emotion detection now support Spanish alongside English. Entity: "mi nombre es", "me llamo", "prefiero", "recuerda que", Spanish weekdays/relative dates. Intent: 15 categories with Spanish keywords including previously-empty Opinion ("creo que", "I think") and Chitchat ("qué tal", "how are you"). Emotion: triple punctuation (!!! → intensity boost, ??? → confused boost), CAPS detection (>80% uppercase → angry boost), emoji map (12 emojis → categories), negation handling (in "not angry" the word does not count), Spanish emotion words ("feliz", "triste", "enfadado"). Embedding-based topic clustering via `cluster_topics_by_embedding()` uses LocalEmbedder TF-IDF with cosine similarity grouping, no LLM needed.
 
 ## 246. Setup & Management Module
 

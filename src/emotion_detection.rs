@@ -218,6 +218,57 @@ impl Default for KeywordEmotionDetector {
     }
 }
 
+/// Whether `text` says `word`, as a word of its own ---«hello» is not «hell»--- and
+/// without denying it: «I am not happy» is not of somebody who is happy.
+fn is_said(text: &str, word: &str) -> bool {
+    if !word.chars().next().is_some_and(char::is_alphanumeric) {
+        return contains_words(text, word);
+    }
+    let word: Vec<&str> = word.split(' ').collect();
+    // What denies a word is in the same part of the sentence: «No, I am happy»
+    text.split(['.', ',', ';', ':', '!', '?', '\n', '\u{00a1}', '\u{00bf}'])
+        .any(|part| {
+            let part = part.replace('\u{2019}', "'");
+            let words = part.split(|c: char| !c.is_alphanumeric() && c != '\'');
+            let words: Vec<&str> = words.filter(|w| !w.is_empty()).collect();
+            words.windows(word.len()).enumerate().any(|(at, found)| {
+                let same = found
+                    .iter()
+                    .zip(&word)
+                    .all(|(found, word)| is_form_of(found, word));
+                same && !is_denied(&words[at.saturating_sub(3)..at])
+            })
+        })
+}
+
+/// Whether `found` is `word`, in plural or, as Spanish does, for a woman or for anybody:
+/// enfadado, enfadada, enfadades.
+fn is_form_of(found: &str, word: &str) -> bool {
+    if found == word || found.strip_suffix('s') == Some(word) {
+        return true;
+    }
+    let stem = word.strip_suffix('o').filter(|stem| stem.len() > 2);
+    let ending = stem.and_then(|stem| found.strip_prefix(stem));
+    matches!(ending, Some("a" | "e" | "as" | "es"))
+}
+
+/// Whether the words that go before another deny it. «Not only happy» does not.
+fn is_denied(before: &[&str]) -> bool {
+    const DENIALS: [&str; 7] = [
+        "not",
+        "no",
+        "never",
+        "nunca",
+        "jam\u{00e1}s",
+        "ni",
+        "without",
+    ];
+    let denial = |w: &&str| DENIALS.contains(w) || w.ends_with("n't");
+    let at = before.iter().rposition(denial);
+    let next = at.and_then(|at| before.get(at + 1));
+    at.is_some() && !matches!(next, Some(&("only" | "just" | "solo" | "s\u{00f3}lo")))
+}
+
 impl EmotionDetector for KeywordEmotionDetector {
     fn detect_from_audio(&self, _audio: &[u8], _sample_rate: u32) -> Result<EmotionState, String> {
         // Keyword detector cannot analyze audio — return neutral
@@ -258,9 +309,22 @@ impl EmotionDetector for KeywordEmotionDetector {
             (
                 EmotionCategory::Angry,
                 &[
-                    "angry", "furious", "outraged", "hate", "terrible", "worst", "damn", "hell",
+                    "angry",
+                    "furious",
+                    "outraged",
+                    "hate",
+                    "terrible",
+                    "worst",
+                    "damn",
+                    "hell",
                     // Spanish
-                    "enfadado", "furioso", "cabreado",
+                    "enfadado",
+                    "furioso",
+                    "cabreado",
+                    "indignado",
+                    "odio",
+                    "rabia",
+                    "asqueroso",
                 ],
                 0.7,
             ),
@@ -279,6 +343,11 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "frustrado",
                     "harto",
                     "cansado de",
+                    "atascado",
+                    "no funciona",
+                    "no puedo",
+                    "imposible",
+                    "roto",
                 ],
                 0.65,
             ),
@@ -297,6 +366,10 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "triste",
                     "apenado",
                     "desanimado",
+                    "deprimido",
+                    "decepcionado",
+                    "por desgracia",
+                    "echo de menos",
                 ],
                 0.65,
             ),
@@ -317,6 +390,10 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "contento",
                     "genial",
                     "estupendo",
+                    "gracias",
+                    "perfecto",
+                    "maravilloso",
+                    "me encanta",
                 ],
                 0.6,
             ),
@@ -352,6 +429,8 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "confundido",
                     "perdido",
                     "no entiendo",
+                    "no lo entiendo",
+                    "qu\u{00e9} quieres decir",
                 ],
                 0.55,
             ),
@@ -365,6 +444,12 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "nervous",
                     "concerned",
                     "fear",
+                    // Spanish
+                    "asustado",
+                    "preocupado",
+                    "nervioso",
+                    "ansioso",
+                    "miedo",
                 ],
                 0.6,
             ),
@@ -383,14 +468,8 @@ impl EmotionDetector for KeywordEmotionDetector {
         let mut best = EmotionCategory::Neutral;
         let mut best_score = 0.0f32;
 
-        // ── Negation handling ───────────────────────────────────────
-        let negation_prefixes = ["not ", "don't ", "no ", "never ", "isn't ", "aren't "];
-        let has_negation = negation_prefixes.iter().any(|neg| lower.contains(neg));
-
         for (category, keywords, base_confidence) in &patterns {
-            // As words: «hello» is not «hell», nor «permission» «miss».
-            let matches = keywords.iter().filter(|kw| contains_words(&lower, kw));
-            let matches = matches.count();
+            let matches = keywords.iter().filter(|kw| is_said(&lower, kw)).count();
             if matches > 0 {
                 let mut score = base_confidence + (matches as f32 - 1.0) * 0.1;
 
@@ -407,21 +486,6 @@ impl EmotionDetector for KeywordEmotionDetector {
 
                 // Apply intensity boost from punctuation
                 score += intensity_boost;
-
-                // Negation reduces confidence: if a negation appears before
-                // the emotion keyword, dampen the score
-                if has_negation {
-                    // Check if any keyword is preceded by a negation
-                    let negated_keyword = keywords.iter().any(|kw| {
-                        negation_prefixes.iter().any(|neg| {
-                            let pattern = format!("{}{}", neg, kw);
-                            lower.contains(&pattern)
-                        })
-                    });
-                    if negated_keyword {
-                        score *= 0.5;
-                    }
-                }
 
                 if score > best_score {
                     best = *category;
@@ -910,5 +974,31 @@ mod tests {
             "Spanish happy words should be detected, got: {:?}",
             result2.category
         );
+    }
+
+    #[test]
+    fn a_mood_that_is_denied_is_not_that_mood() {
+        use EmotionCategory::*;
+        let detector = KeywordEmotionDetector::new();
+        for (text, mood) in [
+            ("I am not happy", Neutral),
+            ("I'm not very happy", Neutral),
+            ("I don\u{2019}t hate it", Neutral),
+            ("no estoy nada contenta", Neutral),
+            ("No, I am happy", Happy),
+            ("Not only happy: delighted", Happy),
+            ("Not happy. Angry!", Angry),
+            ("I don't understand", Confused),
+            ("No funciona", Frustrated),
+            ("Estamos hartas de esto", Frustrated),
+            ("Estoy cansada de esperar", Frustrated),
+            ("Tengo miedo", Fearful),
+            ("Muchas gracias", Happy),
+            ("I miss you", Sad),
+            ("the list is wide open", Neutral),
+        ] {
+            let found = detector.detect_from_text(text).unwrap();
+            assert_eq!(found.category, mood, "{text}");
+        }
     }
 }

@@ -9,8 +9,8 @@ id = "M1"
 filter = "emotion_detection"
 file = "src/emotion_detection.rs"
 invariant = "a word inside another is not that word"
-before = '''contains_words(&lower, kw)'''
-after = '''lower.contains(*kw)'''
+before = '''    if found == word || found.strip_suffix('s') == Some(word) {'''
+after = '''    if found.starts_with(word) {'''
 occurrences = 1
 
 [[mutation]]
