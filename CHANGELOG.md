@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v613 (2026-12-31) - V729: cualquiera podia llevarse una tarea que no era para su perfil (0.2.696)
+
+`claim_task` daba la de mas prioridad a quien la pidiera, estuviera registrado o no, y nadie recuperaba las de un nodo caido.
+
+### Que cambia
+
+- Se da a un nodo registrado la de su perfil con mas prioridad y, entre iguales, la primera que llego.
+- `requeue_stale` devuelve a la cola las de los nodos que callan. Lo llama el programa que usa la biblioteca: no hay un vigilante.
+
+**Verificacion:** 4 mutaciones (`a_task_for_who_can`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v612 (2026-12-31) - V728: el YAML de la API no guardaba bien un texto con dos puntos (0.2.695)
 
 Y un fallo al convertir salia como la palabra `null`.

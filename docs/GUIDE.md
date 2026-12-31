@@ -3946,7 +3946,7 @@ The session is built directly: `AiAssistant` has no method that creates one (thi
 
 ### Distributed Agents
 
-A ledger of which node has which task (requires `distributed-agents` feature). It keeps the bookkeeping **in this process**: nothing is sent to another node and no agent is run. A task stays queued until some caller claims it and reports a result, and carrying tasks between machines is the caller's job:
+A ledger of which node has which task (requires `distributed-agents` feature). It keeps the bookkeeping **in this process**: nothing is sent to another node and no agent is run. A task stays queued until a registered node of its profile claims it and somebody reports a result, and carrying tasks between machines is the caller's job. `requeue_stale(timeout_ms)` frees the tasks of the nodes that went quiet:
 
 ```rust
 use ai_assistant::distributed::NodeId;

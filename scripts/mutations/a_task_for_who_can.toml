@@ -1,0 +1,51 @@
+# Una tarea es de un nodo de su perfil, y vuelve a la cola si el nodo calla.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_task_for_who_can.toml
+
+features = "full,distributed-agents"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_agents.rs"
+invariant = "solo las de su perfil"
+before = '''            .filter(|t| t.profile == node.agent_profile)
+'''
+after = ''''''
+occurrences = 1
+filter = "a_node_gets_the_tasks"
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_agents.rs"
+invariant = "entre iguales, la primera"
+before = '''std::cmp::Reverse(submitted(t))'''
+after = '''submitted(t)'''
+occurrences = 1
+filter = "a_node_gets_the_tasks"
+
+[[mutation]]
+id = "M3"
+file = "src/distributed_agents.rs"
+invariant = "solo los nodos callados"
+before = '''                if now.saturating_sub(node.last_heartbeat) <= timeout_ms {
+'''
+after = '''                if false {
+'''
+occurrences = 1
+filter = "a_node_gets_the_tasks"
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_agents.rs"
+invariant = "el nodo queda libre"
+before = '''                node.current_task = None;
+            }
+        }
+'''
+after = '''                let _ = node;
+            }
+        }
+'''
+occurrences = 1
+filter = "a_node_gets_the_tasks"

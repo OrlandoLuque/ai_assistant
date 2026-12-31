@@ -14,8 +14,9 @@
 //! - **Map-reduce is not run either.** The caller records each map result and
 //!   the reduce result; the manager checks that they belong to the job and
 //!   arrive in order.
-//! - **Heartbeats are recorded and acted on by nothing**: a stale node's task
-//!   is not requeued.
+//! - **Nobody watches the heartbeats.** The caller asks for
+//!   [`requeue_stale`](DistributedAgentManager::requeue_stale) when it wants the
+//!   tasks of the nodes that went quiet to be free again.
 //!
 //! This header said "Runs autonomous agents across distributed nodes using
 //! the existing DHT, CRDT, and coordinator infrastructure" until V552.
@@ -180,6 +181,7 @@ impl DistributedAgentManager {
                 TaskDistributionStatus::Queued | TaskDistributionStatus::Assigned => {
                     task.status = TaskDistributionStatus::Cancelled;
                     task.completed_at = Some(now_ms());
+                    self.release(task_id);
                     true
                 }
                 _ => false,
@@ -219,25 +221,65 @@ impl DistributedAgentManager {
     // Task claiming (worker nodes)
     // -------------------------------------------------------------------------
 
-    /// Claim the highest-priority queued task for the given node.
-    /// Returns a mutable reference to the task so the caller can inspect it.
+    /// Claim for the given node the queued task of its profile with the highest
+    /// priority and, among equals, the one submitted first. `None` if there is
+    /// none, or if the node is not [registered](Self::register_node).
+    ///
+    /// Until V729 it gave any task to anybody.
     pub fn claim_task(&mut self, node_id: &NodeId) -> Option<&mut DistributedTask> {
-        // Find the id of the highest-priority Queued task.
-        let best_id = self
+        let node = self.nodes.get_mut(&node_hex(node_id))?;
+        let submitted = |t: &DistributedTask| -> Option<u64> {
+            t.id.strip_prefix("task-").and_then(|n| n.parse().ok())
+        };
+        let task = self
             .tasks
-            .values()
+            .values_mut()
             .filter(|t| matches!(t.status, TaskDistributionStatus::Queued))
-            .max_by_key(|t| t.priority)
-            .map(|t| t.id.clone());
+            .filter(|t| t.profile == node.agent_profile)
+            .max_by_key(|t| (t.priority, std::cmp::Reverse(submitted(t))))?;
+        task.status = TaskDistributionStatus::Assigned;
+        task.assigned_node = Some(*node_id);
+        task.started_at = Some(now_ms());
+        node.current_task = Some(task.id.clone());
+        node.last_heartbeat = now_ms();
+        Some(task)
+    }
 
-        if let Some(id) = best_id {
-            let task = self.tasks.get_mut(&id).expect("task id just verified");
-            task.status = TaskDistributionStatus::Assigned;
-            task.assigned_node = Some(*node_id);
-            task.started_at = Some(now_ms());
-            Some(task)
-        } else {
-            None
+    /// Put back in the queue the tasks of the nodes from which nothing has been
+    /// heard for `timeout_ms`, and of the ones that are not registered. Returns
+    /// their ids. A node that comes back later cannot finish a task that is no
+    /// longer assigned.
+    pub fn requeue_stale(&mut self, timeout_ms: u64) -> Vec<String> {
+        let now = now_ms();
+        let mut freed = Vec::new();
+        for task in self.tasks.values_mut() {
+            let (TaskDistributionStatus::Assigned | TaskDistributionStatus::Running, Some(id)) =
+                (&task.status, &task.assigned_node)
+            else {
+                continue;
+            };
+            let node = self.nodes.get_mut(&node_hex(id));
+            if let Some(node) = node {
+                if now.saturating_sub(node.last_heartbeat) <= timeout_ms {
+                    continue;
+                }
+                node.current_task = None;
+            }
+            task.status = TaskDistributionStatus::Queued;
+            task.assigned_node = None;
+            task.started_at = None;
+            freed.push(task.id.clone());
+        }
+        freed.sort();
+        freed
+    }
+
+    /// The node that had `task_id` is free.
+    fn release(&mut self, task_id: &str) {
+        for node in self.nodes.values_mut() {
+            if node.current_task.as_deref() == Some(task_id) {
+                node.current_task = None;
+            }
         }
     }
 
@@ -249,6 +291,7 @@ impl DistributedAgentManager {
                     task.status = TaskDistributionStatus::Completed;
                     task.completed_at = Some(now_ms());
                     task.result = Some(result.to_string());
+                    self.release(task_id);
                     true
                 }
                 _ => false,
@@ -265,6 +308,7 @@ impl DistributedAgentManager {
                 TaskDistributionStatus::Assigned | TaskDistributionStatus::Running => {
                     task.status = TaskDistributionStatus::Failed(error.to_string());
                     task.completed_at = Some(now_ms());
+                    self.release(task_id);
                     true
                 }
                 _ => false,
@@ -457,6 +501,49 @@ mod tests {
         DistributedAgentManager::new(NodeId::from_string("local"))
     }
 
+    /// Registers the node `name` for the tasks of `profile`.
+    fn a_node(mgr: &mut DistributedAgentManager, name: &str, profile: &str) -> NodeId {
+        let node_id = NodeId::from_string(name);
+        mgr.register_node(AgentNodeInfo {
+            node_id,
+            agent_profile: profile.to_string(),
+            status: "idle".to_string(),
+            current_task: None,
+            load: 0.0,
+            last_heartbeat: now_ms(),
+        });
+        node_id
+    }
+
+    #[test]
+    fn a_node_gets_the_tasks_of_its_profile_and_loses_them_if_it_goes_quiet() {
+        let mut mgr = make_manager();
+        let code = mgr.submit_task("fix the bug", "coder", 1);
+        let first = mgr.submit_task("read this", "reader", 5);
+        for n in 0..20 {
+            mgr.submit_task(&format!("read {n}"), "reader", 5);
+        }
+        assert!(mgr.claim_task(&NodeId::from_string("nobody")).is_none());
+        let coder = a_node(&mut mgr, "c", "coder");
+        let reader = a_node(&mut mgr, "r", "reader");
+        // The other profile has more priority, and it is not for this node.
+        assert_eq!(mgr.claim_task(&coder).unwrap().id, code);
+        assert!(mgr.claim_task(&coder).is_none());
+        assert_eq!(mgr.claim_task(&reader).unwrap().id, first);
+        assert_eq!(
+            mgr.get_node(&reader).unwrap().current_task,
+            Some(first.clone())
+        );
+        assert!(mgr.complete_task(&first, "read"));
+        assert_eq!(mgr.get_node(&reader).unwrap().current_task, None);
+
+        assert!(mgr.requeue_stale(60_000).is_empty());
+        mgr.nodes.get_mut(&node_hex(&coder)).unwrap().last_heartbeat = 1000;
+        assert_eq!(mgr.requeue_stale(60_000), std::slice::from_ref(&code));
+        assert!(!mgr.complete_task(&code, "too late"));
+        assert_eq!(mgr.claim_task(&coder).unwrap().id, code);
+    }
+
     // 1. test_submit_task
     #[test]
     fn test_submit_task() {
@@ -475,7 +562,7 @@ mod tests {
         let mut mgr = make_manager();
         mgr.submit_task("Do work", "worker", 1);
 
-        let worker = NodeId::from_string("worker-1");
+        let worker = a_node(&mut mgr, "worker-1", "worker");
         let task = mgr.claim_task(&worker).unwrap();
         assert!(matches!(task.status, TaskDistributionStatus::Assigned));
         assert_eq!(task.assigned_node.unwrap(), worker);
@@ -490,7 +577,7 @@ mod tests {
         mgr.submit_task("high", "worker", 10);
         mgr.submit_task("medium", "worker", 5);
 
-        let worker = NodeId::from_string("w");
+        let worker = a_node(&mut mgr, "w", "worker");
         let task = mgr.claim_task(&worker).unwrap();
         assert_eq!(task.description, "high");
         assert_eq!(task.priority, 10);
@@ -502,7 +589,7 @@ mod tests {
         let mut mgr = make_manager();
         let id = mgr.submit_task("Analyze data", "analyst", 3);
 
-        let worker = NodeId::from_string("w");
+        let worker = a_node(&mut mgr, "w", "analyst");
         mgr.claim_task(&worker);
 
         assert!(mgr.complete_task(&id, "analysis done"));
@@ -518,7 +605,7 @@ mod tests {
         let mut mgr = make_manager();
         let id = mgr.submit_task("Risky job", "agent", 2);
 
-        let worker = NodeId::from_string("w");
+        let worker = a_node(&mut mgr, "w", "agent");
         mgr.claim_task(&worker);
 
         assert!(mgr.fail_task(&id, "timeout"));
@@ -666,7 +753,7 @@ mod tests {
         mgr.submit_task("t2", "p", 2);
         assert_eq!(mgr.task_count(), 2);
 
-        let worker = NodeId::from_string("w");
+        let worker = a_node(&mut mgr, "w", "p");
         mgr.claim_task(&worker);
         assert_eq!(mgr.active_task_count(), 1);
 
@@ -707,7 +794,7 @@ mod tests {
         let _id2 = mgr.submit_task("task-b", "worker", 2);
         let _id3 = mgr.submit_task("task-c", "worker", 3);
 
-        let worker = NodeId::from_string("w");
+        let worker = a_node(&mut mgr, "w", "worker");
 
         // Claim and complete task-b (highest priority among remaining queued)
         mgr.claim_task(&worker);
