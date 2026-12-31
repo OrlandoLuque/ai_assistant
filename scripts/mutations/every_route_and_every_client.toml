@@ -1,0 +1,125 @@
+# Los filtros y el presupuesto valen en todas las rutas, y cada peticion se contesta por su cuenta.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/every_route_and_every_client.toml
+
+features = "full,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "la entrada se mira en todas"
+before = '''            return Some(format!("Request blocked by {guard}"));'''
+after = '''            let _ = guard;'''
+occurrences = 1
+filter = "no_route_goes_around"
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "y la salida"
+before = '''        config.guardrail_pipeline.as_ref(),
+        answer,
+'''
+after = '''        None,
+        answer,
+'''
+occurrences = 1
+filter = "no_route_goes_around"
+
+[[mutation]]
+id = "M3"
+file = "src/server.rs"
+invariant = "lo gastado cuenta"
+before = '''    if !cost.enabled {
+        return assistant;'''
+after = '''    if cost.enabled {
+        return assistant;'''
+occurrences = 1
+filter = "what_a_request_costs"
+
+[[mutation]]
+id = "M4"
+file = "src/server.rs"
+invariant = "pasarse no es un fallo del servidor"
+before = '''    if is_over_budget(error) {'''
+after = '''    if false {'''
+occurrences = 1
+filter = "what_a_request_costs"
+
+[[mutation]]
+id = "M5"
+file = "src/server.rs"
+invariant = "el historial es el de la peticion"
+before = '''    history.truncate(question.unwrap_or(0));'''
+after = '''    history.clear();
+    let _ = question;'''
+occurrences = 1
+filter = "each_request_is"
+
+[[mutation]]
+id = "M6"
+file = "src/assistant/context.rs"
+invariant = "la conversacion de otro no se queda"
+before = '''        self.conversation = conversation;
+        self.config = config;'''
+after = '''        let _ = conversation;
+        self.config = config;'''
+occurrences = 1
+filter = "each_request_is"
+
+[[mutation]]
+id = "M7"
+file = "src/assistant/context.rs"
+invariant = "ni sus ajustes"
+before = '''        self.config = config;
+        self.adaptive'''
+after = '''        let _ = config;
+        self.adaptive'''
+occurrences = 1
+filter = "each_request_is"
+
+[[mutation]]
+id = "M8"
+file = "src/server_axum.rs"
+invariant = "axum: la entrada"
+before = '''        return Err(AppError::BadRequest(why));'''
+after = '''        let _ = why;'''
+occurrences = 2
+filter = "chat_goes_through"
+
+[[mutation]]
+id = "M9"
+file = "src/server_axum.rs"
+invariant = "axum: la salida"
+before = '''crate::server::guarded_answer(&config, answer.content)'''
+after = '''answer.content'''
+occurrences = 1
+filter = "chat_goes_through"
+
+[[mutation]]
+id = "M10"
+file = "src/server_axum.rs"
+invariant = "axum: el presupuesto"
+before = '''crate::server::with_the_budget(&config, assistant)'''
+after = '''assistant'''
+occurrences = 1
+filter = "chat_goes_through"
+
+[[mutation]]
+id = "M11"
+file = "src/server_axum.rs"
+invariant = "axum: un modelo virtual tiene sus filtros"
+before = '''        config.enrichment = vmodel.enrichment.clone();'''
+after = '''        let _ = vmodel;'''
+occurrences = 1
+filter = "a_virtual_model"
+
+[[mutation]]
+id = "M12"
+file = "src/server_axum.rs"
+invariant = "axum: el modelo que se pide es el que contesta"
+before = '''config.selected_model = self.model.unwrap_or_else('''
+after = '''config.selected_model = self.model.filter(|_| false).unwrap_or_else('''
+occurrences = 1
+filter = "a_request_leaves"

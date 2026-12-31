@@ -42,6 +42,7 @@
   - [GET /api/tags](#get-apitags)
   - [POST /api/chat](#post-apichat)
   - [POST /api/generate](#post-apigenerate)
+- [Conversations and Models](#conversations-and-models)
 - [Enrichment Pipeline](#enrichment-pipeline)
 
 ---
@@ -703,6 +704,14 @@ export OLLAMA_HOST=http://localhost:8090
 curl http://localhost:8090/api/tags
 curl -X POST http://localhost:8090/api/generate   -d '{"model":"llama3","prompt":"What is Rust?","stream":false}'
 ```
+
+---
+
+## Conversations and Models
+
+The OpenAI-compatible and Ollama routes keep nothing between requests: the conversation is the one in `messages`, and `model`, `temperature` and `max_tokens` (in Ollama's, `options.temperature` and `options.num_predict`) hold for that request. Without `model` it is the one selected in the server; a name that the backend does not have is the backend's error.
+
+`/chat`, `/chat/stream` and `/ws` are one conversation, the one of the server's assistant, shared by all who write in it. They are for one user.
 
 ---
 

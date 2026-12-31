@@ -3612,36 +3612,132 @@ fn openai_error_json(message: &str, error_type: &str, code: &str) -> String {
     .unwrap_or_default()
 }
 
-/// Handle `POST /v1/chat/completions` — non-streaming.
+/// What the model answered to a request in OpenAI's dialect.
 #[cfg(feature = "adapters")]
-fn handle_openai_chat_completions(
+struct OpenAIAnswer {
+    text: String,
+    /// The guards withheld the answer, and `text` says so.
+    content_filtered: bool,
+    model: String,
+    prompt_tokens: usize,
+}
+
+/// The conversation that a request brings, up to its last question. What the
+/// system says goes in the prompt and not here.
+pub(crate) fn history_before_the_question<'a>(
+    messages: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<crate::ChatMessage> {
+    let mut history: Vec<_> = messages
+        .filter_map(|(role, content)| match role {
+            "user" => Some(crate::ChatMessage::user(content)),
+            "assistant" => Some(crate::ChatMessage::assistant(content)),
+            _ => None,
+        })
+        .collect();
+    let question = history.iter().rposition(|m| m.is_user());
+    history.truncate(question.unwrap_or(0));
+    history
+}
+
+/// Put the settings of `enrichment` in the assistant, and give what it knows
+/// about `message` if there is RAG.
+#[cfg(feature = "adapters")]
+fn apply_enrichment(ass: &mut AiAssistant, enrichment: &EnrichmentConfig, message: &str) -> String {
+    if enrichment.compaction.enabled {
+        let cconf = &enrichment.compaction;
+        ass.set_compaction_config(crate::conversation_compaction::CompactionConfig {
+            max_messages: cconf.max_messages,
+            target_messages: cconf.target_messages,
+            preserve_recent: cconf.preserve_recent,
+            preserve_first: cconf.preserve_first,
+            min_importance: cconf.min_importance,
+            llm_enhanced: false,
+        });
+    }
+    if enrichment.thinking.enabled {
+        let tconf = &enrichment.thinking;
+        ass.adaptive_thinking.enabled = true;
+        ass.adaptive_thinking.min_depth = tconf.min_depth;
+        ass.adaptive_thinking.max_depth = tconf.max_depth;
+        ass.adaptive_thinking.inject_cot_instructions = tconf.inject_cot_instructions;
+        ass.adaptive_thinking.parse_thinking_tags = tconf.parse_thinking_tags;
+        ass.adaptive_thinking.strip_thinking_from_response = tconf.strip_thinking_from_response;
+        ass.adaptive_thinking.adjust_temperature = tconf.adjust_temperature;
+    }
+    #[cfg(feature = "rag")]
+    if enrichment.enable_rag {
+        let rconf = &enrichment.rag;
+        let rag = ass.rag_config_mut();
+        rag.knowledge_rag_enabled = rconf.knowledge_rag;
+        rag.conversation_rag_enabled = rconf.conversation_rag;
+        rag.max_knowledge_tokens = rconf.max_knowledge_tokens;
+        rag.max_conversation_tokens = rconf.max_conversation_tokens;
+        rag.top_k_chunks = rconf.top_k_chunks;
+        rag.min_relevance_score = rconf.min_relevance_score;
+        rag.dynamic_context_enabled = rconf.dynamic_context;
+        rag.auto_store_messages = rconf.auto_store_messages;
+        return ass.build_rag_context(message).0;
+    }
+    let _ = message;
+    String::new()
+}
+
+/// The whole answer to the message just sent, or the status and the reason that
+/// there is none.
+fn wait_for_the_answer(ass: &mut AiAssistant) -> Result<String, (String, String)> {
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > std::time::Duration::from_secs(300) {
+            return Err((
+                "504 Gateway Timeout".to_string(),
+                "LLM generation timed out after 300s".to_string(),
+            ));
+        }
+        match ass.poll_response() {
+            Some(crate::messages::AiResponse::Complete(text))
+            | Some(crate::messages::AiResponse::Cancelled(text)) => return Ok(text),
+            Some(crate::messages::AiResponse::Error(e)) => {
+                return Err((status_of_failure(&e), e));
+            }
+            Some(_) => continue,
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Ask the model what a request in OpenAI's dialect asks: its conversation, its
+/// model and its settings, and nothing of what other clients said. Until V692
+/// every client talked in the same conversation, and the model, the temperature,
+/// the limit and the earlier messages of the request were not used.
+#[cfg(feature = "adapters")]
+fn openai_answer(
     request: &IncomingRequest,
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
-) -> (String, String) {
+) -> Result<OpenAIAnswer, (String, String)> {
     let oai_req: OpenAIChatRequest = match serde_json::from_str(&request.body) {
         Ok(r) => r,
         Err(e) => {
-            return ("400 Bad Request".to_string(), {
+            return Err(("400 Bad Request".to_string(), {
                 log::debug!("JSON parse error: {}", e);
                 openai_error_json(
                     "Invalid JSON in request body",
                     "invalid_request_error",
                     "invalid_json",
                 )
-            });
+            }));
         }
     };
 
     if oai_req.messages.is_empty() {
-        return (
+        return Err((
             "400 Bad Request".to_string(),
             openai_error_json(
                 "messages array must not be empty",
                 "invalid_request_error",
                 "invalid_messages",
             ),
-        );
+        ));
     }
 
     // Extract system prompt from system messages
@@ -3663,18 +3759,18 @@ fn handle_openai_chat_completions(
         .unwrap_or_default();
 
     if user_message.is_empty() {
-        return (
+        return Err((
             "400 Bad Request".to_string(),
             openai_error_json(
                 "No user message found",
                 "invalid_request_error",
                 "missing_user_message",
             ),
-        );
+        ));
     }
 
     if user_message.len() > config.max_message_length {
-        return (
+        return Err((
             "422 Unprocessable Entity".to_string(),
             openai_error_json(
                 &format!(
@@ -3685,7 +3781,7 @@ fn handle_openai_chat_completions(
                 "invalid_request_error",
                 "message_too_long",
             ),
-        );
+        ));
     }
 
     // -- Input guardrails --
@@ -3697,14 +3793,14 @@ fn handle_openai_chat_completions(
             drop(gp); // release lock
             if !result.passed && config.enrichment.block_on_input_violation {
                 let guard_name = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
-                return (
+                return Err((
                     "400 Bad Request".to_string(),
                     openai_error_json(
                         &format!("Request blocked by {}", guard_name),
                         "content_policy_violation",
                         "guardrail_blocked",
                     ),
-                );
+                ));
             }
         }
     }
@@ -3713,106 +3809,49 @@ fn handle_openai_chat_completions(
     if let Some(ref bm) = config.budget_manager {
         let bm = bm.lock().unwrap_or_else(|e| e.into_inner());
         if bm.check(0.0).is_exceeded() {
-            return (
+            return Err((
                 "429 Too Many Requests".to_string(),
                 openai_error_json("Budget exceeded", "rate_limit_error", "budget_exceeded"),
-            );
+            ));
         }
     }
 
-    // -- RAG enrichment --
-    #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
-    let mut knowledge_context = String::new();
-    #[cfg(feature = "rag")]
-    {
-        let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-        if config.enrichment.enable_rag {
-            // Apply RAG sub-config
-            let rconf = &config.enrichment.rag;
-            ass.rag_config_mut().knowledge_rag_enabled = rconf.knowledge_rag;
-            ass.rag_config_mut().conversation_rag_enabled = rconf.conversation_rag;
-            ass.rag_config_mut().max_knowledge_tokens = rconf.max_knowledge_tokens;
-            ass.rag_config_mut().max_conversation_tokens = rconf.max_conversation_tokens;
-            ass.rag_config_mut().top_k_chunks = rconf.top_k_chunks;
-            ass.rag_config_mut().min_relevance_score = rconf.min_relevance_score;
-            ass.rag_config_mut().dynamic_context_enabled = rconf.dynamic_context;
-            ass.rag_config_mut().auto_store_messages = rconf.auto_store_messages;
-
-            let (knowledge, _conversation) = ass.build_rag_context(&user_message);
-            knowledge_context = knowledge;
-        }
-    }
-
-    // -- Generate response --
+    // -- RAG, settings and answer, on their own --
+    let history = history_before_the_question(
+        oai_req
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str())),
+    );
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-    let model = oai_req
-        .model
-        .clone()
-        .unwrap_or_else(|| ass.config.selected_model.clone());
-
-    // Apply compaction config
-    if config.enrichment.compaction.enabled {
-        let cconf = &config.enrichment.compaction;
-        ass.set_compaction_config(crate::conversation_compaction::CompactionConfig {
-            max_messages: cconf.max_messages,
-            target_messages: cconf.target_messages,
-            preserve_recent: cconf.preserve_recent,
-            preserve_first: cconf.preserve_first,
-            min_importance: cconf.min_importance,
-            llm_enhanced: false,
-        });
-    }
-
-    // Apply adaptive thinking config
-    if config.enrichment.thinking.enabled {
-        let tconf = &config.enrichment.thinking;
-        ass.adaptive_thinking.enabled = true;
-        ass.adaptive_thinking.min_depth = tconf.min_depth;
-        ass.adaptive_thinking.max_depth = tconf.max_depth;
-        ass.adaptive_thinking.inject_cot_instructions = tconf.inject_cot_instructions;
-        ass.adaptive_thinking.parse_thinking_tags = tconf.parse_thinking_tags;
-        ass.adaptive_thinking.strip_thinking_from_response = tconf.strip_thinking_from_response;
-        ass.adaptive_thinking.adjust_temperature = tconf.adjust_temperature;
-    }
-
-    ass.send_message_with_notes(user_message.clone(), &knowledge_context, &system_prompt, "");
-
-    let gen_start = Instant::now();
-    let response_text = loop {
-        if gen_start.elapsed() > std::time::Duration::from_secs(300) {
-            return (
-                "504 Gateway Timeout".to_string(),
-                openai_error_json(
-                    "LLM generation timed out after 300s",
-                    "server_error",
-                    "timeout",
-                ),
-            );
+    let (answer, model, knowledge_context) = ass.apart(history, |ass| {
+        if let Some(model) = oai_req.model.as_ref().filter(|m| !m.is_empty()) {
+            ass.config.selected_model = model.clone();
         }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => break text,
-            Some(crate::messages::AiResponse::Error(e)) if is_over_budget(&e) => {
-                return (
-                    status_of_failure(&e),
-                    openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
-                );
-            }
-            Some(crate::messages::AiResponse::Error(e)) => {
-                return (
-                    "500 Internal Server Error".to_string(),
-                    openai_error_json(
-                        &format!("Generation error: {}", e),
-                        "server_error",
-                        "generation_failed",
-                    ),
-                );
-            }
-            Some(crate::messages::AiResponse::Cancelled(partial)) => break partial,
-            Some(_) => continue,
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        if let Some(temperature) = oai_req.temperature {
+            ass.config.temperature = temperature as f32;
         }
-    };
+        if let Some(limit) = oai_req.max_tokens {
+            ass.config.max_reply_tokens = u32::try_from(limit).ok();
+        }
+        let knowledge = apply_enrichment(ass, &config.enrichment, &user_message);
+        ass.send_message_with_notes(user_message.clone(), &knowledge, &system_prompt, "");
+        let answer = wait_for_the_answer(ass);
+        (answer, ass.config.selected_model.clone(), knowledge)
+    });
     drop(ass); // release assistant lock before output guardrails
+    let response_text = answer.map_err(|(status, e)| {
+        let error = match status.as_str() {
+            "429 Too Many Requests" => openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
+            "504 Gateway Timeout" => openai_error_json(&e, "server_error", "timeout"),
+            _ => openai_error_json(
+                &format!("Generation error: {}", e),
+                "server_error",
+                "generation_failed",
+            ),
+        };
+        (status, error)
+    })?;
 
     // -- Output guardrails --
     #[cfg(feature = "security")]
@@ -3824,9 +3863,32 @@ fn handle_openai_chat_completions(
     #[cfg(not(feature = "security"))]
     let (final_text, content_filtered) = (response_text, false);
 
-    let prompt_tokens = crate::context::estimate_tokens(&user_message)
-        + crate::context::estimate_tokens(&system_prompt)
-        + crate::context::estimate_tokens(&knowledge_context);
+    Ok(OpenAIAnswer {
+        prompt_tokens: crate::context::estimate_tokens(&user_message)
+            + crate::context::estimate_tokens(&system_prompt)
+            + crate::context::estimate_tokens(&knowledge_context),
+        text: final_text,
+        content_filtered,
+        model,
+    })
+}
+
+/// Handle `POST /v1/chat/completions` — OpenAI-compatible, whole answer.
+#[cfg(feature = "adapters")]
+fn handle_openai_chat_completions(
+    request: &IncomingRequest,
+    assistant: &Arc<Mutex<AiAssistant>>,
+    config: &ServerConfig,
+) -> (String, String) {
+    let OpenAIAnswer {
+        text: final_text,
+        content_filtered,
+        model,
+        prompt_tokens,
+    } = match openai_answer(request, assistant, config) {
+        Ok(answer) => answer,
+        Err(refused) => return refused,
+    };
     let completion_tokens = crate::context::estimate_tokens(&final_text);
 
     let created = std::time::SystemTime::now()
@@ -3877,210 +3939,12 @@ fn handle_openai_chat_completions_stream(
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
 ) -> Result<String, (String, String)> {
-    let oai_req: OpenAIChatRequest = match serde_json::from_str(&request.body) {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(("400 Bad Request".to_string(), {
-                log::debug!("JSON parse error: {}", e);
-                openai_error_json(
-                    "Invalid JSON in request body",
-                    "invalid_request_error",
-                    "invalid_json",
-                )
-            }));
-        }
-    };
-
-    if oai_req.messages.is_empty() {
-        return Err((
-            "400 Bad Request".to_string(),
-            openai_error_json(
-                "messages array must not be empty",
-                "invalid_request_error",
-                "invalid_messages",
-            ),
-        ));
-    }
-
-    let system_prompt: String = oai_req
-        .messages
-        .iter()
-        .filter(|m| m.role == "system")
-        .map(|m| m.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    let user_message = oai_req
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-
-    if user_message.is_empty() {
-        return Err((
-            "400 Bad Request".to_string(),
-            openai_error_json(
-                "No user message found",
-                "invalid_request_error",
-                "missing_user_message",
-            ),
-        ));
-    }
-
-    if user_message.len() > config.max_message_length {
-        return Err((
-            "422 Unprocessable Entity".to_string(),
-            openai_error_json(
-                &format!(
-                    "Message too long ({} chars, max {})",
-                    user_message.len(),
-                    config.max_message_length
-                ),
-                "invalid_request_error",
-                "message_too_long",
-            ),
-        ));
-    }
-
-    // -- Input guardrails --
-    #[cfg(feature = "security")]
-    if config.enrichment.enable_guardrails {
-        if let Some(ref pipeline) = config.guardrail_pipeline {
-            let mut gp = pipeline.lock().unwrap_or_else(|e| e.into_inner());
-            let result = gp.check_input(&user_message);
-            drop(gp);
-            if !result.passed && config.enrichment.block_on_input_violation {
-                let guard_name = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
-                return Err((
-                    "400 Bad Request".to_string(),
-                    openai_error_json(
-                        &format!("Request blocked by {}", guard_name),
-                        "content_policy_violation",
-                        "guardrail_blocked",
-                    ),
-                ));
-            }
-        }
-    }
-
-    // -- Cost budget pre-check --
-    if let Some(ref bm) = config.budget_manager {
-        let bm = bm.lock().unwrap_or_else(|e| e.into_inner());
-        if bm.check(0.0).is_exceeded() {
-            return Err((
-                "429 Too Many Requests".to_string(),
-                openai_error_json("Budget exceeded", "rate_limit_error", "budget_exceeded"),
-            ));
-        }
-    }
-
-    // -- RAG enrichment --
-    #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
-    let mut knowledge_context = String::new();
-    #[cfg(feature = "rag")]
-    {
-        let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-        if config.enrichment.enable_rag {
-            let rconf = &config.enrichment.rag;
-            ass.rag_config_mut().knowledge_rag_enabled = rconf.knowledge_rag;
-            ass.rag_config_mut().conversation_rag_enabled = rconf.conversation_rag;
-            ass.rag_config_mut().max_knowledge_tokens = rconf.max_knowledge_tokens;
-            ass.rag_config_mut().max_conversation_tokens = rconf.max_conversation_tokens;
-            ass.rag_config_mut().top_k_chunks = rconf.top_k_chunks;
-            ass.rag_config_mut().min_relevance_score = rconf.min_relevance_score;
-            ass.rag_config_mut().dynamic_context_enabled = rconf.dynamic_context;
-            ass.rag_config_mut().auto_store_messages = rconf.auto_store_messages;
-
-            let (knowledge, _conversation) = ass.build_rag_context(&user_message);
-            knowledge_context = knowledge;
-        }
-    }
-
-    // -- Generate response --
-    let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-    let model = oai_req
-        .model
-        .clone()
-        .unwrap_or_else(|| ass.config.selected_model.clone());
-
-    // Apply compaction config
-    if config.enrichment.compaction.enabled {
-        let cconf = &config.enrichment.compaction;
-        ass.set_compaction_config(crate::conversation_compaction::CompactionConfig {
-            max_messages: cconf.max_messages,
-            target_messages: cconf.target_messages,
-            preserve_recent: cconf.preserve_recent,
-            preserve_first: cconf.preserve_first,
-            min_importance: cconf.min_importance,
-            llm_enhanced: false,
-        });
-    }
-
-    // Apply adaptive thinking config
-    if config.enrichment.thinking.enabled {
-        let tconf = &config.enrichment.thinking;
-        ass.adaptive_thinking.enabled = true;
-        ass.adaptive_thinking.min_depth = tconf.min_depth;
-        ass.adaptive_thinking.max_depth = tconf.max_depth;
-        ass.adaptive_thinking.inject_cot_instructions = tconf.inject_cot_instructions;
-        ass.adaptive_thinking.parse_thinking_tags = tconf.parse_thinking_tags;
-        ass.adaptive_thinking.strip_thinking_from_response = tconf.strip_thinking_from_response;
-        ass.adaptive_thinking.adjust_temperature = tconf.adjust_temperature;
-    }
-
-    ass.send_message_with_notes(user_message, &knowledge_context, &system_prompt, "");
-
-    // Collect full response
-    let gen_start = Instant::now();
-    let full_text = loop {
-        if gen_start.elapsed() > std::time::Duration::from_secs(300) {
-            return Err((
-                "504 Gateway Timeout".to_string(),
-                openai_error_json(
-                    "LLM generation timed out after 300s",
-                    "server_error",
-                    "timeout",
-                ),
-            ));
-        }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => break text,
-            Some(crate::messages::AiResponse::Error(e)) if is_over_budget(&e) => {
-                return Err((
-                    status_of_failure(&e),
-                    openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
-                ));
-            }
-            Some(crate::messages::AiResponse::Error(e)) => {
-                return Err((
-                    "500 Internal Server Error".to_string(),
-                    openai_error_json(
-                        &format!("Generation error: {}", e),
-                        "server_error",
-                        "generation_failed",
-                    ),
-                ));
-            }
-            Some(crate::messages::AiResponse::Cancelled(partial)) => break partial,
-            Some(_) => continue,
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    };
-    drop(ass); // release assistant lock before output guardrails
-
-    // -- Output guardrails --
-    // Under `not(security)` there is nothing to rebind: `full_text` keeps the
-    // binding it got from the generation loop, and only the flag is defined.
-    #[cfg(feature = "security")]
-    let (full_text, content_filtered) = apply_output_guardrails(
-        &config.enrichment,
-        config.guardrail_pipeline.as_ref(),
-        full_text,
-    );
-    #[cfg(not(feature = "security"))]
-    let content_filtered = false;
+    let OpenAIAnswer {
+        text: full_text,
+        content_filtered,
+        model,
+        ..
+    } = openai_answer(request, assistant, config)?;
 
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4204,50 +4068,36 @@ fn ollama_size_bytes(size: &Option<String>) -> Option<u64> {
 fn ollama_generate_blocking(
     config: &ServerConfig,
     assistant: &Arc<Mutex<AiAssistant>>,
+    request: &serde_json::Value,
+    history: Vec<crate::ChatMessage>,
     prompt: String,
     system: &str,
 ) -> Result<(String, String), (String, String)> {
+    let failed = |(status, error): (String, String)| {
+        let body = serde_json::json!({ "error": error });
+        (status, serde_json::to_string(&body).unwrap_or_default())
+    };
     if let Some(e) = refused_message(config, &prompt) {
-        return Err((
-            "400 Bad Request".to_string(),
-            serde_json::to_string(&serde_json::json!({ "error": e })).unwrap_or_default(),
-        ));
+        return Err(failed(("400 Bad Request".to_string(), e)));
     }
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-    ass.send_message_with_notes(prompt, "", system, "");
-    let model = ass.config.selected_model.clone();
-
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > std::time::Duration::from_secs(300) {
-            return Err((
-                "504 Gateway Timeout".to_string(),
-                serde_json::to_string(
-                    &serde_json::json!({ "error": "generation timed out after 300s" }),
-                )
-                .unwrap_or_default(),
-            ));
+    let (answer, model) = ass.apart(history, |ass| {
+        if let Some(model) = request["model"].as_str().filter(|m| !m.is_empty()) {
+            ass.config.selected_model = model.to_string();
         }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => {
-                return Ok((model, guarded_answer(config, text)))
-            }
-            // A cancelled generation still produced text, and Ollama has no "partial"
-            // state on the wire — it is returned as the answer with `done: true`, which
-            // is what actually happened.
-            Some(crate::messages::AiResponse::Cancelled(partial)) => {
-                return Ok((model, guarded_answer(config, partial)))
-            }
-            Some(crate::messages::AiResponse::Error(e)) => {
-                return Err((
-                    status_of_failure(&e),
-                    serde_json::to_string(&serde_json::json!({ "error": e })).unwrap_or_default(),
-                ))
-            }
-            Some(_) => continue,
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        if let Some(temperature) = request["options"]["temperature"].as_f64() {
+            ass.config.temperature = temperature as f32;
         }
-    }
+        // Ollama's -1 is «no limit», which here is none.
+        if let Some(limit) = request["options"]["num_predict"].as_i64() {
+            ass.config.max_reply_tokens = u32::try_from(limit).ok();
+        }
+        ass.send_message_with_notes(prompt, "", system, "");
+        (wait_for_the_answer(ass), ass.config.selected_model.clone())
+    });
+    drop(ass);
+    let text = answer.map_err(failed)?;
+    Ok((model, guarded_answer(config, text)))
 }
 
 /// An RFC 3339 timestamp for `created_at`, which Ollama sends as a string.
@@ -4360,7 +4210,18 @@ fn handle_ollama_chat(
         );
     }
 
-    match ollama_generate_blocking(config, assistant, prompt, &system) {
+    match ollama_generate_blocking(
+        config,
+        assistant,
+        &body,
+        history_before_the_question(
+            messages
+                .iter()
+                .filter_map(|m| Some((m.get("role")?.as_str()?, m.get("content")?.as_str()?))),
+        ),
+        prompt,
+        &system,
+    ) {
         Ok((model, text)) => (
             "200 OK".to_string(),
             serde_json::to_string(&serde_json::json!({
@@ -4423,7 +4284,7 @@ fn handle_ollama_generate(
 
     let system = body.get("system").and_then(|s| s.as_str()).unwrap_or("");
 
-    match ollama_generate_blocking(config, assistant, prompt, system) {
+    match ollama_generate_blocking(config, assistant, &body, Vec::new(), prompt, system) {
         Ok((model, text)) => (
             "200 OK".to_string(),
             serde_json::to_string(&serde_json::json!({
@@ -7153,6 +7014,88 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
                 format!(r#"{{{openai}, "stream": true}}"#),
             ),
         ]
+    }
+
+    /// A model that writes down what it is asked and by whom.
+    #[cfg(feature = "adapters")]
+    fn a_model_server(
+        asked: Arc<Mutex<Vec<serde_json::Value>>>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request = parse_request(&mut stream, &ServerConfig::default()).unwrap();
+                if request.body == "end" {
+                    return;
+                }
+                asked
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&request.body).unwrap());
+                let answer = "{\"message\":{\"content\":\"ok\"},\"done\":true}\n";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    answer.len(),
+                    answer
+                );
+            }
+        });
+        (url, thread)
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn each_request_is_answered_on_its_own() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (url, thread) = a_model_server(Arc::clone(&asked));
+        let mut ai = AiAssistant::new();
+        ai.config.ollama_url = url.clone();
+        ai.config.selected_model = "house".to_string();
+        ai.config.temperature = 0.5;
+        let server = AiServer::with_assistant(ServerConfig::default(), ai);
+        let messages = r#"[{"role": "user", "content": "I am Ana"},
+            {"role": "assistant", "content": "hello Ana"},
+            {"role": "user", "content": "who am I?"}]"#;
+        let openai = format!(
+            r#"{{"model": "asked", "temperature": 1.5, "max_tokens": 7, "messages": {messages}}}"#
+        );
+        let ollama = format!(
+            r#"{{"model": "asked", "options": {{"temperature": 1.5, "num_predict": 7}},
+                "messages": {messages}}}"#
+        );
+        let other = r#"{"messages": [{"role": "user", "content": "and me?"}]}"#;
+        for (path, body) in [("/v1/chat/completions", &openai), ("/api/chat", &ollama)] {
+            asked.lock().unwrap().clear();
+            let answer = post(&server, path, body);
+            assert!(answer.contains("\"asked\""), "{path}: {answer}");
+            let answer = post(&server, path, other);
+            assert!(answer.contains("\"house\""), "{path}: {answer}");
+            let asked = asked.lock().unwrap();
+            let said = |i: usize| {
+                let messages = asked[i]["messages"].as_array().unwrap();
+                messages
+                    .iter()
+                    .filter(|m| m["role"] != "system")
+                    .map(|m| m["content"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(said(0), ["I am Ana", "hello Ana", "who am I?"], "{path}");
+            assert_eq!(asked[0]["model"], "asked");
+            assert_eq!(asked[0]["options"]["temperature"], 1.5);
+            assert_eq!(asked[0]["options"]["num_predict"], 7);
+            // The next client knows nothing of Ana, nor has her settings.
+            assert_eq!(said(1), ["and me?"], "{path}");
+            assert_eq!(asked[1]["model"], "house");
+            assert_eq!(asked[1]["options"]["temperature"], 0.5);
+        }
+        assert!(server.assistant.lock().unwrap().conversation.is_empty());
+        let mut end = TcpStream::connect(url.trim_start_matches("http://")).unwrap();
+        end.write_all(b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nend")
+            .unwrap();
+        thread.join().unwrap();
     }
 
     #[cfg(all(feature = "adapters", feature = "security"))]

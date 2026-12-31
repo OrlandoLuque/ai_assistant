@@ -427,6 +427,35 @@ impl AiAssistant {
         self.compaction_config = config;
     }
 
+    /// Answer something that has nothing to do with the conversation this
+    /// assistant keeps: `ask` runs over `history` and may change the settings,
+    /// and everything is put back when it ends.
+    ///
+    /// It is for a protocol whose requests bring the whole conversation, with one
+    /// assistant behind many clients.
+    pub(crate) fn apart<R>(
+        &mut self,
+        history: Vec<ChatMessage>,
+        ask: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let conversation = std::mem::replace(&mut self.conversation, history);
+        let config = self.config.clone();
+        let thinking = self.adaptive_thinking.clone();
+        let compaction = self.compaction_config.clone();
+        #[cfg(feature = "rag")]
+        let rag = self.rag_config().clone();
+        let result = ask(self);
+        self.conversation = conversation;
+        self.config = config;
+        self.adaptive_thinking = thinking;
+        self.compaction_config = compaction;
+        #[cfg(feature = "rag")]
+        {
+            *self.rag_config_mut() = rag;
+        }
+        result
+    }
+
     /// Manually compact the current conversation.
     ///
     /// Converts conversation messages to compactable form, runs the compactor,

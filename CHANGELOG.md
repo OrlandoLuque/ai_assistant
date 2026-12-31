@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v576 (2026-12-31) - V692: lo que escribia un cliente llegaba al modelo con lo del siguiente (0.2.659)
+
+Las rutas compatibles con OpenAI y con Ollama contestaban todas en la misma conversacion, y no usaban `model`, `temperature` ni los mensajes de la peticion.
+
+### Que cambia
+
+- Cada peticion se contesta por su cuenta y no deja nada.
+- Un modelo virtual usa su modelo base, su perfil y sus filtros.
+
+### Lo que NO es
+
+`/chat`, `/chat/stream` y `/ws` siguen siendo una sola conversacion, y son para un usuario.
+
+**Verificacion:** 12 mutaciones (`every_route_and_every_client`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v575 (2026-12-31) - V691: los filtros del servidor dejaban cinco puertas abiertas (0.2.658)
 
 Con `enable_guardrails`, `/chat`, `/ws` y las rutas de Ollama no pasaban ninguno, y el presupuesto no apuntaba lo gastado: el limite no llegaba nunca.

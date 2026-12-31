@@ -1419,9 +1419,20 @@ async fn openai_completions_handler(
         );
     }
 
+    // A virtual model has its own settings, and its guards are those.
+    let resolution = state
+        .model_registry
+        .resolve(oai_req.model.as_deref().unwrap_or_default());
+    let mut config = config;
+    if let crate::virtual_model::ModelResolution::Virtual(ref vmodel) = resolution {
+        config.enrichment = vmodel.enrichment.clone();
+        config.guardrail_pipeline = None;
+        config = init_guardrail_pipeline(config);
+    }
+
     // -- Input guardrails --
     if config.enrichment.enable_guardrails {
-        if let Some(ref pipeline) = state.guardrail_pipeline {
+        if let Some(ref pipeline) = config.guardrail_pipeline {
             let mut gp = pipeline.lock().unwrap_or_else(|e| e.into_inner());
             let result = gp.check_input(&user_message);
             drop(gp);
@@ -1450,39 +1461,50 @@ async fn openai_completions_handler(
         }
     }
 
-    // -- Virtual model resolution --
+    // -- What this request asks for --
     let is_stream = oai_req.stream;
-    let raw_model_name = oai_req.model.clone().unwrap_or_default();
-    let resolution = state.model_registry.resolve(&raw_model_name);
-
-    let (enrichment, requested_model, system_prompt) = match resolution {
-        crate::virtual_model::ModelResolution::Virtual(ref vmodel) => {
-            let mut sys = system_prompt;
-            if let Some(ref vsp) = vmodel.system_prompt {
-                if sys.is_empty() {
-                    sys = vsp.clone();
-                } else {
-                    sys = format!("{}\n{}", vsp, sys);
-                }
-            }
-            (
-                vmodel.enrichment.clone(),
-                Some(vmodel.base_model.clone()),
-                sys,
-            )
-        }
-        crate::virtual_model::ModelResolution::Physical { ref name, .. } => {
-            (config.enrichment.clone(), Some(name.clone()), system_prompt)
-        }
-        crate::virtual_model::ModelResolution::PassThrough { ref name } => {
-            let model = if name.is_empty() {
-                None
-            } else {
-                Some(name.clone())
-            };
-            (config.enrichment.clone(), model, system_prompt)
-        }
+    let enrichment = config.enrichment.clone();
+    let mut system_prompt = system_prompt;
+    let mut terms = Terms {
+        history: crate::server::history_before_the_question(
+            oai_req
+                .messages
+                .iter()
+                .map(|m| (m.role.as_str(), m.content.as_str())),
+        ),
+        ..Terms::default()
     };
+    match resolution {
+        crate::virtual_model::ModelResolution::Virtual(vmodel) => {
+            if let Some(first) = &vmodel.system_prompt {
+                system_prompt = format!("{first}\n{system_prompt}").trim_end().to_string();
+            }
+            if let Some(profile) = &vmodel.profile {
+                system_prompt = crate::profiles::ProfileApplicator::apply_system_modifier(
+                    profile,
+                    &system_prompt,
+                );
+                terms.temperature = Some(profile.temperature);
+                terms.top_p = Some(profile.top_p);
+                terms.max_tokens = profile.max_tokens;
+            }
+            terms.model = Some(vmodel.base_model);
+            terms.provider = vmodel.base_provider;
+        }
+        crate::virtual_model::ModelResolution::Physical { name, provider } => {
+            terms.model = Some(name);
+            terms.provider = provider;
+        }
+        crate::virtual_model::ModelResolution::PassThrough { name } => {
+            terms.model = Some(name).filter(|name| !name.is_empty());
+        }
+    }
+    if let Some(temperature) = oai_req.temperature {
+        terms.temperature = Some(temperature as f32);
+    }
+    if let Some(limit) = oai_req.max_tokens {
+        terms.max_tokens = u32::try_from(limit).ok();
+    }
 
     // -- RAG enrichment + Generate response --
     let assistant = state.assistant.clone();
@@ -1498,70 +1520,61 @@ async fn openai_completions_handler(
 
         let stream_user_msg = user_message.clone();
         let stream_sys_prompt = system_prompt.clone();
+        let model = match &terms.model {
+            Some(model) => model.clone(),
+            None => assistant.lock().await.config.selected_model.clone(),
+        };
 
         // Spawn blocking enrichment + LLM call — sends chunks through channel
         tokio::task::spawn_blocking(move || {
-            // RAG enrichment
-            #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
-            let mut knowledge_context = String::new();
-            {
-                let mut ass = assistant.blocking_lock();
-                apply_enrichment_config(&mut ass, &enrichment);
-                #[cfg(feature = "rag")]
-                if enrichment.enable_rag {
-                    let rconf = &enrichment.rag;
-                    apply_rag_config(&mut ass, rconf);
-                    let (knowledge, _conversation) = ass.build_rag_context(&stream_user_msg);
-                    knowledge_context = knowledge;
-                }
-            }
-
-            // Generate with streaming + cancellation support.
-            // stream_sys_prompt rides the session_notes slot, mirroring
-            // the non-streaming branch below.
             let mut ass = assistant.blocking_lock();
-            let cancel_token = ass.send_message_cancellable_with_notes(
-                stream_user_msg,
-                &knowledge_context,
-                &stream_sys_prompt,
-                "",
-            );
-            loop {
-                match ass.poll_response() {
-                    Some(crate::messages::AiResponse::Chunk(token)) => {
-                        if tx.blocking_send(StreamEvent::Token(token)).is_err() {
-                            // Client disconnected — cancel the LLM generation
-                            cancel_token.cancel();
+            let history = std::mem::take(&mut terms.history);
+            ass.apart(history, |ass| {
+                terms.put(ass);
+                let knowledge_context = enriched(ass, &enrichment, &stream_user_msg);
+
+                // Generate with streaming + cancellation support.
+                // stream_sys_prompt rides the session_notes slot, mirroring
+                // the non-streaming branch below.
+                let cancel_token = ass.send_message_cancellable_with_notes(
+                    stream_user_msg,
+                    &knowledge_context,
+                    &stream_sys_prompt,
+                    "",
+                );
+                loop {
+                    match ass.poll_response() {
+                        Some(crate::messages::AiResponse::Chunk(token)) => {
+                            if tx.blocking_send(StreamEvent::Token(token)).is_err() {
+                                // Client disconnected — cancel the LLM generation
+                                cancel_token.cancel();
+                                break;
+                            }
+                        }
+                        Some(crate::messages::AiResponse::Complete(text)) => {
+                            let _ = tx.blocking_send(StreamEvent::Done(text));
                             break;
                         }
+                        Some(crate::messages::AiResponse::Error(e)) => {
+                            let _ = tx.blocking_send(StreamEvent::Error(e));
+                            break;
+                        }
+                        Some(crate::messages::AiResponse::Cancelled(text)) => {
+                            let _ = tx.blocking_send(StreamEvent::Done(text));
+                            break;
+                        }
+                        Some(_) => continue,
+                        None => std::thread::sleep(Duration::from_millis(10)),
                     }
-                    Some(crate::messages::AiResponse::Complete(text)) => {
-                        let _ = tx.blocking_send(StreamEvent::Done(text));
-                        break;
-                    }
-                    Some(crate::messages::AiResponse::Error(e)) => {
-                        let _ = tx.blocking_send(StreamEvent::Error(e));
-                        break;
-                    }
-                    Some(crate::messages::AiResponse::Cancelled(text)) => {
-                        let _ = tx.blocking_send(StreamEvent::Done(text));
-                        break;
-                    }
-                    Some(_) => continue,
-                    None => std::thread::sleep(Duration::from_millis(10)),
                 }
-            }
+            });
         });
 
-        let model = requested_model.unwrap_or_default();
         let id = format!("chatcmpl-{:016x}", created);
 
         // V321: built before the stream so the config lock is not held across
         // the whole response.
-        let mut answer = {
-            let config = state.server_config.read().await;
-            crate::server::AnswerStream::new(&config.enrichment)
-        };
+        let mut answer = crate::server::AnswerStream::new(&config.enrichment);
 
         // Async SSE stream — real tokens from the LLM provider
         let stream = async_stream::stream! {
@@ -1666,36 +1679,32 @@ async fn openai_completions_handler(
 
     // ── Non-streaming path (unchanged logic) ──
     let result = tokio::task::spawn_blocking(move || {
-        // RAG enrichment
-        #[cfg_attr(not(feature = "rag"), allow(unused_mut))]
-        let mut knowledge_context = String::new();
-        {
-            let mut ass = assistant.blocking_lock();
-            apply_enrichment_config(&mut ass, &enrichment);
-            #[cfg(feature = "rag")]
-            if enrichment.enable_rag {
-                let rconf = &enrichment.rag;
-                apply_rag_config(&mut ass, rconf);
-                let (knowledge, _conversation) = ass.build_rag_context(&user_message);
-                knowledge_context = knowledge;
-            }
-        }
-
-        // Generate response
         let mut ass = assistant.blocking_lock();
-        let model = requested_model.unwrap_or_else(|| ass.config.selected_model.clone());
-
-        ass.send_message_with_notes(user_message.clone(), &knowledge_context, &system_prompt, "");
-
-        let response_text = loop {
-            match ass.poll_response() {
-                Some(crate::messages::AiResponse::Complete(text)) => break Ok(text),
-                Some(crate::messages::AiResponse::Error(e)) => break Err(e),
-                Some(crate::messages::AiResponse::Cancelled(partial)) => break Ok(partial),
-                Some(_) => continue,
-                None => std::thread::sleep(Duration::from_millis(10)),
-            }
-        };
+        let history = std::mem::take(&mut terms.history);
+        let (response_text, model, knowledge_context) = ass.apart(history, |ass| {
+            terms.put(ass);
+            let knowledge_context = enriched(ass, &enrichment, &user_message);
+            ass.send_message_with_notes(
+                user_message.clone(),
+                &knowledge_context,
+                &system_prompt,
+                "",
+            );
+            let response_text = loop {
+                match ass.poll_response() {
+                    Some(crate::messages::AiResponse::Complete(text)) => break Ok(text),
+                    Some(crate::messages::AiResponse::Error(e)) => break Err(e),
+                    Some(crate::messages::AiResponse::Cancelled(partial)) => break Ok(partial),
+                    Some(_) => continue,
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            (
+                response_text,
+                ass.config.selected_model.clone(),
+                knowledge_context,
+            )
+        });
 
         response_text.map(|text| (text, model, user_message, system_prompt, knowledge_context))
     })
@@ -1732,7 +1741,7 @@ async fn openai_completions_handler(
     // -- Output guardrails (non-streaming; the SSE path guards per chunk) --
     let (final_text, content_filtered) = crate::server::apply_output_guardrails(
         &config.enrichment,
-        state.guardrail_pipeline.as_ref(),
+        config.guardrail_pipeline.as_ref(),
         response_text,
     );
 
@@ -1774,6 +1783,48 @@ async fn openai_completions_handler(
     };
 
     Json(response).into_response()
+}
+
+/// What one request asks of the model, over the settings of the server. Until
+/// V692 the name of the model was only copied into the answer, whatever model
+/// had written it, and a virtual model did not use its own.
+#[derive(Default)]
+struct Terms {
+    history: Vec<crate::ChatMessage>,
+    provider: Option<crate::config::AiProvider>,
+    model: Option<String>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    max_tokens: Option<u32>,
+}
+
+impl Terms {
+    /// Everything but the history, which is what [`AiAssistant::apart`] takes.
+    fn put(self, ass: &mut AiAssistant) {
+        let config = &mut ass.config;
+        config.provider = self.provider.unwrap_or_else(|| config.provider.clone());
+        config.selected_model = self.model.unwrap_or_else(|| config.selected_model.clone());
+        config.temperature = self.temperature.unwrap_or(config.temperature);
+        config.top_p = self.top_p.or(config.top_p);
+        config.max_reply_tokens = self.max_tokens.or(config.max_reply_tokens);
+    }
+}
+
+/// Put the settings of `enrichment` in the assistant, and give what it knows
+/// about `message` if there is RAG.
+fn enriched(
+    ass: &mut AiAssistant,
+    enrichment: &crate::server::EnrichmentConfig,
+    message: &str,
+) -> String {
+    apply_enrichment_config(ass, enrichment);
+    #[cfg(feature = "rag")]
+    if enrichment.enable_rag {
+        apply_rag_config(ass, &enrichment.rag);
+        return ass.build_rag_context(message).0;
+    }
+    let _ = message;
+    String::new()
 }
 
 /// Apply enrichment sub-configs (compaction, thinking) to the assistant.
@@ -3124,6 +3175,71 @@ mod tests {
         assert!(ask(limited.clone(), &long, "x", 1).await.is_ok());
         let second = ask(limited, &long, "x", 2).await;
         assert!(matches!(second, Err(AppError::TooManyRequests { .. })));
+    }
+
+    #[test]
+    fn a_request_leaves_the_assistant_as_it_was() {
+        let mut ai = AiAssistant::new();
+        ai.conversation.push(crate::ChatMessage::user("mine"));
+        ai.config.selected_model = "house".to_string();
+        ai.config.top_p = Some(0.3);
+        let terms = Terms {
+            model: Some("asked".to_string()),
+            provider: Some(crate::AiProvider::LMStudio),
+            temperature: Some(1.5),
+            max_tokens: Some(7),
+            ..Terms::default()
+        };
+        let theirs = vec![crate::ChatMessage::user("theirs")];
+        let (said, config) = ai.apart(theirs, |ass| {
+            terms.put(ass);
+            ass.adaptive_thinking.enabled = true;
+            (ass.conversation[0].content.clone(), ass.config.clone())
+        });
+        assert_eq!(said, "theirs");
+        assert_eq!(config.selected_model, "asked");
+        assert_eq!(config.provider, crate::AiProvider::LMStudio);
+        assert_eq!(
+            (config.temperature, config.max_reply_tokens),
+            (1.5, Some(7))
+        );
+        // What the request does not say is what the server has.
+        assert_eq!(config.top_p, Some(0.3));
+        assert_eq!(ai.conversation[0].content, "mine");
+        assert_eq!(ai.config.selected_model, "house");
+        assert!(!ai.adaptive_thinking.enabled);
+    }
+
+    #[tokio::test]
+    async fn a_virtual_model_has_its_own_guards() {
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("fine")));
+        let state = AxumServer::with_assistant(ServerConfig::default(), ai).state();
+        let mut enrichment = crate::server::EnrichmentConfig::default();
+        enrichment.enable_guardrails = true;
+        enrichment.guardrails.blocked_patterns = vec!["hunter2".to_string()];
+        let model = crate::virtual_model::VirtualModel {
+            name: "careful".to_string(),
+            description: String::new(),
+            base_model: "base".to_string(),
+            base_provider: None,
+            enrichment,
+            profile: None,
+            system_prompt: None,
+            published: true,
+            created_at: 0,
+            tags: Vec::new(),
+        };
+        state.model_registry.register_virtual(model).unwrap();
+        for (name, expected) in [("careful", 400), ("other", 200)] {
+            let request = serde_json::from_value(serde_json::json!({
+                "model": name,
+                "messages": [{"role": "user", "content": "say hunter2"}],
+            }))
+            .unwrap();
+            let answer = openai_completions_handler(State(state.clone()), Json(request)).await;
+            assert_eq!(answer.into_response().status(), expected, "{name}");
+        }
     }
 
     #[test]
