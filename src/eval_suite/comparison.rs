@@ -55,7 +55,8 @@ pub struct ComparisonMatrix {
     pub elo_ratings: HashMap<String, f64>,
     /// Total cost per model
     pub costs: Vec<f64>,
-    /// Cost-effectiveness per model (score / cost, higher = better)
+    /// Cost-effectiveness per model (score / cost, higher = better). A free
+    /// model gets a very high one; one whose price is not known, 0
     pub cost_effectiveness: Vec<f64>,
 }
 
@@ -88,8 +89,11 @@ impl ComparisonMatrix {
         let cost_effectiveness: Vec<f64> = scores
             .iter()
             .zip(costs.iter())
-            .map(|(s, &c)| {
-                if c > 0.0 {
+            .zip(runs)
+            .map(|((s, &c), run)| {
+                if !run.is_priced() {
+                    0.0 // Not knowing the price is not being free
+                } else if c > 0.0 {
                     s[0] / c // accuracy / cost
                 } else {
                     s[0] * 1e6 // Free model → very cost-effective
@@ -159,14 +163,25 @@ impl ComparisonMatrix {
         }
     }
 
-    /// Get the best model for each metric.
+    /// Whether the cost of a model is not known: it reads 0, and it was not
+    /// credited as free.
+    fn cost_is_unknown(&self, model_idx: usize) -> bool {
+        self.costs.get(model_idx) == Some(&0.0)
+            && self.cost_effectiveness.get(model_idx) == Some(&0.0)
+    }
+
+    /// Get the best model for each metric. A model whose cost is not known is
+    /// not a candidate for the cheapest.
     pub fn best_per_metric(&self) -> HashMap<String, ModelIdentifier> {
         let mut result = HashMap::new();
         for (mi, metric) in self.metrics.iter().enumerate() {
-            let mut best_idx = 0;
+            let mut best_idx = None;
             let mut best_score = f64::NEG_INFINITY;
 
             for (model_idx, model_scores) in self.scores.iter().enumerate() {
+                if metric == "total_cost" && self.cost_is_unknown(model_idx) {
+                    continue;
+                }
                 let score = model_scores[mi];
                 // For latency and cost, lower is better
                 let effective = if metric == "mean_latency_ms" || metric == "total_cost" {
@@ -176,11 +191,13 @@ impl ComparisonMatrix {
                 };
                 if effective > best_score {
                     best_score = effective;
-                    best_idx = model_idx;
+                    best_idx = Some(model_idx);
                 }
             }
 
-            result.insert(metric.clone(), self.models[best_idx].clone());
+            if let Some(best) = best_idx.and_then(|i| self.models.get(i)) {
+                result.insert(metric.clone(), best.clone());
+            }
         }
         result
     }
@@ -188,7 +205,8 @@ impl ComparisonMatrix {
     /// Get overall model ranking with optional metric weights.
     ///
     /// Default weighting: accuracy=1.0, mean_score=0.5, latency=-0.1 (lower is better),
-    /// cost=-0.2 (lower is better).
+    /// cost=-0.2 (lower is better). A cost that is not known counts as neither
+    /// good nor bad.
     pub fn overall_ranking(&self, weights: &HashMap<String, f64>) -> Vec<(ModelIdentifier, f64)> {
         let default_weights: HashMap<String, f64> = [
             ("accuracy".to_string(), 1.0),
@@ -214,11 +232,15 @@ impl ComparisonMatrix {
                 for (mi, metric) in self.metrics.iter().enumerate() {
                     let weight = w.get(metric).unwrap_or(&0.0);
                     // Normalize: for each metric, scale to 0-1 range
-                    let values: Vec<f64> = self.scores.iter().map(|s| s[mi]).collect();
+                    let unknown = |m| metric == "total_cost" && self.cost_is_unknown(m);
+                    let values: Vec<f64> = (0..self.scores.len())
+                        .filter(|&m| !unknown(m))
+                        .map(|m| self.scores[m][mi])
+                        .collect();
                     let min_val = values.iter().cloned().fold(f64::INFINITY, f64::min);
                     let max_val = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
                     let range = max_val - min_val;
-                    let normalized = if range > 0.0 {
+                    let normalized = if range > 0.0 && !unknown(i) {
                         (self.scores[i][mi] - min_val) / range
                     } else {
                         0.5
@@ -520,6 +542,26 @@ mod tests {
         // Cheap: accuracy=0.6, cost=0.001, effectiveness=600
         // Expensive: accuracy=1.0, cost=10.0, effectiveness=0.1
         assert!(matrix.cost_effectiveness[1] > matrix.cost_effectiveness[0]);
+    }
+
+    #[test]
+    fn a_model_with_no_known_price_is_not_the_cheapest() {
+        let mut unknown = make_run("unknown", &[1.0, 1.0], 0.0);
+        for result in &mut unknown.results {
+            result.cost_estimates.clear();
+        }
+        let runs = vec![unknown, make_run("paid", &[1.0, 1.0], 0.5)];
+        let matrix = ComparisonMatrix::from_runs(&runs, &ComparisonConfig::default());
+        assert_eq!(matrix.best_per_metric()["total_cost"].name, "paid");
+        assert!(matrix.cost_effectiveness[1] > matrix.cost_effectiveness[0]);
+        // Same answers and same speed, so the price decides, and it is unknown.
+        let ranking = matrix.overall_ranking(&HashMap::new());
+        assert!((ranking[0].1 - ranking[1].1).abs() < 1e-9, "{ranking:?}");
+
+        // A free one is.
+        let runs = vec![make_run("free", &[1.0, 1.0], 0.0), runs[1].clone()];
+        let matrix = ComparisonMatrix::from_runs(&runs, &ComparisonConfig::default());
+        assert_eq!(matrix.best_per_metric()["total_cost"].name, "free");
     }
 
     #[test]

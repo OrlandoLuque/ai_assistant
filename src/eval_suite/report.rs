@@ -226,6 +226,9 @@ impl ReportBuilder {
                 best_overall_model = Some(run.model_id.clone());
             }
 
+            if !run.is_priced() {
+                continue; // Not knowing the price is not being free
+            }
             let cost_eff = if run.total_cost > 0.0 {
                 acc / run.total_cost
             } else {

@@ -284,7 +284,8 @@ pub fn register_eval_tools(
             let problem_count = run_result.problem_count();
             let error_count = run_result.error_count();
             let mean_latency = run_result.mean_latency_ms();
-            let total_cost = run_result.total_cost;
+            // `null` when the model has no known price
+            let total_cost = run_result.is_priced().then_some(run_result.total_cost);
 
             rs.lock()
                 .map_err(|e| e.to_string())?
@@ -331,7 +332,7 @@ pub fn register_eval_tools(
                 "problem_count": result.problem_count(),
                 "error_count": result.error_count(),
                 "mean_latency_ms": result.mean_latency_ms(),
-                "total_cost": result.total_cost,
+                "total_cost": result.is_priced().then_some(result.total_cost),
                 "total_tokens": result.total_tokens.total(),
             }))
         },

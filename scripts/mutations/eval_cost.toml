@@ -1,0 +1,24 @@
+# Un coste que no se sabe no es gratis.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/eval_cost.toml
+
+features = "full,eval-suite"
+filter = "eval_suite"
+
+[[mutation]]
+id = "M1"
+file = "src/eval_suite/runner.rs"
+filter = "eval_suite"
+invariant = "sin precio no hay coste"
+before = '''        estimate.is_priced().then_some(estimate.cost)'''
+after = '''        Some(estimate.cost)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/eval_suite/comparison.rs"
+filter = "eval_suite"
+invariant = "el de precio desconocido no es el mas barato"
+before = '''                if metric == "total_cost" && self.cost_is_unknown(model_idx) {'''
+after = '''                if metric == "none" && self.cost_is_unknown(model_idx) {'''
+occurrences = 1

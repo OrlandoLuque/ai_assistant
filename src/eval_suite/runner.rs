@@ -120,7 +120,7 @@ pub struct ProblemResult {
     pub latencies_ms: Vec<u64>,
     /// Token usage per sample
     pub token_counts: Vec<TokenUsage>,
-    /// Cost estimate per sample (USD)
+    /// Cost estimate per sample (USD). Empty when the model has no known price
     pub cost_estimates: Vec<f64>,
     /// If the problem failed entirely
     pub error: Option<String>,
@@ -145,7 +145,8 @@ pub struct BenchmarkRunResult {
     pub started_at: u64,
     /// Unix timestamp when the run completed
     pub completed_at: u64,
-    /// Total cost across all problems
+    /// Total cost across all problems. When [`is_priced`](Self::is_priced) is
+    /// false it is not the whole cost: some of it is not known.
     pub total_cost: f64,
     /// Total token usage across all problems
     pub total_tokens: TokenUsage,
@@ -160,6 +161,14 @@ impl BenchmarkRunResult {
     /// Calculate mean score across all problems.
     pub fn mean_score(&self) -> f64 {
         super::scoring::mean_score(&self.results)
+    }
+
+    /// Whether the price of everything that was run is known. If not, a
+    /// `total_cost` of 0 does not mean it was free.
+    pub fn is_priced(&self) -> bool {
+        self.results
+            .iter()
+            .all(|r| r.responses.is_empty() || !r.cost_estimates.is_empty())
     }
 
     /// Number of problems evaluated.
@@ -196,6 +205,8 @@ pub struct BenchmarkSuiteRunner {
     generator: Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
     /// Scorer for evaluating responses
     scorer: Box<dyn ProblemScorer>,
+    /// Prices of the models
+    estimator: crate::cost::CostEstimator,
 }
 
 impl BenchmarkSuiteRunner {
@@ -210,7 +221,26 @@ impl BenchmarkSuiteRunner {
         Self {
             generator: Arc::new(generator),
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         }
+    }
+
+    /// Use these prices instead of the built-in ones. A model with no price is
+    /// evaluated all the same, and its cost is left unknown.
+    pub fn with_cost_estimator(mut self, estimator: crate::cost::CostEstimator) -> Self {
+        self.estimator = estimator;
+        self
+    }
+
+    /// What a call cost, or `None` if the model has no known price.
+    fn cost_of(&self, model: &ModelIdentifier, tokens: &TokenUsage) -> Option<f64> {
+        let estimate = self.estimator.estimate(
+            &model.name,
+            &model.provider,
+            tokens.input_tokens,
+            tokens.output_tokens,
+        );
+        estimate.is_priced().then_some(estimate.cost)
     }
 
     /// Use a custom scorer instead of the default.
@@ -260,13 +290,12 @@ impl BenchmarkSuiteRunner {
                     // Approximate token count (len/4 heuristic, same as providers.rs)
                     let input_tokens = prompt.len() / 4;
                     let output_tokens = response.len() / 4;
-                    token_counts.push(TokenUsage {
+                    let tokens = TokenUsage {
                         input_tokens,
                         output_tokens,
-                    });
-
-                    // Approximate cost (placeholder — real cost would come from CostEstimator)
-                    cost_estimates.push(0.0);
+                    };
+                    cost_estimates.extend(self.cost_of(&config.model_id, &tokens));
+                    token_counts.push(tokens);
 
                     scores.push(score);
                     passed.push(pass);
@@ -278,7 +307,7 @@ impl BenchmarkSuiteRunner {
                     scores.push(0.0);
                     passed.push(false);
                     token_counts.push(TokenUsage::default());
-                    cost_estimates.push(0.0);
+                    cost_estimates.extend(self.cost_of(&config.model_id, &TokenUsage::default()));
                 }
                 None => {
                     last_error = Some("No result from generator".to_string());
@@ -286,7 +315,7 @@ impl BenchmarkSuiteRunner {
                     scores.push(0.0);
                     passed.push(false);
                     token_counts.push(TokenUsage::default());
-                    cost_estimates.push(0.0);
+                    cost_estimates.extend(self.cost_of(&config.model_id, &TokenUsage::default()));
                 }
             }
         }
@@ -465,6 +494,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_mc_problem(
             "t/1",
@@ -495,6 +525,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_numeric_problem("t/1", "What is 6*7?", 42.0, 0.01);
         let config = RunConfig {
@@ -516,6 +547,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_mc_problem("t/1", "Q?", vec!["A", "B"], "A");
         let config = RunConfig {
@@ -548,6 +580,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_mc_problem("t/1", "Q?", vec!["A", "B"], "B");
         let config = RunConfig {
@@ -571,6 +604,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let ds = BenchmarkDataset::from_problems(
             "test",
@@ -602,6 +636,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let ds = BenchmarkDataset::from_problems(
             "test",
@@ -630,6 +665,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let ds = BenchmarkDataset::from_problems("empty", BenchmarkSuiteType::Mmlu, vec![]);
         let config = RunConfig {
@@ -694,6 +730,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_mc_problem("t/1", "Q?", vec!["A", "B"], "B");
         let config = RunConfig {
@@ -723,6 +760,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_mc_problem("t/1", "What is 2+2?", vec!["A", "B"], "B");
         let config = RunConfig {
@@ -809,6 +847,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_competitive_problem(
             "cp/1",
@@ -844,6 +883,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_code_edit_problem(
             "ce/1",
@@ -875,6 +915,7 @@ mod tests {
         let runner = BenchmarkSuiteRunner {
             generator: gen,
             scorer: Box::new(DefaultScorer),
+            estimator: crate::cost::CostEstimator::new(),
         };
         let problem = make_terminal_problem(
             "tb/1",
@@ -898,5 +939,33 @@ mod tests {
         assert!(prompt.contains("## Environment"));
         assert!(prompt.contains("Ubuntu 22.04"));
         assert!(prompt.contains("## Task"));
+    }
+
+    #[test]
+    fn a_run_costs_what_its_model_charges_or_says_it_does_not_know() {
+        let dataset = BenchmarkDataset::from_problems(
+            "one",
+            BenchmarkSuiteType::Mmlu,
+            vec![make_mc_problem("p1", "Q?", vec!["A", "B"], "A")],
+        );
+        let run = |name: &str, provider: &str| {
+            let runner = BenchmarkSuiteRunner::new(|_: &str| Ok("A".repeat(4_000)));
+            let config = RunConfig::default().with_model_id(ModelIdentifier {
+                name: name.into(),
+                provider: provider.into(),
+                variant: None,
+            });
+            runner.run_dataset(&dataset, &config).unwrap()
+        };
+        let paid = run("gpt-4", "openai");
+        let tokens = &paid.total_tokens;
+        let expected =
+            tokens.input_tokens as f64 * 30.0 / 1e6 + tokens.output_tokens as f64 * 60.0 / 1e6;
+        assert!(expected > 0.05 && (paid.total_cost - expected).abs() < 1e-9);
+        assert!(paid.is_priced());
+
+        let local = run("llama3.1:8b", "ollama");
+        assert!(local.is_priced() && local.total_cost == 0.0);
+        assert!(!run("brand-new-model", "openai").is_priced());
     }
 }

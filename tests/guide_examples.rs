@@ -5028,7 +5028,13 @@ let result = runner.run_dataset(&dataset, &config)?;
 println!("Suite: {}", result.suite_type);
 println!("Accuracy: {:.1}%", result.accuracy() * 100.0);
 println!("Mean latency: {:.0}ms", result.mean_latency_ms());
-println!("Total cost: ${:.4}", result.total_cost); // always 0: the runner does not price its calls
+// What the model charges for the tokens, which are estimated from the text. Free for a
+// local model, and unknown for one with no price: give it with `with_cost_estimator`.
+if result.is_priced() {
+    println!("Total cost: ${:.4}", result.total_cost);
+} else {
+    println!("Total cost: unknown, no price for this model");
+}
 
 // Compare multiple models: one run per model over the same dataset
 // (here the same stand-in answers for both)

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v483 (2026-12-31) - V599: la suite de evaluacion decia que todos los modelos costaban cero (0.2.566)
+
+El coste de cada muestra era un cero escrito a mano. Con el salian el «coste total», la
+eficacia por dolar y el «mas barato» de una comparacion, donde ganaba el primero.
+
+### Que cambia
+
+- Cada llamada se cobra con el estimador de costes, y `with_cost_estimator` admite precios
+  propios.
+- Un modelo sin precio se evalua igual y su coste queda sin saber: `is_priced`, y `null` en
+  el JSON. No es candidato al mas barato ni suma ni resta en la clasificacion.
+
+Los tokens siguen siendo una estimacion hecha desde el texto.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v482 (2026-12-31) - V598: los presupuestos de AiAssistant se apuntaban y no se aplicaban (0.2.565)
 
 `with_cost_config` admitia un limite por dia, por mes y por peticion, y ninguno impedia
