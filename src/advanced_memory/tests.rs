@@ -2135,6 +2135,27 @@ fn test_memory_extractor_extract_preference() {
 }
 
 #[test]
+fn what_two_rules_read_comes_out_once() {
+    let extractor = MemoryExtractor::with_defaults();
+    for (text, expected) in [
+        ("I prefer dark mode", 1),
+        ("I prefer tea over coffee", 1),
+        ("remember that lunch at noon", 1),
+        ("see you on 2026-03-01", 1),
+        // What is not the same stays: the name, the phrase and the address.
+        ("my name is Ana, ana@example.com", 3),
+    ] {
+        let extracted = extractor.extract(text);
+        assert_eq!(extracted.len(), expected, "{text}: {extracted:?}");
+    }
+    // Of the two rules that read it, the confidence of the surest.
+    match &extractor.extract("remember that lunch at noon")[0] {
+        MemoryExtraction::NewFact { fact } => assert_eq!(fact.confidence, 0.85),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn test_memory_extractor_extract_remember_that() {
     let extractor = MemoryExtractor::with_defaults();
     let results = extractor.extract("remember that the server runs on port 8080");

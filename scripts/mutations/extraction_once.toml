@@ -1,0 +1,15 @@
+# Lo que dos reglas leen sale una vez.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/extraction_once.toml
+
+features = "full"
+filter = "advanced_memory"
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_memory/extraction.rs"
+filter = "advanced_memory"
+invariant = "dos hechos iguales son uno"
+before = '''                (&a.subject, &a.predicate, &a.object) == (&b.subject, &b.predicate, &b.object)'''
+after = '''                a.id == b.id'''
+occurrences = 1

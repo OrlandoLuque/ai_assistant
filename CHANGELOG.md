@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v488 (2026-12-31) - V604: un recuerdo que dos reglas leian se guardaba dos veces (0.2.571)
+
+Varias reglas de `MemoryExtractor` leen la misma frase, y cada una sacaba el mismo hecho.
+Ahora sale una vez, con la confianza de la mas segura. Dos hechos distintos de la misma
+frase siguen siendo dos.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v487 (2026-12-31) - V603: un dato de internet que contradecia lo sabido no se guardaba en disco (0.2.570)
 
 `add_internet_data` lo anadia en memoria y, si encontraba una contradiccion, volvia antes de

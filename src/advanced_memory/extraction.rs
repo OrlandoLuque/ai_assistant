@@ -93,6 +93,34 @@ pub enum ExtractionRuleType {
     NamePattern,
 }
 
+impl MemoryExtraction {
+    /// Whether both say the same. A fact is another one each time it is
+    /// extracted, with its id and its date, so those are not compared.
+    fn says_the_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NewFact { fact: a }, Self::NewFact { fact: b }) => {
+                (&a.subject, &a.predicate, &a.object) == (&b.subject, &b.predicate, &b.object)
+            }
+            (
+                Self::EntityUpdate {
+                    entity_name: a,
+                    attribute: b,
+                    value: c,
+                },
+                Self::EntityUpdate {
+                    entity_name: x,
+                    attribute: y,
+                    value: z,
+                },
+            ) => (a, b, c) == (x, y, z),
+            (Self::Preference { key: a, value: b }, Self::Preference { key: x, value: y }) => {
+                (a, b) == (x, y)
+            }
+            _ => false,
+        }
+    }
+}
+
 /// A single extraction rule that maps a regex pattern to an extraction type.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionRule {
@@ -198,7 +226,8 @@ impl MemoryExtractor {
     ///
     /// Returns at most `max_extractions_per_turn` extractions, filtered by the
     /// configuration flags (extract_facts, extract_entities, etc.) and
-    /// `min_confidence`.
+    /// `min_confidence`. When several rules read the same thing it comes out once,
+    /// with the highest confidence of theirs.
     pub fn extract(&self, text: &str) -> Vec<MemoryExtraction> {
         if text.is_empty() {
             return Vec::new();
@@ -227,6 +256,16 @@ impl MemoryExtractor {
 
             // Try to match the rule's regex pattern against the text
             if let Some(extraction) = self.apply_rule(rule, text) {
+                if let Some(known) = results.iter_mut().find(|r| r.says_the_same(&extraction)) {
+                    if let (
+                        MemoryExtraction::NewFact { fact: known },
+                        MemoryExtraction::NewFact { fact },
+                    ) = (known, extraction)
+                    {
+                        known.confidence = known.confidence.max(fact.confidence);
+                    }
+                    continue;
+                }
                 results.push(extraction);
                 if results.len() >= self.config.max_extractions_per_turn {
                     break;
