@@ -1208,7 +1208,8 @@ impl SpeechProvider for WhisperLocalProvider {
 
 /// Create a speech provider by name, resolving API keys from environment.
 ///
-/// Supported providers: `"openai"`, `"google"`, `"piper"`, `"coqui"`,
+/// Supported providers: `"openai"`, `"openai+local"`, `"google"`, `"piper"`, `"coqui"`,
+/// `"openai-expressive"` and `"elevenlabs"` (only speak),
 /// `"whisper"` / `"whisper-local"` (requires `whisper-local` feature),
 /// `"local"` (auto-detect best available local providers).
 pub fn create_speech_provider(name: &str) -> Result<Box<dyn SpeechProvider>> {
@@ -1224,6 +1225,8 @@ pub fn create_speech_provider(name: &str) -> Result<Box<dyn SpeechProvider>> {
             ))
         }
         "google" => Ok(Box::new(GoogleSpeechProvider::from_env()?)),
+        "openai-expressive" => Ok(Box::new(ExpressiveOpenAiTtsProvider::from_env()?)),
+        "elevenlabs" => Ok(Box::new(ElevenLabsProvider::from_env()?)),
         "piper" => Ok(Box::new(PiperTtsProvider::default_local())),
         "coqui" => Ok(Box::new(CoquiTtsProvider::default_local())),
         #[cfg(feature = "whisper-local")]
@@ -1259,8 +1262,8 @@ pub fn create_speech_provider(name: &str) -> Result<Box<dyn SpeechProvider>> {
             Ok(Box::new(LocalSpeechProvider::tts_only(tts)))
         }
         _ => anyhow::bail!(
-            "Unknown speech provider: {}. Available: openai, openai+local, google, piper, \
-             coqui, whisper, local",
+            "Unknown speech provider: {}. Available: openai, openai+local, openai-expressive, \
+             google, elevenlabs, piper, coqui, whisper, local",
             name
         ),
     }
@@ -3637,6 +3640,12 @@ mod tests {
     fn what_the_butler_suggests_can_be_created() {
         for name in ["openai+local", "piper", "coqui"] {
             assert!(create_speech_provider(name).is_ok(), "{name}");
+        }
+        // With no key they fail for that, and not because nobody knows them.
+        for name in ["openai", "openai-expressive", "elevenlabs", "google"] {
+            if let Err(e) = create_speech_provider(name) {
+                assert!(!e.to_string().contains("Unknown"), "{name}: {e}");
+            }
         }
     }
 

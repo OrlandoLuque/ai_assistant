@@ -1,0 +1,52 @@
+# The mood found in the words, the version of a program, and the names of the voices.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_mood_in_the_words.toml
+
+features = "full,audio"
+
+[[mutation]]
+id = "M1"
+filter = "emotion_detection"
+file = "src/emotion_detection.rs"
+invariant = "a word inside another is not that word"
+before = '''contains_words(&lower, kw)'''
+after = '''lower.contains(*kw)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+filter = "emotion_detection"
+file = "src/emotion_detection.rs"
+invariant = "one question mark is only a question"
+before = '''"???",'''
+after = '''"?",'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+filter = "prereq"
+file = "src/setup/prereq.rs"
+invariant = "the version is the line that says it"
+before = '''contains("version")'''
+after = '''contains("")'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+filter = "prereq"
+file = "src/setup/prereq.rs"
+invariant = "a program that fails has no version"
+before = '''    if !output.status.success() {
+        return None;'''
+after = '''    if !output.status.success() {
+        return Some(None);'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+filter = "speech"
+file = "src/speech.rs"
+invariant = "the voices the window offers are known"
+before = '''"elevenlabs" => Ok('''
+after = '''"eleven-labs" => Ok('''
+occurrences = 1

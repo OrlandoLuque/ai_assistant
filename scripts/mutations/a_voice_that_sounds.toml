@@ -1,0 +1,48 @@
+# What ai_virtual_mic does with a sound: how it goes out, how words become sound and
+# back, and what is said when a service fails.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_voice_that_sounds.toml
+
+features = "full,audio-io"
+bin = "ai_virtual_mic"
+filter = "voice_path"
+
+[[mutation]]
+id = "M1"
+file = "src/bin/common/voice_path.rs"
+invariant = "a sound in pieces changes its rate as if it were whole"
+before = '''        self.last = end;'''
+after = '''        self.last = end * 0.0;'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/bin/common/voice_path.rs"
+invariant = "what comes faster than it sounds is lost, not kept waiting"
+before = '''self.waiting.occupied_len() < self.rate as usize / 4'''
+after = '''self.waiting.occupied_len() < self.rate as usize * 400'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/bin/common/voice_path.rs"
+invariant = "every channel of the device gets the same sound"
+before = '''data.chunks_mut(channels.max(1))'''
+after = '''data.chunks_mut(channels.min(1))'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/bin/common/voice_path.rs"
+invariant = "a recording is sent with the rate it was made at"
+before = '''wav_of(samples, rate)'''
+after = '''wav_of(samples, rate / 2)'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/bin/common/voice_path.rs"
+invariant = "a format that cannot be played is an error, not noise"
+before = '''if voice.format != AudioFormat::Pcm {'''
+after = '''if voice.format != AudioFormat::Pcm && text.is_empty() {'''
+occurrences = 1

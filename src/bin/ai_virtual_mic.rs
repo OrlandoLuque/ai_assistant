@@ -12,19 +12,13 @@ use ai_assistant::audio_priority_protocol::{
     InterruptPolicy, PriorityTable, ProtocolConfig, ResumeStrategy, SlotId,
 };
 use ai_assistant::group_queue_host::GroupQueueHostClient;
-use ai_assistant::group_queue_runtime::{
-    CaptureMode, GroupQueueRuntime, RuntimeConfig, RuntimeStatus,
-};
+use ai_assistant::group_queue_runtime::{CaptureMode, GroupQueueRuntime, RuntimeConfig};
 use ai_assistant::{
     // Speech providers for STT/TTS
     create_speech_provider,
     AiAssistant,
-    AiConfig,
     AiProvider,
-    AiResponse,
     AudioEffectChain,
-    AudioFormat as SpeechAudioFormat,
-    AudioModelCategory,
     AudioModelInfo,
     AudioModelRegistry,
     AutoGainControl,
@@ -42,9 +36,7 @@ use ai_assistant::{
     SpeakerDiarizer,
     SpeakerGate,
     SpeakerIdentification,
-    SpeakerVerifier,
     SpeechProvider,
-    SynthesisOptions,
     VoiceAnonymizer,
     VoiceDistorter,
 };
@@ -55,8 +47,12 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
+    mpsc::{channel, Receiver, Sender},
     Arc, Mutex,
 };
+
+#[path = "common/voice_path.rs"]
+mod voice_path;
 
 // ============================================================================
 // Mode
@@ -66,8 +62,9 @@ use std::sync::{
 enum Mode {
     Monitor,
     Passthrough,
+    /// `Direct` was the same with another output, and the output is chosen apart.
+    #[serde(alias = "Direct")]
     Transform,
-    Direct,
     Agent,
     GroupQueue,
 }
@@ -78,7 +75,6 @@ impl Mode {
             Self::Monitor => "Monitor",
             Self::Passthrough => "Passthrough",
             Self::Transform => "Transform",
-            Self::Direct => "Direct Output",
             Self::Agent => "Agent",
             Self::GroupQueue => "Group Queue",
         }
@@ -87,10 +83,9 @@ impl Mode {
     fn description(&self) -> &str {
         match self {
             Self::Monitor => "Display audio levels and speech detection (no output)",
-            Self::Passthrough => "Mic -> Effects (noise gate, AGC) -> Output",
-            Self::Transform => "Mic -> Effects -> STT -> Mood -> TTS (voice clone) -> Virtual Mic",
-            Self::Direct => "Same as Transform but output to normal speaker",
-            Self::Agent => "Mic -> STT -> Mood -> AI Agent (RAG) -> Mood -> TTS -> Output",
+            Self::Passthrough => "Mic -> the effects that are on -> Output",
+            Self::Transform => "Mic -> STT -> TTS -> the effects that are on -> Output: your words in another voice",
+            Self::Agent => "Mic -> STT -> mood of the words -> AI agent -> TTS -> Output",
             Self::GroupQueue => "Multi-user priority queue via inaudible acoustic beacons",
         }
     }
@@ -100,7 +95,6 @@ impl Mode {
             Mode::Monitor,
             Mode::Passthrough,
             Mode::Transform,
-            Mode::Direct,
             Mode::Agent,
             Mode::GroupQueue,
         ]
@@ -142,7 +136,6 @@ struct AgentConfig {
     #[serde(skip_serializing, default)]
     api_key: String,
     model: String,
-    rag_tier: String,
     system_prompt: String,
     stt_provider: String,
     tts_provider: String,
@@ -167,7 +160,6 @@ impl Default for AgentConfig {
             provider_url: "http://localhost:11434".to_string(),
             api_key: String::new(),
             model: "llama3.2".to_string(),
-            rag_tier: "fast".to_string(),
             system_prompt:
                 "You are a helpful voice assistant. Keep responses concise and natural for speech."
                     .to_string(),
@@ -190,7 +182,6 @@ enum PipelineState {
     /// Agent has a response ready but is waiting for others to stop talking.
     WaitingForSilence,
     Speaking,
-    Error,
 }
 
 impl PipelineState {
@@ -202,7 +193,6 @@ impl PipelineState {
             Self::Thinking => "Thinking...",
             Self::WaitingForSilence => "Waiting to speak...",
             Self::Speaking => "Speaking...",
-            Self::Error => "Error",
         }
     }
 
@@ -214,7 +204,6 @@ impl PipelineState {
             Self::Thinking => egui::Color32::from_rgb(255, 180, 50),
             Self::WaitingForSilence => egui::Color32::from_rgb(255, 220, 100),
             Self::Speaking => egui::Color32::from_rgb(180, 100, 255),
-            Self::Error => egui::Color32::RED,
         }
     }
 }
@@ -305,10 +294,9 @@ fn extract_self_introduction(transcript: &str) -> Option<String> {
             let after = &transcript[end..];
             // Take the first word(s) as name — up to comma, period, or 2 words
             let name: String = after
-                .split(|c: char| c == ',' || c == '.' || c == '!' || c == '?')
+                .split([',', '.', '!', '?'])
                 .next()
                 .unwrap_or("")
-                .trim()
                 .split_whitespace()
                 .take(2) // first + optional last name
                 .collect::<Vec<_>>()
@@ -347,15 +335,153 @@ fn resolve_speaker_name(
     }
 }
 
+/// Something that was said: a recording that ends in a silence.
+struct Said {
+    samples: Vec<i16>,
+    rate: u32,
+    speaker: String,
+}
+
+/// A voice that is ready to sound.
+struct Voice {
+    samples: Vec<f32>,
+    rate: u32,
+}
+
+fn to_f32(samples: &[i16]) -> Vec<f32> {
+    samples.iter().map(|&s| f32::from(s) / 32768.0).collect()
+}
+
+/// What is done with what is said: write it down, ask the agent if there is one, and
+/// say the answer. Without an agent, it says the same words in another voice.
+struct Turns {
+    stt: Box<dyn SpeechProvider>,
+    tts: Box<dyn SpeechProvider>,
+    agent: Option<Arc<Mutex<AiAssistant>>>,
+    config: AgentConfig,
+    state: Arc<Mutex<PipelineState>>,
+    conversation: Arc<Mutex<Vec<ChatMessage>>>,
+    aliases: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    problem: Arc<Mutex<Option<String>>>,
+    effects: Arc<Mutex<AudioEffectChain>>,
+}
+
+impl Turns {
+    /// Do it in a thread, one thing after the other. The thread ends when nobody can
+    /// send to it any more.
+    fn in_a_thread(self) -> (Sender<Said>, Receiver<Voice>) {
+        let (said, recordings) = channel::<Said>();
+        let (voices, ready) = channel();
+        std::thread::spawn(move || {
+            for recording in recordings {
+                let result = self.turn(&recording);
+                self.set(PipelineState::Listening);
+                let (voice, why) = match result {
+                    Ok(voice) => (voice, None),
+                    Err(why) => (None, Some(why)),
+                };
+                if let Ok(mut problem) = self.problem.lock() {
+                    *problem = why;
+                }
+                if voice.is_some_and(|voice| voices.send(voice).is_err()) {
+                    return;
+                }
+            }
+        });
+        (said, ready)
+    }
+
+    fn set(&self, now: PipelineState) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = now;
+        }
+    }
+
+    /// The voice for something that was said, or nothing if there is nothing to say.
+    fn turn(&self, said: &Said) -> Result<Option<Voice>, String> {
+        self.set(PipelineState::Transcribing);
+        let words = voice_path::heard(self.stt.as_ref(), &said.samples, said.rate)?;
+        if words.is_empty() {
+            return Ok(None);
+        }
+        let Some(agent) = &self.agent else {
+            let mut voice = self.say(&words)?;
+            if let Ok(mut effects) = self.effects.lock() {
+                voice.samples = with_effects(&mut effects, &voice);
+            }
+            return Ok(Some(voice));
+        };
+
+        // Name learning from transcript
+        let label = said.speaker.replace(" (new!)", "");
+        let speaker = match self.aliases.lock() {
+            Ok(mut aliases) => {
+                if let Some(real_name) = extract_self_introduction(&words) {
+                    aliases.insert(label.clone(), real_name);
+                }
+                resolve_speaker_name(&label, &aliases)
+            }
+            Err(_) => label,
+        };
+        let name = &self.config.agent_name;
+        if self.config.respond_only_when_addressed && !is_addressed_to_agent(&words, name) {
+            return Ok(None);
+        }
+
+        let mood = voice_path::mood_of(&words).filter(|_| self.config.mood_aware);
+        let prompt = voice_path::turn(&speaker, mood.as_deref(), &words);
+        self.write_down("user", &speaker, &words, mood);
+        self.set(PipelineState::Thinking);
+        let mut agent = agent.lock().unwrap_or_else(|e| e.into_inner());
+        let answer = voice_path::answer(&mut agent, prompt, voice_path::PATIENCE)?;
+        drop(agent);
+        self.write_down("agent", name, &answer, None);
+        self.say(&answer).map(Some)
+    }
+
+    fn say(&self, words: &str) -> Result<Voice, String> {
+        let (samples, rate) = voice_path::spoken(self.tts.as_ref(), words)?;
+        Ok(Voice { samples, rate })
+    }
+
+    fn write_down(&self, role: &str, speaker: &str, text: &str, mood: Option<String>) {
+        let mood = mood.unwrap_or_default();
+        if let Ok(mut conversation) = self.conversation.lock() {
+            conversation.push(ChatMessage {
+                role: role.to_string(),
+                speaker: speaker.to_string(),
+                text: text.to_string(),
+                mood_color: mood_color(&mood),
+                mood,
+                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            });
+        }
+    }
+}
+
+/// A whole voice through the effects, in the pieces of 20 ms that they expect.
+fn with_effects(effects: &mut AudioEffectChain, voice: &Voice) -> Vec<f32> {
+    let samples = voice.samples.iter();
+    let mut samples: Vec<i16> = samples.map(|s| (s * 32767.0) as i16).collect();
+    for piece in samples.chunks_mut((voice.rate as usize / 50).max(1)) {
+        effects.process_frame(piece, voice.rate);
+    }
+    to_f32(&samples)
+}
+
+/// Leave something for the status line from another thread.
+fn tell(notice: &Mutex<Option<String>>, what: String) {
+    if let Ok(mut notice) = notice.lock() {
+        *notice = Some(what);
+    }
+}
+
 struct AgentState {
     config: AgentConfig,
     initialized: bool,
     assistant: Option<Arc<Mutex<AiAssistant>>>,
     conversation: Vec<ChatMessage>,
     pipeline_state: Arc<Mutex<PipelineState>>,
-    session_cost: f32,
-    error: Option<String>,
-    show_advanced: bool,
     /// Maps diarization labels ("Speaker 1") to real names ("Carlos").
     /// Updated when someone says "soy X", "I'm X", etc.
     speaker_aliases: Arc<Mutex<std::collections::HashMap<String, String>>>,
@@ -522,24 +648,18 @@ struct DownloadProgress {
     bytes_downloaded: Arc<Mutex<u64>>,
     total_bytes: u64,
     finished: Arc<AtomicBool>,
-    error: Arc<Mutex<Option<String>>>,
 }
 
 // ============================================================================
 // Group Queue UI state
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 enum GqPreset {
+    #[default]
     Flat,
     Squad(u8),
     Meeting,
-}
-
-impl Default for GqPreset {
-    fn default() -> Self {
-        GqPreset::Flat
-    }
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -584,8 +704,6 @@ struct GroupQueueState {
     override_held: Arc<AtomicBool>,
     /// Whether hotkey thread is running.
     hotkey_thread_started: bool,
-    /// Last observed runtime status for GUI.
-    last_status: RuntimeStatus,
     /// Optional network client connected to a GroupQueue host.
     host_client: Option<Arc<GroupQueueHostClient>>,
     /// Host address input in GUI (e.g. "192.168.1.10:9876").
@@ -602,7 +720,6 @@ impl GroupQueueState {
             ptt_held: Arc::new(AtomicBool::new(false)),
             override_held: Arc::new(AtomicBool::new(false)),
             hotkey_thread_started: false,
-            last_status: RuntimeStatus::Disabled,
             host_client: None,
             host_addr_input: "127.0.0.1:9876".into(),
             host_display_name: "Lander".into(),
@@ -650,13 +767,15 @@ impl GroupQueueState {
     }
 
     fn build_runtime_config(&self, enabled: bool, sample_rate: u32) -> RuntimeConfig {
-        let mut proto = ProtocolConfig::default();
-        proto.sample_rate = sample_rate;
-        proto.slot_count = self.effective_slot_count();
-        proto.silence_timeout_ms = self.ui_cfg.silence_timeout_ms;
-        proto.min_message_ms = self.ui_cfg.min_message_ms;
-        proto.max_message_ms = self.ui_cfg.max_message_ms;
-        proto.max_queue = self.ui_cfg.max_queue;
+        let proto = ProtocolConfig {
+            sample_rate,
+            slot_count: self.effective_slot_count(),
+            silence_timeout_ms: self.ui_cfg.silence_timeout_ms,
+            min_message_ms: self.ui_cfg.min_message_ms,
+            max_message_ms: self.ui_cfg.max_message_ms,
+            max_queue: self.ui_cfg.max_queue,
+            ..Default::default()
+        };
         RuntimeConfig {
             enabled,
             my_slot: SlotId(self.effective_slot().min(SlotId::MAX)),
@@ -729,8 +848,6 @@ struct VirtualMicApp {
 
     // Models
     model_registry: AudioModelRegistry,
-    active_stt_model: Option<String>,
-    active_tts_model: Option<String>,
     active_downloads: Vec<DownloadProgress>,
 
     // Speaker identification
@@ -747,6 +864,12 @@ struct VirtualMicApp {
     agent: AgentState,
     /// Shared conversation updated by processing thread (Agent mode)
     agent_conversation_shared: Arc<Mutex<Vec<ChatMessage>>>,
+    /// How something ended that was done in a thread, for the status line.
+    notice: Arc<Mutex<Option<String>>>,
+    /// The rate of the sound that is being read.
+    input_rate: u32,
+    /// What went wrong with the last thing that was said, until something goes well.
+    problem: Arc<Mutex<Option<String>>>,
 
     // Input level probes (per-source real-time dB meter for the input dropdown)
     probes_active: bool,
@@ -800,8 +923,6 @@ impl VirtualMicApp {
             distorter_preset: "radio".into(),
             snore_detector_enabled: false,
             model_registry: AudioModelRegistry::new(),
-            active_stt_model: None,
-            active_tts_model: None,
             active_downloads: Vec::new(),
             speaker_gate,
             diarizer,
@@ -815,15 +936,15 @@ impl VirtualMicApp {
             _probe_streams: Vec::new(),
             group_queue: GroupQueueState::new(),
             agent_conversation_shared: Arc::new(Mutex::new(Vec::new())),
+            notice: Arc::default(),
+            input_rate: 0,
+            problem: Arc::default(),
             agent: AgentState {
                 config: AgentConfig::default(),
                 initialized: false,
                 assistant: None,
                 conversation: Vec::new(),
                 pipeline_state: Arc::new(Mutex::new(PipelineState::Idle)),
-                session_cost: 0.0,
-                error: None,
-                show_advanced: false,
                 speaker_aliases: Arc::new(Mutex::new(std::collections::HashMap::new())),
             },
             bottom_tab: None,
@@ -890,12 +1011,13 @@ impl VirtualMicApp {
             missing.push("Virtual input (VoiceMeeter Aux Input / VB-Cable B Input)");
         }
 
-        self.mode = Mode::Transform;
+        self.mode = Mode::Agent;
+        self.bottom_tab = Some(BottomTab::AgentConfig);
         self.use_diarization = true;
 
         if missing.is_empty() {
             self.status_message = format!(
-                "Discord AI Mode! {}. Configure Discord Web: output → first virtual device, mic → second. Click Start.",
+                "Discord AI Mode! {}. Configure Discord Web: output: first virtual device, mic: second. Click Start.",
                 found.join(", ")
             );
         } else {
@@ -915,6 +1037,13 @@ impl VirtualMicApp {
             self.start_audio_group_queue();
             return;
         }
+        let voices = match self.voices() {
+            Ok(voices) => voices,
+            Err(why) => {
+                self.status_message = format!("Not started: {why}");
+                return;
+            }
+        };
 
         let host = cpal::default_host();
         // Resolve the selected entry against either input_devices (mic) or
@@ -965,6 +1094,7 @@ impl VirtualMicApp {
         };
 
         let sample_rate = input_config.sample_rate().0;
+        self.input_rate = sample_rate;
         let channels = input_config.channels() as usize;
 
         let rb = HeapRb::<f32>::new(sample_rate as usize * 2);
@@ -982,14 +1112,8 @@ impl VirtualMicApp {
         let enrolling = self.is_enrolling.clone();
         let enroll_buf = self.enrollment_buffer.clone();
 
-        // Agent mode resources
-        let agent_assistant = self.agent.assistant.clone();
-        let agent_pipeline_state = self.agent.pipeline_state.clone();
-        let agent_name = self.agent.config.agent_name.clone();
-        let agent_respond_only = self.agent.config.respond_only_when_addressed;
         let agent_wait_silence = self.agent.config.wait_for_silence_ms;
-        let agent_conv_ref = self.agent_conversation_shared.clone();
-        let agent_aliases = self.agent.speaker_aliases.clone();
+        let pipeline_state = self.agent.pipeline_state.clone();
 
         // Build effect chain
         let mut effect_chain = AudioEffectChain::new();
@@ -1052,68 +1176,59 @@ impl VirtualMicApp {
                 |err| eprintln!("Input error: {}", err),
                 None,
             )
-            .ok();
-
-        if let Some(ref stream) = input_stream {
-            let _ = stream.play();
-        }
+            .map_err(|e| e.to_string())
+            .and_then(|stream| stream.play().map(|()| stream).map_err(|e| e.to_string()));
+        let input_stream = match input_stream {
+            Ok(stream) => Some(stream),
+            Err(why) => {
+                self.status_message = format!("The input device cannot be opened: {why}");
+                return;
+            }
+        };
 
         // ── Output stream ───────────────────────────────────────────────
-        let out_rb = HeapRb::<f32>::new(sample_rate as usize * 4); // 4 seconds buffer
-        let (out_producer, mut out_consumer) = out_rb.split();
-        let out_producer = Arc::new(Mutex::new(out_producer));
-        let out_producer_thread = out_producer.clone();
-
-        let output_stream = if mode != Mode::Monitor {
-            let host = cpal::default_host();
-            let out_device = host
-                .output_devices()
-                .ok()
-                .and_then(|mut devs| devs.nth(self.selected_output));
-            if let Some(out_dev) = out_device {
-                let out_config = out_dev.default_output_config().ok();
-                out_config.and_then(|cfg| {
-                    out_dev
-                        .build_output_stream(
-                            &cfg.config(),
-                            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                                for sample in data.iter_mut() {
-                                    *sample = out_consumer.try_pop().unwrap_or(0.0);
-                                }
-                            },
-                            |err| eprintln!("Output error: {}", err),
-                            None,
-                        )
-                        .ok()
-                })
-            } else {
-                None
+        let mut speaker = None;
+        if mode != Mode::Monitor {
+            let devices = host.output_devices().ok();
+            let device = devices.and_then(|mut devices| devices.nth(self.selected_output));
+            let opened = match device {
+                Some(device) => voice_path::open_output(&device, sample_rate),
+                None => Err("No output device selected".to_string()),
+            };
+            match opened {
+                Ok((stream, out)) => {
+                    let _ = stream.play();
+                    self._output_stream = Some(stream);
+                    speaker = Some(out);
+                }
+                Err(why) => {
+                    self.status_message = why;
+                    return;
+                }
             }
-        } else {
-            None
-        };
-
-        if let Some(ref stream) = output_stream {
-            let _ = stream.play();
         }
-        self._output_stream = output_stream;
 
-        // ── STT/TTS providers (Agent mode) ──────────────────────────────
-        let stt_provider: Option<Arc<Mutex<Box<dyn SpeechProvider>>>> = if mode == Mode::Agent {
-            create_speech_provider(&self.agent.config.stt_provider)
-                .ok()
-                .map(|p| Arc::new(Mutex::new(p)))
-        } else {
-            None
-        };
-        let tts_provider: Option<Arc<Mutex<Box<dyn SpeechProvider>>>> = if mode == Mode::Agent {
-            create_speech_provider(&self.agent.config.tts_provider)
-                .ok()
-                .map(|p| Arc::new(Mutex::new(p)))
-        } else {
-            None
-        };
-        let output_sample_rate = sample_rate; // cpal device rate for resampling
+        // What is said goes to a thread of its own: it takes seconds, and the sound
+        // of the microphone has to go on being read.
+        if let Ok(mut problem) = self.problem.lock() {
+            *problem = None;
+        }
+        let talk = voices.map(|(stt, tts)| {
+            let turns = Turns {
+                stt,
+                tts,
+                agent: (mode == Mode::Agent)
+                    .then(|| self.agent.assistant.clone())
+                    .flatten(),
+                config: self.agent.config.clone(),
+                state: pipeline_state.clone(),
+                conversation: self.agent_conversation_shared.clone(),
+                aliases: self.agent.speaker_aliases.clone(),
+                problem: self.problem.clone(),
+                effects: effect_chain.clone(),
+            };
+            turns.in_a_thread()
+        });
 
         // Processing thread
         let process_chain = effect_chain;
@@ -1121,16 +1236,16 @@ impl VirtualMicApp {
             let frame_size = (sample_rate as usize) / 50; // 20ms
             let mut frame_buf = Vec::with_capacity(frame_size * channels);
 
-            // Agent mode: dedicated speech buffer (grows until silence)
-            let mut agent_speech_buf: Vec<i16> = Vec::new();
-            let mut agent_silence_frames = 0u32;
-            let agent_silence_threshold = 25u32; // 25 frames × 20ms = 500ms silence = speech end
-            let agent_max_speech_samples = sample_rate as usize * 30; // 30s max
+            // What is being said (grows until there is a silence)
+            let mut speech_buf: Vec<i16> = Vec::new();
+            let mut silence_frames = 0u32;
+            let silence_threshold = 25u32; // 25 frames × 20ms = 500ms silence = speech end
+            let max_speech_samples = sample_rate as usize * 30; // 30s max
+            let mut who = String::new();
 
-            // Wait-for-silence state
-            let mut pending_tts_audio: Vec<f32> = Vec::new();
-            let mut silence_wait_ms = 0u64;
-            let mut speaking_samples_left = 0usize;
+            // The voice that waits for the others to stop talking
+            let mut voice: Option<Voice> = None;
+            let (mut silence_ms, mut waited_ms) = (0u64, 0u64);
 
             // Accumulate ~1 second for speaker ID (run every 50 frames = 1s)
             let mut speaker_buf: Vec<i16> = Vec::new();
@@ -1191,13 +1306,16 @@ impl VirtualMicApp {
                     }
                 }
 
-                // Apply effects if not Monitor
+                // The effects. In Transform they go on the voice that is made.
                 let mut detected_snoring = false;
-                if mode != Mode::Monitor {
+                if matches!(mode, Mode::Passthrough | Mode::Agent) {
                     let mut processed = samples_i16.clone();
                     if let Ok(mut chain) = process_chain.lock() {
                         chain.process_frame(&mut processed, sample_rate);
                         detected_snoring = chain.any_snoring();
+                    }
+                    if let (Mode::Passthrough, Some(speaker)) = (mode, &mut speaker) {
+                        speaker.play_live(&to_f32(&processed));
                     }
                 }
 
@@ -1254,234 +1372,57 @@ impl VirtualMicApp {
                     frame_counter = 0;
                 }
 
-                // ── Agent mode: full pipeline ────────────────────────
-                if mode == Mode::Agent {
-                    let current_ps = agent_pipeline_state
-                        .lock()
-                        .map(|s| *s)
-                        .unwrap_or(PipelineState::Idle);
-
-                    // Self-voice ignore: don't process while speaking
-                    if current_ps == PipelineState::Speaking {
-                        if speaking_samples_left > 0 {
-                            speaking_samples_left =
-                                speaking_samples_left.saturating_sub(frame_size);
-                        } else {
-                            if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                *ps = PipelineState::Listening;
-                            }
-                        }
+                // ── What is said, and the voice that answers ─────────
+                if let (Some((said, voices)), Some(speaker)) = (&talk, &mut speaker) {
+                    if !speaker_name.is_empty() {
+                        who = speaker_name.clone();
                     }
-                    // Wait-for-silence: check if we can play pending audio
-                    else if !pending_tts_audio.is_empty() {
-                        if db < -35.0 {
-                            silence_wait_ms += 20; // frame duration
-                            if silence_wait_ms >= agent_wait_silence || silence_wait_ms > 15000 {
-                                // Silence detected (or timeout) — play TTS audio
-                                if let Ok(mut prod) = out_producer_thread.lock() {
-                                    for &s in &pending_tts_audio {
-                                        let _ = prod.try_push(s);
-                                    }
-                                }
-                                speaking_samples_left = pending_tts_audio.len();
-                                pending_tts_audio.clear();
-                                silence_wait_ms = 0;
-                                if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                    *ps = PipelineState::Speaking;
-                                }
-                            }
-                        } else {
-                            silence_wait_ms = 0; // someone is talking, reset
+                    let set = |now| {
+                        if let Ok(mut state) = pipeline_state.lock() {
+                            *state = now;
                         }
-                        if let Ok(mut ps) = agent_pipeline_state.lock() {
-                            if *ps != PipelineState::Speaking {
-                                *ps = PipelineState::WaitingForSilence;
-                            }
-                        }
+                    };
+                    if voice.is_none() {
+                        voice = voices.try_recv().ok();
+                        (silence_ms, waited_ms) = (0, 0);
                     }
-                    // Normal processing: accumulate speech → STT → LLM → TTS
-                    else if current_ps != PipelineState::Speaking {
-                        // Accumulate speech audio
-                        if is_speech && agent_speech_buf.len() < agent_max_speech_samples {
-                            agent_speech_buf.extend_from_slice(&samples_i16);
-                            agent_silence_frames = 0;
-                        } else if !agent_speech_buf.is_empty() {
-                            agent_silence_frames += 1;
+                    let playing = speaker.is_playing();
+                    if mode == Mode::Agent && playing {
+                        // It would hear itself
+                        set(PipelineState::Speaking);
+                        speech_buf.clear();
+                    } else {
+                        if is_speech {
+                            silence_ms = 0;
+                        } else {
+                            silence_ms += 20; // frame duration
                         }
-
-                        // Speech end: accumulated audio + enough silence
-                        if !agent_speech_buf.is_empty()
-                            && agent_silence_frames >= agent_silence_threshold
-                        {
-                            let speech_samples = std::mem::take(&mut agent_speech_buf);
-                            agent_silence_frames = 0;
-
-                            // Current speaker from diarization
-                            let display_name = {
-                                let aliases =
-                                    agent_aliases.lock().unwrap_or_else(|e| e.into_inner());
-                                resolve_speaker_name(&speaker_name, &aliases)
-                            };
-
-                            // ── STT ─────────────────────────────────────
-                            if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                *ps = PipelineState::Transcribing;
+                        waited_ms += 20;
+                        // In Transform it is the voice of the one who speaks: no waiting
+                        let turn = mode == Mode::Transform
+                            || silence_ms >= agent_wait_silence
+                            || waited_ms > 15_000;
+                        match voice.take() {
+                            Some(voice) if turn => speaker.play(&voice.samples, voice.rate),
+                            Some(waiting) => {
+                                set(PipelineState::WaitingForSilence);
+                                voice = Some(waiting);
                             }
-
-                            let transcript = if let Some(ref stt) = stt_provider {
-                                if let Ok(stt_lock) = stt.lock() {
-                                    let audio_bytes: Vec<u8> = speech_samples
-                                        .iter()
-                                        .flat_map(|s| s.to_le_bytes())
-                                        .collect();
-                                    stt_lock
-                                        .transcribe(&audio_bytes, SpeechAudioFormat::Pcm, None)
-                                        .map(|r| r.text)
-                                        .unwrap_or_else(|_| "[STT error]".to_string())
-                                } else {
-                                    "[STT lock error]".to_string()
-                                }
-                            } else {
-                                // Fallback: no STT provider configured
-                                format!(
-                                    "[{} is speaking ({:.1}s audio)]",
-                                    display_name,
-                                    speech_samples.len() as f32 / sample_rate as f32
-                                )
-                            };
-
-                            if transcript.is_empty() || transcript.starts_with("[STT") {
-                                if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                    *ps = PipelineState::Listening;
-                                }
-                            } else {
-                                // Name learning from transcript
-                                if let Some(real_name) = extract_self_introduction(&transcript) {
-                                    let clean_label = speaker_name.replace(" (new!)", "");
-                                    if let Ok(mut aliases) = agent_aliases.lock() {
-                                        aliases.insert(clean_label, real_name);
-                                    }
-                                }
-
-                                // Check if addressed to agent
-                                let should_respond = !agent_respond_only
-                                    || is_addressed_to_agent(&transcript, &agent_name);
-
-                                if !should_respond {
-                                    if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                        *ps = PipelineState::Listening;
-                                    }
-                                } else {
-                                    // ── LLM ─────────────────────────────
-                                    if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                        *ps = PipelineState::Thinking;
-                                    }
-
-                                    let mut response_text = String::new();
-                                    if let Some(ref assistant) = agent_assistant {
-                                        if let Ok(mut ast) = assistant.lock() {
-                                            let prompt =
-                                                format!("[{} says:] {}", display_name, transcript);
-                                            ast.send_message_simple(prompt);
-
-                                            let start = std::time::Instant::now();
-                                            loop {
-                                                if let Some(resp) = ast.poll_response() {
-                                                    match resp {
-                                                        AiResponse::Chunk(c) => {
-                                                            response_text.push_str(&c)
-                                                        }
-                                                        AiResponse::Complete(t) => {
-                                                            if response_text.is_empty() {
-                                                                response_text = t;
-                                                            }
-                                                            break;
-                                                        }
-                                                        AiResponse::Error(_) => break,
-                                                        _ => {}
-                                                    }
-                                                }
-                                                if start.elapsed().as_secs() > 10 {
-                                                    break;
-                                                }
-                                                std::thread::sleep(
-                                                    std::time::Duration::from_millis(50),
-                                                );
-                                            }
-                                        }
-                                    }
-
-                                    // Update conversation
-                                    let now = chrono::Local::now().format("%H:%M:%S").to_string();
-                                    if let Ok(mut conv) = agent_conv_ref.lock() {
-                                        conv.push(ChatMessage {
-                                            role: "user".to_string(),
-                                            speaker: display_name.clone(),
-                                            text: transcript.clone(),
-                                            mood: String::new(),
-                                            mood_color: egui::Color32::GRAY,
-                                            timestamp: now.clone(),
-                                        });
-                                        if !response_text.is_empty() {
-                                            conv.push(ChatMessage {
-                                                role: "agent".to_string(),
-                                                speaker: agent_name.clone(),
-                                                text: response_text.clone(),
-                                                mood: String::new(),
-                                                mood_color: egui::Color32::GRAY,
-                                                timestamp: now,
-                                            });
-                                        }
-                                    }
-
-                                    // ── TTS ─────────────────────────────
-                                    if !response_text.is_empty() {
-                                        if let Some(ref tts) = tts_provider {
-                                            if let Ok(tts_lock) = tts.lock() {
-                                                let opts = SynthesisOptions::default();
-                                                if let Ok(synth) =
-                                                    tts_lock.synthesize(&response_text, &opts)
-                                                {
-                                                    // Convert TTS audio to f32
-                                                    let tts_f32: Vec<f32> = synth
-                                                        .audio
-                                                        .chunks_exact(2)
-                                                        .map(|pair| {
-                                                            i16::from_le_bytes([pair[0], pair[1]])
-                                                                as f32
-                                                                / 32768.0
-                                                        })
-                                                        .collect();
-
-                                                    // Resample if needed
-                                                    let final_audio = if synth.sample_rate
-                                                        != output_sample_rate
-                                                        && synth.sample_rate > 0
-                                                    {
-                                                        resample_simple(
-                                                            &tts_f32,
-                                                            synth.sample_rate,
-                                                            output_sample_rate,
-                                                        )
-                                                    } else {
-                                                        tts_f32
-                                                    };
-
-                                                    // Queue for wait-for-silence
-                                                    pending_tts_audio = final_audio;
-                                                    silence_wait_ms = 0;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if pending_tts_audio.is_empty() {
-                                        if let Ok(mut ps) = agent_pipeline_state.lock() {
-                                            *ps = PipelineState::Listening;
-                                        }
-                                    }
-                                }
-                            }
+                            None => {}
+                        }
+                        if is_speech && speech_buf.len() < max_speech_samples {
+                            speech_buf.extend_from_slice(&samples_i16);
+                            silence_frames = 0;
+                        } else if !speech_buf.is_empty() {
+                            silence_frames += 1;
+                        }
+                        if !speech_buf.is_empty() && silence_frames >= silence_threshold {
+                            silence_frames = 0;
+                            let _ = said.send(Said {
+                                samples: std::mem::take(&mut speech_buf),
+                                rate: sample_rate,
+                                speaker: who.clone(),
+                            });
                         }
                     }
                 }
@@ -1545,6 +1486,33 @@ impl VirtualMicApp {
         );
     }
 
+    /// The services that write down what is said and say the answer, if the mode needs
+    /// them. That one is missing is known before starting, not after speaking to it.
+    #[allow(clippy::type_complexity)]
+    fn voices(&self) -> Result<Option<(Box<dyn SpeechProvider>, Box<dyn SpeechProvider>)>, String> {
+        if !matches!(self.mode, Mode::Agent | Mode::Transform) {
+            return Ok(None);
+        }
+        if self.mode == Mode::Agent && self.agent.assistant.is_none() {
+            return Err("initialize the agent first, in the Agent tab".to_string());
+        }
+        let service = |name: &str| {
+            create_speech_provider(name).map_err(|e| format!("{name} cannot be used: {e:#}"))
+        };
+        let config = &self.agent.config;
+        let (stt, tts) = (
+            service(&config.stt_provider)?,
+            service(&config.tts_provider)?,
+        );
+        if !stt.supports_stt() {
+            return Err(format!("{} does not transcribe", config.stt_provider));
+        }
+        if !tts.supports_tts() {
+            return Err(format!("{} does not speak", config.tts_provider));
+        }
+        Ok(Some((stt, tts)))
+    }
+
     fn stop_audio(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
         self._input_stream = None;
@@ -1596,6 +1564,7 @@ impl VirtualMicApp {
             return;
         };
         let sample_rate = in_cfg.sample_rate().0;
+        self.input_rate = sample_rate;
         let channels = in_cfg.channels() as usize;
 
         // Build runtime
@@ -1640,43 +1609,14 @@ impl VirtualMicApp {
             self.status_message = "No output device".into();
             return;
         };
-        let out_cfg = match out_dev.default_output_config() {
-            Ok(c) => c,
-            Err(_) => {
-                self.status_message = "No output config".into();
+        let (output_stream, mut speaker) = match voice_path::open_output(&out_dev, sample_rate) {
+            Ok(opened) => opened,
+            Err(why) => {
+                self.status_message = why;
                 return;
             }
         };
-        let out_sr = out_cfg.sample_rate().0;
-        let out_channels = out_cfg.channels() as usize;
-        let out_rb = HeapRb::<f32>::new((out_sr as usize) * 2);
-        let (out_producer, mut out_consumer) = out_rb.split();
-        let out_producer = Arc::new(Mutex::new(out_producer));
-        let out_producer_cb = out_producer.clone();
-        let output_stream = out_dev
-            .build_output_stream(
-                &out_cfg.config(),
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    if out_channels == 1 {
-                        for s in data.iter_mut() {
-                            *s = out_consumer.try_pop().unwrap_or(0.0);
-                        }
-                    } else {
-                        for frame in data.chunks_mut(out_channels) {
-                            let mono = out_consumer.try_pop().unwrap_or(0.0);
-                            for ch in frame.iter_mut() {
-                                *ch = mono;
-                            }
-                        }
-                    }
-                },
-                |err| eprintln!("GroupQueue output error: {}", err),
-                None,
-            )
-            .ok();
-        if let Some(ref s) = output_stream {
-            let _ = s.play();
-        }
+        let _ = output_stream.play();
 
         // Hotkey thread (only starts once; shared flags)
         if !self.group_queue.hotkey_thread_started {
@@ -1693,8 +1633,8 @@ impl VirtualMicApp {
         let host_client = self.group_queue.host_client.clone();
         let current_slot = SlotId(self.group_queue.effective_slot().min(SlotId::MAX));
         std::thread::spawn(move || {
-            let frame_samples = 480; // 10ms @ 48k
-            let tick_samples = 4800; // 100ms @ 48k for tick_output
+            let frame_samples = sample_rate as usize / 100; // 10ms
+            let tick_samples = sample_rate as usize / 10; // 100ms for tick_output
             let mut vad_buf = Vec::with_capacity(frame_samples);
             let mut tick_out = vec![0.0f32; tick_samples];
             let mut last_tick = std::time::Instant::now();
@@ -1755,11 +1695,7 @@ impl VirtualMicApp {
                             let now = std::time::Instant::now();
                             if let Some(live) = g.process_mic(&vad_buf, is_voice, now) {
                                 // Override-PTT live audio — push directly to output
-                                if let Ok(mut prod) = out_producer.lock() {
-                                    for &s in &live {
-                                        let _ = prod.try_push(s);
-                                    }
-                                }
+                                speaker.play_live(&live);
                             }
                         }
                         // Update GUI VU
@@ -1780,11 +1716,7 @@ impl VirtualMicApp {
                         let mut g = rt.lock().unwrap_or_else(|e| e.into_inner());
                         g.tick_output(&mut tick_out, now);
                     }
-                    if let Ok(mut prod) = out_producer.lock() {
-                        for &s in &tick_out {
-                            let _ = prod.try_push(s);
-                        }
-                    }
+                    speaker.play_live(&tick_out);
                     last_tick = now;
                 }
 
@@ -1794,9 +1726,9 @@ impl VirtualMicApp {
 
         self.is_running.store(true, Ordering::Relaxed);
         self._input_stream = input_stream;
-        self._output_stream = output_stream;
+        self._output_stream = Some(output_stream);
         self.status_message = format!(
-            "GroupQueue running: slot {} · {}Hz ({} → {})",
+            "GroupQueue running: slot {} · {}Hz (from {} to {})",
             self.group_queue.ui_cfg.my_slot,
             sample_rate,
             input_device.name().unwrap_or_default(),
@@ -1952,8 +1884,8 @@ impl VirtualMicApp {
         let enroll_buf = self.enrollment_buffer.clone();
         let gate = self.speaker_gate.clone();
         let name = self.enrollment_name.clone();
-        let state_msg = Arc::new(Mutex::new(String::new()));
-        let state_msg_clone = state_msg.clone();
+        let notice = self.notice.clone();
+        let rate = self.input_rate;
 
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1965,27 +1897,20 @@ impl VirtualMicApp {
                 Vec::new()
             };
 
-            if samples.len() < 16000 {
-                if let Ok(mut msg) = state_msg_clone.lock() {
-                    *msg = "Enrollment failed: not enough audio captured.".to_string();
-                }
-                return;
-            }
-
-            if let Ok(mut g) = gate.lock() {
-                match g.enroll(&samples, 16000, &name, false) {
-                    Ok(id) => {
-                        if let Ok(mut msg) = state_msg_clone.lock() {
-                            *msg = format!("Enrolled '{}' (id: {})", name, id);
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut msg) = state_msg_clone.lock() {
-                            *msg = format!("Enrollment failed: {}", e);
-                        }
-                    }
-                }
-            }
+            // A second, at least
+            let result = if samples.len() < rate as usize {
+                Err("not enough audio captured".to_string())
+            } else {
+                let mut gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+                gate.enroll(&samples, rate, &name, false)
+            };
+            tell(
+                &notice,
+                match result {
+                    Ok(id) => format!("Enrolled '{name}' (id: {id})"),
+                    Err(why) => format!("Enrollment failed: {why}"),
+                },
+            );
         });
     }
 
@@ -1993,14 +1918,13 @@ impl VirtualMicApp {
         let model_id = model.id.clone();
         let bytes_downloaded = Arc::new(Mutex::new(0u64));
         let finished = Arc::new(AtomicBool::new(false));
-        let error = Arc::new(Mutex::new(None));
+        let notice = self.notice.clone();
 
         let progress = DownloadProgress {
             model_id: model_id.clone(),
             bytes_downloaded: bytes_downloaded.clone(),
             total_bytes: model.size_bytes,
             finished: finished.clone(),
-            error: error.clone(),
         };
         self.active_downloads.push(progress);
 
@@ -2008,27 +1932,30 @@ impl VirtualMicApp {
         std::thread::spawn(move || {
             let registry = AudioModelRegistry::with_directory(&registry_dir);
             let bd = bytes_downloaded;
-            match registry.download_model(&model, |downloaded, _total| {
+            let result = registry.download_model(&model, |downloaded, _total| {
                 if let Ok(mut b) = bd.lock() {
                     *b = downloaded;
                 }
-            }) {
-                Ok(_path) => {}
-                Err(e) => {
-                    if let Ok(mut err) = error.lock() {
-                        *err = Some(e);
-                    }
-                }
-            }
+            });
+            tell(
+                &notice,
+                match result {
+                    Ok(path) => format!("{} is in {path}", model.id),
+                    Err(why) => format!("{} was not downloaded: {why}", model.id),
+                },
+            );
             finished.store(true, Ordering::Relaxed);
         });
 
         self.status_message = format!("Downloading {}...", model_id);
     }
 
-    fn delete_model(&self, model: &AudioModelInfo) {
+    fn delete_model(&mut self, model: &AudioModelInfo) {
         let path = self.model_registry.model_path(model);
-        let _ = std::fs::remove_file(&path);
+        self.status_message = match std::fs::remove_file(&path) {
+            Ok(()) => format!("{} deleted", model.id),
+            Err(e) => format!("{} was not deleted: {e}", model.id),
+        };
     }
 
     // ========================================================================
@@ -2040,58 +1967,8 @@ impl VirtualMicApp {
         ui.small(format!("Directory: {}", self.model_registry.model_dir()));
         ui.add_space(4.0);
 
-        // Active model selectors
-        ui.horizontal(|ui| {
-            ui.label("Active STT:");
-            let stt_models = self
-                .model_registry
-                .models_by_category(AudioModelCategory::Stt);
-            let stt_label = self.active_stt_model.as_deref().unwrap_or("(none)");
-            egui::ComboBox::from_id_source("active_stt")
-                .selected_text(stt_label)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut self.active_stt_model, None, "(none)")
-                        .clicked()
-                    {}
-                    for m in &stt_models {
-                        if matches!(
-                            self.model_registry.model_status(m),
-                            ModelStatus::Installed { .. }
-                        ) {
-                            let val = Some(m.id.clone());
-                            ui.selectable_value(&mut self.active_stt_model, val, &m.name);
-                        }
-                    }
-                });
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Active TTS:");
-            let tts_models = self
-                .model_registry
-                .models_by_category(AudioModelCategory::Tts);
-            let tts_label = self.active_tts_model.as_deref().unwrap_or("(none)");
-            egui::ComboBox::from_id_source("active_tts")
-                .selected_text(tts_label)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_value(&mut self.active_tts_model, None, "(none)")
-                        .clicked()
-                    {}
-                    for m in &tts_models {
-                        if matches!(
-                            self.model_registry.model_status(m),
-                            ModelStatus::Installed { .. }
-                        ) {
-                            let val = Some(m.id.clone());
-                            ui.selectable_value(&mut self.active_tts_model, val, &m.name);
-                        }
-                    }
-                });
-        });
-
-        ui.add_space(8.0);
+        ui.small("whisper-local reads the model whose path is in WHISPER_MODEL_PATH");
+        ui.add_space(4.0);
 
         // Clean up finished downloads
         self.active_downloads
@@ -2418,7 +2295,7 @@ impl VirtualMicApp {
         let my_prio = table.priority_of(my_slot_id);
         let my_override = table.can_override(my_slot_id);
         ui.small(format!(
-            "→ Your priority: P{} {}",
+            "Your priority: P{} {}",
             my_prio.as_u8(),
             if my_override { "· can override" } else { "" }
         ));
@@ -2553,7 +2430,7 @@ impl VirtualMicApp {
 
         // Hotkey info
         ui.small("Hotkeys: F9 = Push-To-Talk, Shift+F9 = Override PTT");
-        ui.small("(Uses RegisterHotKey → EAC/BattlEye-safe, no keyboard injection)");
+        ui.small("(Uses RegisterHotKey: EAC/BattlEye-safe, no keyboard injection)");
 
         ui.separator();
 
@@ -2567,22 +2444,22 @@ impl VirtualMicApp {
             ui.heading("Peers");
             let peers = rt.peers_snapshot();
             for p in peers {
-                let icon = if p.transmitting {
-                    "🔴"
+                let state = if p.transmitting {
+                    "transmitting"
                 } else if p.connected {
-                    "🟢"
+                    "connected"
                 } else {
-                    "⚪"
+                    "not connected"
                 };
                 let is_me = p.slot == my_slot_id;
                 let me_mark = if is_me { " (YOU)" } else { "" };
                 ui.label(format!(
-                    "{} Slot {} · P{} · {}{}",
-                    icon,
+                    "Slot {} · P{} · {}{} · {}",
                     p.slot.as_u8(),
                     p.priority.as_u8(),
                     p.display_name,
-                    me_mark
+                    me_mark,
+                    state
                 ));
             }
         } else {
@@ -2603,7 +2480,6 @@ impl VirtualMicApp {
                 self.agent.config.model = "llama3.2".to_string();
                 self.agent.config.stt_provider = "openai".to_string();
                 self.agent.config.tts_provider = "piper".to_string();
-                self.agent.config.rag_tier = "fast".to_string();
             }
             if ui.small_button("Cloud (OpenAI)").clicked() {
                 self.agent.config.connection = ConnectionMode::DirectProvider;
@@ -2651,23 +2527,6 @@ impl VirtualMicApp {
                     ui.label("Model:");
                     ui.text_edit_singleline(&mut self.agent.config.model);
                 });
-                ui.horizontal(|ui| {
-                    ui.label("RAG Tier:");
-                    egui::ComboBox::from_id_source("rag_tier")
-                        .selected_text(&self.agent.config.rag_tier)
-                        .show_ui(ui, |ui| {
-                            for tier in [
-                                "disabled", "fast", "semantic", "enhanced", "thorough", "agentic",
-                                "graph", "full",
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.agent.config.rag_tier,
-                                    tier.to_string(),
-                                    tier,
-                                );
-                            }
-                        });
-                });
             }
             ConnectionMode::RemoteNode => {
                 ui.horizontal(|ui| {
@@ -2706,13 +2565,9 @@ impl VirtualMicApp {
                         );
                     });
                 }
-                ui.small("Direct LLM query without RAG or knowledge base");
+                ui.small("Asks the provider itself, without a node in between");
             }
             ConnectionMode::Custom => {
-                ui.horizontal(|ui| {
-                    ui.label("Provider:");
-                    ui.text_edit_singleline(&mut self.agent.config.provider);
-                });
                 ui.horizontal(|ui| {
                     ui.label("URL:");
                     ui.text_edit_singleline(&mut self.agent.config.provider_url);
@@ -2727,10 +2582,6 @@ impl VirtualMicApp {
                     ui.label("Model:");
                     ui.text_edit_singleline(&mut self.agent.config.model);
                 });
-                ui.horizontal(|ui| {
-                    ui.label("RAG Tier:");
-                    ui.text_edit_singleline(&mut self.agent.config.rag_tier);
-                });
             }
         }
 
@@ -2744,7 +2595,7 @@ impl VirtualMicApp {
                 .width(120.0)
                 .selected_text(&self.agent.config.stt_provider)
                 .show_ui(ui, |ui| {
-                    for p in ["openai", "google", "piper", "coqui"] {
+                    for p in ["openai", "openai+local", "google"] {
                         ui.selectable_value(&mut self.agent.config.stt_provider, p.to_string(), p);
                     }
                     #[cfg(feature = "whisper-local")]
@@ -2764,6 +2615,7 @@ impl VirtualMicApp {
                         "piper",
                         "coqui",
                         "openai",
+                        "google",
                         "openai-expressive",
                         "elevenlabs",
                     ] {
@@ -2771,7 +2623,8 @@ impl VirtualMicApp {
                     }
                 });
 
-            ui.checkbox(&mut self.agent.config.mood_aware, "Mood-aware");
+            ui.checkbox(&mut self.agent.config.mood_aware, "Mood-aware")
+                .on_hover_text("Tells the model the mood it finds in the words, not in the voice");
         });
 
         // Agent identity & behavior
@@ -2837,10 +2690,6 @@ impl VirtualMicApp {
             {
                 self.initialize_agent();
             }
-
-            if let Some(ref err) = self.agent.error {
-                ui.label(egui::RichText::new(err).color(egui::Color32::RED));
-            }
         });
     }
 
@@ -2874,19 +2723,20 @@ impl VirtualMicApp {
                 };
                 ui.label(egui::RichText::new(label).color(color).strong());
                 if step != PipelineState::Speaking {
-                    ui.label(egui::RichText::new("→").color(egui::Color32::from_gray(80)));
+                    ui.label(egui::RichText::new("➡").color(egui::Color32::from_gray(80)));
                 }
             }
             ui.separator();
             ui.label(egui::RichText::new(ps.label()).color(ps.color()));
-
-            if self.agent.session_cost > 0.001 {
-                ui.separator();
-                ui.small(format!("~${:.3}", self.agent.session_cost));
-            }
         });
 
         ui.separator();
+
+        if let Ok(problem) = self.problem.lock() {
+            if let Some(problem) = problem.as_ref() {
+                ui.colored_label(egui::Color32::from_rgb(255, 120, 120), problem);
+            }
+        }
 
         // Sync conversation from shared thread state
         if let Ok(conv) = self.agent_conversation_shared.lock() {
@@ -2941,7 +2791,7 @@ impl VirtualMicApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     // Speaker / role label
-                                    let role_icon = if is_user { "🎤" } else { "🤖" };
+                                    let role_icon = if is_user { "🎤" } else { "💡" };
                                     let speaker_label = if msg.speaker.is_empty() {
                                         if is_user {
                                             "You".to_string()
@@ -3110,8 +2960,6 @@ impl VirtualMicApp {
     }
 
     fn initialize_agent(&mut self) {
-        self.agent.error = None;
-
         let mut assistant = AiAssistant::new();
         let url = self.agent.config.provider_url.clone();
 
@@ -3151,6 +2999,9 @@ impl VirtualMicApp {
         self.agent.assistant = Some(Arc::new(Mutex::new(assistant)));
         self.agent.initialized = true;
         self.agent.conversation.clear();
+        if let Ok(mut conversation) = self.agent_conversation_shared.lock() {
+            conversation.clear();
+        }
         self.status_message = "Agent initialized. Click Start to begin.".to_string();
         self.save_config();
     }
@@ -3162,6 +3013,9 @@ impl VirtualMicApp {
 
 impl eframe::App for VirtualMicApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(notice) = self.notice.lock().ok().and_then(|mut n| n.take()) {
+            self.status_message = notice;
+        }
         if self.is_running.load(Ordering::Relaxed) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
@@ -3238,13 +3092,13 @@ impl eframe::App for VirtualMicApp {
 
                 if has_tab {
                     ui.separator();
-                    match self.bottom_tab {
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.bottom_tab {
                         Some(BottomTab::Models) => self.render_models_panel(ui),
                         Some(BottomTab::Speakers) => self.render_speakers_panel(ui),
                         Some(BottomTab::AgentConfig) => self.render_agent_config_panel(ui),
                         Some(BottomTab::GroupQueue) => self.render_group_queue_panel(ui),
                         None => {}
-                    }
+                    });
                 }
             });
 
@@ -3252,6 +3106,9 @@ impl eframe::App for VirtualMicApp {
         egui::SidePanel::left("controls")
             .min_width(280.0)
             .show(ctx, |ui| {
+                // Longer than the window: without this it is drawn over the panel below
+                let controls = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                controls.show(ui, |ui| {
                 ui.add_space(8.0);
 
                 // Mode selector
@@ -3262,7 +3119,8 @@ impl eframe::App for VirtualMicApp {
                         .clicked()
                     {
                         self.mode = mode;
-                        if mode == Mode::Agent && self.bottom_tab != Some(BottomTab::AgentConfig) {
+                        // Where the services of both are chosen
+                        if matches!(mode, Mode::Agent | Mode::Transform) {
                             self.bottom_tab = Some(BottomTab::AgentConfig);
                         }
                     }
@@ -3277,7 +3135,7 @@ impl eframe::App for VirtualMicApp {
                         "Auto-detect virtual audio devices and configure:\n\
                  - Input: VoiceMeeter Output / VB-Cable Output (captures Discord Web)\n\
                  - Output: VoiceMeeter Aux Input / VB-Cable B Input (AI voice)\n\
-                 - Mode: Transform + Diarization\n\n\
+                 - Mode: Agent + Diarization\n\n\
                  Requires VoiceMeeter Banana (free) or VB-Cable A+B",
                     )
                     .clicked()
@@ -3294,9 +3152,9 @@ impl eframe::App for VirtualMicApp {
                 ui.horizontal(|ui| {
                     ui.heading("Input Device");
                     let probe_btn = if self.probes_active {
-                        "🎚 Hide levels"
+                        "🔊 Hide levels"
                     } else {
-                        "🎚 Show levels"
+                        "🔊 Show levels"
                     };
                     if ui
                         .small_button(probe_btn)
@@ -3329,7 +3187,7 @@ impl eframe::App for VirtualMicApp {
                     if let Some(&db) = levels.get(&(dev.kind, dev.index)) {
                         // Compact 10-cell bar, -60dB..0dB
                         let n = (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 10.0) as usize;
-                        let bar: String = (0..10).map(|i| if i < n { '▮' } else { '▯' }).collect();
+                        let bar: String = (0..10).map(|i| if i < n { '▪' } else { '▫' }).collect();
                         format!("  {} {:>5.1}dB", bar, db)
                     } else {
                         String::new()
@@ -3512,6 +3370,7 @@ impl eframe::App for VirtualMicApp {
                 ui.small("Sleep:");
                 ui.checkbox(&mut self.snore_detector_enabled, "Snore Detector (-30dB)")
                     .on_hover_text("Detects periodic low-frequency breathing patterns (snoring)\nand silences them. Perfect for sleeping near an open mic.");
+                });
             });
 
         // Central panel — VU meter + visualization (or Agent chat)
@@ -3681,7 +3540,7 @@ impl eframe::App for VirtualMicApp {
                     egui::pos2(budget_x, bar_rect.min.y),
                     egui::pos2(budget_x, bar_rect.max.y),
                 ],
-                egui::Stroke::new(1.0, egui::Color32::from_gray(120)),
+                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(120)),
             );
 
             let lat_bar_color = if actual_ms < budget_ms * 0.5 {
@@ -3746,15 +3605,10 @@ impl eframe::App for VirtualMicApp {
             ui.heading(format!("Mode: {}", self.mode.label()));
             ui.label(self.mode.description());
 
-            if self.mode == Mode::Transform || self.mode == Mode::Direct {
+            let problem = self.problem.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(problem) = problem.as_ref() {
                 ui.add_space(8.0);
-                ui.group(|ui| {
-                    ui.label("Voice Transform Pipeline:");
-                    ui.label("  1. Audio Effects (noise gate, AGC)");
-                    ui.label("  2. STT (speech-to-text)");
-                    ui.label("  3. Mood detection");
-                    ui.label("  4. TTS with cloned voice");
-                });
+                ui.colored_label(egui::Color32::from_rgb(255, 120, 120), problem);
             }
         });
     }
@@ -3765,26 +3619,6 @@ impl eframe::App for VirtualMicApp {
 // ============================================================================
 
 /// Format microseconds as human-readable latency.
-/// Simple linear interpolation resampler (no external dep needed for basic quality).
-/// For high-quality resampling, rubato is available but requires more complex setup.
-fn resample_simple(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if from_rate == to_rate || input.is_empty() || from_rate == 0 {
-        return input.to_vec();
-    }
-    let ratio = to_rate as f64 / from_rate as f64;
-    let out_len = (input.len() as f64 * ratio) as usize;
-    let mut output = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 / ratio;
-        let src_idx = src_pos as usize;
-        let frac = (src_pos - src_idx as f64) as f32;
-        let s0 = input.get(src_idx).copied().unwrap_or(0.0);
-        let s1 = input.get(src_idx + 1).copied().unwrap_or(s0);
-        output.push(s0 + (s1 - s0) * frac);
-    }
-    output
-}
-
 fn format_latency(us: u64) -> String {
     if us == 0 || us == u64::MAX {
         return "--".to_string();

@@ -208,7 +208,7 @@ cargo run --bin ai_cluster_node --features "full,server-cluster" -- \
 ## 6. Speak with another voice
 
 **Problem.** You want your voice to come out changed: with effects, or written down and
-spoken again by a cloned voice, with the mood it guesses from your words.
+spoken again by another voice.
 
 **Binaries.** `ai_virtual_mic`.
 

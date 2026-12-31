@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v664 (2026-12-31) - V780: `ai_virtual_mic` calculaba los efectos y no los hacia sonar (0.2.747)
+
+Passthrough, Transform y Direct tiraban el resultado. El agente leia un MP3 como si fueran muestras, inventaba lo que habias dicho si no habia quien transcribiera, y callaba todos los errores.
+
+### Que cambia
+
+- Passthrough suena con los efectos activos, en todos los canales del dispositivo y a su frecuencia.
+- Transform dice tus palabras con otra voz. `Direct` era lo mismo y se quita; una configuracion guardada con el se abre como Transform.
+- Si falta un servicio no arranca y dice cual. Lo que falla despues se ve en la ventana.
+- Transcribir y hablar van en su propio hilo, y el microfono se sigue leyendo mientras tanto.
+- El animo de las palabras se le dice al modelo si se pide. Se quitan los controles que no hacian nada: el nivel de RAG, el proveedor de Custom y los modelos activos.
+- Una descarga o un registro de voz que falla lo dice, y un registro usa la frecuencia real del microfono.
+- El panel de controles ya no tapa el de abajo.
+- `create_speech_provider` conoce `openai-expressive` y `elevenlabs`.
+
+### Lo que NO es
+
+No se ha probado con una conversacion de verdad: las pruebas usan servicios de mentira, y el CI compila este programa sin ejecutar sus pruebas.
+
+**Verificacion:** 10 mutaciones (`a_voice_that_sounds` y `a_mood_in_the_words`, que cubre tambien V778 y V779): todas se notan. El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v663 (2026-12-31) - V779: saludar contaba como enfado, y preguntar como confusion (0.2.746)
 
 `KeywordEmotionDetector` buscaba trozos de palabra, y `hello` lleva `hell` dentro. Un signo de interrogacion bastaba para `Confused`.

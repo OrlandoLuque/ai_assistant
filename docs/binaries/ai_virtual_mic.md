@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Takes your microphone, applies effects (anonymiser, distorter, snore detector, pitch shifter, …) and plays the result on an audio device you choose. To use it in a meeting you need a virtual cable already installed, such as VB-Cable: the program does not create an audio device. The mode and the effects are chosen in its window; it takes no arguments.
+Takes your microphone, applies effects (anonymiser, distorter, snore detector, pitch shifter, …) and plays the result on an audio device you choose. It can also say your words in another voice, or put an assistant in the conversation; those two need a service that transcribes and one that speaks, and the program says which is missing before starting. To use it in a meeting you need a virtual cable already installed, such as VB-Cable: the program does not create an audio device. The mode and the effects are chosen in its window; it takes no arguments.
 
 ## Build
 

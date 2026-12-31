@@ -13484,16 +13484,17 @@ cargo run --bin ai_virtual_mic --features audio-io
 
 # The GUI opens with 5 modes:
 # - Monitor: VU meter + speaker detection
-# - Passthrough: Effects chain only
-# - Transform: STT → TTS with voice cloning
-# - Direct: Same as Transform, normal speaker
-# - Agent: Full AI assistant in voice channel
+# - Passthrough: your voice through the effects that are on
+# - Transform: what you say, said again by another voice (STT → TTS)
+# - Agent: an assistant that listens and answers
+# - Group Queue: turns between several people
 ```
 
 ### Agent Mode Setup
 1. Select **Agent** mode in the left panel
 2. Open the **Agent** tab in the bottom panel
-3. Choose a preset: **Local (Ollama)**, **Cloud (OpenAI)**, or **Remote Node**
+3. Choose a preset: **Local (Ollama)**, **Cloud (OpenAI)**, or **Remote Node**, and the services
+   that transcribe and speak. Their keys are read from the environment
 4. Click **Initialize Agent**
 5. Click **Start** — speak to the agent by name (default: "Luna")
 

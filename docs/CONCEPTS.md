@@ -4423,13 +4423,13 @@ A voice can be copied from a short recording. `ElevenLabsCloneProvider` does it 
 
 ## 240. ai_virtual_mic — Voice Transform Application
 
-Desktop program with 6 modes: Monitor, Passthrough, Transform, Direct, Agent and a queue for groups. The sound goes from the microphone through the effects to the output. It has a preset for Discord, a latency calculator, a model list, and it remembers its settings.
+Desktop program with 5 modes: Monitor (only the levels), Passthrough (the microphone through the effects to the output), Transform (what you say is written down and said again by another voice), Agent and a queue for groups. It has a preset for Discord, a latency calculator, a model list, and it remembers its settings.
 
 ## 241. Agent Mode — Voice AI Participant
 
 An assistant that listens in a conversation and answers with voice. It has a name ("Luna"), can answer only when it is addressed, and waits for a silence before speaking. The speakers get their names when they say them. It connects in four ways: Local, Remote Node, Direct and Custom.
 
-**In this crate**: the options for the mood and for the RAG tier are on the screen and do nothing yet.
+**In this crate**: the mood is guessed from the words, not from the voice, and only told to the model. Transcribing and speaking need a service (OpenAI, Google, ElevenLabs, Piper, Coqui...): without one the program does not start and says which is missing. It was tested with fake services and never with a real conversation.
 
 ## 242. LLM Enhancement Infrastructure
 
