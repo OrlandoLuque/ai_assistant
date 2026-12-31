@@ -2,7 +2,10 @@
 //!
 //! Adapter for Anthropic's Claude API.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 
 /// Anthropic model
 #[derive(Debug, Clone)]
@@ -232,11 +235,33 @@ impl AnthropicConfig {
 /// Anthropic client
 pub struct AnthropicClient {
     config: AnthropicConfig,
+    client: Arc<dyn HttpClient>,
 }
 
 impl AnthropicClient {
     pub fn new(config: AnthropicConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            client: Arc::new(UreqClient),
+        }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
+    }
+
+    fn request(&self, request: &AnthropicRequest) -> Result<HttpRequest, AnthropicAdapterError> {
+        let body = serde_json::to_vec(request)
+            .map_err(|e| AnthropicAdapterError::Serialization(e.to_string()))?;
+        let url = format!("{}/v1/messages", self.config.base_url);
+        Ok(HttpRequest::new(HttpMethod::Post, url)
+            .header("Content-Type", "application/json")
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", &self.config.api_version)
+            .timeout(self.config.timeout)
+            .body(body))
     }
 
     /// Create a message
@@ -244,56 +269,22 @@ impl AnthropicClient {
         &self,
         request: AnthropicRequest,
     ) -> Result<AnthropicResponse, AnthropicAdapterError> {
-        let url = format!("{}/v1/messages", self.config.base_url);
-
-        // Ver la nota de `openai_adapter`: sin `http_status_as_error(false)`
-        // un 4xx/5xx llegaria sin cuerpo, y ahi va el mensaje de Anthropic.
-        let req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .http_status_as_error(false)
-            .build()
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", &self.config.api_version);
-
-        let body = serde_json::to_string(&request)
-            .map_err(|e| AnthropicAdapterError::Serialization(e.to_string()))?;
-
-        let response = req.send(&body);
-
-        match response {
-            Ok(mut resp) if resp.status().is_success() => {
-                let text = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| AnthropicAdapterError::Network(e.to_string()))?;
-
-                serde_json::from_str(&text)
-                    .map_err(|e| AnthropicAdapterError::Deserialization(format!("{}: {}", e, text)))
-            }
-            Ok(mut resp) => {
-                let code = resp.status().as_u16();
-                let text = resp.body_mut().read_to_string().unwrap_or_default();
-                if let Ok(error) = serde_json::from_str::<AnthropicError>(&text) {
-                    Err(AnthropicAdapterError::Api {
-                        code,
-                        message: error.error.message,
-                        error_type: error.error.error_type,
-                    })
-                } else {
-                    Err(AnthropicAdapterError::Api {
-                        code,
-                        message: text,
-                        error_type: "unknown".to_string(),
-                    })
-                }
-            }
-            Err(e) => Err(AnthropicAdapterError::Network(e.to_string())),
+        let answer = self.client.send(&self.request(&request)?);
+        let response = answer.map_err(|e| AnthropicAdapterError::Network(format!("{e:#}")))?;
+        if !response.is_success() {
+            let wait = response.header("retry-after");
+            return Err(refusal(response.status, wait, &response.body));
         }
+        serde_json::from_slice(&response.body).map_err(|e| {
+            let text = String::from_utf8_lossy(&response.body);
+            AnthropicAdapterError::Deserialization(format!("{e}: {text}"))
+        })
     }
 
     /// Create a streaming message
+    ///
+    /// An error that arrives in the middle is an error, and not a shorter
+    /// answer: what `on_chunk` had received until then is not all of it.
     pub fn message_stream<F>(
         &self,
         request: AnthropicRequest,
@@ -302,32 +293,22 @@ impl AnthropicClient {
     where
         F: FnMut(&str),
     {
+        use std::io::{BufRead, Read};
         let mut streaming_request = request;
         streaming_request.stream = true;
-
-        let url = format!("{}/v1/messages", self.config.base_url);
-
-        let req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .build()
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", &self.config.api_version);
-
-        let body = serde_json::to_string(&streaming_request)
-            .map_err(|e| AnthropicAdapterError::Serialization(e.to_string()))?;
-
-        let response = req
-            .send(&body)
-            .map_err(|e| AnthropicAdapterError::Network(e.to_string()))?;
-
-        let reader = response.into_body().into_reader();
-        let buf_reader = std::io::BufReader::new(reader);
+        let answer = self
+            .client
+            .send_streaming(&self.request(&streaming_request)?);
+        let mut stream = answer.map_err(|e| AnthropicAdapterError::Network(format!("{e:#}")))?;
+        if !stream.is_success() {
+            let mut said = Vec::new();
+            let _ = (&mut stream.body).take(64 * 1024).read_to_end(&mut said);
+            return Err(refusal(stream.status, stream.header("retry-after"), &said));
+        }
+        let buf_reader = std::io::BufReader::new(stream.body);
 
         let mut full_response = String::new();
 
-        use std::io::BufRead;
         for line in buf_reader.lines() {
             let line = line.map_err(|e| AnthropicAdapterError::Network(e.to_string()))?;
 
@@ -335,6 +316,9 @@ impl AnthropicClient {
                 let data = &line[6..];
 
                 if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
+                    if event.event_type == "error" {
+                        return Err(refusal(200, None, data.as_bytes()));
+                    }
                     if event.event_type == "content_block_delta" {
                         if let Some(delta) = event.delta {
                             if let Some(text) = delta.text {
@@ -361,6 +345,33 @@ struct StreamEvent {
 #[derive(Debug, serde::Deserialize)]
 struct DeltaContent {
     text: Option<String>,
+}
+
+/// How long the server asks to be left alone, when it says it in seconds.
+fn asked_to_wait(retry_after: Option<&str>) -> Option<Duration> {
+    let seconds = retry_after?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+/// The error of an answer that is not a 2xx, with what it says.
+fn refusal(code: u16, retry_after: Option<&str>, body: &[u8]) -> AnthropicAdapterError {
+    if code == 429 {
+        return AnthropicAdapterError::RateLimit {
+            retry_after: asked_to_wait(retry_after),
+        };
+    }
+    let (message, error_type) = match serde_json::from_slice::<AnthropicError>(body) {
+        Ok(said) => (said.error.message, said.error.error_type),
+        Err(_) => (
+            String::from_utf8_lossy(body).into_owned(),
+            "unknown".to_string(),
+        ),
+    };
+    AnthropicAdapterError::Api {
+        code,
+        message,
+        error_type,
+    }
 }
 
 /// Anthropic adapter error
@@ -451,6 +462,45 @@ pub fn simple_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::MockHttpServer;
+
+    #[test]
+    fn an_error_is_an_error_before_and_in_the_middle_of_a_stream() {
+        let server = MockHttpServer::start();
+        let mut config = AnthropicConfig::new("k");
+        config.base_url = server.url();
+        let client = AnthropicClient::new(config);
+        let request = || AnthropicRequest::new("m", vec![]);
+        let overloaded =
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+
+        server.enqueue_text(500, overloaded);
+        server.enqueue_text(500, overloaded);
+        let text = r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"half"}}"#;
+        server.enqueue_text(200, &format!("data: {text}\n\ndata: {overloaded}\n\n"));
+        let mut heard = String::new();
+        for error in [
+            client.message(request()).unwrap_err(),
+            client.message_stream(request(), |_| ()).unwrap_err(),
+            client
+                .message_stream(request(), |t| heard.push_str(t))
+                .unwrap_err(),
+        ] {
+            let AnthropicAdapterError::Api { error_type, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(error_type, "overloaded_error");
+        }
+        assert_eq!(heard, "half");
+
+        let wait = vec![("Retry-After".to_string(), "7".to_string())];
+        server.enqueue_with_headers(429, wait, "");
+        let error = client.message(request()).unwrap_err();
+        let AnthropicAdapterError::RateLimit { retry_after } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(retry_after, Some(Duration::from_secs(7)));
+    }
 
     #[test]
     fn test_errorcode_anthropic() {

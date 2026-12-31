@@ -2,7 +2,10 @@
 //!
 //! Connect to Hugging Face Inference API and local models.
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 
 /// Hugging Face model info
 #[derive(Debug, Clone)]
@@ -298,53 +301,52 @@ impl Default for HfConfig {
 /// Hugging Face client
 pub struct HfClient {
     config: HfConfig,
+    client: Arc<dyn HttpClient>,
 }
 
 impl HfClient {
     pub fn new(config: HfConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            client: Arc::new(UreqClient),
+        }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Make an inference request
     pub fn infer(&self, model: &str, request: HfRequest) -> Result<HfResponse, HfError> {
         let url = format!("{}/{}", self.config.base_url, model);
 
-        let mut req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .build()
-            .header("Content-Type", "application/json");
-
-        if let Some(token) = &self.config.api_token {
-            req = req.header("Authorization", &format!("Bearer {}", token));
-        }
-
         let body =
-            serde_json::to_string(&request).map_err(|e| HfError::Serialization(e.to_string()))?;
-
-        let response = req.send(&body);
-
-        match response {
-            Ok(mut resp) if resp.status().is_success() => {
-                let text = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| HfError::Network(e.to_string()))?;
-
-                self.parse_response(&text)
-            }
-            // Ver la nota de `openai_adapter`: el cuerpo del no-2xx se conserva
-            // porque la peticion lleva `http_status_as_error(false)`.
-            Ok(mut resp) => {
-                let code = resp.status().as_u16();
-                let text = resp.body_mut().read_to_string().unwrap_or_default();
-                Err(HfError::Api {
-                    code,
-                    message: text,
-                })
-            }
-            Err(e) => Err(HfError::Network(e.to_string())),
+            serde_json::to_vec(&request).map_err(|e| HfError::Serialization(e.to_string()))?;
+        let mut request = HttpRequest::new(HttpMethod::Post, url)
+            .header("Content-Type", "application/json")
+            .timeout(self.config.timeout)
+            .body(body);
+        if let Some(token) = &self.config.api_token {
+            request = request.header("Authorization", format!("Bearer {token}"));
         }
+
+        let answer = self.client.send(&request);
+        let response = answer.map_err(|e| HfError::Network(format!("{e:#}")))?;
+        let text = String::from_utf8_lossy(&response.body);
+        // While it loads a model the service answers this, with how long it
+        // thinks it will take.
+        if response.status == 503 && text.contains("estimated_time") {
+            return Err(HfError::ModelLoading);
+        }
+        if !response.is_success() {
+            return Err(HfError::Api {
+                code: response.status,
+                message: text.into_owned(),
+            });
+        }
+        self.parse_response(&text)
     }
 
     fn parse_response(&self, text: &str) -> Result<HfResponse, HfError> {
@@ -515,6 +517,28 @@ pub mod popular_models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_keeps_its_code_and_a_model_that_loads_is_told_apart() {
+        use crate::http_client::CannedHttpClient;
+        let ask = |status, body: &str| {
+            let served = Arc::new(CannedHttpClient::new(status, body));
+            let client = HfClient::new(HfConfig::new()).with_http_client(served);
+            client.infer("m", HfRequest::text_generation("hi"))
+        };
+        let refused = ask(401, "Invalid token").unwrap_err();
+        assert!(
+            matches!(&refused, HfError::Api { code: 401, message } if message == "Invalid token")
+        );
+        let loading = r#"{"error":"Model m is currently loading","estimated_time":20.0}"#;
+        assert!(matches!(ask(503, loading), Err(HfError::ModelLoading)));
+        assert!(matches!(
+            ask(503, "busy"),
+            Err(HfError::Api { code: 503, .. })
+        ));
+        let said = ask(200, r#"[{"generated_text":"hey"}]"#).unwrap();
+        assert!(matches!(said, HfResponse::TextGeneration(_)));
+    }
 
     #[test]
     fn test_errorcode_hf() {

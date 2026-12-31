@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v530 (2026-12-31) - V646: una respuesta cortada por un error salia como una respuesta corta (0.2.613)
+
+En los adaptadores de OpenAI, Anthropic y Hugging Face, un error a mitad del flujo se ignoraba.
+
+### Que cambia
+
+- Es un error, antes de empezar y a mitad. Un modelo que esta cargando se distingue de uno que no existe.
+
+**Verificacion:** 7 mutaciones (`cloud_adapters_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v529 (2026-12-31) - V645: los dos proveedores de `model_integration` no distinguian un no de un servidor apagado (0.2.612)
 
 Las dos cosas eran el mismo error.

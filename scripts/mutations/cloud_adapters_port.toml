@@ -1,0 +1,65 @@
+# Los adaptadores de OpenAI, Anthropic y Hugging Face detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/cloud_adapters_port.toml
+
+features = "full"
+filter = "openai_adapter::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/openai_adapter.rs"
+invariant = "un error a mitad del flujo no es una respuesta corta"
+before = '''                if serde_json::from_str::<OpenAIError>(data).is_ok() {'''
+after = '''                if false && serde_json::from_str::<OpenAIError>(data).is_ok() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/openai_adapter.rs"
+invariant = "la organizacion viaja en toda peticion"
+before = '''request.header("OpenAI-Organization", org)'''
+after = '''request.header("X-Org", org)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/openai_adapter.rs"
+invariant = "la espera que pide el servidor se dice"
+before = '''    let seconds = retry_after?.trim().parse().ok()?;'''
+after = '''    let seconds: u64 = retry_after?.trim().parse::<u64>().ok()? + 1;'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/openai_adapter.rs"
+invariant = "un flujo que empieza mal es un error"
+before = '''        if !stream.is_success() {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/anthropic_adapter.rs"
+invariant = "un error a mitad del flujo no es una respuesta corta"
+before = '''if event.event_type == "error" {'''
+after = '''if event.event_type == "errors" {'''
+occurrences = 1
+filter = "anthropic_adapter::tests"
+
+[[mutation]]
+id = "M6"
+file = "src/anthropic_adapter.rs"
+invariant = "un flujo que empieza mal es un error"
+before = '''        if !stream.is_success() {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "anthropic_adapter::tests"
+
+[[mutation]]
+id = "M7"
+file = "src/huggingface_connector.rs"
+invariant = "un modelo que se carga no es un fallo cualquiera"
+before = '''text.contains("estimated_time")'''
+after = '''text.contains("estimated-time")'''
+occurrences = 1
+filter = "huggingface_connector::tests"

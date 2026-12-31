@@ -2,7 +2,10 @@
 //!
 //! Adapter for OpenAI-compatible APIs (OpenAI, Azure OpenAI, local proxies).
 
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 
 /// OpenAI model
 #[derive(Debug, Clone)]
@@ -250,73 +253,70 @@ impl OpenAIConfig {
 /// OpenAI client
 pub struct OpenAIClient {
     config: OpenAIConfig,
+    client: Arc<dyn HttpClient>,
 }
 
 impl OpenAIClient {
     pub fn new(config: OpenAIConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            client: Arc::new(UreqClient),
+        }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
+    }
+
+    fn with_credentials(&self, request: HttpRequest) -> HttpRequest {
+        let mut request = request.timeout(self.config.timeout);
+        if !self.config.api_key.is_empty() {
+            let bearer = format!("Bearer {}", self.config.api_key);
+            request = request.header("Authorization", bearer);
+        }
+        if let Some(org) = &self.config.organization {
+            request = request.header("OpenAI-Organization", org);
+        }
+        request
+    }
+
+    fn chat_request(&self, request: &OpenAIRequest) -> Result<HttpRequest, OpenAIAdapterError> {
+        let url = format!("{}/chat/completions", self.config.base_url);
+        let body = serde_json::to_vec(request)
+            .map_err(|e| OpenAIAdapterError::Serialization(e.to_string()))?;
+        let request = HttpRequest::new(HttpMethod::Post, url)
+            .header("Content-Type", "application/json")
+            .body(body);
+        Ok(self.with_credentials(request))
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(
+        &self,
+        request: &HttpRequest,
+    ) -> Result<T, OpenAIAdapterError> {
+        let answer = self.client.send(request);
+        let response = answer.map_err(|e| OpenAIAdapterError::Network(format!("{e:#}")))?;
+        if !response.is_success() {
+            let wait = response.header("retry-after");
+            return Err(refusal(response.status, wait, &response.body));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| {
+            let text = String::from_utf8_lossy(&response.body);
+            OpenAIAdapterError::Deserialization(format!("{e}: {text}"))
+        })
     }
 
     /// Create a chat completion
     pub fn chat(&self, request: OpenAIRequest) -> Result<OpenAIResponse, OpenAIAdapterError> {
-        let url = format!("{}/chat/completions", self.config.base_url);
-
-        // `http_status_as_error(false)`: sin esto, en ureq 3 un 4xx/5xx llega
-        // como `Error::StatusCode(u16)` SIN la respuesta, y se perderia el
-        // cuerpo del error --- que es donde OpenAI pone el mensaje util. Asi
-        // vuelve como `Ok` y se decide con `resp.status()`.
-        let mut req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .http_status_as_error(false)
-            .build()
-            .header("Content-Type", "application/json");
-
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {}", self.config.api_key));
-        }
-
-        if let Some(org) = &self.config.organization {
-            req = req.header("OpenAI-Organization", org);
-        }
-
-        let body = serde_json::to_string(&request)
-            .map_err(|e| OpenAIAdapterError::Serialization(e.to_string()))?;
-
-        let response = req.send(&body);
-
-        match response {
-            Ok(mut resp) if resp.status().is_success() => {
-                let text = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| OpenAIAdapterError::Network(e.to_string()))?;
-
-                serde_json::from_str(&text)
-                    .map_err(|e| OpenAIAdapterError::Deserialization(format!("{}: {}", e, text)))
-            }
-            Ok(mut resp) => {
-                let code = resp.status().as_u16();
-                let text = resp.body_mut().read_to_string().unwrap_or_default();
-                if let Ok(error) = serde_json::from_str::<OpenAIError>(&text) {
-                    Err(OpenAIAdapterError::Api {
-                        code,
-                        message: error.error.message,
-                        error_type: error.error.error_type,
-                    })
-                } else {
-                    Err(OpenAIAdapterError::Api {
-                        code,
-                        message: text,
-                        error_type: "unknown".to_string(),
-                    })
-                }
-            }
-            Err(e) => Err(OpenAIAdapterError::Network(e.to_string())),
-        }
+        self.read(&self.chat_request(&request)?)
     }
 
     /// Create a streaming chat completion
+    ///
+    /// An error that arrives in the middle is an error, and not a shorter
+    /// answer: what `on_chunk` had received until then is not all of it.
     pub fn chat_stream<F>(
         &self,
         request: OpenAIRequest,
@@ -325,34 +325,21 @@ impl OpenAIClient {
     where
         F: FnMut(&str),
     {
+        use std::io::{BufRead, Read};
         let mut streaming_request = request;
         streaming_request.stream = true;
-
-        let url = format!("{}/chat/completions", self.config.base_url);
-
-        let mut req = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .build()
-            .header("Content-Type", "application/json");
-
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {}", self.config.api_key));
+        let request = self.chat_request(&streaming_request)?;
+        let answer = self.client.send_streaming(&request);
+        let mut stream = answer.map_err(|e| OpenAIAdapterError::Network(format!("{e:#}")))?;
+        if !stream.is_success() {
+            let mut said = Vec::new();
+            let _ = (&mut stream.body).take(64 * 1024).read_to_end(&mut said);
+            return Err(refusal(stream.status, stream.header("retry-after"), &said));
         }
-
-        let body = serde_json::to_string(&streaming_request)
-            .map_err(|e| OpenAIAdapterError::Serialization(e.to_string()))?;
-
-        let response = req
-            .send(&body)
-            .map_err(|e| OpenAIAdapterError::Network(e.to_string()))?;
-
-        let reader = response.into_body().into_reader();
-        let buf_reader = std::io::BufReader::new(reader);
+        let buf_reader = std::io::BufReader::new(stream.body);
 
         let mut full_response = String::new();
 
-        use std::io::BufRead;
         for line in buf_reader.lines() {
             let line = line.map_err(|e| OpenAIAdapterError::Network(e.to_string()))?;
 
@@ -362,6 +349,9 @@ impl OpenAIClient {
                     break;
                 }
 
+                if serde_json::from_str::<OpenAIError>(data).is_ok() {
+                    return Err(refusal(200, None, data.as_bytes()));
+                }
                 if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
                     if let Some(choice) = chunk.choices.first() {
                         if let Some(content) = &choice.delta.content {
@@ -380,26 +370,8 @@ impl OpenAIClient {
     pub fn list_models(&self) -> Result<Vec<String>, OpenAIAdapterError> {
         let url = format!("{}/models", self.config.base_url);
 
-        let mut req = ureq::get(&url)
-            .config()
-            .timeout_global(Some(self.config.timeout))
-            .build();
-
-        if !self.config.api_key.is_empty() {
-            req = req.header("Authorization", &format!("Bearer {}", self.config.api_key));
-        }
-
-        let mut response = req
-            .call()
-            .map_err(|e| OpenAIAdapterError::Network(e.to_string()))?;
-
-        let text = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| OpenAIAdapterError::Network(e.to_string()))?;
-
-        let models: ModelsResponse = serde_json::from_str(&text)
-            .map_err(|e| OpenAIAdapterError::Deserialization(e.to_string()))?;
+        let request = self.with_credentials(HttpRequest::get(url));
+        let models: ModelsResponse = self.read(&request)?;
 
         Ok(models.data.into_iter().map(|m| m.id).collect())
     }
@@ -437,6 +409,33 @@ struct ModelsResponse {
 #[derive(Debug, serde::Deserialize)]
 struct ModelInfo {
     id: String,
+}
+
+/// How long the server asks to be left alone, when it says it in seconds.
+fn asked_to_wait(retry_after: Option<&str>) -> Option<Duration> {
+    let seconds = retry_after?.trim().parse().ok()?;
+    Some(Duration::from_secs(seconds))
+}
+
+/// The error of an answer that is not a 2xx, with what it says.
+fn refusal(code: u16, retry_after: Option<&str>, body: &[u8]) -> OpenAIAdapterError {
+    if code == 429 {
+        return OpenAIAdapterError::RateLimit {
+            retry_after: asked_to_wait(retry_after),
+        };
+    }
+    let (message, error_type) = match serde_json::from_slice::<OpenAIError>(body) {
+        Ok(said) => (said.error.message, said.error.error_type),
+        Err(_) => (
+            String::from_utf8_lossy(body).into_owned(),
+            "unknown".to_string(),
+        ),
+    };
+    OpenAIAdapterError::Api {
+        code,
+        message,
+        error_type,
+    }
 }
 
 /// OpenAI adapter error
@@ -539,6 +538,70 @@ pub fn simple_chat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::{CannedHttpClient, MockHttpServer};
+
+    const REFUSED: &str =
+        r#"{"error":{"message":"no such model","type":"invalid_request_error","code":null}}"#;
+
+    #[test]
+    fn a_refusal_is_the_same_with_and_without_a_stream() {
+        let server = MockHttpServer::start();
+        let mut config = OpenAIConfig::new("k");
+        config.base_url = server.url();
+        config.organization = Some("org-1".to_string());
+        let client = OpenAIClient::new(config);
+        let request = || OpenAIRequest::new("m", vec![]);
+
+        server.enqueue_text(404, REFUSED);
+        server.enqueue_text(404, REFUSED);
+        server.enqueue_text(404, REFUSED);
+        for error in [
+            client.chat(request()).unwrap_err(),
+            client.chat_stream(request(), |_| ()).unwrap_err(),
+            client.list_models().unwrap_err(),
+        ] {
+            let OpenAIAdapterError::Api { code, message, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!((code, message.as_str()), (404, "no such model"));
+            let head = server.last_request_head().unwrap().to_ascii_lowercase();
+            assert!(head.contains("openai-organization: org-1"), "{head}");
+        }
+
+        let wait = vec![("Retry-After".to_string(), "7".to_string())];
+        server.enqueue_with_headers(429, wait, "");
+        let error = client.chat(request()).unwrap_err();
+        let OpenAIAdapterError::RateLimit { retry_after } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(retry_after, Some(Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn an_error_in_the_middle_of_a_stream_is_not_a_short_answer() {
+        let server = MockHttpServer::start();
+        let mut config = OpenAIConfig::new("");
+        config.base_url = server.url();
+        let client = OpenAIClient::new(config);
+        let chunk = r#"data: {"choices":[{"delta":{"content":"half"}}]}"#;
+        let ask = |heard: &mut String| {
+            client.chat_stream(OpenAIRequest::new("m", vec![]), |text| heard.push_str(text))
+        };
+        server.enqueue_text(200, &format!("{chunk}\n\ndata: {REFUSED}\n\n"));
+        let mut heard = String::new();
+        assert!(ask(&mut heard).is_err());
+        assert_eq!(heard, "half");
+        server.enqueue_text(200, &format!("{chunk}\n\n{chunk}\n\ndata: [DONE]\n\n"));
+        assert_eq!(ask(&mut String::new()).unwrap(), "halfhalf");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_json_shows_what_it_was() {
+        let page = Arc::new(CannedHttpClient::new(200, "<html>"));
+        let client = OpenAIClient::new(OpenAIConfig::new("k")).with_http_client(page);
+        let error = client.list_models().unwrap_err();
+        assert!(matches!(error, OpenAIAdapterError::Deserialization(e) if e.contains("<html>")));
+    }
 
     #[test]
     fn test_errorcode_openai() {
