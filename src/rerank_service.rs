@@ -63,12 +63,16 @@
 //! method called `rerank`.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
 /// Why a reranking attempt produced nothing usable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RerankError {
-    /// The request never completed: connection refused, timeout, DNS, 5xx.
+    /// There was no answer (connection refused, timeout, DNS), or it was not a
+    /// 2xx, and then this has what the service said.
     Transport(String),
     /// A reply arrived and was not JSON, or not the expected shape.
     Unusable(String),
@@ -86,7 +90,7 @@ pub enum RerankError {
 impl std::fmt::Display for RerankError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(e) => write!(f, "rerank service unreachable: {e}"),
+            Self::Transport(e) => write!(f, "rerank service gave no answer to use: {e}"),
             Self::Unusable(e) => write!(f, "rerank service replied with something unusable: {e}"),
             Self::IndexOutOfRange { got, sent } => write!(
                 f,
@@ -215,18 +219,12 @@ impl RerankEndpoint {
 pub struct HttpReranker {
     endpoint: RerankEndpoint,
     name: String,
-    /// Built once, because that is the only way
-    /// [`RerankEndpoint::timeout`] actually applies to anything. A first draft
-    /// of this type stored the timeout and called `ureq::post` directly, so the
-    /// field documented a behaviour the code did not have — the exact defect
-    /// class the rest of this module was written to remove.
-    agent: ureq::Agent,
+    client: Arc<dyn HttpClient>,
 }
 
 impl std::fmt::Debug for HttpReranker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // `ureq::Agent` is not Debug, and a derived impl would have to leak the
-        // api_key anyway. Print what is safe to print.
+        // A derived one would print the api_key.
         f.debug_struct("HttpReranker")
             .field("url", &self.endpoint.url)
             .field("model", &self.endpoint.model)
@@ -240,16 +238,17 @@ impl HttpReranker {
     /// Point a client at an endpoint.
     pub fn new(endpoint: RerankEndpoint) -> Self {
         let name = format!("http:{}", endpoint.model);
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_global(Some(endpoint.timeout))
-                .build(),
-        );
         Self {
             endpoint,
             name,
-            agent,
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// The endpoint this client talks to.
@@ -344,22 +343,19 @@ impl RerankService for HttpReranker {
             body["top_n"] = serde_json::json!(n);
         }
 
-        let mut request = self
-            .agent
-            .post(&self.endpoint.url)
-            .header("Content-Type", "application/json");
+        let transport = |e: anyhow::Error| RerankError::Transport(format!("{e:#}"));
+        let mut request = HttpRequest::post_json(&self.endpoint.url, &body)
+            .map_err(transport)?
+            .timeout(self.endpoint.timeout);
         if let Some(ref key) = self.endpoint.api_key {
-            request = request.header("Authorization", &format!("Bearer {}", key));
+            request = request.header("Authorization", format!("Bearer {key}"));
         }
-
-        let mut response = request
-            .send_json(body)
-            .map_err(|e| RerankError::Transport(e.to_string()))?;
-
-        let parsed: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| RerankError::Unusable(e.to_string()))?;
+        let response = self.client.send(&request).map_err(transport)?;
+        // With the body: it is where the service says which model it lacks.
+        response.error_for_status().map_err(transport)?;
+        let parsed = response
+            .json()
+            .map_err(|e| RerankError::Unusable(format!("{e:#}")))?;
 
         self.parse_reply(&parsed, documents.len())
     }
@@ -502,9 +498,8 @@ mod tests {
 
     #[test]
     fn the_configured_timeout_actually_bounds_the_request() {
-        // The first draft of this type stored `timeout` and then called
-        // `ureq::post` directly, so the field described a behaviour the code did
-        // not have. The first version of THIS test only checked that the struct
+        // The first draft of this type stored `timeout` and did not use it, so the
+        // field described a behaviour the code did not have. The first version of THIS test only checked that the struct
         // remembered the number — and a mutation removing `.timeout(...)` from
         // the agent survived it. A test whose name claims more than it verifies
         // is the same defect wearing a green tick, so it now measures the clock.
@@ -555,6 +550,29 @@ mod tests {
             "the 300 ms timeout did not bound the request — it gave up after \
              {elapsed:?}, which means the value never reached the agent"
         );
+    }
+
+    #[test]
+    fn a_refusal_carries_what_the_service_says() {
+        use crate::http_client::CannedHttpClient;
+        let refusing = Arc::new(CannedHttpClient::new(400, "model not loaded"));
+        let ask = |c: HttpReranker| c.rerank("q", &["a".to_string()], None).unwrap_err();
+        let error = ask(client().with_http_client(refusing));
+        assert!(matches!(&error, RerankError::Transport(e) if e.contains("model not loaded")));
+        let page = Arc::new(CannedHttpClient::new(200, "<html>"));
+        let error = ask(client().with_http_client(page));
+        assert!(matches!(error, RerankError::Unusable(_)), "{error}");
+
+        let keyed = RerankEndpoint::local_llama_cpp().with_api_key("k");
+        let served = Arc::new(CannedHttpClient::new(200, r#"{"results":[]}"#));
+        let reranker = HttpReranker::new(keyed).with_http_client(served.clone());
+        reranker.rerank("q", &["a".to_string()], Some(1)).unwrap();
+        let sent = served.seen();
+        let bearer = ("Authorization".to_string(), "Bearer k".to_string());
+        assert!(sent.headers.contains(&bearer));
+        assert!(String::from_utf8(sent.body.unwrap())
+            .unwrap()
+            .contains(r#""top_n":1"#));
     }
 
     #[test]

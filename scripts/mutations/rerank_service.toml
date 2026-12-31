@@ -29,8 +29,6 @@ invariant = "the configured timeout is built into the agent, which is the only w
 # El invariante no ha cambiado una coma, asi que se re-ancla y NO se borra: un
 # `timeout` guardado y no aplicado sigue siendo una propiedad que la
 # documentacion de `RerankEndpoint::timeout` promete.
-before = """            ureq::Agent::config_builder()
-                .timeout_global(Some(endpoint.timeout))
-                .build(),"""
-after = "            ureq::Agent::config_builder().build(),"
+before = "            .timeout(self.endpoint.timeout);"
+after = "            .timeout(std::time::Duration::from_secs(60));"
 occurrences = 1
