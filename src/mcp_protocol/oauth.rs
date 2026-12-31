@@ -29,6 +29,8 @@ pub struct McpOAuthConfig {
     pub token_endpoint: String,
     pub scopes: Vec<McpOAuthScope>,
     pub redirect_uri: String,
+    /// Send a PKCE challenge with the authorization URL, and its verifier when
+    /// the code is exchanged. OAuth 2.1 asks for it always.
     pub pkce_enabled: bool,
 }
 
@@ -75,6 +77,8 @@ pub struct McpOAuthTokenManager {
     current_token: Option<McpTokenResponse>,
     token_expiry_secs: Option<u64>,
     token_obtained_at: Option<std::time::Instant>,
+    /// The PKCE verifier of the last authorization URL.
+    pkce_verifier: std::sync::Mutex<Option<String>>,
 }
 
 impl McpOAuthTokenManager {
@@ -84,11 +88,15 @@ impl McpOAuthTokenManager {
             current_token: None,
             token_expiry_secs: None,
             token_obtained_at: None,
+            pkce_verifier: std::sync::Mutex::new(None),
         }
     }
 
     /// Build the authorization URL for the OAuth 2.1 authorization code flow.
-    /// Returns (url, state) where state is the CSRF protection value.
+    /// Returns the URL and what it asks for. With `pkce_enabled` each URL has a
+    /// new challenge, and
+    /// [`build_token_request_authorization_code`](Self::build_token_request_authorization_code)
+    /// sends the verifier of the last one: for two flows at once, two managers.
     pub fn build_authorization_url(&self, state: &str) -> (String, McpAuthorizationRequest) {
         let scope_str = self
             .config
@@ -98,17 +106,24 @@ impl McpOAuthTokenManager {
             .collect::<Vec<_>>()
             .join(" ");
 
+        let pkce = self
+            .config
+            .pkce_enabled
+            .then(super::v2_oauth::PkceChallenge::generate);
+        *self.pkce_verifier.lock().unwrap_or_else(|e| e.into_inner()) =
+            pkce.as_ref().map(|p| p.verifier.clone());
+
         let request = McpAuthorizationRequest {
             response_type: "code".to_string(),
             client_id: self.config.client_id.clone(),
             redirect_uri: self.config.redirect_uri.clone(),
             scope: scope_str.clone(),
             state: state.to_string(),
-            code_challenge: None,
-            code_challenge_method: None,
+            code_challenge: pkce.as_ref().map(|p| p.challenge.clone()),
+            code_challenge_method: pkce.as_ref().map(|p| p.method.clone()),
         };
 
-        let url = format!(
+        let mut url = format!(
             "{}?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}",
             self.config.authorization_endpoint,
             urlencoding::encode(&self.config.client_id),
@@ -116,6 +131,13 @@ impl McpOAuthTokenManager {
             urlencoding::encode(&scope_str),
             urlencoding::encode(state),
         );
+        if let Some(pkce) = pkce {
+            // Both are base64url: there is nothing to encode.
+            url.push_str(&format!(
+                "&code_challenge={}&code_challenge_method={}",
+                pkce.challenge, pkce.method
+            ));
+        }
 
         (url, request)
     }
@@ -130,6 +152,10 @@ impl McpOAuthTokenManager {
         ];
         if let Some(ref secret) = self.config.client_secret {
             params.push(("client_secret".to_string(), secret.clone()));
+        }
+        let verifier = self.pkce_verifier.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(verifier) = verifier.as_ref() {
+            params.push(("code_verifier".to_string(), verifier.clone()));
         }
         params
     }

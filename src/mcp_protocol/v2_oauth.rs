@@ -102,62 +102,15 @@ pub struct PkceChallenge {
 impl PkceChallenge {
     /// Generate a PKCE challenge pair.
     ///
-    /// The verifier is a 43-character random base64url string (matching the
-    /// RFC 7636 minimum of 43 characters). The challenge is the base64url-
-    /// encoded SHA-256 hash of the verifier.
+    /// The verifier is 64 hexadecimal characters from the random source of the
+    /// operating system. Until V629 it came from the clock and the process id:
+    /// whoever knew them about right could work it out.
     pub fn generate() -> Self {
-        // Generate a pseudo-random verifier combining multiple entropy sources:
-        // system time (nanosecond precision), process ID, and thread ID hash.
-        // Not a true CSPRNG but avoids adding a `rand` dependency while providing
-        // substantially better entropy than time-only seeding.
-        let time_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let pid = std::process::id() as u128;
-        let thread_id = {
-            let tid = format!("{:?}", std::thread::current().id());
-            let mut h: u128 = 0xcbf29ce484222325;
-            for b in tid.bytes() {
-                h ^= b as u128;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            h
-        };
-        let seed = time_ns ^ (pid << 64) ^ thread_id;
-
-        // Use two LCG streams seeded differently for 48 bytes of pseudo-random data.
-        // 48 bytes -> 64 base64url chars, well within RFC 7636's 43-128 range.
-        let mut state_a = seed as u64;
-        let mut state_b = (seed >> 64) as u64 ^ 0xa5a5a5a5a5a5a5a5;
-        let mut raw = Vec::with_capacity(48);
-        for i in 0..48 {
-            if i % 2 == 0 {
-                state_a = state_a
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                raw.push((state_a >> 33) as u8);
-            } else {
-                state_b = state_b
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(7046029254386353131);
-                raw.push((state_b >> 33) as u8);
-            }
-        }
-        let verifier = base64url_encode(&raw);
-
-        // S256: challenge = BASE64URL(SHA256(ASCII(verifier)))
-        let hash = sha256_hash(verifier.as_bytes());
-        let challenge = base64url_encode(&hash);
-
-        Self {
-            verifier,
-            challenge,
-            method: "S256".to_string(),
-        }
+        let random = || uuid::Uuid::new_v4().simple().to_string();
+        Self::from_verifier(&(random() + &random()))
     }
 
-    /// Create a PKCE challenge from a known verifier (useful for testing).
+    /// Create a PKCE challenge from a known verifier.
     pub fn from_verifier(verifier: &str) -> Self {
         let hash = sha256_hash(verifier.as_bytes());
         let challenge = base64url_encode(&hash);

@@ -1,0 +1,51 @@
+# El reto de PKCE viaja con la direccion y su verificador con el codigo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_oauth.toml
+
+features = "full"
+filter = "mcp_protocol"
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_protocol/oauth.rs"
+invariant = "el verificador se manda con el codigo"
+before = '''            params.push(("code_verifier".to_string(), verifier.clone()));
+'''
+after = '''            let _ = verifier;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_protocol/oauth.rs"
+invariant = "un testigo caducado no se usa"
+before = '''        if self.is_token_expired() {
+            return None;
+        }
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_protocol/oauth.rs"
+invariant = "sin testigo se da por caducado"
+before = '''            (None, _) => true,        // No token obtained'''
+after = '''            (None, _) => false,'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/mcp_protocol/oauth.rs"
+invariant = "el estado va en la direccion"
+before = '''            urlencoding::encode(state),'''
+after = '''            urlencoding::encode("x"),'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/mcp_protocol/oauth.rs"
+invariant = "el alfabeto es el de las direcciones"
+before = '''0123456789-_"'''
+after = '''0123456789+/"'''
+occurrences = 1

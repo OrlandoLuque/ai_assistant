@@ -375,6 +375,56 @@ fn test_token_request_refresh() {
 }
 
 #[test]
+fn the_verifier_of_the_code_is_the_one_of_the_url() {
+    let value = |params: &[(String, String)], name: &str| {
+        let found = params.iter().find(|(k, _)| k == name);
+        found.map(|(_, v)| v.clone())
+    };
+    let mut config = make_test_oauth_config();
+    let manager = McpOAuthTokenManager::new(config.clone());
+    let (first, _) = manager.build_authorization_url("s");
+    let (url, request) = manager.build_authorization_url("s");
+    assert_ne!(first, url, "each URL has its own");
+    let challenge = request.code_challenge.unwrap();
+    assert!(url.contains(&format!(
+        "&code_challenge={challenge}&code_challenge_method=S256"
+    )));
+    let sent = manager.build_token_request_authorization_code("code");
+    let verifier = value(&sent, "code_verifier").unwrap();
+    assert_eq!(PkceChallenge::from_verifier(&verifier).challenge, challenge);
+
+    config.pkce_enabled = false;
+    let manager = McpOAuthTokenManager::new(config);
+    let (url, request) = manager.build_authorization_url("s");
+    assert!(!url.contains("code_challenge"));
+    assert_eq!(request.code_challenge, None);
+    let sent = manager.build_token_request_authorization_code("code");
+    assert_eq!(value(&sent, "code_verifier"), None);
+}
+
+#[test]
+fn an_expired_token_is_not_given_and_the_challenge_is_that_of_the_rfc() {
+    let mut manager = McpOAuthTokenManager::new(make_test_oauth_config());
+    let mut token = McpTokenResponse {
+        access_token: "t".to_string(),
+        token_type: "Bearer".to_string(),
+        expires_in: Some(3600),
+        refresh_token: None,
+        scope: None,
+    };
+    manager.set_token(token.clone());
+    assert_eq!(manager.get_access_token(), Some("t"));
+    token.expires_in = Some(0);
+    manager.set_token(token);
+    assert_eq!(manager.get_access_token(), None);
+
+    // The example of appendix B of RFC 7636.
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let (challenge, _) = McpOAuthTokenManager::generate_pkce_challenge(verifier);
+    assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+}
+
+#[test]
 fn test_pkce_challenge_generation() {
     let (challenge1, method1) = McpOAuthTokenManager::generate_pkce_challenge("my-verifier");
     let (challenge2, method2) = McpOAuthTokenManager::generate_pkce_challenge("my-verifier");

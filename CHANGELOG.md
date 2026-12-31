@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v513 (2026-12-31) - V629: el verificador de PKCE se podia adivinar (0.2.596)
+
+Salia del reloj y del numero de proceso. Ademas `pkce_enabled` no ponia nada en la direccion.
+
+### Que cambia
+
+- Sale del generador del sistema, el reto va en la direccion y el verificador con el codigo.
+
+**Verificacion:** 5 mutaciones (`mcp_oauth`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v512 (2026-12-31) - V628: una red P2P con `require_auth` hablaba con cualquiera (0.2.595)
 
 `require_auth`, `rate_limit_per_minute` y `max_peers` no los leia nadie, y el mensaje de arranque iba en un formato que la escucha no entendia.
