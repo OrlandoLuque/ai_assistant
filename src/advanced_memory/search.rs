@@ -1,5 +1,6 @@
-//! Memory search optimization: hybrid search combining keyword matching, recency,
-//! and access frequency to rank memory results.
+//! Memory search optimization: hybrid search combining keyword matching, meaning
+//! (with a function that gives embeddings), recency and access frequency to rank
+//! memory results.
 
 use std::collections::HashMap;
 
@@ -10,11 +11,13 @@ use serde::{Deserialize, Serialize};
 pub struct SearchWeights {
     /// Weight for keyword-match score component.
     pub keyword_weight: f64,
-    /// Weight for embedding similarity score component.
+    /// Weight for embedding similarity score component. It counts only with
+    /// [`MemorySearchEngine::with_embedder`].
     pub embedding_weight: f64,
     /// Weight for recency score component.
     pub recency_weight: f64,
-    /// Weight for access-frequency score component.
+    /// Weight for access-frequency score component: how many times
+    /// [`MemorySearchEngine::record_access`] was told of that memory.
     pub access_frequency_weight: f64,
 }
 
@@ -34,7 +37,7 @@ impl Default for SearchWeights {
 pub struct MemorySearchResult {
     /// The content of the matched memory.
     pub content: String,
-    /// Overall relevance score (higher = more relevant).
+    /// Overall relevance score, from 0 to 1 (higher = more relevant).
     pub relevance_score: f64,
     /// Reasons this result matched the query.
     pub match_reasons: Vec<MatchReason>,
@@ -151,11 +154,17 @@ impl MemoryIndex {
     }
 }
 
-/// Hybrid memory search engine that combines keyword matching, recency, and
-/// access frequency to rank results.
+/// The embedding of a text, or nothing if it cannot be made.
+pub type MemoryEmbedder = Box<dyn Fn(&str) -> Option<Vec<f32>> + Send + Sync>;
+
+/// Hybrid memory search engine that combines keyword matching, meaning, recency
+/// and access frequency to rank results.
 pub struct MemorySearchEngine {
     index: MemoryIndex,
     weights: SearchWeights,
+    embedder: Option<MemoryEmbedder>,
+    /// One for each entry of the index, in its order.
+    embeddings: Vec<Option<Vec<f32>>>,
 }
 
 impl MemorySearchEngine {
@@ -164,7 +173,31 @@ impl MemorySearchEngine {
         Self {
             index: MemoryIndex::new(),
             weights,
+            embedder: None,
+            embeddings: Vec::new(),
         }
+    }
+
+    /// Search by meaning too, with the embeddings that `embedder` gives. The
+    /// memories that are already here get theirs now.
+    pub fn with_embedder(mut self, embedder: MemoryEmbedder) -> Self {
+        let entries = self.index.entries.iter();
+        self.embeddings = entries.map(|e| embedder(&e.content)).collect();
+        self.embedder = Some(embedder);
+        self
+    }
+
+    /// Say that the memories with this content were used: the ones used most
+    /// come up first. Returns whether there is any.
+    pub fn record_access(&mut self, content: &str) -> bool {
+        let mut any = false;
+        for entry in self.index.entries.iter_mut() {
+            if entry.content == content {
+                entry.access_count += 1;
+                any = true;
+            }
+        }
+        any
     }
 
     /// Create a search engine with default weights (all 0.25).
@@ -183,6 +216,8 @@ impl MemorySearchEngine {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let embedding = self.embedder.as_ref().and_then(|embed| embed(&content));
+        self.embeddings.push(embedding);
         self.index.add_entry(IndexEntry {
             content,
             source_type,
@@ -192,8 +227,10 @@ impl MemorySearchEngine {
         });
     }
 
-    /// Perform a hybrid search combining keyword matching, recency, and access
-    /// frequency. Returns the top `max_results` results sorted by relevance.
+    /// Perform a hybrid search combining keyword matching, meaning, recency and
+    /// access frequency. Returns the top `max_results` results sorted by relevance.
+    /// What has neither a word of the query nor, with an embedder, its meaning is
+    /// not a result.
     pub fn search(&self, query: &str, max_results: usize) -> Vec<MemorySearchResult> {
         if query.is_empty() || self.index.entry_count() == 0 {
             return Vec::new();
@@ -234,6 +271,15 @@ impl MemorySearchEngine {
             }
         }
 
+        // What means the same, whatever its words
+        let asked = self.embedder.as_ref().and_then(|embed| embed(query));
+        let similarity = |idx: usize| -> f64 {
+            match (&asked, self.embeddings.get(idx)) {
+                (Some(asked), Some(Some(of))) => cosine(asked, of).max(0.0),
+                _ => 0.0,
+            }
+        };
+
         // If no keyword matches, try content-level word matching as fallback
         if entry_scores.is_empty() {
             for (idx, entry) in self.index.entries.iter().enumerate() {
@@ -256,6 +302,26 @@ impl MemorySearchEngine {
                 }
             }
         }
+
+        for idx in 0..self.index.entry_count() {
+            let score = similarity(idx);
+            if score > 0.0 {
+                let entry = entry_scores.entry(idx).or_default();
+                entry.1.push(MatchReason::EmbeddingSimilarity { score });
+            }
+        }
+
+        // The weight of what cannot be looked at does not count.
+        let weights = &self.weights;
+        let by_meaning = if asked.is_some() {
+            weights.embedding_weight
+        } else {
+            0.0
+        };
+        let total = weights.keyword_weight
+            + by_meaning
+            + weights.recency_weight
+            + weights.access_frequency_weight;
 
         // Score each candidate
         // Find max values for normalization
@@ -280,7 +346,10 @@ impl MemorySearchEngine {
             .unwrap_or(1)
             .max(1) as f64;
 
-        let mut results: Vec<MemorySearchResult> = entry_scores
+        // Those with the same score stay in the order they were added.
+        let mut found: Vec<_> = entry_scores.into_iter().collect();
+        found.sort_by_key(|(idx, _)| *idx);
+        let mut results: Vec<MemorySearchResult> = found
             .into_iter()
             .filter_map(|(idx, (kw_score, mut reasons))| {
                 let entry = self.index.get_entry(idx)?;
@@ -311,9 +380,11 @@ impl MemorySearchEngine {
                     });
                 }
 
-                let score = norm_kw * self.weights.keyword_weight
-                    + recency * self.weights.recency_weight
-                    + freq * self.weights.access_frequency_weight;
+                let score = norm_kw * weights.keyword_weight
+                    + similarity(idx) * by_meaning
+                    + recency * weights.recency_weight
+                    + freq * weights.access_frequency_weight;
+                let score = if total > 0.0 { score / total } else { 0.0 };
 
                 Some(MemorySearchResult {
                     content: entry.content.clone(),
@@ -343,5 +414,93 @@ impl MemorySearchEngine {
     /// Get a reference to the current search weights.
     pub fn weights(&self) -> &SearchWeights {
         &self.weights
+    }
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    let dot = |x: &[f32], y: &[f32]| -> f64 {
+        let pairs = x.iter().zip(y);
+        pairs.map(|(p, q)| f64::from(*p) * f64::from(*q)).sum()
+    };
+    let size = (dot(a, a) * dot(b, b)).sqrt();
+    if size > 0.0 {
+        dot(a, b) / size
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memories(weights: SearchWeights) -> MemorySearchEngine {
+        let mut engine = MemorySearchEngine::new(weights);
+        for (text, word) in [("the cat sleeps", "cat"), ("tax forms", "tax")] {
+            engine.add_memory(text.into(), MemorySourceType::Fact, vec![word.into()]);
+        }
+        engine
+    }
+
+    #[test]
+    fn a_memory_is_found_by_its_meaning_only_with_somebody_who_knows_it() {
+        let animals: fn() -> MemoryEmbedder = || {
+            Box::new(|text: &str| {
+                let animal = ["cat", "feline"].iter().any(|word| text.contains(word));
+                Some(if animal {
+                    vec![1.0, 0.0]
+                } else {
+                    vec![0.0, 1.0]
+                })
+            })
+        };
+        let plain = memories(SearchWeights::default());
+        assert!(plain.search("feline", 5).is_empty());
+        // The weight that nobody can use does not lower the note.
+        let best = plain.search("cat", 5)[0].relevance_score;
+        assert!((best - 2.0 / 3.0).abs() < 0.01, "{best}");
+
+        let mut engine = memories(SearchWeights::default()).with_embedder(animals());
+        let later = "a feline at the door".to_string();
+        engine.add_memory(later.clone(), MemorySourceType::Fact, vec![]);
+        let found = engine.search("feline", 5);
+        let texts: Vec<&str> = found.iter().map(|r| r.content.as_str()).collect();
+        assert!(texts.contains(&"the cat sleeps") && texts.contains(&later.as_str()));
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(found[0]
+            .match_reasons
+            .iter()
+            .any(|why| matches!(why, MatchReason::EmbeddingSimilarity { score } if *score > 0.99)));
+    }
+
+    #[test]
+    fn the_same_score_keeps_the_order_they_were_added_in() {
+        let mut engine = MemorySearchEngine::with_default_weights();
+        let names: Vec<String> = (0..30).map(|n| format!("memory {n}")).collect();
+        for name in &names {
+            engine.add_memory(name.clone(), MemorySourceType::Fact, vec!["cat".into()]);
+        }
+        let found = engine.search("cat", 30);
+        assert!(found.iter().map(|r| &r.content).eq(&names));
+    }
+
+    #[test]
+    fn a_memory_that_is_used_comes_first() {
+        let mut engine = memories(SearchWeights::default());
+        engine.add_memory(
+            "another cat".into(),
+            MemorySourceType::Fact,
+            vec!["cat".into()],
+        );
+        assert!(!engine.record_access("no such memory"));
+        for used in ["another cat", "the cat sleeps"] {
+            for _ in 0..used.len() {
+                assert!(engine.record_access(used));
+            }
+            assert_eq!(engine.search("cat", 5)[0].content, used);
+        }
     }
 }

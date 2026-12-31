@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v614 (2026-12-31) - V730: buscar en la memoria decia que miraba el significado y no lo miraba (0.2.697)
+
+El peso de los embeddings no se usaba, y las veces que se usa un recuerdo no las apuntaba nadie.
+
+### Que cambia
+
+- `with_embedder` toma la funcion que da los embeddings, y `record_access` apunta un uso.
+- La nota va de 0 a 1, y un peso que no se puede aplicar no la baja.
+
+### Lo que NO es
+
+No trae un modelo de embeddings: sin `with_embedder` se busca por palabras.
+
+**Verificacion:** 3 mutaciones (`found_by_its_meaning`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v613 (2026-12-31) - V729: cualquiera podia llevarse una tarea que no era para su perfil (0.2.696)
 
 `claim_task` daba la de mas prioridad a quien la pidiera, estuviera registrado o no, y nadie recuperaba las de un nodo caido.

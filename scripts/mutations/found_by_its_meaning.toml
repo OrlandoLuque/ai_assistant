@@ -1,0 +1,40 @@
+# Buscar en la memoria usa el significado y el uso.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/found_by_its_meaning.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_memory/search.rs"
+invariant = "el significado cuenta"
+before = '''                (Some(asked), Some(Some(of))) => cosine(asked, of).max(0.0),'''
+after = '''                (Some(asked), Some(Some(of))) => 0.0 * cosine(asked, of).max(0.0),'''
+occurrences = 1
+filter = "a_memory_is_found"
+
+[[mutation]]
+id = "M2"
+file = "src/advanced_memory/search.rs"
+invariant = "un peso que no se puede usar no baja la nota"
+before = '''            weights.embedding_weight
+        } else {
+            0.0
+'''
+after = '''            weights.embedding_weight
+        } else {
+            weights.embedding_weight
+'''
+occurrences = 1
+filter = "a_memory_is_found"
+
+[[mutation]]
+id = "M3"
+file = "src/advanced_memory/search.rs"
+invariant = "el uso se apunta"
+before = '''                entry.access_count += 1;
+                any = true;'''
+after = '''                any = true;'''
+occurrences = 1
+filter = "a_memory_that_is_used"
