@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v595 (2026-12-31) - V711: dos estrategias de reintento no paraban nunca (0.2.678)
+
+`max_retries` solo valia para la normal: con `WaitForReset` o con `AskUser`, un proveedor que contesta 429 siempre se quedaba preguntando.
+
+### Que cambia
+
+- El limite vale para todas, y sin nadie a quien preguntar `AskUser` es un reintento normal.
+- La documentacion de `attempt_timeout` y del plazo adaptable dice que el ejecutor no puede parar una funcion en marcha: lo aplica quien la escribe.
+
+**Verificacion:** 2 mutaciones (`retry_limit_is_for_all`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v594 (2026-12-31) - V710: guardar en la ventana de configuracion borraba lo que la ventana no ensena (0.2.677)
 
 Escribia un fichero nuevo con trece valores: los filtros, las demas direcciones y los comentarios se perdian, y una comilla en el modelo dejaba un fichero que no se podia leer. `Apply Recommended Config` hacia lo mismo sin haber leido el que habia. Ahora se cambian las claves que se han tocado, y un fichero que no se entiende no se toca.

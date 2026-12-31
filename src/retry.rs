@@ -23,7 +23,8 @@ pub struct RetryConfig {
     pub add_jitter: bool,
     /// Maximum jitter as a fraction of delay (0.0 to 1.0)
     pub jitter_factor: f64,
-    /// Timeout for each individual attempt
+    /// How long you want each attempt to take. The executor cannot stop a function that
+    /// is running: read it in yours and give it to the request it makes.
     pub attempt_timeout: Option<Duration>,
     /// Errors that should trigger a retry
     pub retryable_errors: Vec<RetryableError>,
@@ -420,6 +421,9 @@ impl RetryExecutor {
                     // Handle rate limit with special strategy
                     if is_rate_limited {
                         let retry_after = parse_retry_after(&matched_on);
+                        // `max_retries` is for every strategy: without tries left, the
+                        // normal logic below gives the error back
+                        let tries_left = attempt < self.config.max_retries;
 
                         match self.config.rate_limit_strategy {
                             RateLimitStrategy::ImmediateFallback => {
@@ -440,7 +444,7 @@ impl RetryExecutor {
                             RateLimitStrategy::WaitForReset {
                                 max_wait_secs,
                                 default_wait_secs,
-                            } => {
+                            } if tries_left => {
                                 let wait_secs = retry_after.unwrap_or(default_wait_secs);
                                 let wait_secs = if max_wait_secs > 0 {
                                     wait_secs.min(max_wait_secs)
@@ -463,7 +467,9 @@ impl RetryExecutor {
                                 attempt += 1;
                                 continue;
                             }
-                            RateLimitStrategy::AskUser => {
+                            RateLimitStrategy::AskUser
+                                if tries_left && rate_limit_handler.is_some() =>
+                            {
                                 let info = RateLimitInfo {
                                     provider: extract_provider(&matched_on),
                                     retry_after_secs: retry_after,
@@ -471,12 +477,9 @@ impl RetryExecutor {
                                     elapsed: start_time.elapsed(),
                                 };
 
-                                let decision = if let Some(ref handler) = rate_limit_handler {
-                                    handler(info)
-                                } else {
-                                    // No handler provided — fall back to normal retry
-                                    RateLimitDecision::RetryNow
-                                };
+                                let decision = rate_limit_handler
+                                    .as_ref()
+                                    .map_or(RateLimitDecision::Abort, |handler| handler(info));
 
                                 match decision {
                                     RateLimitDecision::Wait => {
@@ -534,9 +537,8 @@ impl RetryExecutor {
                                     }
                                 }
                             }
-                            RateLimitStrategy::Retry => {
-                                // Fall through to normal retry logic below
-                            }
+                            // `Retry`, nobody to ask, or no tries left: the normal logic
+                            _ => {}
                         }
                     }
 
@@ -764,8 +766,8 @@ impl CircuitBreaker {
 pub struct ResilientExecutor {
     retry: RetryExecutor,
     circuit_breaker: CircuitBreaker,
-    /// Optional adaptive timeout — when set, overrides the static `attempt_timeout`
-    /// in `RetryConfig` with a dynamically calculated timeout based on observed latency.
+    /// Optional adaptive timeout: it learns how long the attempts take. Like
+    /// `attempt_timeout`, nothing here stops an attempt with it: ask it in yours.
     pub adaptive_timeout: Option<std::sync::Arc<crate::adaptive_timeout::AdaptiveTimeout>>,
     /// Optional dead letter queue — when set, failed requests that exhaust all retries
     /// are automatically added to this queue with their error history.
@@ -787,8 +789,7 @@ impl ResilientExecutor {
         }
     }
 
-    /// Set an adaptive timeout source. When set, the dynamic timeout
-    /// is used instead of the static `attempt_timeout` in `RetryConfig`.
+    /// Set an adaptive timeout, which each attempt tells how long it took.
     pub fn with_adaptive_timeout(
         mut self,
         timeout: std::sync::Arc<crate::adaptive_timeout::AdaptiveTimeout>,
@@ -1397,5 +1398,36 @@ mod tests {
         let json = serde_json::to_string(&strategy).unwrap();
         let restored: RateLimitStrategy = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, strategy);
+    }
+
+    #[test]
+    fn no_strategy_retries_a_rate_limit_for_ever() {
+        for strategy in [
+            RateLimitStrategy::AskUser,
+            RateLimitStrategy::Retry,
+            RateLimitStrategy::WaitForReset {
+                max_wait_secs: 0,
+                default_wait_secs: 0,
+            },
+        ] {
+            let executor = RetryExecutor::new(RetryConfig {
+                max_retries: 2,
+                initial_delay: Duration::from_millis(1),
+                rate_limit_strategy: strategy,
+                ..RetryConfig::default()
+            });
+            let calls = std::cell::Cell::new(0);
+            let failing = || -> Result<i32> {
+                calls.set(calls.get() + 1);
+                assert!(calls.get() < 10, "it does not stop");
+                Err(anyhow!("429 Too Many Requests"))
+            };
+            let result = executor.execute(failing);
+            assert_eq!((result.success, result.attempts), (false, 3));
+            calls.set(0);
+            let now = |_: RateLimitInfo| RateLimitDecision::RetryNow;
+            let result = executor.execute_with_rate_limit_handler(failing, now);
+            assert_eq!((result.success, result.attempts), (false, 3));
+        }
     }
 }

@@ -1,0 +1,24 @@
+# El limite de reintentos vale para todas las estrategias.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/retry_limit_is_for_all.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/retry.rs"
+invariant = "esperar a que se pase tambien tiene limite"
+before = '''} if tries_left => {'''
+after = '''} if true => {'''
+occurrences = 1
+filter = "no_strategy_retries"
+
+[[mutation]]
+id = "M2"
+file = "src/retry.rs"
+invariant = "y preguntar"
+before = '''if tries_left && rate_limit_handler.is_some() =>'''
+after = '''if rate_limit_handler.is_some() =>'''
+occurrences = 1
+filter = "no_strategy_retries"
