@@ -413,6 +413,10 @@ println!("Response: {}", response);
 You can inject domain knowledge into the system prompt:
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 let knowledge = r#"
 # Product Documentation
 - ProductX supports REST and GraphQL APIs
@@ -438,39 +442,58 @@ ai_assistant = { path = "...", features = ["egui-widgets"] }
 
 ```rust
 use ai_assistant::widgets::*;
+use ai_assistant::AiAssistant;
 
-// In your egui update function:
-fn update(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-    let colors = ChatColors::default();
+struct MyApp {
+    assistant: AiAssistant,
+    selected_model: String,
+    knowledge: String,
+    input: String,
+}
 
-    // Connection status indicator
-    connection_status(ui, self.assistant.is_fetching_models, self.assistant.available_models.len());
+impl MyApp {
+    // Call it from your egui update function
+    fn chat(&mut self, ui: &mut egui::Ui) {
+        let colors = ChatColors::default();
 
-    // Model selector dropdown - returns Some(model) when selection changes
-    if let Some(model) = model_selector(ui, &mut self.selected_model, &self.assistant.available_models) {
-        self.assistant.config.selected_model = model.name;
-        self.assistant.config.provider = model.provider;
-    }
+        // Connection status indicator
+        connection_status(
+            ui,
+            self.assistant.is_fetching_models,
+            self.assistant.available_models.len(),
+        );
 
-    // Context usage progress bar
-    let usage = self.assistant.calculate_context_usage(&self.knowledge);
-    context_usage_bar(ui, &usage, 120.0);
-
-    // Display chat messages
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for msg in self.assistant.get_display_messages() {
-            chat_message(ui, msg, &colors, 400.0);
+        // Model selector dropdown - returns Some(model) when selection changes
+        if let Some(model) = model_selector(
+            ui,
+            &mut self.selected_model,
+            &self.assistant.available_models,
+        ) {
+            self.assistant.config.selected_model = model.name;
+            self.assistant.config.provider = model.provider;
         }
 
-        // Show streaming response while generating
-        if self.assistant.is_generating {
-            streaming_response(ui, &self.assistant.current_response, &colors, 400.0);
-        }
-    });
+        // Context usage progress bar
+        let usage = self.assistant.calculate_context_usage(&self.knowledge);
+        context_usage_bar(ui, &usage, 120.0);
 
-    // Chat input with send button
-    if let Some(text) = chat_input(ui, &mut self.input, self.assistant.is_generating, "Ask something...") {
-        self.assistant.send_message(text, &self.knowledge);
+        // Display chat messages
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for msg in self.assistant.get_display_messages() {
+                chat_message(ui, msg, &colors, 400.0);
+            }
+
+            // Show streaming response while generating
+            if self.assistant.is_generating {
+                streaming_response(ui, &self.assistant.current_response, &colors, 400.0);
+            }
+        });
+
+        // Chat input with send button
+        let busy = self.assistant.is_generating;
+        if let Some(text) = chat_input(ui, &mut self.input, busy, "Ask something...") {
+            self.assistant.send_message(text, &self.knowledge);
+        }
     }
 }
 ```
@@ -506,6 +529,10 @@ fn update(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
 Save and restore conversation sessions:
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 use std::path::Path;
 
 // Auto-save current session
@@ -538,7 +565,12 @@ assistant.delete_session("session_1234567890");
 Monitor how much of the model's context window is being used:
 
 ```rust
-let usage = assistant.calculate_context_usage(&knowledge_context);
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+let knowledge_context = "ProductX supports REST and GraphQL APIs.";
+
+let usage = assistant.calculate_context_usage(knowledge_context);
 
 println!("Context usage: {:.1}%", usage.usage_percent);
 println!("Tokens: {} / {}", usage.total_tokens, usage.max_tokens);
@@ -558,8 +590,13 @@ if usage.is_critical {
 When context usage exceeds 70%, old messages are automatically summarized:
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+let knowledge_context = "ProductX supports REST and GraphQL APIs.";
+
 // Check if summarization should happen
-assistant.summarize_old_messages(&knowledge);
+assistant.summarize_old_messages(knowledge_context);
 
 // After response completes, start background summarization
 assistant.start_background_summarization();
@@ -571,6 +608,8 @@ assistant.poll_summarization();
 ## Configuration
 
 ```rust
+use ai_assistant::AiAssistant;
+
 use ai_assistant::{AiConfig, AiProvider};
 
 let mut config = AiConfig::default();
@@ -591,6 +630,7 @@ config.provider = AiProvider::OpenAICompatible {
     base_url: "http://my-server:8000".to_string()
 };
 
+let mut assistant = AiAssistant::new();
 assistant.load_config(config);
 ```
 
@@ -650,12 +690,16 @@ The library automatically detects context window sizes for popular models:
 The library can extract and remember user preferences:
 
 ```rust
+use ai_assistant::{AiAssistant, ResponseStyle, UserPreferences};
+
+let mut assistant = AiAssistant::new();
+
 // Manually set preferences
 assistant.preferences.response_style = ResponseStyle::Concise;
 assistant.preferences.interests.push("rust".to_string());
 
-// Load preferences
-assistant.load_preferences(saved_preferences);
+// Load preferences (the ones your application saved)
+assistant.load_preferences(UserPreferences::default());
 
 // Custom preference extraction
 assistant.extract_preferences_with(|messages, prefs| {
@@ -737,6 +781,10 @@ println!("Knowledge base: {} chunks, {} tokens", chunk_count, total_tokens);
 ### Document Management
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 // Get list of registered sources
 let sources = assistant.get_registered_sources();
 
@@ -767,6 +815,10 @@ if assistant.has_rag() {
 Build context from relevant knowledge chunks:
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 // Enable knowledge RAG
 assistant.set_knowledge_rag_enabled(true);
 
@@ -783,6 +835,10 @@ assistant.send_message("How do I configure X?".to_string(), &knowledge_context);
 Store and retrieve conversation history for "infinite" context:
 
 ```rust
+use ai_assistant::{AiAssistant, ChatMessage};
+
+let mut assistant = AiAssistant::new();
+
 // Enable conversation RAG
 assistant.set_conversation_rag_enabled(true);
 
@@ -803,8 +859,11 @@ println!("{} total messages, {} archived ({} tokens)", total, archived, archived
 Knowledge packages allow distributing encrypted knowledge bases. Packages are AES-256-GCM encrypted ZIP archives that are decrypted entirely in memory.
 
 ```rust
+let mut assistant = ai_assistant::AiAssistant::new();
+assistant.init_rag(std::path::Path::new("./ai_data.db"))?;
+
 use ai_assistant::{
-    KpkgBuilder, KpkgReader, AppKeyProvider, ExamplePair,
+    KpkgBuilder, KpkgReader, AppKeyProvider,
     RagDbKpkgExt,  // trait for RAG integration
 };
 
@@ -867,14 +926,14 @@ for example in &manifest.examples {
 }
 
 // Index into RAG with extended result
-let rag_db = assistant.rag_db().unwrap();
+let rag_db = assistant.rag_db().ok_or("RAG is not open")?;
 let result = rag_db.index_kpkg_ext(&data)?;
 
 println!("Indexed {} docs, {} chunks", result.documents_indexed(), result.chunks_created());
 
 // Use manifest data
 if let Some(prompt) = result.build_effective_system_prompt() {
-    assistant.config.system_prompt = prompt;
+    assistant.set_system_prompt(&prompt);
 }
 
 // Format examples for few-shot learning
@@ -932,7 +991,8 @@ kpkg_tool extract -i guide.kpkg -o ./extracted
 The RAG system supports multiple users with isolated data:
 
 ```rust
-use ai_assistant::{AiAssistant, DEFAULT_USER_ID};
+use ai_assistant::AiAssistant;
+use std::path::Path;
 
 let mut assistant = AiAssistant::new();
 assistant.init_rag(Path::new("./ai_data.db"))?;
@@ -962,6 +1022,10 @@ Each user has isolated:
 - **Conversation history**: Messages stored per user
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 // Global notes (stored in database, per user)
 let notes = assistant.get_rag_global_notes();
 assistant.set_rag_global_notes("I prefer concise answers")?;
@@ -980,6 +1044,11 @@ assistant.set_knowledge_notes("CCU Guide", "Focus on Warbond CCUs")?;
 Include notes in the system prompt:
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+let knowledge_context = "ProductX supports REST and GraphQL APIs.";
+
 // Get session-specific notes
 let session_notes = assistant.get_rag_session_notes();
 
@@ -992,7 +1061,7 @@ let knowledge_notes = assistant.build_knowledge_notes_context();
 // Send message with all notes included
 assistant.send_message_with_notes(
     "What ship should I get?".to_string(),
-    &knowledge_context,
+    knowledge_context,
     &session_notes,
     &knowledge_notes,
 );
@@ -1003,11 +1072,12 @@ assistant.send_message_with_notes(
 The `egui-widgets` feature includes a complete notes management widget:
 
 ```rust
-use ai_assistant::widgets::{NotesManager, NotesManagerConfig};
+use ai_assistant::widgets::NotesManager;
+use ai_assistant::AiAssistant;
 
 struct MyApp {
+    assistant: AiAssistant,
     notes_manager: NotesManager,
-    // ...
 }
 
 impl MyApp {
@@ -1056,20 +1126,21 @@ impl MyApp {
 ### Notes Widget Configuration
 
 ```rust
-let config = NotesManagerConfig {
-    session_enabled: true,
-    global_enabled: true,
-    knowledge_enabled: true,
-    session_label: "Session Notes".to_string(),
-    global_label: "Global Notes".to_string(),
-    knowledge_label: "Guide Notes".to_string(),
-    session_tooltip: "Notes for this conversation".to_string(),
-    global_tooltip: "Notes for all conversations".to_string(),
-    knowledge_tooltip: "Notes for knowledge guides".to_string(),
-    session_title: "Edit Session Notes".to_string(),
-    global_title: "Edit Global Notes".to_string(),
-    knowledge_title: "Edit Knowledge Notes".to_string(),
-};
+use ai_assistant::widgets::{NotesManager, NotesManagerConfig};
+
+let config = NotesManagerConfig::default()
+    .with_session_enabled(true)
+    .with_global_enabled(true)
+    .with_knowledge_enabled(true)
+    .with_session_label("Session Notes")
+    .with_global_label("Global Notes")
+    .with_knowledge_label("Guide Notes")
+    .with_session_tooltip("Notes for this conversation")
+    .with_global_tooltip("Notes for all conversations")
+    .with_knowledge_tooltip("Notes for knowledge guides")
+    .with_session_title("Edit Session Notes")
+    .with_global_title("Edit Global Notes")
+    .with_knowledge_title("Edit Knowledge Notes");
 
 let notes_manager = NotesManager::with_config(config);
 ```
@@ -1140,7 +1211,7 @@ let notes_manager = NotesManager::with_config(config);
 
 ### Key Methods
 
-```rust
+```text
 impl AiAssistant {
     // Creation
     fn new() -> Self;
@@ -1154,15 +1225,15 @@ impl AiAssistant {
     fn send_message(&mut self, msg: String, knowledge: &str);
     fn send_message_with_notes(&mut self, msg: String, knowledge: &str, session_notes: &str, knowledge_notes: &str);
     fn poll_response(&mut self) -> Option<AiResponse>;
-    fn generate_sync(&mut self, msg: String, knowledge: &str) -> Result<String>;
+    fn generate_sync(&mut self, msg: String, knowledge: &str) -> AiResult<String>;
 
     // Session management
     fn new_session(&mut self);
     fn save_current_session(&mut self);
     fn load_session(&mut self, id: &str);
     fn delete_session(&mut self, id: &str);
-    fn save_sessions_to_file(&self, path: &Path) -> Result<()>;
-    fn load_sessions_from_file(&mut self, path: &Path) -> Result<()>;
+    fn save_sessions_to_file(&self, path: &Path) -> AiResult<()>;
+    fn load_sessions_from_file(&mut self, path: &Path) -> AiResult<()>;
 
     // Context management
     fn calculate_context_usage(&self, knowledge: &str) -> ContextUsage;
@@ -1177,39 +1248,39 @@ impl AiAssistant {
 
     // RAG (with `rag` feature)
     fn set_rag_path(&mut self, db_path: &Path);  // Lazy initialization
-    fn init_rag(&mut self, db_path: &Path) -> Result<()>;  // Explicit init
+    fn init_rag(&mut self, db_path: &Path) -> AiResult<()>;  // Explicit init
     fn has_rag(&self) -> bool;
     fn is_rag_initialized(&self) -> bool;
     fn set_user_id(&mut self, user_id: &str);
     fn get_user_id(&self) -> &str;
-    fn ensure_user(&mut self) -> Result<String>;
+    fn ensure_user(&mut self) -> AiResult<String>;
 
     // Document registration (recommended approach)
     fn register_knowledge_document(&mut self, source: &str, content: &str);
-    fn unregister_knowledge_document(&mut self, source: &str);
-    fn delete_knowledge_document(&mut self, source: &str) -> Result<()>;
+    fn unregister_knowledge_document(&mut self, source: &str) -> AiResult<()>;
+    fn delete_knowledge_document(&mut self, source: &str) -> AiResult<()>;
     fn get_registered_sources(&self) -> &[String];
     fn has_pending_documents(&self) -> bool;
     fn process_pending_documents(&mut self) -> Vec<(String, usize)>;
 
     // Direct indexing (alternative)
-    fn index_knowledge_document(&mut self, source: &str, content: &str) -> Result<usize>;
-    fn clear_knowledge(&mut self) -> Result<()>;
-    fn get_knowledge_stats(&mut self) -> Result<(usize, usize)>;
+    fn index_knowledge_document(&mut self, source: &str, content: &str) -> AiResult<usize>;
+    fn clear_knowledge(&mut self) -> AiResult<()>;
+    fn get_knowledge_stats(&mut self) -> AiResult<(usize, usize)>;
     fn build_rag_context(&mut self, query: &str) -> (String, String);
-    fn store_message_in_rag(&mut self, msg: &ChatMessage, in_context: bool) -> Result<()>;
-    fn archive_messages_to_rag(&mut self, count: usize) -> Result<()>;
-    fn get_conversation_rag_stats(&mut self) -> Result<(usize, usize, usize)>;
+    fn store_message_in_rag(&mut self, msg: &ChatMessage, in_context: bool) -> AiResult<()>;
+    fn archive_messages_to_rag(&mut self, count: usize) -> AiResult<()>;
+    fn get_conversation_rag_stats(&mut self) -> AiResult<(usize, usize, usize)>;
     fn set_knowledge_rag_enabled(&mut self, enabled: bool) -> bool;
     fn set_conversation_rag_enabled(&mut self, enabled: bool) -> bool;
 
     // Notes (with `rag` feature)
     fn get_rag_global_notes(&mut self) -> String;
-    fn set_rag_global_notes(&mut self, notes: &str) -> Result<()>;
+    fn set_rag_global_notes(&mut self, notes: &str) -> AiResult<()>;
     fn get_rag_session_notes(&mut self) -> String;
-    fn set_rag_session_notes(&mut self, notes: &str) -> Result<()>;
+    fn set_rag_session_notes(&mut self, notes: &str) -> AiResult<()>;
     fn get_knowledge_notes(&mut self, source: &str) -> Option<String>;
-    fn set_knowledge_notes(&mut self, source: &str, notes: &str) -> Result<()>;
+    fn set_knowledge_notes(&mut self, source: &str, notes: &str) -> AiResult<()>;
     fn get_knowledge_sources(&mut self) -> Vec<String>;
     fn build_knowledge_notes_context(&mut self) -> String;
 }
@@ -1246,7 +1317,10 @@ Extract and reinforce facts from conversations:
 use ai_assistant::{FactExtractor, FactExtractorConfig, FactStore};
 
 let extractor = FactExtractor::new(FactExtractorConfig::default());
-let facts = extractor.extract("I prefer Rust over Python. My goal is to learn systems programming.");
+let facts = extractor.extract_facts(
+    "I prefer Rust over Python. My goal is to learn systems programming.",
+    "chat", // where it was said
+);
 
 let mut store = FactStore::new();
 for fact in facts {
@@ -1301,23 +1375,34 @@ Supported languages: English, Spanish, French, German, Italian, Portuguese, Russ
 Export conversations to multiple formats:
 
 ```rust
-use ai_assistant::{ConversationExporter, ExportFormat, ExportOptions};
+use ai_assistant::{
+    ConversationExporter, ExportFormat, ExportOptions, ExportedConversation, ExportedMessage,
+};
 
-let exporter = ConversationExporter::new(ExportOptions {
-    format: ExportFormat::Markdown,
-    include_metadata: true,
-    redact_pii: true,  // Redact emails, phones, etc.
-    ..Default::default()
-});
+// Your conversation, in the shape the exporter reads
+let messages: Vec<ExportedMessage> = serde_json::from_str(
+    r#"[{"role": "user", "content": "Write to me at ana@example.com"}]"#,
+)?;
+let conversation = ExportedConversation {
+    id: "c-1".to_string(),
+    title: "First contact".to_string(),
+    messages,
+    created_at: chrono::Utc::now(),
+    updated_at: chrono::Utc::now(),
+    metadata: Default::default(),
+};
 
-let markdown = exporter.export(&messages, Some(&metadata))?;
-std::fs::write("conversation.md", markdown)?;
+let options = ExportOptions::default()
+    .with_format(ExportFormat::Markdown)
+    .with_include_metadata(true)
+    .with_redact_sensitive(true); // e-mail addresses and long key-like words
 
-// Also supports: JSON, CSV, HTML
-let json_exporter = ConversationExporter::new(ExportOptions {
-    format: ExportFormat::Json,
-    ..Default::default()
-});
+let markdown = ConversationExporter::new(options).export(&conversation)?;
+assert!(!markdown.contains("ana@example.com"));
+
+// Also: ExportFormat::Json, Csv, Html...
+let options = ExportOptions::default().with_format(ExportFormat::Json);
+let json = ConversationExporter::new(options).export(&conversation)?;
 ```
 
 ### Benchmarking
@@ -1325,29 +1410,28 @@ let json_exporter = ConversationExporter::new(ExportOptions {
 Run performance benchmarks:
 
 ```rust
-use ai_assistant::{run_all_benchmarks, BenchmarkConfig, compare_results};
+use ai_assistant::{compare_results, run_all_benchmarks, BenchmarkConfig};
 
-let config = BenchmarkConfig {
-    warmup_iterations: 5,
-    iterations: 100,
-    ..Default::default()
-};
+let config = BenchmarkConfig::default()
+    .with_warmup_iterations(5)
+    .with_iterations(100);
 
-let suite = run_all_benchmarks(config);
+let baseline = run_all_benchmarks(config.clone());
 
-println!("{}", suite.summary());
-for result in &suite.results {
-    println!("{}: mean={:.2}ms, p95={:.2}ms, p99={:.2}ms",
-        result.name,
-        result.stats.mean_ms,
-        result.stats.p95_ms,
-        result.stats.p99_ms
+println!("{}", baseline.summary());
+for result in &baseline.results {
+    println!(
+        "{}: mean={:.2}ms, p95={:.2}ms, p99={:.2}ms",
+        result.name, result.stats.mean_ms, result.stats.p95_ms, result.stats.p99_ms
     );
 }
 
-// Compare two benchmark runs
-let comparison = compare_results(&baseline, &current);
-println!("Regression: {}", comparison.has_regression);
+// Compare the same benchmark in two runs: positive is faster
+let current = run_all_benchmarks(config);
+for (before, now) in baseline.results.iter().zip(&current.results) {
+    let comparison = compare_results(before, now);
+    println!("{}: {:+.1}%", before.name, comparison.mean_speedup_percent);
+}
 ```
 
 Built-in benchmarks: token estimation, entity extraction, quality analysis, language detection, sentiment analysis, topic detection.
@@ -1401,8 +1485,12 @@ let registry = create_registry_with_discovery(&config);
 Automatic retry with exponential backoff:
 
 ```rust
-use ai_assistant::{RetryConfig, CircuitBreaker, ResilientExecutor};
+use ai_assistant::{CircuitBreaker, ResilientExecutor, RetryConfig};
 use std::time::Duration;
+
+fn api_call() -> Result<String, std::io::Error> {
+    Ok("answer".to_string()) // your request
+}
 
 // Circuit breaker for cascading failure protection
 let breaker = CircuitBreaker::new(5, Duration::from_secs(30));
@@ -1427,7 +1515,7 @@ use ai_assistant::{ProfileManager, ProfileApplicator};
 let manager = ProfileManager::new();
 
 // Available profiles: balanced, creative, precise, coding, conversational, concise, detailed
-let profile = manager.get("coding").unwrap();
+let profile = manager.get_profile("coding").ok_or("no such profile")?;
 println!("Temperature: {}", profile.temperature);
 
 // Generate provider-specific parameters from a profile
@@ -1440,15 +1528,17 @@ println!("OpenAI params: {}", params);
 Reusable prompt templates with variable substitution:
 
 ```rust
-use ai_assistant::{TemplateManager, BuiltinTemplates};
+use ai_assistant::TemplateManager;
+use std::collections::HashMap;
 
 let manager = TemplateManager::with_builtins();
+println!("{:?}", manager.list());
 
-// Available templates: code_review, translation, explain, bug_fix, summarize, api_docs, refactor
-let prompt = manager.render("code_review", &[
-    ("code", "fn main() { ... }"),
-    ("language", "Rust"),
-])?;
+let values = HashMap::from([
+    ("code".to_string(), "fn main() { ... }".to_string()),
+    ("language".to_string(), "Rust".to_string()),
+]);
+let prompt = manager.render("code_review", &values)?;
 ```
 
 ### Streaming Metrics
@@ -1456,17 +1546,18 @@ let prompt = manager.render("code_review", &[
 Track real-time generation metrics:
 
 ```rust
-use ai_assistant::{StreamingMetrics, MetricsConfig};
+use ai_assistant::StreamingMetrics;
 
-let mut metrics = StreamingMetrics::new(MetricsConfig::default());
+let mut metrics = StreamingMetrics::new();
 metrics.start();
 
 // Record tokens as they arrive
-metrics.record_token();
+metrics.record_token("Hello");
 
 let snapshot = metrics.snapshot();
-println!("Tokens/second: {:.1}", snapshot.tokens_per_second);
-println!("Time to first token: {}ms", snapshot.time_to_first_token_ms);
+println!("Tokens so far: {}", snapshot.total_tokens);
+println!("Time to first token: {:?}", snapshot.time_to_first_token);
+println!("Tokens/second: {:?}", snapshot.average_tokens_per_second); // None at first
 ```
 
 ### Function Calling
@@ -1526,6 +1617,8 @@ let context = memory.build_context("Tell me about Rust", 500);
 Intelligent model selection based on task:
 
 ```rust
+use ai_assistant::AiAssistant;
+
 use ai_assistant::{ModelRouter, ModelRequirements, TaskType};
 
 let router = ModelRouter::new();
@@ -1538,7 +1631,8 @@ assert_eq!(task, TaskType::Coding);
 let requirements = ModelRequirements::for_task(TaskType::Coding)
     .with_min_context(8000);
 
-let best = router.select_best(&available_models, &requirements);
+let assistant = AiAssistant::new(); // after `fetch_models`, it has the models there are
+let best = router.select_best(&assistant.available_models, &requirements);
 ```
 
 ### Cost Estimation
@@ -1574,15 +1668,16 @@ if budget.check(0.10).is_exceeded() {
 Cache responses with TTL:
 
 ```rust
-use ai_assistant::{ResponseCache, CacheConfig};
+use ai_assistant::{CacheConfig, ResponseCache};
+use std::time::Duration;
 
-let mut cache = ResponseCache::new(CacheConfig {
-    max_entries: 1000,
-    default_ttl: Duration::from_secs(3600),
-    fuzzy_matching: true,
-    similarity_threshold: 0.85,
-    ..Default::default()
-});
+let mut cache = ResponseCache::new(
+    CacheConfig::default()
+        .with_max_entries(1000)
+        .with_default_ttl(Duration::from_secs(3600))
+        .with_fuzzy_matching(true)
+        .with_similarity_threshold(0.85),
+);
 
 // Cache a response
 cache.put("What is Rust?", "llama-3", "Rust is...", 50, Some("factual"));
@@ -1613,9 +1708,11 @@ let schema = JsonSchema::new("sentiment")
     .with_required("confidence");
 
 // Generate prompt
-let prompt = format!("{}\n{}", user_question, schema.to_prompt());
+let question = "How do they feel? «The delivery was late again.»";
+let prompt = format!("{}\n{}", question, schema.to_prompt());
 
-// Validate response
+// Validate response (the JSON the model gave)
+let json_response = serde_json::json!({ "sentiment": "negative", "confidence": 0.9 });
 let validation = SchemaValidator::validate(&json_response, &schema);
 if !validation.valid {
     println!("Validation errors: {:?}", validation.errors);
@@ -1631,13 +1728,13 @@ let entities = SchemaBuilder::entity_extraction();
 Multi-step task execution:
 
 ```rust
-use ai_assistant::{ReactAgent, AgentConfig, AgentTool, create_builtin_agent_tools};
+use ai_assistant::{create_builtin_agent_tools, AgentConfig, ReactAgent};
 
-let mut agent = ReactAgent::new(AgentConfig {
-    max_steps: 10,
-    verbose: true,
-    ..Default::default()
-});
+let mut agent = ReactAgent::new(
+    AgentConfig::default()
+        .with_max_steps(10)
+        .with_verbose(true),
+);
 
 // Add tools
 for tool in create_builtin_agent_tools() {
@@ -1662,24 +1759,28 @@ if agent.should_stop() {
 Cache embedding vectors:
 
 ```rust
-use ai_assistant::{SharedEmbeddingCache, EmbeddingCacheConfig, cosine_similarity};
+use ai_assistant::{cosine_similarity, EmbeddingCacheConfig, SharedEmbeddingCache};
+use std::time::Duration;
 
-let cache = SharedEmbeddingCache::new(EmbeddingCacheConfig {
-    max_entries: 10000,
-    ttl: Duration::from_secs(86400),
-    ..Default::default()
-});
+let cache = SharedEmbeddingCache::new(
+    EmbeddingCacheConfig::default()
+        .with_max_entries(10_000)
+        .with_ttl(Duration::from_secs(86_400)),
+);
 
 // Cache embeddings
 cache.set("hello world", "text-embedding", vec![0.1, 0.2, 0.3]);
 
 // Retrieve
+let other_embedding = [0.1, 0.2, 0.4];
 if let Some(embedding) = cache.get("hello world", "text-embedding") {
     let similarity = cosine_similarity(&embedding, &other_embedding);
 }
 
 // Stats
-println!("Hit rate: {:.1}%", cache.stats().unwrap().hit_rate() * 100.0);
+if let Some(stats) = cache.stats() {
+    println!("Hit rate: {:.1}%", stats.hit_rate() * 100.0);
+}
 ```
 
 ### Diff Viewer
@@ -1725,6 +1826,9 @@ assistant.send_message("Hello!".to_string(), "");
 For Anthropic:
 
 ```rust
+use ai_assistant::{AiConfig, AiProvider};
+
+let mut config = AiConfig::default();
 config.provider = AiProvider::Anthropic;
 config.api_key = "sk-ant-...".to_string(); // or set ANTHROPIC_API_KEY env var
 config.selected_model = "claude-sonnet-4-5-20250929".to_string();
@@ -1814,9 +1918,7 @@ let client = ReqwestClient::new();
 let config = AiConfig::default();
 
 // Blocking bridge for sync code
-let models = block_on_async(
-    fetch_models_async(&client, &config)
-).unwrap();
+let models = block_on_async(async move { fetch_models_async(&client, &config).await })??;
 
 println!("Found {} models", models.len());
 ```
@@ -1826,19 +1928,13 @@ println!("Found {} models", models.len());
 Expose the assistant as a REST API with OpenAI-compatible endpoints:
 
 ```rust
-use ai_assistant::{AiServer, ServerConfig, ServerEnrichmentConfig};
+use ai_assistant::{AiServer, ServerConfig};
 
-let config = ServerConfig {
-    port: 8090,
-    enrichment: ServerEnrichmentConfig {
-        enable_guardrails: true,
-        enable_rag: true,
-        ..Default::default()
-    },
-    ..Default::default()
-};
+let mut config = ServerConfig::default().with_port(8090);
+config.enrichment.enable_guardrails = true;
+config.enrichment.enable_rag = true;
 let server = AiServer::new(config);
-let handle = server.start_background().unwrap();
+let handle = server.start_background()?;
 println!("Server at {}", handle.url());
 
 // Native endpoints:

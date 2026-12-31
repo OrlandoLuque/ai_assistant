@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v559 (2026-12-31) - V675: los ejemplos de README y de las demas guias no los compilaba nadie (0.2.642)
+
+La puerta miraba solo `GUIDE.md`.
+
+### Que cambia
+
+- Mira tambien README, CONCEPTS y las guias, y los ejemplos que no compilaban estan corregidos.
+- Las definiciones de agente en JSON de los documentos se leen con la comprobacion de campos de verdad.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v558 (2026-12-31) - V674: las pruebas de los agentes no compilaban con el conjunto minimo mas `multi-agent` (0.2.641)
 
 Tres lineas de una prueba de V662 usaban `Arc` sin importarlo. Con `autonomous` el nombre llega de otro sitio, y por eso compilaba con los conjuntos que se miran en local. Lo dijo la matriz de features de CI.

@@ -50,33 +50,38 @@ Document -> Entity Extraction -> Relationship Extraction -> Graph Storage
 The system identifies named entities in your documents:
 
 ```rust
-use ai_assistant::rag_methods::{GraphRagRetriever, GraphRagConfig};
+use ai_assistant::rag_methods::{GraphRagConfig, GraphRagRetriever, LlmGenerate};
 
-let config = GraphRagConfig {
-    max_depth: 2,
-    max_entities: 50,
-    entity_types: vec![
+// Your model
+struct MyModel;
+impl LlmGenerate for MyModel {
+    fn generate(&self, _prompt: &str, _max_tokens: usize) -> Result<String, String> {
+        Ok("SHIP: Aurora MR\nMANUFACTURER: Roberts Space Industries".to_string())
+    }
+    fn model_name(&self) -> &str {
+        "my-model"
+    }
+}
+
+let config = GraphRagConfig::default()
+    .with_max_depth(2)
+    .with_max_entities(50)
+    .with_entity_types(vec![
         "SHIP".into(),
         "MANUFACTURER".into(),
         "COMPONENT".into(),
         "LOCATION".into(),
-    ],
-};
-
+    ]);
 let retriever = GraphRagRetriever::new(config);
 
 // Extract entities from text
-let result = retriever.extract_entities(
-    "The Aurora MR is manufactured by Roberts Space Industries (RSI).
-     It has a quantum drive and twin S1 weapon hardpoints.",
-    &llm,
+let found = retriever.extract_entities(
+    "The Aurora MR is manufactured by Roberts Space Industries (RSI).",
+    &MyModel,
 )?;
-
-// Result:
-// Entity { name: "Aurora MR", type: "SHIP" }
-// Entity { name: "Roberts Space Industries", type: "MANUFACTURER" }
-// Entity { name: "RSI", type: "MANUFACTURER" }
-// Entity { name: "quantum drive", type: "COMPONENT" }
+for entity in &found.result {
+    println!("{} ({})", entity.name, entity.entity_type);
+}
 ```
 
 #### 1.2 Relationship Extraction
@@ -103,21 +108,23 @@ Relationship types include:
 Entities and relationships are stored in a graph structure:
 
 ```rust
+use ai_assistant::rag_methods::{GraphEntity, Relationship};
+
 pub trait GraphDatabase {
     /// Add entity to graph
-    fn add_entity(&mut self, entity: &Entity) -> Result<(), String>;
+    fn add_entity(&mut self, entity: &GraphEntity) -> Result<(), String>;
 
     /// Add relationship between entities
     fn add_relationship(&mut self, relationship: &Relationship) -> Result<(), String>;
 
     /// Find entities matching text
-    fn find_entities(&self, text: &str) -> Result<Vec<Entity>, String>;
+    fn find_entities(&self, text: &str) -> Result<Vec<GraphEntity>, String>;
 
     /// Get relationships for an entity (with depth limit)
     fn get_relationships(&self, entity: &str, max_depth: usize) -> Result<Vec<Relationship>, String>;
 
     /// Get entities related to a given entity
-    fn get_related_entities(&self, entity: &str, max_depth: usize) -> Result<Vec<Entity>, String>;
+    fn get_related_entities(&self, entity: &str, max_depth: usize) -> Result<Vec<GraphEntity>, String>;
 }
 ```
 
@@ -196,12 +203,11 @@ The `ai_assistant` crate includes a complete `knowledge_graph` module for buildi
 
 ```rust
 use ai_assistant::{
-    KnowledgeGraph, KnowledgeGraphConfig, KnowledgeGraphBuilder,
-    PatternEntityExtractor, KGEntityType, KGEntityExtractor,
+    KGEntityType, KnowledgeGraphBuilder, PatternEntityExtractor,
 };
 
 // 1. Create a knowledge graph with pre-configured Star Citizen entities
-let graph = KnowledgeGraphBuilder::new()
+let mut graph = KnowledgeGraphBuilder::new()
     .with_star_citizen_entities()  // Pre-populated manufacturers
     .add_entity("Aurora MR", KGEntityType::Product)
     .add_entity("Stanton", KGEntityType::Location)
@@ -235,17 +241,16 @@ for chunk in &query_result.chunks {
 ### Using with RagPipeline (GraphCallback)
 
 ```rust
-use ai_assistant::{KnowledgeGraph, KnowledgeGraphCallback};
+use ai_assistant::rag_pipeline::GraphCallback;
+use ai_assistant::{KGEntityType, KnowledgeGraph, KnowledgeGraphConfig, PatternEntityExtractor};
 
 // Create graph and extractor
 let graph = KnowledgeGraph::open("knowledge.db", KnowledgeGraphConfig::default())?;
-let extractor = PatternEntityExtractor::new()...;
+let extractor = PatternEntityExtractor::new().add_entity("Aegis", KGEntityType::Organization);
 
-// Get GraphCallback for RagPipeline integration
+// What `RagPipeline::process` takes as its last argument: Some(&callback)
 let callback = graph.as_graph_callback(&extractor);
-
-// Use with RagPipeline
-pipeline.with_graph_callback(callback);
+let related = callback.get_related("Aegis", 2)?;
 ```
 
 ### LLM-Based Entity Extraction
@@ -253,37 +258,32 @@ pipeline.with_graph_callback(callback);
 For higher accuracy, use the LLM-based extractor:
 
 ```rust
-use ai_assistant::LlmEntityExtractor;
+use ai_assistant::{KGEntityType, KnowledgeGraphBuilder, LlmEntityExtractor};
 
-// LLM function: (system_prompt, user_prompt) -> response
-let llm_fn = |system: &str, user: &str| -> Result<String> {
-    // Call your LLM here
-    llm_client.generate(system, user)
-};
+// (system_prompt, user_prompt) -> response
+let ask = |_system: &str, _user: &str| Ok(r#"{"entities": [], "relations": []}"#.to_string());
 
-let extractor = LlmEntityExtractor::new(llm_fn)
-    .with_entity_types(vec![
-        KGEntityType::Organization,
-        KGEntityType::Product,
-    ]);
+let extractor = LlmEntityExtractor::new(ask)
+    .with_entity_types(vec![KGEntityType::Organization, KGEntityType::Product]);
 
 // The extractor uses a structured prompt to extract entities and relations
-graph.index_document("doc_id", content, &extractor)?;
+let mut graph = KnowledgeGraphBuilder::new().build_in_memory()?;
+graph.index_document("doc_id", "Aegis Dynamics manufactures the Sabre.", &extractor)?;
 ```
 
 ### Configuration Options
 
 ```rust
-let config = KnowledgeGraphConfig {
-    max_traversal_depth: 2,        // How deep to traverse relations
-    max_entities_per_query: 50,    // Max entities returned per query
-    max_chunks_per_entity: 5,      // Max chunks per entity
-    min_relation_confidence: 0.5,  // Filter low-confidence relations
-    chunk_size: 1000,              // Document chunk size
-    chunk_overlap: 200,            // Overlap between chunks
-    resolve_aliases: true,         // Enable alias resolution
-    ..Default::default()
-};
+use ai_assistant::KnowledgeGraphConfig;
+
+let config = KnowledgeGraphConfig::default()
+    .with_max_traversal_depth(2) // How deep to traverse relations
+    .with_max_entities_per_query(50) // Max entities returned per query
+    .with_max_chunks_per_entity(5) // Max chunks per entity
+    .with_min_relation_confidence(0.5) // Filter low-confidence relations
+    .with_chunk_size(1000) // Document chunk size
+    .with_chunk_overlap(200) // Overlap between chunks
+    .with_resolve_aliases(true); // Enable alias resolution
 ```
 
 ## Legacy Implementation Example
@@ -291,72 +291,43 @@ let config = KnowledgeGraphConfig {
 ### Basic Graph RAG Setup
 
 ```rust
-use ai_assistant::rag::RagConfig;
-use ai_assistant::rag_tiers::RagTier;
-use ai_assistant::knowledge_graph::Entity;
-use ai_assistant::rag_methods::{GraphRagRetriever, GraphRagConfig, Relationship};
+use ai_assistant::rag_methods::{GraphDatabase, GraphRagRetriever, LlmGenerate, Relationship};
 
-// 1. Configure RAG with Graph tier
-let config = RagConfig::with_tier(RagTier::Graph)
-    .with_max_chunks(20)
-    .with_max_calls(10);
-
-// Check requirements
-let reqs = config.check_requirements();
-// Will include RagRequirement::GraphDatabase
-
-// 2. Create graph retriever
-let graph_config = GraphRagConfig {
-    max_depth: 2,
-    max_entities: 30,
-    entity_types: vec!["SHIP".into(), "MANUFACTURER".into()],
-};
-let retriever = GraphRagRetriever::new(graph_config);
-
-// 3. During indexing: extract entities from each document
-for doc in documents {
-    let entities = retriever.extract_entities(&doc.content, &llm)?;
-
-    for entity in entities.result {
-        graph_db.add_entity(&entity)?;
+// Index: the entities of each document, and the relationships you find between them
+fn index(
+    text: &str,
+    relationships: &[Relationship],
+    retriever: &GraphRagRetriever,
+    graph: &mut impl GraphDatabase,
+    llm: &impl LlmGenerate,
+) -> Result<(), String> {
+    for entity in retriever.extract_entities(text, llm)?.result {
+        graph.add_entity(&entity)?;
     }
-
-    // Extract relationships (would need additional LLM call)
-    let relationships = extract_relationships(&doc.content, &entities.result, &llm)?;
-
-    for rel in relationships {
-        graph_db.add_relationship(&rel)?;
+    for relationship in relationships {
+        graph.add_relationship(relationship)?;
     }
+    Ok(())
 }
 
-// 4. At query time: use graph for retrieval
-fn query_with_graph(query: &str, graph_db: &impl GraphDatabase, llm: &impl LlmGenerate) -> Vec<String> {
-    // Extract entities from query
-    let query_entities = retriever.extract_entities(query, llm)?;
-
-    let mut context_chunks = Vec::new();
-
-    for entity in query_entities.result {
-        // Find in graph
-        if let Ok(found) = graph_db.find_entities(&entity.name) {
-            for e in found {
-                // Get related entities
-                let related = graph_db.get_related_entities(&e.name, 2)?;
-
-                // Get relationships
-                let rels = graph_db.get_relationships(&e.name, 2)?;
-
-                // Build context from relationships
-                for rel in rels {
-                    if let Some(chunk) = &rel.source_chunk {
-                        context_chunks.push(chunk.clone());
-                    }
-                }
+// Query: from the entities of the question to the texts that relate them
+fn query_with_graph(
+    query: &str,
+    retriever: &GraphRagRetriever,
+    graph: &impl GraphDatabase,
+    llm: &impl LlmGenerate,
+) -> Result<Vec<String>, String> {
+    let mut chunks = Vec::new();
+    for asked in retriever.extract_entities(query, llm)?.result {
+        for found in graph.find_entities(&asked.name)? {
+            for relationship in graph.get_relationships(&found.name, 2)? {
+                chunks.extend(relationship.source_chunk);
             }
         }
     }
-
-    context_chunks
+    chunks.sort();
+    chunks.dedup();
+    Ok(chunks)
 }
 ```
 
@@ -468,15 +439,20 @@ Debug output shows:
 Graph RAG works best combined with traditional retrieval:
 
 ```rust
+use ai_assistant::rag_methods::{RrfFusion, ScoredItem};
+
 // 1. Traditional semantic search for direct matches
-let semantic_results = semantic_search(query)?;
+let semantic = vec![
+    ScoredItem::new("The Aurora MR is a starter ship".to_string(), 0.91),
+    ScoredItem::new("RSI makes the Aurora".to_string(), 0.74),
+];
 
 // 2. Graph traversal for related context
-let graph_results = graph_search(query)?;
+let graph = vec![ScoredItem::new("RSI makes the Aurora".to_string(), 1.0)];
 
-// 3. Fuse results using RRF
-let fusion = RrfFusion::new();
-let combined = fusion.fuse(vec![semantic_results, graph_results]);
+// 3. Fuse results using RRF: what both found goes first
+let fused = RrfFusion::new().fuse_strings(vec![semantic, graph]);
+assert_eq!(fused.result[0].item, "RSI makes the Aurora");
 ```
 
 ## Entity Types for Common Domains

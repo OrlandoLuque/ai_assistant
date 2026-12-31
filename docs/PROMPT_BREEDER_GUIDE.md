@@ -19,43 +19,37 @@ added to the dependency graph.
 
 ```rust
 use ai_assistant::{
-    BreederLedger, BreederLlmClient, CompositeEvaluator, EvalDataset,
-    EvalExample, FitnessObjective, MockLlmClient, PromptBreeder,
-    PromptBreederConfig, SeedSource,
+    BreederLlmClient, EvalDataset, EvalExample, ExactMatchEvaluator, MockLlmClient,
+    PromptBreeder, PromptBreederConfig, SeedSource,
 };
 use std::sync::Arc;
 
-// 1. Config — 19 axes; at minimum the fingerprint + task description.
+// 1. Config: at minimum the model it is for and the task.
 let mut cfg = PromptBreederConfig::new("ollama", "mistral:7b");
 cfg.task_description = "Sort a list of integers ascending".into();
 cfg.population_size = 8;
-cfg.num_generations = 5;
+cfg.generations = 5;
 cfg.seed_source = SeedSource::Manual(vec![
     ("Sort this list ascending: {input}".into(), "Rewrite to be clearer:".into()),
     ("Return the sorted version of: {input}".into(), "Tighten the wording:".into()),
 ]);
-cfg.fitness_objective = FitnessObjective::Maximize;
 
 // 2. Tiny eval dataset.
-let dataset = EvalDataset::from_examples(vec![
-    EvalExample::new("[3,1,2]", "[1,2,3]"),
-    EvalExample::new("[9,0,4]", "[0,4,9]"),
+let dataset = EvalDataset::new(vec![
+    EvalExample::new("one", "[3,1,2]").with_expected("[1,2,3]"),
+    EvalExample::new("two", "[9,0,4]").with_expected("[0,4,9]"),
 ]);
 
 // 3. LLM — real provider or mock.
 let llm: Arc<dyn BreederLlmClient> =
     Arc::new(MockLlmClient::returning("[1,2,3]"));
 
-// 4. Fitness evaluator — ExactMatch against expected_output.
-let evaluator = Arc::new(
-    CompositeEvaluator::new()
-        .with_exact_match(1.0),
-);
+// 4. Fitness evaluator: the answer is the expected one, or it is not.
+let evaluator = Arc::new(ExactMatchEvaluator);
 
 // 5. Run.
-let ledger = BreederLedger::in_memory();
-let mut breeder = PromptBreeder::new(cfg, llm, evaluator, dataset, ledger);
-let outcome = breeder.run().unwrap();
+let breeder = PromptBreeder::new(cfg, evaluator, dataset)?.with_llm(llm);
+let outcome = breeder.run()?;
 
 println!("best: {} @ fitness {:.4}",
     outcome.best_unit.as_ref().map(|u| u.id.as_str()).unwrap_or("-"),

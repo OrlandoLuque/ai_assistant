@@ -1005,23 +1005,31 @@ Returns a `FeatureFlagAnalysis` JSON with active flags, unnecessary flags, missi
 ### ContextMode
 
 ```rust
+use ai_assistant::{AiAssistant, ContextMode};
+
+let mut assistant = AiAssistant::new();
 assistant.set_context_mode(ContextMode::FreshContext);
+assert_eq!(assistant.context_mode(), ContextMode::FreshContext);
 assistant.set_context_mode(ContextMode::Conversation);
-let mode = assistant.context_mode(); // ContextMode
 ```
 
 ### FreshContext Advisor
 
 ```rust
-let status: FreshContextStatus = assistant.fresh_context_status(has_graph: bool);
-// status.mode: ContextMode
-// status.rag_available: bool
-// status.sources_indexed: usize
-// status.graph_available: bool
-// status.memory_available: bool
-// status.available_knowledge_tokens: usize
-// status.warnings: Vec<FreshContextWarning>
-// status.effectiveness: FreshContextEffectiveness
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+let has_graph = false; // whether your application gives it a knowledge graph
+let status = assistant.fresh_context_status(has_graph);
+
+println!("mode: {:?}", status.mode);
+println!("rag: {}, {} source(s)", status.rag_available, status.sources_indexed);
+println!("graph: {}, memory: {}", status.graph_available, status.memory_available);
+println!("tokens for knowledge: {}", status.available_knowledge_tokens);
+println!("effectiveness: {:?}", status.effectiveness);
+for warning in &status.warnings {
+    println!("warning: {warning:?}");
+}
 ```
 
 **Warning variants**: `NoRag`, `NoSourcesIndexed`, `NoGraph`, `NoMemory`, `SmallBudget(usize)`
@@ -1031,12 +1039,19 @@ let status: FreshContextStatus = assistant.fresh_context_status(has_graph: bool)
 ### Memory API
 
 ```rust
+use ai_assistant::memory::MemoryConfig;
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
 assistant.enable_memory(MemoryConfig::default());
+assert!(assistant.has_memory());
+assert!(assistant.memory_manager().is_some()); // and memory_manager_mut()
+
+let max_tokens = 500;
+let context: String = assistant.build_memory_context("What did we decide?", max_tokens);
+
 assistant.disable_memory();
-assistant.has_memory() -> bool;
-assistant.memory_manager() -> Option<&MemoryManager>;
-assistant.memory_manager_mut() -> Option<&mut MemoryManager>;
-assistant.build_memory_context(query: &str, max_tokens: usize) -> String;
+assert!(!assistant.has_memory());
 ```
 
 ---

@@ -10542,39 +10542,43 @@ println!("Selected: {}", outcome.selected_arm);
 
 ## 140. MCP Configuration & Evaluation Tools
 
-The MCP protocol exposes 12 additional tools for runtime configuration management and benchmark evaluation.
+Twelve MCP tools to look at the configuration and to run an evaluation from a client.
 
 ### Configuration Tools (6)
 
+`register_config_tools(&mut server, config, allow_writes)`:
+
 | Tool | Description |
 |------|-------------|
-| `get_provider_config` | Read the current configuration for a specific provider |
-| `set_provider_config` | Update provider URL, API key, or model settings (requires write permission) |
-| `list_providers_config` | List all configured providers with their URLs and active status |
-| `validate_config` | Validate configuration consistency (missing API keys, unreachable URLs) |
-| `get_provider_url` | Get the endpoint URL for a given provider |
-| `can_write_provider_config` | Check whether config writes are allowed (security gate) |
+| `config.get` | Read the current configuration |
+| `config.set` | Change one field: `model`, `temperature`, `max_history`, `provider` or the URL of a local provider. Never an API key |
+| `config.list_providers` | The providers, with their URL and whether they are in the cloud |
+| `config.validate` | Values out of range, no model chosen, a cloud provider without a key. It connects to nothing |
+| `config.get_provider_url` | The URL of one provider |
+| `config.can_write` | Whether `config.set` is allowed |
 
 ### Evaluation Tools (6)
 
+`register_eval_tools(&mut server, generator)`, where `generator` is your call to the model:
+
 | Tool | Description |
 |------|-------------|
-| `list_eval_suites` | List all available benchmark suites with descriptions |
-| `create_eval_dataset` | Create a new evaluation dataset from provided examples |
-| `run_eval_suite` | Execute a benchmark suite against a model with configurable parameters |
-| `get_eval_result` | Retrieve the result of a completed evaluation run |
-| `compare_eval_results` | Compare results from multiple evaluation runs in a matrix view |
-| `generate_eval_report` | Generate a formatted Markdown report from evaluation results |
+| `eval.list_suites` | The kinds of suite the crate knows, with a description |
+| `eval.create_dataset` | Creates a dataset of **placeholder** questions (`Sample question 1`, always answered by A). It tests the wiring, not a model |
+| `eval.run` | Runs the model over a dataset created before |
+| `eval.get_result` | The result of a run |
+| `eval.compare` | Compares two or more runs |
+| `eval.report` | A report of one or more runs, as JSON |
+
+A score over the placeholder questions says nothing about the model. To measure one, build a
+`BenchmarkDataset` with your problems in Rust, or load a public one (see the evaluation sections).
 
 ### Usage via MCP
 
 ```json
 {
   "method": "tools/call",
-  "params": {
-    "name": "list_providers_config",
-    "arguments": {}
-  }
+  "params": { "name": "config.list_providers", "arguments": {} }
 }
 ```
 
@@ -10582,21 +10586,19 @@ The MCP protocol exposes 12 additional tools for runtime configuration managemen
 {
   "method": "tools/call",
   "params": {
-    "name": "run_eval_suite",
-    "arguments": {
-      "suite": "human_eval",
-      "model": "llama3",
-      "num_samples": 20
-    }
+    "name": "eval.run",
+    "arguments": { "dataset": "wiring-test", "model_name": "llama3" }
   }
 }
 ```
 
 ### Security
 
-Configuration write tools require the `allow_writes` flag to be enabled in the MCP server configuration. Read-only tools are always available.
+`config.set` answers with an error unless `allow_writes` is true. In `ai_mcp_server` that is
+`--allow-config-writes`, and it is off by default; that program publishes the configuration
+tools and not the evaluation ones.
 
-**Feature flags**: `full` (config tools), `eval-suite` (eval tools)
+**Feature flags**: `tools` (config tools), `eval-suite` (eval tools)
 
 ---
 

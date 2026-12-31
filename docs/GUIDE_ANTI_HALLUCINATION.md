@@ -280,40 +280,31 @@ The Moon is the Earth's only natural satellite.
 The anti-hallucination pipeline is configured via `AntiHallucinationConfig`:
 
 ```rust
-pub struct AntiHallucinationConfig {
-    /// Master switch for the pipeline (default: false)
-    pub enabled: bool,
+use ai_assistant::anti_hallucination::{AntiHallucinationConfig, UngroundedClaimStrategy};
 
-    /// Strategy for ungrounded claims (default: Mark)
-    pub ungrounded_strategy: UngroundedClaimStrategy,
+// Every field, with its default
+let config = AntiHallucinationConfig::default();
 
-    /// Enable abstention -- refuse to answer on low confidence (default: false)
-    pub abstention_enabled: bool,
-
-    /// Confidence threshold below which the model refuses to answer (default: 0.3)
-    pub abstention_threshold: f64,
-
-    /// Enable confidence scoring on responses (default: true)
-    pub confidence_scoring_enabled: bool,
-
-    /// Auto-adjust temperature for factual queries (default: false)
-    pub auto_temperature_enabled: bool,
-
-    /// Temperature to use for factual queries (default: 0.3)
-    pub factual_query_temperature: f32,
-
-    /// Format string for the [unverified] marker (default: "[unverified] {}")
-    pub mark_format: String,
-
-    /// Minimum confidence score to include a claim in output (default: 0.3)
-    pub min_confidence_for_output: f64,
-
-    /// Maximum additional LLM calls allowed for verification (default: 5)
-    pub max_extra_llm_calls: usize,
-
-    /// Custom message when the model abstains (optional)
-    pub abstention_message: Option<String>,
-}
+// Master switch for the pipeline
+assert!(!config.enabled);
+// What to do with a claim the context does not support
+assert_eq!(config.ungrounded_strategy, UngroundedClaimStrategy::Mark);
+// Refuse to answer when the confidence is below the threshold
+assert!(!config.abstention_enabled);
+assert_eq!(config.abstention_threshold, 0.3);
+// Your message for that case; without one, a default is used
+assert_eq!(config.abstention_message, None);
+// Score the confidence of each answer
+assert!(config.confidence_scoring_enabled);
+// Lower the temperature for factual questions, and to how much
+assert!(!config.auto_temperature_enabled);
+assert_eq!(config.factual_query_temperature, 0.3);
+// How a claim is marked
+assert_eq!(config.mark_format, "[unverified] {}");
+// Confidence below which a claim does not count as supported
+assert_eq!(config.min_confidence_for_output, 0.3);
+// For whoever makes the extra calls to a model; `process` makes none
+assert_eq!(config.max_extra_llm_calls, 5);
 ```
 
 ### Key Design Decisions
@@ -443,11 +434,14 @@ engine sends a *Supported / Contradicted / Unsupported* prompt
 to the model and uses its verdict.
 
 ```rust
-let cove_engine = ChainOfVerification::new(cove_config)
-    .with_llm_verifier(|prompt: &str| -> Option<String> {
-        // Call your LLM here. Return the response, or None on timeout.
-        my_llm_client.complete(prompt).ok()
-    });
+use ai_assistant::{ChainOfVerification, CoVeConfig};
+
+// Call your model here. Return its answer, or None when it gave none.
+fn ask(_prompt: &str) -> Option<String> {
+    Some("Supported".to_string())
+}
+
+let cove = ChainOfVerification::new(CoVeConfig::default()).with_llm_verifier(ask);
 ```
 
 `ai_cli verify --cove --knowledge <file>` wires this for you and
@@ -494,6 +488,8 @@ They are designed to be used in both runtime and CI/CD contexts.
 ### Production Defaults
 
 ```rust
+use ai_assistant::QualityGateRunner;
+
 let gates = QualityGateRunner::production_defaults();
 ```
 
@@ -705,6 +701,8 @@ Balanced configuration for production workloads:
 - Max extra LLM calls: 5
 
 ```rust
+use ai_assistant::anti_hallucination::AntiHallucinationConfig;
+
 let config = AntiHallucinationConfig::production();
 ```
 
@@ -720,6 +718,8 @@ It does not turn on the scorer, CoVe or the gates: those have `strict()` of thei
 (`CoVeConfig`, `QualityGateRunner`).
 
 ```rust
+use ai_assistant::anti_hallucination::AntiHallucinationConfig;
+
 let config = AntiHallucinationConfig::strict();
 ```
 
@@ -731,12 +731,16 @@ Minimal verification for low-stakes or development use:
 - Minimum confidence of a claim: 0.1
 
 ```rust
+use ai_assistant::anti_hallucination::AntiHallucinationConfig;
+
 let config = AntiHallucinationConfig::permissive();
 ```
 
 ### Quality Gate Preset
 
 ```rust
+use ai_assistant::QualityGateRunner;
+
 let gates = QualityGateRunner::production_defaults();
 // Confidence   < 0.3 -> Fail
 // Faithfulness < 0.7 -> Warn
@@ -806,16 +810,22 @@ Two tools are registered via
 ### Programmatic use
 
 ```rust
+use ai_assistant::eval_benchmarks::cache::BenchmarkCache;
 use ai_assistant::eval_benchmarks::{
     get_loader, run, sweep, default_grid, Objective, RunOptions, report,
 };
 
-let loader = get_loader("truthfulqa").unwrap();
-let path = loader.download(cache.dir_for(loader.name())?)?;
+fn my_llm_call(_prompt: &str) -> Result<String, String> {
+    Ok("your model's answer".to_string())
+}
+
+let cache = BenchmarkCache::default_root();
+let loader = get_loader("truthfulqa").ok_or("no such dataset")?;
+let path = loader.download(&cache.dir_for(loader.name())?)?;
 let samples = loader.load(&path, Some(100))?;
 
 let r = run(loader.name(), &samples, &RunOptions::default(), |prompt| {
-    my_llm_call(prompt) // Result<String, String>
+    my_llm_call(prompt)
 });
 
 println!("{}", report::to_text(&r));

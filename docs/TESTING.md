@@ -416,7 +416,7 @@ mod tests {
 
 ### Harness Test Pattern
 
-```rust
+```text
 fn tests_my_category() -> CategoryResult {
     println!("\n{}", bold(&cyan("▶ My Category")));
     let mut results = Vec::new();
@@ -432,7 +432,7 @@ fn tests_my_category() -> CategoryResult {
 ```
 
 Then register in `all_categories()`:
-```rust
+```text
 ("my_category", tests_my_category),
 ```
 

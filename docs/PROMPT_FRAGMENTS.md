@@ -84,11 +84,15 @@ let prompt: String = PromptBuilder::new()
 ### `PromptBuilder`
 
 ```rust
-PromptBuilder::new()
-    .with_preset(PromptPreset::AgenticLoop)   // seed from preset
-    .add_fragment(my_fragment)                 // append / override by key
-    .remove_fragment("some_key")               // drop by key
-    .build(&ctx)                               // String
+use ai_assistant::prompt_fragments::catalog;
+use ai_assistant::{PromptBuilder, PromptContext, PromptPreset};
+
+let ctx = PromptContext::default();
+let prompt: String = PromptBuilder::new()
+    .with_preset(PromptPreset::AgenticLoop) // seed from preset
+    .add_fragment(catalog::gdpr_eu_notice()) // append / override by key
+    .remove_fragment("windows_shell_note") // drop by key
+    .build(&ctx);
 ```
 
 `build` is infallible. `build_with_trace` returns `(String, Vec<AppliedFragment>)`.
@@ -98,12 +102,15 @@ PromptBuilder::new()
 All fields are defaultable; builders fill in what you know:
 
 ```rust
-PromptContext::default()
+use ai_assistant::{Platform, PromptContext};
+
+let ctx = PromptContext::default()
     .with_platform(Platform::Linux)
     .with_locale("es")
     .with_region("EU")
     .with_tools(vec!["git".into()])
     .with_custom("experimental", "on");
+assert!(ctx.has_tool("git") && ctx.locale_is("es"));
 ```
 
 Helpers: `ctx.has_tool("git")`, `ctx.locale_is("es")`.
@@ -166,7 +173,9 @@ let frag = PromptFragment::new(
 Or for unconditional fragments:
 
 ```rust
-PromptFragment::always("k", "text", FragmentCategory::Style, 30);
+use ai_assistant::{FragmentCategory, PromptFragment};
+
+let frag = PromptFragment::always("k", "text", FragmentCategory::Style, 30);
 ```
 
 ## Priority and ordering
@@ -190,9 +199,14 @@ order to surprise other readers of your code.
 ## Introspection with `build_with_trace`
 
 ```rust
+use ai_assistant::{PromptBuilder, PromptContext, PromptPreset};
+
+let ctx = PromptContext::default();
+let builder = PromptBuilder::new().with_preset(PromptPreset::CodeDeveloper);
+
 let (prompt, trace) = builder.build_with_trace(&ctx);
 for applied in &trace {
-    eprintln!("{} [{}] prio={}", applied.key, applied.category, applied.priority);
+    eprintln!("{} [{:?}] prio={}", applied.key, applied.category, applied.priority);
 }
 ```
 
@@ -208,6 +222,10 @@ order it appears in the output. Useful for:
 ### With `AiAssistant`
 
 ```rust
+use ai_assistant::{AiAssistant, PromptBuilder, PromptContext, PromptPreset};
+
+let ctx = PromptContext::default();
+
 let prompt = PromptBuilder::new().with_preset(PromptPreset::AgenticLoop).build(&ctx);
 let assistant = AiAssistant::with_system_prompt(&prompt);
 ```
@@ -218,7 +236,9 @@ let assistant = AiAssistant::with_system_prompt(&prompt);
 branch on it:
 
 ```rust
-PromptFragment::new(
+use ai_assistant::{FragmentCategory, OperationMode, PromptFragment};
+
+let frag = PromptFragment::new(
     "autonomous_guardrails",
     "You are running in autonomous mode. Never escalate privileges without approval.",
     FragmentCategory::Safety,

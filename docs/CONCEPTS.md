@@ -1646,20 +1646,23 @@ Production-quality software must handle errors gracefully. In Rust, `.unwrap()` 
 
 **Lock Poison Recovery**: When a thread panics while holding a `Mutex` or `RwLock`, the lock becomes "poisoned". Instead of panicking on the next access, we recover the inner data:
 ```rust
+let lock = std::sync::RwLock::new(0);
 // Instead of: lock.write().unwrap()
-lock.write().unwrap_or_else(|e| e.into_inner())
+let mut value = lock.write().unwrap_or_else(|e| e.into_inner());
+*value += 1;
 ```
 This allows the program to continue with potentially stale data rather than crashing — appropriate for library code where the caller decides severity.
 
 **NaN-Safe Sorting**: Floating-point numbers include `NaN` (Not a Number), which has no ordering. Sorting with `.partial_cmp().unwrap()` panics if any value is NaN. The safe pattern:
 ```rust
+let mut scores = [0.4, 0.9, 0.1];
 // Instead of: a.partial_cmp(b).unwrap()
-a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+scores.sort_by(|a: &f64, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 ```
 NaN values are treated as equal, preventing panics during sorting operations.
 
 **Infallible Regex**: Regular expressions compiled from hardcoded string literals are known-valid at development time. We use `.expect()` with a descriptive message:
-```rust
+```text
 // Instead of: Regex::new(r"\d+").unwrap()
 Regex::new(r"\d+").expect("valid regex: digits")
 ```
@@ -1667,8 +1670,12 @@ This documents intent while still providing useful panic messages if a pattern i
 
 **Duration Fallback**: `SystemTime::now().duration_since(UNIX_EPOCH)` can theoretically fail if the system clock is before 1970. The safe pattern:
 ```rust
+use std::time::{SystemTime, UNIX_EPOCH};
+
 // Instead of: .duration_since(UNIX_EPOCH).unwrap()
-.duration_since(UNIX_EPOCH).unwrap_or_default()
+let since_1970 = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .unwrap_or_default();
 ```
 Returns zero duration instead of panicking on exotic clock configurations.
 
@@ -3470,6 +3477,8 @@ Why minimization matters for routing:
 **NfaRuleBuilder** — A fluent builder that translates human-readable rules into NFA states and transitions:
 
 ```rust
+use ai_assistant::{NfaRuleBuilder, NfaSymbol};
+
 let nfa = NfaRuleBuilder::new()
     .rule("code_hard")
         .when(NfaSymbol::Domain("code".into()))
@@ -3817,21 +3826,11 @@ There is no single tokenizer that gives every provider's identifiers.
 
 ## 168. MCP Configuration & Evaluation Tools
 
-**The fundamental idea**: The Model Context Protocol (MCP) defines a standard way for AI tools to expose capabilities. The crate provides 12 built-in MCP tools split into two categories: 6 configuration tools for runtime management and 6 evaluation tools for quality assessment.
+**The fundamental idea**: The Model Context Protocol (MCP) defines a standard way for a program to offer its functions to a model. The crate has twelve tools for its own configuration and evaluation, in two groups you register separately.
 
-**Configuration tools** (runtime management):
-- `config_get` / `config_set` — read and modify assistant configuration at runtime
-- `config_search_engine` — configure web search backends (Brave, DuckDuckGo, Serper, Tavily)
-- `model_select` — switch the active model at runtime
-- `provider_list` / `provider_status` — enumerate and check health of configured LLM providers
+**Configuration tools** (`register_config_tools`): `config.get`, `config.set`, `config.list_providers`, `config.validate`, `config.get_provider_url` and `config.can_write`. Writing is refused unless you allow it, and no tool reads or changes an API key.
 
-**Evaluation tools** (quality assessment):
-- `eval_benchmark` — run a benchmark suite and return results
-- `eval_compare` — compare two model responses head-to-head
-- `eval_judge` — LLM-as-judge scoring for a single response
-- `eval_ablation` — run ablation study across feature combinations
-- `eval_subtask` — analyze performance by subtask category
-- `eval_report` — generate a comprehensive evaluation report
+**Evaluation tools** (`register_eval_tools`, with your call to the model): `eval.list_suites`, `eval.create_dataset`, `eval.run`, `eval.get_result`, `eval.compare` and `eval.report`. The datasets created over MCP have placeholder questions: they test the wiring, not a model.
 
 **Related concepts**: [79. MCP v2 Streamable HTTP](#79-mcp-v2-streamable-http-transport), [95. MCP Elicitation](#95-mcp-elicitation), [167. Benchmark Suite Ecosystem](#167-benchmark-suite-ecosystem)
 

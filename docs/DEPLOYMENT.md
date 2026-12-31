@@ -174,30 +174,30 @@ Use `ConfigWatcher` to poll for file changes by modification time.
 ## Server Configuration
 
 ```rust
-use ai_assistant::server::{ServerConfig, AiServer};
+use ai_assistant::server::{AiServer, ServerConfig};
 
-let config = ServerConfig {
-    host: "0.0.0.0".to_string(),    // Bind to all interfaces
-    port: 8090,
-    max_body_size: 1_048_576,        // 1 MB
-    read_timeout_secs: 30,
-    max_headers: 100,                // Anti-abuse: max header count
-    max_header_line: 8192,           // Anti-abuse: max header line length
-    body_read_timeout_ms: 30_000,    // Anti-slowloris
-    max_message_length: 100_000,     // Max chat message chars
-    auth: Default::default(),
-    cors: Default::default(),
-    tls: None,
-};
+let config = ServerConfig::default()
+    .with_host("0.0.0.0") // Bind to all interfaces
+    .with_port(8090)
+    .with_max_body_size(1_048_576) // 1 MB
+    .with_read_timeout_secs(30) // For each read
+    .with_body_read_timeout_ms(30_000) // For the whole body: anti-slowloris
+    .with_max_headers(100) // Anti-abuse: max header count
+    .with_max_header_line(8192) // Anti-abuse: max header line length
+    .with_max_message_length(100_000); // Max chat message chars
 
 let server = AiServer::new(config);
-server.run_blocking(); // Blocks the current thread
+server.run_blocking()?; // Blocks the current thread
 ```
 
 ### Background Mode
 
 ```rust
-let handle = server.start_background();
+use ai_assistant::server::{AiServer, ServerConfig};
+
+let server = AiServer::new(ServerConfig::default());
+let handle = server.start_background()?;
+println!("listening at {}", handle.url());
 // ... do other work ...
 handle.shutdown(); // Graceful shutdown
 ```
@@ -209,14 +209,14 @@ handle.shutdown(); // Graceful shutdown
 The server supports bearer tokens and API keys:
 
 ```rust
-use ai_assistant::server::AuthConfig;
+use ai_assistant::server::{AuthConfig, ServerConfig};
 
-let auth = AuthConfig {
-    enabled: true,
-    bearer_tokens: vec!["my-secret-token".to_string()],
-    api_keys: vec!["api-key-123".to_string()],
-    exempt_paths: vec!["/health".to_string()],
-};
+let auth = AuthConfig::default()
+    .with_enabled(true)
+    .with_bearer_tokens(vec!["my-secret-token".to_string()])
+    .with_api_keys(vec!["api-key-123".to_string()])
+    .with_exempt_paths(vec!["/health".to_string()]);
+let config = ServerConfig::default().with_auth(auth);
 ```
 
 ### Request Examples
@@ -242,17 +242,10 @@ Authentication uses constant-time comparison to prevent timing attacks.
 TLS is configured via the `TlsConfig` struct:
 
 ```rust
-use ai_assistant::server::TlsConfig;
+use ai_assistant::server::{ServerConfig, TlsConfig};
 
-let tls = TlsConfig {
-    cert_path: "/path/to/cert.pem".to_string(),
-    key_path: "/path/to/key.pem".to_string(),
-};
-
-let config = ServerConfig {
-    tls: Some(tls),
-    ..Default::default()
-};
+let tls = TlsConfig::new("/path/to/cert.pem", "/path/to/key.pem");
+let config = ServerConfig::default().with_tls(Some(tls));
 ```
 
 > **TLS runtime** is available via the `server-tls` feature flag:
@@ -365,53 +358,76 @@ The server maintains an in-memory audit log of security-relevant events:
 
 ## Memory Persistence
 
-By default, all memory stores (episodic, procedural, entity) are in-memory. Enable persistence to survive restarts:
+All memory stores (episodic, procedural, entity) are in memory. To survive a restart your application saves them and loads them: nothing here does it on its own.
 
 ### Manual Save/Load
 
 ```rust
-use ai_assistant::advanced_memory::{EpisodicStore, ProceduralStore, EntityStore};
+use ai_assistant::advanced_memory::EpisodicStore;
+use std::path::Path;
+
+let path = Path::new("/app/data/episodic.json");
+let (max_episodes, decay_factor) = (1000, 0.95);
 
 // Save
-let store = EpisodicStore::new();
-store.save_to_file("/app/data/episodic.json")?;
+let store = EpisodicStore::new(max_episodes, decay_factor);
+store.save_to_file(path)?;
 
-// Load
-let store = EpisodicStore::load_from_file("/app/data/episodic.json")?;
+// Load (the limits are not in the file)
+let store = EpisodicStore::load_from_file(path, max_episodes, decay_factor)?;
 ```
 
 ### Compressed Snapshots
 
 ```rust
-// Save compressed (gzip)
-store.save_compressed("/app/data/episodic.json.gz")?;
+use ai_assistant::advanced_memory::EpisodicStore;
+use ai_assistant::AutoPersistenceConfig;
 
-// Load compressed
-let store = EpisodicStore::load_compressed("/app/data/episodic.json.gz")?;
+let store = EpisodicStore::new(1000, 0.95);
+let snapshots = AutoPersistenceConfig::new("/app/data/memory");
+
+// Writes episodic_<seconds>.json.gz
+snapshots.save_compressed("episodic", store.to_json()?.as_bytes())?;
+
+// Load the last one
+if let Some(last) = snapshots.list_snapshots("episodic").last() {
+    let json = String::from_utf8(AutoPersistenceConfig::load_compressed(last)?)?;
+    let mut store = EpisodicStore::new(1000, 0.95);
+    store.from_json(&json)?;
+}
 ```
 
 ### Checksum Verification
 
 ```rust
-// Save with checksum (creates .checksum sidecar file)
-store.save_with_checksum("/app/data/episodic.json")?;
+use ai_assistant::advanced_memory::EpisodicStore;
+use ai_assistant::AutoPersistenceConfig;
+use std::path::Path;
 
-// Load with checksum verification
-let store = EpisodicStore::load_with_checksum("/app/data/episodic.json")?;
+let path = Path::new("/app/data/episodic.json");
+let store = EpisodicStore::new(1000, 0.95);
+
+// Save with checksum (creates a .checksum file beside it)
+AutoPersistenceConfig::save_with_checksum(path, store.to_json()?.as_bytes())?;
+
+// Load: an error when the data is not what was saved
+let json = AutoPersistenceConfig::load_with_checksum(path)?;
 ```
 
-### Auto-Persistence
+### Keeping the last snapshots
 
 ```rust
 use ai_assistant::AutoPersistenceConfig;
 
-let config = AutoPersistenceConfig {
-    base_dir: "/app/data/memory".to_string(),
-    save_interval_secs: 300,    // Save every 5 minutes
-    max_snapshots: 10,          // Keep last 10 snapshots
-    save_on_drop: true,         // Save when the config is dropped
-};
+let mut snapshots = AutoPersistenceConfig::new("/app/data/memory");
+snapshots.max_snapshots = 10;
+
+// After each save: removes the oldest beyond the ten
+snapshots.rotate_snapshots("episodic");
 ```
+
+`AutoPersistenceConfig` also has `save_interval_secs` and `save_on_drop`. They are for your
+application to read: the library starts no timer and saves nothing when the value is dropped.
 
 ---
 

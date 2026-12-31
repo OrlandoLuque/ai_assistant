@@ -145,7 +145,9 @@ cargo build --profile release-protected
 Añade la verificación de integridad al inicio de tu aplicación:
 
 ```rust
-use ai_assistant::binary_integrity::{IntegrityChecker, startup_integrity_check};
+use ai_assistant::binary_integrity::{
+    startup_integrity_check, IntegrityChecker, IntegrityConfig,
+};
 
 fn main() {
     // Opción 1: Verificación simple (usa hash de variable de entorno)

@@ -82,7 +82,7 @@ Uses `Pin<Box<dyn Future<Output = T> + Send + '_>>` — NOT `async-trait` crate.
 
 ### Name collision pattern
 When re-exporting types that conflict across modules, use `as` aliases in lib.rs:
-```rust
+```text
 pub use module_a::Foo as ModuleAFoo;
 pub use module_b::Foo as ModuleBFoo;
 ```

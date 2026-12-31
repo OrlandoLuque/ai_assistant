@@ -192,22 +192,20 @@ consistent type with optional fields for data that not every provider supplies.
 **How**:
 
 ```rust
-pub struct AcademicPaper {
-    pub id: String,
-    pub title: String,
-    pub authors: Vec<Author>,
-    pub abstract_text: Option<String>,
-    pub year: Option<u16>,
-    pub venue: Option<String>,
-    pub doi: Option<String>,
-    pub url: Option<String>,
-    pub pdf_url: Option<String>,
-    pub citation_count: Option<u32>,
-    pub fields_of_study: Vec<String>,
-    pub keywords: Vec<String>,
-    pub source: AcademicSource,
-    pub external_ids: HashMap<String, String>,
-}
+use ai_assistant::academic_search::{AcademicPaper, AcademicSource};
+
+let mut paper = AcademicPaper::new("1706.03762", "Attention Is All You Need", AcademicSource::Arxiv);
+// What the provider gives; the rest stays empty
+paper.year = Some(2017);
+paper.pdf_url = Some("https://arxiv.org/pdf/1706.03762".to_string());
+
+println!("{}: {} author(s)", paper.id, paper.authors.len());
+println!("abstract: {:?}", paper.abstract_text);
+println!("venue: {:?}, doi: {:?}, url: {:?}", paper.venue, paper.doi, paper.url);
+println!("cited {:?} times", paper.citation_count);
+println!("fields: {:?}, keywords: {:?}", paper.fields_of_study, paper.keywords);
+println!("from {:?}, other ids: {:?}", paper.source, paper.external_ids);
+println!("{}", paper.citation_string());
 ```
 
 Key design decisions:
@@ -390,10 +388,15 @@ Generate `.bib` content from entries, or directly from `AcademicPaper` search
 results:
 
 ```rust
+use ai_assistant::academic_search::{AcademicPaper, AcademicSource};
 use ai_assistant::bibtex::BibGenerator;
 
-// From search results
-let papers: Vec<AcademicPaper> = search_results;
+// What a search gave you
+let papers = vec![AcademicPaper::new(
+    "1706.03762",
+    "Attention Is All You Need",
+    AcademicSource::Arxiv,
+)];
 let bib_output = BibGenerator::from_papers(&papers);
 std::fs::write("output.bib", bib_output)?;
 ```

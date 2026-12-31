@@ -417,12 +417,10 @@ It is a different crate with its own documentation; this guide does not describe
 use ai_assistant::{AiAssistant, AiConfig, AiProvider};
 
 fn main() {
-    let config = AiConfig {
-        provider: AiProvider::Ollama,
-        selected_model: "llama3.2:1b".to_string(),
-        ollama_url: "http://localhost:11434".to_string(),
-        ..Default::default()
-    };
+    let config = AiConfig::default()
+        .with_provider(AiProvider::Ollama)
+        .with_selected_model("llama3.2:1b")
+        .with_ollama_url("http://localhost:11434");
 
     let mut assistant = AiAssistant::new();
     assistant.load_config(config);
@@ -457,14 +455,21 @@ fn main() {
 
     println!("Found {} LLM providers:", report.llm_providers.len());
     for provider in &report.llm_providers {
-        println!("  - {}: {} ({})",
-            provider.name, provider.url,
-            if provider.available { "online" } else { "offline" });
+        println!(
+            "  - {}: {} ({} models)",
+            provider.name,
+            provider.url,
+            provider.available_models.len()
+        );
     }
 
-    // Create an assistant with the best detected provider
+    // Create an assistant with the first one that has a model
     let mut assistant = AiAssistant::with_system_prompt("You are helpful.");
-    // ... configure from report ...
+    let ready = |p: &&ai_assistant::butler::DetectedProvider| !p.available_models.is_empty();
+    if let Some(provider) = report.llm_providers.iter().find(ready) {
+        assistant.config.provider = provider.provider_type.clone();
+        assistant.config.selected_model = provider.available_models[0].clone();
+    }
 }
 ```
 
@@ -506,63 +511,64 @@ fn main() {
 
 ```rust
 use ai_assistant::{
-    KnowledgeGraphBuilder, KnowledgeGraphConfig,
-    RagPipeline, RagPipelineConfig,
+    KGEntityType, KnowledgeGraphBuilder, PatternEntityExtractor, RagPipeline, RagPipelineConfig,
+    RagTier, RagTierConfig,
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build a knowledge graph from documents
-    let config = KnowledgeGraphConfig::default();
-    let mut graph = KnowledgeGraphBuilder::new(config).build();
+    let mut graph = KnowledgeGraphBuilder::new().build_in_memory()?;
+    let extractor = PatternEntityExtractor::new()
+        .add_entity("Rust", KGEntityType::Product)
+        .add_entity("Tokio", KGEntityType::Product);
+    graph.index_document("rust-book", "Rust uses ownership with borrowing.", &extractor)?;
+    graph.index_document("async-guide", "Tokio is an async runtime for Rust.", &extractor)?;
 
-    // Add documents
-    graph.add_document("rust-book", "Rust uses ownership with borrowing...");
-    graph.add_document("async-guide", "Tokio is an async runtime for Rust...");
+    let found = graph.query("What is Tokio?", &extractor)?;
+    println!("{} chunk(s) about it", found.chunks.len());
 
-    // Configure the RAG pipeline (5 tiers: Self-RAG, CRAG, Graph RAG, RAPTOR, Agentic)
-    let rag_config = RagPipelineConfig {
-        chunk_size: 512,
-        chunk_overlap: 64,
-        ..Default::default()
-    };
+    // Choose how much work each question gets, and see what it needs from you
+    let tier = RagTierConfig::with_tier(RagTier::Graph).with_max_chunks(10);
+    println!("It needs: {:?}", tier.check_requirements());
 
-    let pipeline = RagPipeline::new(rag_config);
-    println!("RAG pipeline ready with {} tiers", pipeline.tier_count());
+    let pipeline = RagPipeline::with_config(RagPipelineConfig::default().with_rag_config(tier));
+    println!("Tier: {}", pipeline.config().rag_config.tier.display_name());
+    Ok(())
 }
 ```
 
 ### Streaming with Backpressure
 
 ```rust
-use std::time::Duration;
 use ai_assistant::{BackpressureStream, StreamingConfig};
+use std::time::Duration;
 
 fn main() {
-    let config = StreamingConfig {
-        buffer_size: 4096,
-        high_water_mark: 3072,
-        low_water_mark: 1024,
-        backpressure_timeout: Duration::from_secs(5),
-        chunk_size: 64,
-        auto_chunk: true,
-    };
+    let config = StreamingConfig::default()
+        .with_buffer_size(4096)
+        .with_high_water_mark(3072)
+        .with_low_water_mark(1024)
+        .with_backpressure_timeout(Duration::from_secs(5));
 
     let stream = BackpressureStream::<String>::new(config);
     let producer = stream.producer();
     let consumer = stream.consumer();
 
     // Producer thread sends tokens
-    std::thread::spawn(move || {
-        producer.send("Hello ".to_string()).unwrap();
-        producer.send("streaming ".to_string()).unwrap();
-        producer.send("world!".to_string()).unwrap();
-        producer.finish();
+    let sender = std::thread::spawn(move || {
+        for token in ["Hello ", "streaming ", "world!"] {
+            if producer.send(token.to_string()).is_err() {
+                break; // nobody took them in time, or the stream was closed
+            }
+        }
+        producer.close();
     });
 
     // Consumer reads tokens as they arrive
     while let Some(chunk) = consumer.recv() {
         print!("{}", chunk);
     }
+    let _ = sender.join();
 
     let metrics = stream.metrics();
     println!("\nChunks: {}, Bytes: {}", metrics.chunks_produced, metrics.bytes_produced);
@@ -684,6 +690,10 @@ println!("Effectiveness: {:?}", status.effectiveness);
 ### Adding Memory to FreshContext
 
 ```rust
+use ai_assistant::AiAssistant;
+
+let mut assistant = AiAssistant::new();
+
 use ai_assistant::memory::MemoryConfig;
 
 // Enable memory for session awareness

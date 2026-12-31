@@ -227,9 +227,18 @@ surprised silently.
 `AiProvider` has three variants that carry data:
 
 ```rust
-OpenAICompatible { base_url: String }
-Bedrock { region: String }
-AzureOpenAI { endpoint: String, deployment: String }
+use ai_assistant::AiProvider;
+
+let own_server = AiProvider::OpenAICompatible {
+    base_url: "http://my-server:8000".to_string(),
+};
+let bedrock = AiProvider::Bedrock {
+    region: "eu-west-1".to_string(),
+};
+let azure = AiProvider::AzureOpenAI {
+    endpoint: "https://my-resource.openai.azure.com".to_string(),
+    deployment: "my-deployment".to_string(),
+};
 ```
 
 A flat C enum cannot model this. The FFI exposes `AiProviderKind`
