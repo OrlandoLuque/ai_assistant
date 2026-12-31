@@ -92,8 +92,11 @@ impl RedisBackend {
         let client = redis::Client::open(config.url.as_str())
             .map_err(|e| format!("Redis connection error: {}", e))?;
 
-        let manager = redis::aio::ConnectionManager::new(client.clone())
+        let limit = std::time::Duration::from_millis(config.connect_timeout_ms);
+        let connecting = redis::aio::ConnectionManager::new(client.clone());
+        let manager = tokio::time::timeout(limit, connecting)
             .await
+            .map_err(|_| format!("Redis did not answer in {} ms", config.connect_timeout_ms))?
             .map_err(|e| format!("Redis connection manager error: {}", e))?;
 
         Ok(Self {

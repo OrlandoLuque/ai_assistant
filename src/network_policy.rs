@@ -18,7 +18,8 @@ pub struct NetworkPolicy {
     pub allowed_hosts: HashSet<String>,
     /// Blocked hostnames (checked before allowed).
     pub blocked_hosts: HashSet<String>,
-    /// Blocked IP ranges (private networks, cloud metadata).
+    /// Blocked IP ranges, as `address/bits`. With any, the private and reserved
+    /// ones are blocked as well. One that cannot be read blocks everything.
     pub blocked_ip_ranges: Vec<String>,
     /// Whether to log all blocked requests.
     pub log_blocked: bool,
@@ -93,8 +94,26 @@ impl NetworkPolicy {
         self.blocked_hosts.insert(host.to_lowercase());
     }
 
+    /// Write the decision to the log, if the policy asks for it.
+    fn logged(&self, what: &dyn std::fmt::Display, decision: PolicyDecision) -> PolicyDecision {
+        match &decision {
+            PolicyDecision::Allowed if self.log_allowed => {
+                log::info!("network policy: {what} allowed");
+            }
+            PolicyDecision::Denied { reason } if self.log_blocked => {
+                log::warn!("network policy: {reason}");
+            }
+            _ => {}
+        }
+        decision
+    }
+
     /// Check if a hostname is allowed by this policy.
     pub fn check_host(&self, host: &str) -> PolicyDecision {
+        self.logged(&host, self.decide_host(host))
+    }
+
+    fn decide_host(&self, host: &str) -> PolicyDecision {
         let host_lower = host.to_lowercase();
 
         // 1. Check explicit block list first (highest priority)
@@ -154,6 +173,19 @@ impl NetworkPolicy {
 
     /// Check if an IP address is in a blocked range.
     pub fn check_ip(&self, ip: &IpAddr) -> PolicyDecision {
+        self.logged(ip, self.decide_ip(ip))
+    }
+
+    fn decide_ip(&self, ip: &IpAddr) -> PolicyDecision {
+        // `::ffff:10.0.0.1` is 10.0.0.1.
+        let ip = &ip.to_canonical();
+        for range in &self.blocked_ip_ranges {
+            if in_range(ip, range).unwrap_or(true) {
+                return PolicyDecision::Denied {
+                    reason: format!("IP {ip} is in the blocked range '{range}'"),
+                };
+            }
+        }
         if self.is_private_ip(ip) && !self.blocked_ip_ranges.is_empty() {
             return PolicyDecision::Denied {
                 reason: format!("IP {} is in a private/reserved range", ip),
@@ -181,9 +213,33 @@ impl NetworkPolicy {
                 || octets[0] == 0
             }
             IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.segments()[0] == 0xfd00 // ULA
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.segments()[0] & 0xfe00 == 0xfc00 // ULA, fc00::/7
+                    || v6.segments()[0] & 0xffc0 == 0xfe80 // link-local, fe80::/10
             }
         }
+    }
+}
+
+/// Whether an address is in a range written as `address/bits`, or `None` if
+/// that is not what it is.
+fn in_range(ip: &IpAddr, range: &str) -> Option<bool> {
+    let (base, bits) = range.split_once('/')?;
+    let bits: u32 = bits.trim().parse().ok()?;
+    let shift = |size: u32| size.checked_sub(bits);
+    match (base.trim().parse().ok()?, ip) {
+        (IpAddr::V4(base), IpAddr::V4(ip)) => {
+            let shift = shift(32)?;
+            let network = |ip: std::net::Ipv4Addr| u32::from(ip).checked_shr(shift).unwrap_or(0);
+            Some(network(base) == network(*ip))
+        }
+        (IpAddr::V6(base), IpAddr::V6(ip)) => {
+            let shift = shift(128)?;
+            let network = |ip: std::net::Ipv6Addr| u128::from(ip).checked_shr(shift).unwrap_or(0);
+            Some(network(base) == network(*ip))
+        }
+        _ => Some(false),
     }
 }
 
@@ -307,6 +363,36 @@ mod tests {
         assert!(policy.check_host("api.openai.com").is_allowed());
         assert!(policy.check_host("cdn.openai.com").is_allowed());
         assert!(policy.check_host("evil.com").is_denied());
+    }
+
+    #[test]
+    fn a_blocked_range_is_blocked_and_the_rest_is_not() {
+        let mut policy = NetworkPolicy::permissive();
+        policy.blocked_ip_ranges = vec!["203.0.113.0/24".into(), "2001:db8::/32".into()];
+        let denied = |ip: &str| policy.check_ip(&ip.parse().unwrap()).is_denied();
+        for ip in ["203.0.113.200", "::ffff:203.0.113.9", "2001:db8:1::1"] {
+            assert!(denied(ip), "{ip}");
+        }
+        // And with any range, the private ones.
+        for ip in ["10.0.0.1", "fd12::1", "fe80::1", "::"] {
+            assert!(denied(ip), "{ip}");
+        }
+        for ip in ["203.0.114.1", "2001:db9::1", "8.8.8.8"] {
+            assert!(!denied(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_range_that_cannot_be_read_blocks_everything() {
+        for unreadable in ["10.0.0.0", "10.0.0.0/33", "ten/8"] {
+            let mut policy = NetworkPolicy::permissive();
+            policy.blocked_ip_ranges = vec![unreadable.into()];
+            assert!(policy.check_ip(&"8.8.8.8".parse().unwrap()).is_denied());
+        }
+        assert_eq!(
+            in_range(&"8.8.8.8".parse().unwrap(), "0.0.0.0/0"),
+            Some(true)
+        );
     }
 
     #[test]

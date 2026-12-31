@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v514 (2026-12-31) - V630: la politica de red no miraba los rangos que se le daban (0.2.597)
+
+Se podian escribir y no bloqueaban nada.
+
+### Que cambia
+
+- Se comprueban, y uno que no se entiende lo bloquea todo.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v513 (2026-12-31) - V629: el verificador de PKCE se podia adivinar (0.2.596)
 
 Salia del reloj y del numero de proceso. Ademas `pkce_enabled` no ponia nada en la direccion.
