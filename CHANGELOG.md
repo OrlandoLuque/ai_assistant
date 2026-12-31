@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v636 (2026-12-31) - V752: comprobar una respuesta no miraba las fuentes, las citas ni la fecha (0.2.719)
+
+Y las opciones de buscar en el codigo no se aplicaban.
+
+### Que cambia
+
+- Una fuente vieja da `Outdated`, y las frases se atan a lo que citan si se piden citas.
+- `CodeSearch` busca solo donde se le dice.
+- `TesseractOcrBackend` llama a Tesseract de verdad.
+
+### Lo que NO es
+
+Tesseract no esta en esta maquina: se prueba con que argumentos se llama y como se lee su tabla.
+
+**Verificacion:** 4 mutaciones (`check_what_is_said`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v635 (2026-12-31) - V751: la recuperacion no quitaba duplicados, no usaba el modelo de reordenar y no respetaba sus plazos (0.2.718)
 
 Ocho opciones de la tuberia de RAG se leian y no cambiaban nada.

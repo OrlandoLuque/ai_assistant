@@ -722,7 +722,9 @@ impl std::fmt::Debug for AntiHallucinationPipeline {
 pub enum ChunkAnchorMethod {
     /// Anchor claims to sources after generation (post-hoc analysis).
     PostHoc,
-    /// Prompt the model to cite sources inline during generation.
+    /// Prompt the model to cite sources inline during generation, with
+    /// [`GroundedGenerator::prompt`]. A sentence is anchored to a source that it
+    /// cites, like `[2]`, and only if it looks like it: citing is not enough.
     Prompted,
 }
 
@@ -782,7 +784,26 @@ impl GroundedGenerator {
         Self { config }
     }
 
-    /// Anchor each sentence in `response` to the best-matching source chunk.
+    /// The prompt for `question` with its sources, each one with its number. With
+    /// [`ChunkAnchorMethod::Prompted`] it asks for the citations that
+    /// [`anchor_sentences`](Self::anchor_sentences) looks for.
+    pub fn prompt(&self, question: &str, sources: &[&str]) -> String {
+        let mut prompt = String::from("Answer with these sources and nothing else.");
+        if self.config.anchor_method == ChunkAnchorMethod::Prompted {
+            prompt.push_str(
+                " End every sentence with the number of the source it comes from, \
+                 in brackets and before the full stop, like this [1].",
+            );
+        }
+        for (i, source) in sources.iter().enumerate() {
+            prompt.push_str(&format!("\n\n[{}] {source}", i + 1));
+        }
+        prompt.push_str(&format!("\n\nQuestion: {question}"));
+        prompt
+    }
+
+    /// Anchor each sentence in `response` to the best-matching source chunk, of those
+    /// that the sentence cites if the method is [`ChunkAnchorMethod::Prompted`].
     ///
     /// Returns a list of (sentence, best_source_index, similarity_score) tuples.
     pub fn anchor_sentences(
@@ -799,7 +820,13 @@ impl GroundedGenerator {
                 continue;
             }
 
-            let claim_words = words_lowercase(trimmed);
+            let prompted = self.config.anchor_method == ChunkAnchorMethod::Prompted;
+            let (without, cited) = if prompted {
+                take_citations(trimmed)
+            } else {
+                (trimmed.to_string(), Vec::new())
+            };
+            let claim_words = words_lowercase(&without);
             if claim_words.is_empty() {
                 results.push((trimmed.to_string(), None, 0.0));
                 continue;
@@ -809,6 +836,9 @@ impl GroundedGenerator {
             let mut best_sim = 0.0f64;
 
             for (i, source) in sources.iter().enumerate() {
+                if prompted && !cited.contains(&(i + 1)) {
+                    continue;
+                }
                 let source_words = words_lowercase(source);
                 if source_words.is_empty() {
                     continue;
@@ -930,6 +960,32 @@ pub struct GroundedGenerationResult {
     pub grounding_ratio: f64,
     /// Per-sentence anchoring: (sentence, source_index, similarity).
     pub anchored_sentences: Vec<(String, Option<usize>, f64)>,
+}
+
+/// A sentence without its citations, like `[1]` or `[1, 3]`, and their numbers.
+fn take_citations(sentence: &str) -> (String, Vec<usize>) {
+    let (mut without, mut cited) = (String::new(), Vec::new());
+    let mut rest = sentence;
+    while let Some((before, after)) = rest.split_once('[') {
+        without.push_str(before);
+        let numbers = after.split_once(']').and_then(|(inside, after)| {
+            let numbers: Result<Vec<usize>, _> =
+                inside.split(',').map(|n| n.trim().parse()).collect();
+            numbers.ok().map(|numbers| (numbers, after))
+        });
+        match numbers {
+            Some((numbers, after)) => {
+                cited.extend(numbers);
+                rest = after;
+            }
+            None => {
+                without.push('[');
+                rest = after;
+            }
+        }
+    }
+    without.push_str(rest);
+    (without, cited)
 }
 
 /// Split text into sentences by `.`, `!`, `?` delimiters (simple version).
@@ -1614,5 +1670,26 @@ mod cost_honesty_tests {
         config.max_extra_llm_calls = 1;
         let short = AntiHallucinationPipeline::new(config).process_with(answer, nothing, &verify);
         assert_eq!((short.llm_calls_used, asked.get()), (1, 3));
+    }
+
+    #[test]
+    fn a_sentence_is_anchored_to_what_it_cites_if_citations_are_asked_for() {
+        let sources = ["Rust was released in 2015", "Go was released in 2009"];
+        let anchors = |method, answer: &str| -> Vec<Option<usize>> {
+            let config = GroundedGenerationConfig::default().with_anchor_method(method);
+            let generator = GroundedGenerator::new(config);
+            let asks = generator.prompt("When?", &sources).contains("in brackets");
+            assert_eq!(asks, method == ChunkAnchorMethod::Prompted);
+            let found = generator.anchor_sentences(answer, &sources);
+            found.into_iter().map(|(_, source, _)| source).collect()
+        };
+        let answer = "Rust was released in 2015 [1]. Go was released in 2009 [1, 2]. \
+                      Rust was released in 2015. Rust was released in 2015 [2]. \
+                      Pigs can fly very high [1].";
+        // Without a citation, with another one's, and with one that says nothing of it
+        let cited = vec![Some(0), Some(1), None, None, None];
+        assert_eq!(anchors(ChunkAnchorMethod::Prompted, answer), cited);
+        let alike = vec![Some(0), Some(1), Some(0), Some(0), None];
+        assert_eq!(anchors(ChunkAnchorMethod::PostHoc, answer), alike);
     }
 }

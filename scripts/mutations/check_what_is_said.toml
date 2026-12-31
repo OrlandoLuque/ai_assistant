@@ -1,0 +1,42 @@
+# Comprobar usa las fuentes, las citas y la fecha.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/check_what_is_said.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/anti_hallucination.rs"
+invariant = "las citas pedidas"
+before = '''if self.config.anchor_method == ChunkAnchorMethod::Prompted {'''
+after = '''if false {'''
+occurrences = 1
+filter = "a_sentence_is_anchored"
+
+[[mutation]]
+id = "M2"
+file = "src/hallucination_detection.rs"
+invariant = "con las fuentes, si se dice"
+before = '''context.filter(|_| self.config.verify_against_sources)'''
+after = '''context'''
+occurrences = 1
+filter = "what_needs_a_source"
+
+[[mutation]]
+id = "M3"
+file = "src/fact_verification.rs"
+invariant = "una fuente vieja no verifica"
+before = '''self.config.check_freshness && self.is_old(source)'''
+after = '''false'''
+occurrences = 1
+filter = "an_old_source"
+
+[[mutation]]
+id = "M4"
+file = "src/translation_analysis.rs"
+invariant = "el trato, si se pide"
+before = '''if self.config.check_register {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_reader_is_treated"

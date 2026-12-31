@@ -73,7 +73,9 @@ pub struct VerificationConfig {
     pub min_sources: usize,
     /// Weight for source reliability
     pub reliability_weight: f64,
-    /// Consider date for freshness
+    /// Whether a source whose date is older than `max_age_days` stops counting. If
+    /// only those support a claim, it is `Outdated`. A source without a date, or with
+    /// one that is not `YYYY-MM-DD`, counts.
     pub check_freshness: bool,
     /// Maximum age in days for fresh data
     pub max_age_days: u64,
@@ -156,6 +158,11 @@ impl FactVerifier {
             };
         }
 
+        // What is too old is only looked at if nothing newer says anything
+        let (mut old, relevant_sources): (Vec<_>, Vec<_>) = relevant_sources
+            .into_iter()
+            .partition(|source| self.config.check_freshness && self.is_old(source));
+
         // Check each source
         let mut supports = 0;
         let mut contradicts = 0;
@@ -171,6 +178,24 @@ impl FactVerifier {
                 supporting_sources.push((*source).clone());
             } else if contradicts_claim {
                 contradicts += 1;
+            }
+        }
+
+        if supports + contradicts == 0 {
+            old.retain(|source| self.check_source(&claim_lower, source).0);
+            if !old.is_empty() {
+                let days = self.config.max_age_days;
+                let n = old.len();
+                return VerifiedFact {
+                    claim: claim.to_string(),
+                    status: VerificationStatus::Outdated,
+                    confidence: 0.0,
+                    sources: old.into_iter().cloned().collect(),
+                    explanation: Some(format!(
+                        "Supported by {n} sources, all of them more than {days} days old"
+                    )),
+                    alternatives: Vec::new(),
+                };
             }
         }
 
@@ -221,6 +246,16 @@ impl FactVerifier {
             .filter(|w| !["the", "and", "that", "this", "with", "from", "have", "been"].contains(w))
             .map(|w| w.to_string())
             .collect()
+    }
+
+    /// Whether the date of a source is older than the configuration allows.
+    fn is_old(&self, source: &FactSource) -> bool {
+        let day = source.date.as_deref().and_then(|date| date.get(..10));
+        let day = day.and_then(|day| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok());
+        day.is_some_and(|day| {
+            let age = chrono::Utc::now().date_naive() - day;
+            age.num_days() > i64::try_from(self.config.max_age_days).unwrap_or(i64::MAX)
+        })
     }
 
     fn check_source(&self, claim: &str, source: &FactSource) -> (bool, bool) {
@@ -817,5 +852,45 @@ mod tests {
         let chunks = vec![("chunk1", "Completely unrelated content about cooking")];
         let sv = verifier.verify_with_rag("Quantum computing uses qubits", &chunks);
         assert_eq!(sv.fact.status, VerificationStatus::Unverified);
+    }
+
+    #[test]
+    fn an_old_source_does_not_verify_anything() {
+        let day = |days: i64| {
+            let day = chrono::Utc::now().date_naive() - chrono::Duration::days(days);
+            day.format("%Y-%m-%d").to_string()
+        };
+        let verify = |config: VerificationConfig, dates: &[Option<String>]| {
+            let mut verifier = FactVerifier::new(config);
+            for date in dates {
+                let mut source = FactSource::new("w", "Wiki", "python is a language");
+                source.date = date.clone();
+                verifier.add_source("python", source);
+            }
+            let fact = verifier.verify("python is a language");
+            (fact.status, fact.sources.len())
+        };
+        let config = VerificationConfig::default;
+        let old = Some(day(400));
+        let new = Some(format!("{}T10:00:00Z", day(300)));
+        let verified = |n| (VerificationStatus::Verified, n);
+        assert_eq!(verify(config(), std::slice::from_ref(&new)), verified(1));
+        assert_eq!(
+            verify(config(), &[None, Some("last year".to_string())]),
+            verified(2)
+        );
+        assert_eq!(
+            verify(config(), std::slice::from_ref(&old)),
+            (VerificationStatus::Outdated, 1)
+        );
+        assert_eq!(verify(config(), &[old.clone(), new]), verified(1));
+        assert_eq!(
+            verify(config().with_max_age_days(500), std::slice::from_ref(&old)),
+            verified(1)
+        );
+        assert_eq!(
+            verify(config().with_check_freshness(false), &[old]),
+            verified(1)
+        );
     }
 }

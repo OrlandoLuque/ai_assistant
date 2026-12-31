@@ -886,7 +886,8 @@ fn test_template_ocr_backend_name() {
 
 #[test]
 fn test_tesseract_backend_not_available() {
-    let backend = TesseractOcrBackend::new(TesseractConfig::default());
+    let config = TesseractConfig::default().with_binary_path("no-tesseract".to_string());
+    let backend = TesseractOcrBackend::new(config);
     assert_eq!(backend.name(), "tesseract");
     let result = backend.recognize(&[128u8; 35], 5, 7);
     assert_eq!(result.average_confidence, 0.0);

@@ -189,6 +189,10 @@ pub struct TranslationAnalysisResult {
     pub alignments: Vec<AlignedSegment>,
     /// All detected issues.
     pub issues: Vec<TranslationIssue>,
+    /// What to ask a model about each segment, if `enable_llm_analysis` is on.
+    /// [`TranslationAnalyzer::parse_comparison_response`] reads its answers.
+    #[serde(default)]
+    pub comparison_prompts: Vec<ComparisonPrompt>,
     /// Overall quality score (0.0 to 1.0).
     pub quality_score: f32,
     /// Glossary adherence score (0.0 to 1.0).
@@ -217,9 +221,11 @@ pub struct TranslationAnalysisConfig {
     pub check_glossary: bool,
     /// Whether to check translation completeness.
     pub check_completeness: bool,
-    /// Whether to check register/formality consistency.
+    /// Whether to check register/formality consistency: that the translation does not
+    /// treat the reader as «tú» in one segment and as «usted» in another. It knows the
+    /// words of Spanish, French, German and Italian.
     pub check_register: bool,
-    /// Whether to enable LLM-based analysis prompt generation.
+    /// Whether the result has the `comparison_prompts` for a model to analyze it.
     pub enable_llm_analysis: bool,
     /// Maximum number of segments to analyze (0 = unlimited).
     pub max_segments: usize,
@@ -323,6 +329,37 @@ fn split_paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many formal and informal words for the reader a text has.
+fn registers(text: &str, language: &str) -> (usize, usize) {
+    let (formal, informal): (&[&str], &[&str]) = match language {
+        "es" => (
+            &["usted", "ustedes"],
+            &["tú", "ti", "contigo", "vosotros", "vosotras"],
+        ),
+        "fr" => (&["vous", "votre", "vos"], &["tu", "toi", "ton", "tes"]),
+        "de" => (
+            &["Sie", "Ihnen"],
+            &["du", "dich", "dir", "dein", "deine", "deinen", "deiner"],
+        ),
+        "it" => (&["Lei"], &["tu", "te", "ti", "tuo", "tua"]),
+        _ => return (0, 0),
+    };
+    let (mut formals, mut informals) = (0, 0);
+    let mut first = true;
+    for piece in text.split_whitespace() {
+        let word = piece.trim_matches(|c: char| !c.is_alphanumeric());
+        // «Sie» and «Lei» are only «you» for their capital, that any first word has
+        let same = |known: &&str| match known.starts_with(char::is_uppercase) {
+            true => !first && word == *known,
+            false => word.to_lowercase() == **known,
+        };
+        formals += usize::from(formal.iter().any(same));
+        informals += usize::from(informal.iter().any(same));
+        first = piece.ends_with(['.', '!', '?', ':']);
+    }
+    (formals, informals)
+}
+
 /// Check whether `text` contains the given `term`, respecting case sensitivity.
 fn contains_term(text: &str, term: &str, case_sensitive: bool) -> bool {
     if case_sensitive {
@@ -368,6 +405,14 @@ impl TranslationAnalyzer {
         if self.config.check_completeness {
             issues.extend(self.check_completeness(&alignments));
         }
+        if self.config.check_register {
+            issues.extend(self.check_register(&alignments));
+        }
+        let comparison_prompts = if self.config.enable_llm_analysis {
+            self.generate_comparison_prompts(&alignments)
+        } else {
+            Vec::new()
+        };
 
         // Filter by minimum severity
         issues.retain(|issue| issue.severity >= self.config.min_severity);
@@ -408,6 +453,7 @@ impl TranslationAnalyzer {
         };
 
         TranslationAnalysisResult {
+            comparison_prompts,
             segments_analyzed: alignments.len(),
             alignments,
             issues,
@@ -612,6 +658,46 @@ impl TranslationAnalyzer {
             }
         }
 
+        issues
+    }
+
+    /// Check that the translation treats the reader in the same way everywhere.
+    ///
+    /// Flags the segments that do not do it as most of them do.
+    pub fn check_register(&self, alignments: &[AlignedSegment]) -> Vec<TranslationIssue> {
+        let all: Vec<&str> = alignments.iter().map(|s| s.target.as_str()).collect();
+        let Some(language) = self.detect_language(&all.join("\n")) else {
+            return Vec::new();
+        };
+        let found: Vec<(usize, usize)> = all.iter().map(|t| registers(t, &language)).collect();
+        let formal = found.iter().filter(|(formal, _)| *formal > 0).count();
+        let informal = found.iter().filter(|(_, informal)| *informal > 0).count();
+        if formal == 0 || informal == 0 {
+            return Vec::new();
+        }
+        let (usual, other) = if formal >= informal {
+            ("formal", "informal")
+        } else {
+            ("informal", "formal")
+        };
+
+        let mut issues = Vec::new();
+        for (segment, (formal, informal)) in alignments.iter().zip(found) {
+            let unusual = if usual == "formal" { informal } else { formal };
+            if unusual > 0 {
+                issues.push(TranslationIssue {
+                    issue_type: TranslationIssueType::RegisterMismatch,
+                    severity: 0.5,
+                    description: format!(
+                        "The segment has an {other} way to treat the reader, and most are {usual}"
+                    ),
+                    source_segment: Some(segment.source.clone()),
+                    target_segment: Some(segment.target.clone()),
+                    segment_index: segment.index,
+                    suggestion: Some(format!("Use the {usual} register")),
+                });
+            }
+        }
         issues
     }
 
@@ -1405,5 +1491,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_reader_is_treated_in_one_way_if_it_is_asked_for() {
+        let odd = |target: &str| -> Vec<usize> {
+            let config = TranslationAnalysisConfig::default().with_check_register(true);
+            let done = TranslationAnalyzer::new(config).analyze(target, target);
+            let is = |i: &&TranslationIssue| i.issue_type == TranslationIssueType::RegisterMismatch;
+            done.issues
+                .iter()
+                .filter(is)
+                .map(|i| i.segment_index)
+                .collect()
+        };
+        let one = "Como usted sabe, los datos del equipo";
+        let two = "Esto es para ti, que los usas";
+        assert_eq!(odd(&format!("{one}\n\n{one}\n\n{two}")), [2]);
+        assert_eq!(odd(&format!("{two}\n\n{one}\n\n{two}")), [1]);
+        assert!(odd(&format!("{one}\n\n{one}")).is_empty());
+        // Nobody asked
+        let both = format!("{one}\n\n{two}");
+        let quiet = TranslationAnalyzer::new(TranslationAnalysisConfig::default());
+        let treated = |i: &TranslationIssue| i.issue_type == TranslationIssueType::RegisterMismatch;
+        assert!(!quiet.analyze(&both, &both).issues.iter().any(treated));
+        // «Sie» at the beginning may be «they»
+        assert_eq!(registers("Sie kommen. Sie gehen", "de"), (0, 0));
+        assert_eq!(registers("Haben Sie es? Hast du es?", "de"), (1, 1));
+
+        let analyze = |ask: bool| {
+            let config = TranslationAnalysisConfig::default().with_enable_llm_analysis(ask);
+            let done = TranslationAnalyzer::new(config).analyze("one\n\ntwo", "uno\n\ndos");
+            assert!(done.issues.is_empty());
+            done.comparison_prompts.len()
+        };
+        assert_eq!((analyze(false), analyze(true)), (0, 2));
     }
 }

@@ -25,7 +25,8 @@ pub struct LanguageConfig {
     pub block_comment_start: Option<String>,
     /// Block comment end
     pub block_comment_end: Option<String>,
-    /// String delimiters
+    /// String delimiters. A search in [`SearchScope::Strings`] or
+    /// [`SearchScope::Code`] knows by them what is a string.
     pub string_delimiters: Vec<char>,
     /// Indent size
     pub indent_size: usize,
@@ -309,6 +310,12 @@ impl CodeEditor {
     /// Get the current code
     pub fn code(&self) -> &str {
         self.editor.text()
+    }
+
+    /// Find `pattern` in the code, with the comments and the strings of its language.
+    /// The ranges are byte offsets.
+    pub fn find_all(&self, search: &CodeSearch, pattern: &str) -> Vec<(usize, usize)> {
+        search.find_in(self.code(), pattern, &self.config)
     }
 
     /// Get the language config
@@ -689,54 +696,126 @@ impl CodeSearch {
         self
     }
 
-    /// Find all occurrences in text
+    /// Find all occurrences in text, as byte ranges that do not overlap. A regex that
+    /// is not valid finds nothing.
+    ///
+    /// With a scope other than [`SearchScope::All`] the text is taken for Rust; see
+    /// [`find_in`](Self::find_in) for the other languages.
     pub fn find_all(&self, text: &str, pattern: &str) -> Vec<(usize, usize)> {
-        let mut results = Vec::new();
-
-        if self.regex {
-            if let Ok(re) = regex::Regex::new(pattern) {
-                for m in re.find_iter(text) {
-                    results.push((m.start(), m.end()));
-                }
-            }
-        } else {
-            let (search_text, search_pattern) = if self.case_sensitive {
-                (text.to_string(), pattern.to_string())
-            } else {
-                (text.to_lowercase(), pattern.to_lowercase())
-            };
-
-            let mut start = 0;
-            while let Some(pos) = search_text[start..].find(&search_pattern) {
-                let abs_pos = start + pos;
-
-                if self.whole_word {
-                    let before_ok = abs_pos == 0
-                        || !text
-                            .chars()
-                            .nth(abs_pos - 1)
-                            .map(|c| c.is_alphanumeric() || c == '_')
-                            .unwrap_or(false);
-                    let after_ok = abs_pos + pattern.len() >= text.len()
-                        || !text
-                            .chars()
-                            .nth(abs_pos + pattern.len())
-                            .map(|c| c.is_alphanumeric() || c == '_')
-                            .unwrap_or(false);
-
-                    if before_ok && after_ok {
-                        results.push((abs_pos, abs_pos + pattern.len()));
-                    }
-                } else {
-                    results.push((abs_pos, abs_pos + pattern.len()));
-                }
-
-                start = abs_pos + 1;
-            }
-        }
-
-        results
+        self.find_in(text, pattern, &LanguageConfig::rust())
     }
+
+    /// Like [`find_all`](Self::find_all), with the comments and the strings of
+    /// `language` for the scope.
+    pub fn find_in(
+        &self,
+        text: &str,
+        pattern: &str,
+        language: &LanguageConfig,
+    ) -> Vec<(usize, usize)> {
+        if pattern.is_empty() {
+            return Vec::new();
+        }
+        let pattern = if self.regex {
+            pattern.to_string()
+        } else {
+            regex::escape(pattern)
+        };
+        let built = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case_sensitive)
+            .build();
+        let Ok(re) = built else {
+            return Vec::new();
+        };
+        let zones = match self.scope {
+            SearchScope::All => Vec::new(),
+            _ => zones(text, language),
+        };
+        let in_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let wanted = |start: usize, end: usize| {
+            let inside = |comment: bool| {
+                let holds = |z: &&Zone| z.start <= start && end <= z.end;
+                zones.iter().filter(holds).any(|z| z.comment == comment)
+            };
+            let word =
+                !in_word(text[..start].chars().next_back()) && !in_word(text[end..].chars().next());
+            let scope = match self.scope {
+                SearchScope::All => true,
+                SearchScope::Comments => inside(true),
+                SearchScope::Strings => inside(false),
+                SearchScope::Code => !zones.iter().any(|z| start < z.end && z.start < end),
+            };
+            scope && (word || !self.whole_word)
+        };
+        re.find_iter(text)
+            .map(|m| (m.start(), m.end()))
+            .filter(|&(start, end)| wanted(start, end))
+            .collect()
+    }
+}
+
+/// A comment or a string, with its delimiters.
+struct Zone {
+    start: usize,
+    end: usize,
+    comment: bool,
+}
+
+/// The comments and the strings of a code. One that is not closed reaches the end,
+/// but for a string of `'`: that is an apostrophe.
+fn zones(text: &str, language: &LanguageConfig) -> Vec<Zone> {
+    let mut zones = Vec::new();
+    let mut at = 0;
+    while let Some(first) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let opens = |mark: &Option<String>| {
+            let mark = mark.as_deref().filter(|m| !m.is_empty());
+            mark.filter(|m| rest.starts_with(m)).map(str::len)
+        };
+        let mut end = None;
+        let mut comment = true;
+        if let Some(open) = opens(&language.block_comment_start) {
+            let close = language.block_comment_end.as_deref().unwrap_or_default();
+            let found = rest[open..].find(close).map(|i| open + i + close.len());
+            end = Some(found.unwrap_or(rest.len()));
+        } else if opens(&language.line_comment).is_some() {
+            end = Some(rest.find('\n').unwrap_or(rest.len()));
+        } else if language.string_delimiters.contains(&first) {
+            comment = false;
+            end = string_end(rest, first);
+        } else if rest.starts_with("'\"'") {
+            // A character that is a quote opens nothing
+            at += 3;
+            continue;
+        }
+        match end {
+            Some(end) => {
+                zones.push(Zone {
+                    start: at,
+                    end: at + end,
+                    comment,
+                });
+                at += end;
+            }
+            None => at += first.len_utf8(),
+        }
+    }
+    zones
+}
+
+/// Where the string that opens a text ends.
+fn string_end(text: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (i, c) in text.char_indices().skip(1) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '\n' if quote == '\'' => return None,
+            _ if c == quote => return Some(i + c.len_utf8()),
+            _ => {}
+        }
+    }
+    (quote != '\'').then_some(text.len())
 }
 
 #[cfg(test)]
@@ -854,5 +933,51 @@ mod tests {
         let mut editor = CodeEditor::new("x = 5", LanguageConfig::python());
         editor.comment_line(0).unwrap();
         assert_eq!(editor.code(), "# x = 5");
+    }
+
+    #[test]
+    fn a_search_looks_only_where_it_is_told_to() {
+        let code = r#"let foo = "foo \" foo"; // it's a foo
+let c = '"'; /* foo
+foo */ foo();"#;
+        let count = |scope| {
+            let editor = CodeEditor::new(code, LanguageConfig::rust());
+            editor
+                .find_all(&CodeSearch::new().in_scope(scope), "foo")
+                .len()
+        };
+        assert_eq!(count(SearchScope::All), 7);
+        assert_eq!(count(SearchScope::Strings), 2);
+        assert_eq!(count(SearchScope::Comments), 3);
+        assert_eq!(count(SearchScope::Code), 2);
+
+        // Each language with its own
+        let python = "a = 'foo' # foo\nit's = foo";
+        let find = |scope| {
+            let search = CodeSearch::new().in_scope(scope);
+            search
+                .find_in(python, "foo", &LanguageConfig::python())
+                .len()
+        };
+        assert_eq!(find(SearchScope::Strings), 1);
+        assert_eq!(find(SearchScope::Comments), 1);
+        assert_eq!(find(SearchScope::Code), 1);
+    }
+
+    #[test]
+    fn a_search_counts_bytes_and_its_options_go_together() {
+        let text = "ñandú Ñandú nandú";
+        let search = CodeSearch::new().case_insensitive().whole_word();
+        assert_eq!(search.find_all(text, "ñandú"), [(0, 7), (8, 15)]);
+        assert_eq!(
+            search.with_regex().find_all(text, "[ñn]and."),
+            [(0, 7), (8, 15), (16, 22)]
+        );
+        assert_eq!(CodeSearch::new().find_all("ééé", "é").len(), 3);
+        assert_eq!(
+            CodeSearch::new().whole_word().find_all("éfoo foo", "foo"),
+            [(6, 9)]
+        );
+        assert!(CodeSearch::new().find_all("foo", "").is_empty());
     }
 }

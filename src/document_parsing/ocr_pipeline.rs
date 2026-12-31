@@ -1,7 +1,9 @@
 //! Multi-backend OCR pipeline.
 
 use super::image_extraction::{ExtractedImage, ImageFormat};
-use super::ocr_engine::{OcrConfig, OcrEngine, OcrResult};
+use super::ocr_engine::{OcrConfig, OcrEngine, OcrLine, OcrResult};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 // ============================================================================
 // OCR Integration (WS9)
@@ -71,9 +73,10 @@ pub struct TesseractConfig {
     pub binary_path: String,
     /// Language code (e.g. `"eng"`).
     pub language: String,
-    /// Page segmentation mode.
+    /// Page segmentation mode (0-13). 3 finds out the layout by itself, 6 is one block
+    /// of text and 7 a single line.
     pub psm: u32,
-    /// OCR engine mode.
+    /// OCR engine mode (0-3). 1 is the neural one and 3 the best that is installed.
     pub oem: u32,
 }
 
@@ -95,17 +98,11 @@ impl Default for TesseractConfig {
     }
 }
 
-/// An `OcrBackend` that wraps an external Tesseract binary.
+/// An `OcrBackend` that runs an external Tesseract binary, that this crate does not
+/// bring: it has to be installed, with the data of its language.
 ///
-/// This backend does **not** actually invoke the binary at runtime; it serves
-/// as a configuration holder so that callers can integrate Tesseract via their
-/// own process-spawning logic. `recognize` reads nothing and returns an empty
-/// result at zero confidence.
-///
-/// Registering it alone therefore yields no text: with the default
-/// `min_confidence` of 0.3 the pipeline discards its result, which is the
-/// correct outcome — no OCR ran. **Do not read the name as "Tesseract works
-/// here"**; `docs/IMPROVEMENTS.md` did exactly that and listed OCR as done.
+/// If it is not there, or it fails, nothing is read: an empty result at zero
+/// confidence, that the pipeline discards, and the reason in the log.
 pub struct TesseractOcrBackend {
     config: TesseractConfig,
 }
@@ -115,13 +112,106 @@ impl TesseractOcrBackend {
         Self { config }
     }
 
-    /// The settings a caller needs to spawn `tesseract` themselves.
-    ///
-    /// Without this the struct was a "configuration holder" whose configuration
-    /// could not be read — the compiler said so as `field is never read` the
-    /// moment the fake output stopped consuming it.
+    /// The settings of this backend.
     pub fn config(&self) -> &TesseractConfig {
         &self.config
+    }
+
+    /// The image goes in by the standard input and a table comes out.
+    fn arguments(&self) -> [String; 9] {
+        [
+            "stdin".to_string(),
+            "stdout".to_string(),
+            "-l".to_string(),
+            self.config.language.clone(),
+            "--psm".to_string(),
+            self.config.psm.to_string(),
+            "--oem".to_string(),
+            self.config.oem.to_string(),
+            "tsv".to_string(),
+        ]
+    }
+
+    fn run(&self, image: &[u8], width: usize, height: usize) -> Result<OcrResult, String> {
+        if image.is_empty() || image.len() != width * height {
+            return Err(format!("{} bytes are not {width}x{height}", image.len()));
+        }
+        let mut command = Command::new(&self.config.binary_path);
+        command
+            .args(self.arguments())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        // It reads the whole image before it writes anything. Closing it is its end.
+        let sent = match child.stdin.take() {
+            Some(mut stdin) => stdin
+                .write_all(format!("P5\n{width} {height}\n255\n").as_bytes())
+                .and_then(|()| stdin.write_all(image)),
+            None => Ok(()),
+        };
+        let output = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(output.status.to_string());
+        }
+        sent.map_err(|e| e.to_string())?;
+        Ok(parse_tsv(&String::from_utf8_lossy(&output.stdout)))
+    }
+}
+
+/// The words of a table of Tesseract, in their lines.
+fn parse_tsv(table: &str) -> OcrResult {
+    let mut lines: Vec<(Vec<&str>, OcrLine, usize)> = Vec::new();
+    for row in table.lines() {
+        let cells: Vec<&str> = row.splitn(12, '\t').collect();
+        // Level 5 is a word: page, block, paragraph, line, word, left, top, width,
+        // height, confidence and text
+        let (Some(&"5"), Some(&word)) = (cells.first(), cells.get(11)) else {
+            continue;
+        };
+        let confidence = cells[10].parse::<f32>().unwrap_or(0.0) / 100.0;
+        if word.trim().is_empty() {
+            continue;
+        }
+        let place = &cells[1..5];
+        match lines.last_mut().filter(|(last, _, _)| last == place) {
+            Some((_, line, words)) => {
+                line.text.push(' ');
+                line.text.push_str(word);
+                line.confidence += confidence;
+                *words += 1;
+            }
+            None => {
+                let line = OcrLine {
+                    text: word.to_string(),
+                    confidence,
+                    y_position: cells[7].parse().unwrap_or(0),
+                };
+                lines.push((place.to_vec(), line, 1));
+            }
+        }
+    }
+
+    let words: usize = lines.iter().map(|(_, _, words)| words).sum();
+    let total: f32 = lines.iter().map(|(_, line, _)| line.confidence).sum();
+    let lines: Vec<OcrLine> = lines
+        .into_iter()
+        .map(|(_, mut line, words)| {
+            line.confidence /= words as f32;
+            line
+        })
+        .collect();
+    let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+    OcrResult {
+        full_text: texts.join("\n"),
+        average_confidence: total / words.max(1) as f32,
+        lines,
     }
 }
 
@@ -130,19 +220,16 @@ impl OcrBackend for TesseractOcrBackend {
         "tesseract"
     }
 
-    /// Recognises nothing, and says so by returning nothing.
-    ///
-    /// This used to put its own diagnostic — "binary not available for direct
-    /// invocation" — into `full_text`, i.e. into the field that holds *what the
-    /// image said*. A caller feeding OCR output into a summary or a RAG index
-    /// would have stored that sentence as the content of the page. An empty
-    /// result at zero confidence is the honest shape: nothing was read.
-    fn recognize(&self, _image: &[u8], _width: usize, _height: usize) -> OcrResult {
-        OcrResult {
-            lines: Vec::new(),
-            full_text: String::new(),
-            average_confidence: 0.0,
-        }
+    /// Its diagnostics never go into the text: that is what the image says.
+    fn recognize(&self, image: &[u8], width: usize, height: usize) -> OcrResult {
+        self.run(image, width, height).unwrap_or_else(|e| {
+            log::warn!("tesseract ({}): {e}", self.config.binary_path);
+            OcrResult {
+                lines: Vec::new(),
+                full_text: String::new(),
+                average_confidence: 0.0,
+            }
+        })
     }
 
     fn supports_format(&self, _format: &ImageFormat) -> bool {
@@ -296,7 +383,10 @@ mod honest_output_tests {
     use super::*;
 
     fn tesseract() -> TesseractOcrBackend {
-        TesseractOcrBackend::new(TesseractConfig::default())
+        // One that is not installed anywhere
+        TesseractOcrBackend::new(
+            TesseractConfig::default().with_binary_path("no-tesseract".to_string()),
+        )
     }
 
     #[test]
@@ -340,5 +430,25 @@ mod honest_output_tests {
         // because the backend no longer invents text.
         let result = permissive.process_image(&[0u8; 16], 4, 4);
         assert!(result.full_text.is_empty(), "got {:?}", result.full_text);
+    }
+
+    #[test]
+    fn tesseract_is_called_with_its_modes_and_its_table_is_read() {
+        let config = TesseractConfig::default().with_psm(7).with_oem(1);
+        let arguments = TesseractOcrBackend::new(config).arguments().join(" ");
+        assert_eq!(arguments, "stdin stdout -l eng --psm 7 --oem 1 tsv");
+
+        let table = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                     4\t1\t1\t1\t1\t0\t5\t10\t90\t12\t-1\t\n\
+                     5\t1\t1\t1\t1\t1\t5\t10\t40\t12\t90\tHello\n\
+                     5\t1\t1\t1\t1\t2\t50\t10\t40\t12\t70\tworld\n\
+                     5\t1\t1\t1\t1\t3\t95\t10\t4\t12\t95\t \n\
+                     5\t1\t1\t1\t2\t1\t5\t30\t40\t12\t50\tBye\n";
+        let read = parse_tsv(table);
+        assert_eq!(read.full_text, "Hello world\nBye");
+        assert!((read.average_confidence - 0.7).abs() < 0.001);
+        assert!((read.lines[0].confidence - 0.8).abs() < 0.001);
+        assert_eq!(read.lines[1].y_position, 30);
+        assert_eq!(parse_tsv("").average_confidence, 0.0);
     }
 }

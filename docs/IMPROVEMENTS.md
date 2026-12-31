@@ -139,6 +139,10 @@ También tiene subsistema OCR, extracción de imágenes y parsing de metadatos E
 > dice *qué ponía la imagen*, así que un pipeline que indexara OCR habría guardado esa frase
 > como contenido del documento. Corregido en V311 (devuelve vacío) junto con el
 > `min_confidence` que el pipeline documentaba y no aplicaba.
+>
+> **Desde V756 si lo invoca**: le pasa la imagen por la entrada y lee su tabla. Tesseract
+> tiene que estar instalado; sin el sigue devolviendo vacio. No se ha probado con uno de
+> verdad, solo sus argumentos y la lectura de la tabla.
 
 **Prioridad**: MEDIA-ALTA | **Esfuerzo**: M | **Impacto**: Medio-Alto
 

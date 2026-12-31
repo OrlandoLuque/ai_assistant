@@ -17,7 +17,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HallucinationConfig {
-    /// Minimum confidence for claims
+    /// How sure a claim has to sound (0-1) for it to need a source. One with nothing
+    /// special is 0.5; «definitely» or «always» raise it, and «probably» lowers it.
     pub min_claim_confidence: f64,
     /// Check for internal contradictions
     pub check_contradictions: bool,
@@ -25,14 +26,15 @@ pub struct HallucinationConfig {
     pub check_unsupported_claims: bool,
     /// Detect hedging language
     pub detect_hedging: bool,
-    /// Verify facts against sources
+    /// Whether the context that is given to `detect` supports the claims. Without it
+    /// only the known facts do.
     pub verify_against_sources: bool,
 }
 
 impl Default for HallucinationConfig {
     fn default() -> Self {
         Self {
-            min_claim_confidence: 0.7,
+            min_claim_confidence: 0.5,
             check_contradictions: true,
             check_unsupported_claims: true,
             detect_hedging: true,
@@ -206,6 +208,7 @@ impl HallucinationDetector {
     pub fn detect(&self, text: &str, context: Option<&str>) -> HallucinationResult {
         let mut detections = Vec::new();
         let mut claims = self.extract_claims(text);
+        let context = context.filter(|_| self.config.verify_against_sources);
 
         // Update claim support status from context via sentence-level Jaccard
         if let Some(ctx) = context {
@@ -472,7 +475,10 @@ impl HallucinationDetector {
             .unwrap_or_default();
 
         for claim in claims {
-            if claim.claim_type == ClaimType::Factual && !claim.supported {
+            if claim.claim_type == ClaimType::Factual
+                && !claim.supported
+                && claim.confidence >= self.config.min_claim_confidence
+            {
                 // Check if claim relates to context
                 let claim_words: HashSet<_> = claim
                     .text
@@ -719,7 +725,7 @@ mod tests {
     #[test]
     fn test_config_default() {
         let config = HallucinationConfig::default();
-        assert!((config.min_claim_confidence - 0.7).abs() < f64::EPSILON);
+        assert!((config.min_claim_confidence - 0.5).abs() < f64::EPSILON);
         assert!(config.check_contradictions);
         assert!(config.check_unsupported_claims);
         assert!(config.detect_hedging);
@@ -1044,5 +1050,24 @@ mod tests {
     fn test_decompose_atomic_empty() {
         let claims = decompose_atomic("");
         assert!(claims.is_empty());
+    }
+
+    #[test]
+    fn what_needs_a_source_and_where_it_is_looked_for_are_in_the_configuration() {
+        let unsupported = |config: HallucinationConfig| {
+            let text = "The tower is tall. The bridge is definitely made of iron";
+            let context = "The tower is tall";
+            let found = HallucinationDetector::new(config).detect(text, Some(context));
+            let is = |d: &&HallucinationDetection| {
+                d.hallucination_type == HallucinationType::UnsupportedClaim
+            };
+            found.detections.iter().filter(is).count()
+        };
+        let config = || HallucinationConfigBuilder::new().check_contradictions(false);
+        let without = || config().verify_sources(false);
+        assert_eq!(unsupported(without().build()), 2);
+        assert_eq!(unsupported(without().min_confidence(0.7).build()), 1);
+        assert_eq!(unsupported(without().min_confidence(0.9).build()), 0);
+        assert!(unsupported(config().build()) < 2);
     }
 }
