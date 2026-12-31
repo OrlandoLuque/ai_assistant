@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v602 (2026-12-31) - V718: las herramientas de git recibian todas las claves del entorno (0.2.685)
+
+Un repositorio puede hacer que git ejecute un programa, que las heredaba.
+
+### Que cambia
+
+- git recibe solo las variables que necesita para encontrarse a si mismo y a su configuracion.
+
+**Verificacion:** El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v601 (2026-12-31) - V717: el texto que juzga un modelo podia darle ordenes (0.2.684)
 
 Los jueces lo recibian pegado a sus instrucciones, y con tres comillas invertidas el contenido cerraba su propia valla.

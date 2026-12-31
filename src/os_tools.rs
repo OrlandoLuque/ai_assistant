@@ -428,6 +428,24 @@ fn register_run_command(registry: &mut ToolRegistry, sandbox: Arc<RwLock<Sandbox
 // Git Tools
 // ============================================================================
 
+/// The variables of the environment that git keeps.
+const GIT_NEEDS: [&str; 14] = [
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "USERPROFILE",
+    "APPDATA",
+    "PROGRAMDATA",
+    "XDG_CONFIG_HOME",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "LANG",
+];
+
 fn run_git(args: &[&str], sandbox: &Arc<RwLock<SandboxValidator>>) -> Result<String, ToolError> {
     let cmd = format!("git {}", args.join(" "));
     sandbox
@@ -437,7 +455,14 @@ fn run_git(args: &[&str], sandbox: &Arc<RwLock<SandboxValidator>>) -> Result<Str
         .map_err(|e| ToolError::ExecutionFailed(e.message))?;
 
     let mut command = std::process::Command::new("git");
-    command.args(args);
+    // A repository can make git run a program (a filter, a hook, `fsmonitor`): it
+    // gets what git needs to find itself and its configuration, not the keys that
+    // are in the environment
+    command.args(args).env_clear();
+    command.envs(std::env::vars_os().filter(|(name, _)| {
+        let name = name.to_string_lossy().to_uppercase();
+        GIT_NEEDS.contains(&name.as_str())
+    }));
     in_policy_environment(sandbox, &mut command)?;
     let output = command
         .output()
