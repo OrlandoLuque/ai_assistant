@@ -38,7 +38,7 @@ Each binary has a dedicated page in [`docs/binaries/`](binaries/) — click the 
 | 9 | [`ai_setup_gui`](binaries/ai_setup_gui.md) | GUI | `gui`, `hardware-detection`, `model-recommender` | Graphical setup |
 | 10 | [`ai_logs_gui`](binaries/ai_logs_gui.md) | GUI | `gui-logs` | Log viewer desktop app |
 | 11 | [`ai_setup`](binaries/ai_setup.md) | Setup & Ops | `full` | Terminal setup: checks, starter config, server, Docker, models |
-| 12 | [`ai_optimize`](binaries/ai_optimize.md) | Setup & Ops | `full` | Demo of the config optimizer, over a built-in score |
+| 12 | [`ai_optimize`](binaries/ai_optimize.md) | Setup & Ops | `full` | Finds the sampling settings a model answers your tasks best with |
 | 13 | [`ai_jobs`](binaries/ai_jobs.md) **(new in V77)** | Setup & Ops | `scheduler` | Cron-like job daemon (delegated + embedded) |
 | 14 | [`ai_logs`](binaries/ai_logs.md) | Setup & Ops | `distributed-network` | Reads JSONL logs from a local folder |
 | 15 | [`ai_virtual_mic`](binaries/ai_virtual_mic.md) | Media | `audio-io` | Voice effects for the microphone |
@@ -281,8 +281,8 @@ Setup from the terminal: checks what is installed, writes a starter config with 
 provider and a model, and helps with the server, Docker, backups and models.
 
 #### `ai_optimize`
-Demo of the configuration optimizer. The score it optimizes is a formula inside the
-program: it does not look at your deployment or ask any model.
+Asks a model questions whose answer you know, with different temperatures, `top_p` and
+reply limits, and says with which ones it gets more of them right.
 
 #### `ai_jobs` **(new in V77)**
 Cron-like job daemon.

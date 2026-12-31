@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v573 (2026-12-31) - V689: `ai_optimize` puntuaba con una formula y no preguntaba a ningun modelo (0.2.656)
+
+Su consejo no tenia que ver con la maquina de nadie.
+
+### Que cambia
+
+- Pregunta las tareas que se le dan (`--tasks`, `--model`) y puntua la parte que acierta.
+- `ai_test_harness --retry-failed` repite, y una prueba que pasa a la segunda sale como inestable.
+- El optimizador no probaba nunca un valor por debajo de la mitad en el parametro que mas importa, y no contaba lo que habia medido en la primera fase.
+
+### Lo que NO es
+
+Con pocas tareas, la diferencia entre configuraciones es azar, y se dice.
+
+**Verificacion:** 9 mutaciones (`optimizer_and_retries`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v572 (2026-12-31) - V688: el filtro de una respuesta en streaming miraba lo que ya habia salido (0.2.655)
 
 Se comprobaba cada trozo despues de mandarlo.

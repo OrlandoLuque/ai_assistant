@@ -304,14 +304,15 @@ impl SurrogateModel {
         ei.max(0.0)
     }
 
-    /// Generate random-ish candidates and return the one with highest EI.
+    /// Of twenty candidates, others each time, the one with the highest EI.
     pub fn suggest_next(&self, feature_names: &[String], best_score: f64) -> ConfigPoint {
         let n_candidates = 20;
         let mut best_ei = f64::NEG_INFINITY;
         let mut best_point = ConfigPoint::new();
 
         for i in 0..n_candidates {
-            let candidate = generate_candidate(feature_names, i, n_candidates);
+            let index = self.observations.len() * n_candidates + i;
+            let candidate = generate_candidate(feature_names, index);
             let ei = self.expected_improvement(&candidate, best_score);
             if ei > best_ei {
                 best_ei = ei;
@@ -321,7 +322,7 @@ impl SurrogateModel {
 
         if best_point.is_empty() && !feature_names.is_empty() {
             // Fallback: return a simple candidate
-            best_point = generate_candidate(feature_names, 0, 1);
+            best_point = generate_candidate(feature_names, 0);
         }
 
         best_point
@@ -414,21 +415,34 @@ fn single_value_distance(a: &ConfigValue, b: &ConfigValue) -> f64 {
     }
 }
 
-/// Generate a deterministic candidate configuration.
-fn generate_candidate(feature_names: &[String], index: usize, total: usize) -> ConfigPoint {
+/// The number `index` in `base`, with its digits after the point and in reverse:
+/// the first ones are spread over 0..1, however many are taken.
+fn radical_inverse(mut index: usize, base: usize) -> f64 {
+    let (mut value, mut digit) = (0.0, 1.0);
+    while index > 0 {
+        digit /= base as f64;
+        value += (index % base) as f64 * digit;
+        index /= base;
+    }
+    value
+}
+
+/// A configuration to try: a point of the Halton sequence, which covers the whole
+/// range of each feature, whichever the others are.
+fn generate_candidate(feature_names: &[String], index: usize) -> ConfigPoint {
+    let primes = (2..).filter(|n: &usize| (2..*n).all(|d| n % d != 0));
     let mut point = ConfigPoint::new();
-    for (i, name) in feature_names.iter().enumerate() {
-        // Use a simple deterministic pattern based on index
-        let phase = (index as f64 * std::f64::consts::PI * (i + 1) as f64 / total as f64).sin();
+    for (base, name) in primes.zip(feature_names) {
+        let part = radical_inverse(index + 1, base);
         let value =
             if name.contains("temperature") || name.contains("top_p") || name.contains("penalty") {
-                ConfigValue::Float((phase * 0.5 + 0.5).clamp(0.0, 1.0))
+                ConfigValue::Float(part)
             } else if name.contains("tokens") || name.contains("size") || name.contains("count") {
-                ConfigValue::Uint(((phase * 0.5 + 0.5) * 2048.0) as usize)
+                ConfigValue::Uint((part * 2048.0) as usize)
             } else if name.contains("model") || name.contains("provider") {
                 ConfigValue::Str(format!("variant_{}", index % 4))
             } else {
-                ConfigValue::Bool(phase > 0.0)
+                ConfigValue::Bool(part >= 0.5)
             };
         point.insert(name.clone(), value);
     }
@@ -452,8 +466,16 @@ pub struct ConfigOptimizer {
     evaluations: Vec<EvaluationResult>,
     total_rounds: usize,
     best_config: Option<ConfigPoint>,
+    // Without a round it is minus infinity, which JSON writes as `null`
+    #[serde(deserialize_with = "score_or_none")]
     best_score: f64,
     important_features: Vec<String>,
+    #[serde(default = "ConfigOptimizer::discover_features")]
+    features: Vec<(String, ConfigValue)>,
+}
+
+fn score_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+    Option::<f64>::deserialize(from).map(|score| score.unwrap_or(f64::NEG_INFINITY))
 }
 
 impl ConfigOptimizer {
@@ -471,7 +493,16 @@ impl ConfigOptimizer {
             best_config: None,
             best_score: f64::NEG_INFINITY,
             important_features: Vec::new(),
+            features: Self::discover_features(),
         }
+    }
+
+    /// Look only at these parameters, given with their usual value: the ones
+    /// that the function that scores a point really applies. Without this it is
+    /// all of [`discover_features`](Self::discover_features).
+    pub fn with_features(mut self, features: Vec<(String, ConfigValue)>) -> Self {
+        self.features = features;
+        self
     }
 
     /// Discover all toggleable features that the optimizer can tune.
@@ -572,14 +603,19 @@ impl ConfigOptimizer {
             mode: "quality".to_string(),
             benchmark_name: format!("ablation_{}", feature),
         };
+        // What has been measured counts, for the best one and for the search
+        for (point, score) in [
+            (baseline, baseline_score),
+            (&eval.config_point, disabled_score),
+        ] {
+            if score > self.best_score {
+                self.best_score = score;
+                self.best_config = Some(point.clone());
+            }
+            self.surrogate.add_observation(point.clone(), score);
+        }
         self.evaluations.push(eval);
         self.total_rounds += 1;
-
-        // Update best if baseline beats current
-        if baseline_score > self.best_score {
-            self.best_score = baseline_score;
-            self.best_config = Some(baseline.clone());
-        }
 
         result
     }
@@ -624,8 +660,7 @@ impl ConfigOptimizer {
     ) -> EvaluationResult {
         // Ensure we have features to optimize
         if self.important_features.is_empty() {
-            let features = Self::discover_features();
-            self.important_features = features.iter().map(|(n, _)| n.clone()).collect();
+            self.important_features = self.features.iter().map(|(n, _)| n.clone()).collect();
         }
 
         // Suggest the next point
@@ -770,7 +805,7 @@ impl ConfigOptimizer {
     pub fn run_round(&mut self, benchmark_fn: &dyn Fn(&ConfigPoint) -> f64) -> EvaluationResult {
         // Auto-run ablation if not done yet
         if self.phase == OptimizationPhase::Ablation {
-            let features = Self::discover_features();
+            let features = self.features.clone();
             let baseline: ConfigPoint = features.iter().cloned().collect();
 
             // Pick the next un-ablated feature
@@ -1488,6 +1523,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_parameters_it_is_given_are_tried() {
+        let own = vec![("temperature".to_string(), ConfigValue::Float(0.7))];
+        let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default()).with_features(own);
+        for _ in 0..4 {
+            optimizer.run_round(&|point: &ConfigPoint| {
+                assert!(point.keys().eq(["temperature"]), "{point:?}");
+                0.5
+            });
+        }
+        assert_eq!(optimizer.phase(), OptimizationPhase::BayesianSearch);
+    }
+
+    #[test]
     fn test_version_change_decay() {
         let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default());
 
@@ -1562,6 +1610,42 @@ mod tests {
         let (cfg, score) = optimizer.best_config().unwrap();
         assert!((score - 0.95).abs() < 1e-10);
         assert!(cfg.contains_key("x"));
+    }
+
+    #[test]
+    fn the_candidates_cover_the_whole_range_of_each_feature() {
+        let names = ["temperature", "top_p", "max_reply_tokens"].map(String::from);
+        for name in &names[..2] {
+            let values: Vec<f64> = (0..20)
+                .map(|i| generate_candidate(&names, i)[name].as_f64())
+                .collect();
+            for tenth in 0..5 {
+                let low = tenth as f64 / 5.0;
+                let inside = values.iter().filter(|v| (low..low + 0.2).contains(v));
+                assert!(inside.count() >= 2, "{name} {low}: {values:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_first_phase_measures_can_be_the_best() {
+        let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default());
+        let baseline: ConfigPoint = [("temperature".to_string(), ConfigValue::Float(0.7))].into();
+        let cold = |point: &ConfigPoint| f64::from(point["temperature"].as_f64() < 0.1);
+        optimizer.run_ablation_round(&baseline, "temperature", &cold);
+        let (best, score) = optimizer.best_config().unwrap();
+        assert_eq!((best["temperature"].as_f64(), score), (0.0, 1.0));
+        assert_eq!(optimizer.surrogate.observation_count(), 2);
+    }
+
+    #[test]
+    fn one_that_has_not_measured_anything_can_be_saved() {
+        let path = std::env::temp_dir().join(format!("optimizer_{}.json", uuid::Uuid::new_v4()));
+        let new = ConfigOptimizer::new(OptimizerConfig::default());
+        new.save(&path).unwrap();
+        let loaded = ConfigOptimizer::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.unwrap().best_score, f64::NEG_INFINITY);
     }
 
     #[test]

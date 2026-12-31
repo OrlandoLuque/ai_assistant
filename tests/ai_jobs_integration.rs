@@ -42,7 +42,7 @@ fn test_list_subcommand_exits_zero() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("backup_nightly"));
-    assert!(stdout.contains("rag_daily_brief"));
+    assert!(stdout.contains("daily_brief"));
     assert!(stdout.contains("shell"));
     assert!(stdout.contains("agent"));
 }

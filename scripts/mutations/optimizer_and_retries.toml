@@ -1,0 +1,99 @@
+# El optimizador puntua lo que contesta un modelo, y repetir una prueba la repite.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/optimizer_and_retries.toml
+
+features = "full,browser"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/bin/ai_optimize.rs"
+invariant = "se cuenta lo que acierta"
+before = '''right += usize::from(answer.contains('''
+after = '''right += usize::from(true || answer.contains('''
+occurrences = 1
+filter = "the_score_is"
+bin = "ai_optimize"
+
+[[mutation]]
+id = "M2"
+file = "src/bin/ai_optimize.rs"
+invariant = "un modelo que no esta es un error"
+before = '''            return Err(e);
+        }
+        each('''
+after = '''            let _ = e;
+        }
+        each('''
+occurrences = 1
+filter = "a_model_that_is_not"
+bin = "ai_optimize"
+
+[[mutation]]
+id = "M3"
+file = "src/bin/ai_optimize.rs"
+invariant = "la temperatura llega al modelo"
+before = '''        config.temperature = *t as f32;'''
+after = '''        let _ = t;'''
+occurrences = 1
+filter = "it_finds"
+bin = "ai_optimize"
+
+[[mutation]]
+id = "M4"
+file = "src/bin/ai_optimize.rs"
+invariant = "cero es sin poner"
+before = '''(*p > 0.0).then_some('''
+after = '''(*p >= 0.0).then_some('''
+occurrences = 1
+filter = "a_zero"
+bin = "ai_optimize"
+
+[[mutation]]
+id = "M5"
+file = "src/config_optimizer.rs"
+invariant = "lo medido en la primera fase cuenta"
+before = '''            (&eval.config_point, disabled_score),
+'''
+after = ''''''
+occurrences = 1
+filter = "what_the_first_phase"
+
+[[mutation]]
+id = "M6"
+file = "src/config_optimizer.rs"
+invariant = "se prueba todo el margen"
+before = '''let part = radical_inverse(index + 1, base);'''
+after = '''let part = 0.5 + radical_inverse(index + 1, base) * 0.5;'''
+occurrences = 1
+filter = "the_candidates_cover"
+
+[[mutation]]
+id = "M7"
+file = "src/config_optimizer.rs"
+invariant = "solo los parametros dados"
+before = '''        self.features = features;'''
+after = '''        let _ = features;'''
+occurrences = 1
+filter = "only_the_parameters"
+
+[[mutation]]
+id = "M8"
+file = "src/bin/ai_test_harness/main.rs"
+invariant = "repetir una prueba la ejecuta"
+before = '''                let again = run();'''
+after = '''                let again = CategoryResult { name: String::new(), results: Vec::new() };'''
+occurrences = 1
+filter = "a_failed_test"
+bin = "ai_test_harness"
+
+[[mutation]]
+id = "M9"
+file = "src/bin/ai_test_harness/main.rs"
+invariant = "y solo a ella"
+before = '''                only(Some(&result.name));
+'''
+after = ''''''
+occurrences = 1
+filter = "a_failed_test"
+bin = "ai_test_harness"

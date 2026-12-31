@@ -13664,9 +13664,21 @@ Docker (containers), Models (Ollama), Backup (archive).
 
 ### Quick Start
 
+Write the questions, each with a text that a right answer has:
+
+```json
+[
+  {"prompt": "What is 17 + 25? Only the number.", "expect": "42"},
+  {"prompt": "Capital of Australia? One word.", "expect": "Canberra"}
+]
+```
+
 ```bash
-# Run 10 optimization rounds (auto-selects phase)
-ai_optimize run --rounds 10
+# Ask them with ten configurations
+ai_optimize run --tasks tasks.json --model llama3.2:3b --rounds 10
+
+# Another provider, by the name it has in the library
+ai_optimize run --tasks tasks.json --provider LlamaCpp --url http://localhost:8080 --model any
 
 # Check current best config and phase
 ai_optimize status
@@ -13677,54 +13689,31 @@ ai_optimize report --html optimization_report.html
 # List all configuration arms being tested
 ai_optimize arms
 
-# Reset and start fresh
+# Reset and start fresh: needed to change the model or the tasks
 ai_optimize reset
 ```
 
+The score of a configuration is the part of the answers that are right. If the model cannot be reached the run stops and nothing is saved.
+
 ### How It Works
 
-The optimizer searches the FULL configuration space automatically:
+It tries `temperature`, `top_p` and the limit of the reply, which are what reaches the model:
 
-**Phase 1 — Ablation**: Starts with all features ON, disables one at a time,
-measures impact. Identifies which features actually help vs hurt quality.
+**Phase 1 — Ablation**: Starts from the usual values, sets one at a time to zero (for `top_p` and the limit, that is «not set») and measures the difference.
 
-**Phase 2 — Bayesian Search**: Explores combinations of important features.
-A surrogate model (KNN) predicts scores for untested configs. Expected
-Improvement acquisition picks the most promising next config to test.
+**Phase 2 — Bayesian Search**: Explores combinations. A surrogate model (KNN) predicts the scores of configurations not tried yet, and the one with the most expected improvement is next.
 
-**Phase 3 — Fine-tuning**: Fixes the best feature combination, optimizes
-continuous parameters (temperature, max_tokens) using Thompson Sampling.
+**Phase 3 — Fine-tuning**: Moves the numbers of the best configuration a little up and down.
 
-### Optimization Goals
+### From a Program
 
-```bash
-# Best quality regardless of cost
-ai_optimize run --goal best-quality
-
-# Cheapest model with quality >= 0.8
-ai_optimize run --goal cheapest --threshold 0.8
-
-# Fastest model with quality >= 0.7
-ai_optimize run --goal fastest --threshold 0.7
-
-# Custom weights
-ai_optimize run --goal custom --quality-w 0.5 --latency-w 0.3 --cost-w 0.2
-```
-
-### Benchmark Modes
-
-- **Quality mode** (parallel): Measures correctness/relevance. Safe to run models in parallel.
-- **Latency mode** (sequential): Measures timing. Runs one model at a time to avoid GPU contention.
+`ConfigOptimizer::run_round` takes any function that scores a configuration, and `with_features` says which parameters to try: with your own you can also measure RAG, prompts or guardrails. `compute_reward` combines quality, latency and cost as an `OptimizationGoal` says; the optimizer uses the score of your function as it is, so call it there if you want one.
 
 ### Code Changes
 
-When code changes between runs (bug fixes, new features):
-- Git commit hash tracked automatically
-- Old results decayed (increased uncertainty)
-- Optimizer re-explores with fresh data
-- Regressions detected and reported
+The commit it runs on is noted. When it changes, what was measured before weighs less and the optimizer explores again.
 
-## 188. ai_gpu_share — Distributed GPU Sharing Network
+ — Distributed GPU Sharing Network
 
 ### Quick Start: Provider (earn credits)
 

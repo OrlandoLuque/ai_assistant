@@ -4463,7 +4463,7 @@ Five modules behind `ai_setup`: `prereq` (what is installed, and the command to 
 
 Finding the best configuration by trying: turn off the options one by one to see which ones matter, go on with the most promising combinations (a Bayesian search over the nearest results), and adjust the numbers a little at the end. The result is an HTML report.
 
-**In this crate**: the search uses the score your function returns. `ai_optimize` uses a fixed formula and not a model, so its result tries the tool and does not say which configuration is better. Latency is not measured, the declared goal does not change the search, and regressions are not found.
+**In this crate**: the search uses the score your function returns. `ai_optimize` asks a model your tasks and scores the part it gets right, over `temperature`, `top_p` and the reply limit. Latency is not measured, the declared goal does not change the search, and regressions are not found.
 
 ## 249. Optimization Reports & Visualization
 

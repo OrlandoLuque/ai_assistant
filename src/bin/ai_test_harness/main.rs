@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 // ─── Color / Output Helpers ───────────────────────────────────────────────────
@@ -63,7 +63,17 @@ fn get_filter() -> Option<&'static str> {
     FILTER_PATTERN.get().map(|s| s.as_str())
 }
 
+/// The one test to run, while it is being retried.
+static ONLY: Mutex<Option<String>> = Mutex::new(None);
+
+fn only(name: Option<&str>) {
+    *ONLY.lock().unwrap_or_else(|e| e.into_inner()) = name.map(str::to_string);
+}
+
 fn should_run(name: &str) -> bool {
+    if let Some(only) = &*ONLY.lock().unwrap_or_else(|e| e.into_inner()) {
+        return name == only;
+    }
     match get_filter() {
         Some(pat) => name.to_lowercase().contains(&pat.to_lowercase()),
         None => true,
@@ -513,6 +523,40 @@ fn is_benchmark_category(name: &str) -> bool {
 
 fn is_slow_build_category(name: &str) -> bool {
     SLOW_BUILD_CATEGORIES.contains(&name)
+}
+
+/// Run each failed test again, up to `times`, by calling its category with
+/// everything else left out. One that passes is a pass that says it is not to be
+/// trusted. Until V689 it said «retried, still failing» without running anything.
+fn retry_failed(
+    results: &mut [CategoryResult],
+    ran: &[(&'static str, fn() -> CategoryResult)],
+    times: usize,
+) {
+    for (category, (_, run)) in results.iter_mut().zip(ran) {
+        for result in &mut category.results {
+            if result.passed || result.skipped {
+                continue;
+            }
+            let first = result.message.clone().unwrap_or_default();
+            result.message = Some(format!("{first} (retried {times}x, still failing)"));
+            for attempt in 1..=times {
+                if !json_mode() {
+                    println!("  Retrying {} ({}/{})", result.name, attempt, times);
+                }
+                only(Some(&result.name));
+                let again = run();
+                only(None);
+                let again = again.results.into_iter().find(|r| r.name == result.name);
+                if let Some(mut again) = again.filter(|r| r.passed && !r.skipped) {
+                    again.message =
+                        Some(format!("flaky: passed on retry {attempt}, after: {first}"));
+                    *result = again;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 fn all_categories() -> Vec<(&'static str, fn() -> CategoryResult)> {
@@ -1431,7 +1475,7 @@ fn main() {
     let mut json_file: Option<String> = None;
     let mut junit_xml_file: Option<String> = None;
     let mut tap_file: Option<String> = None;
-    let mut retry_failed: usize = 0;
+    let mut retries: usize = 0;
     let mut diff_baseline: Option<String> = None;
     let mut save_baseline: Option<String> = None;
     let mut regression_threshold: f64 = 0.10;
@@ -1477,7 +1521,10 @@ fn main() {
             "--retry-failed" => {
                 i += 1;
                 if i < args.len() {
-                    retry_failed = args[i].parse().unwrap_or(1);
+                    retries = args[i].parse().unwrap_or_else(|_| {
+                        eprintln!("--retry-failed requires a number");
+                        std::process::exit(1);
+                    });
                 } else {
                     eprintln!("--retry-failed requires a count");
                     std::process::exit(1);
@@ -1551,7 +1598,7 @@ fn main() {
                 println!("  --timeout <ms>          Mark tests as SLOW if they exceed this (default: 30000)");
                 println!("  --summary-only          Show only category-level pass/fail counts");
                 println!("  --sort=duration         Sort tests by duration (slowest first) in verbose mode");
-                println!("  --retry-failed <N>      Re-run failed tests N times (flaky detection)");
+                println!("  --retry-failed <N>      Run failed tests again, up to N times; one that passes is marked flaky");
                 println!();
                 println!("Regression Detection:");
                 println!(
@@ -1704,14 +1751,15 @@ fn main() {
     }
 
     // Run tests helper closure
-    let run_categories = |cats: &[(&str, fn() -> CategoryResult)]| -> Vec<CategoryResult> {
+    let run_categories = |cats: &[(&'static str, fn() -> CategoryResult)]| -> Vec<CategoryResult> {
         cats.iter().map(|(_, f)| f()).collect()
     };
 
     let mut results: Vec<CategoryResult>;
+    let ran: Vec<(&'static str, fn() -> CategoryResult)>;
 
     if run_benchmarks {
-        let benches: Vec<(&str, fn() -> CategoryResult)> = categories
+        let benches: Vec<(&'static str, fn() -> CategoryResult)> = categories
             .iter()
             .filter(|(name, _)| is_benchmark_category(name))
             .cloned()
@@ -1723,6 +1771,7 @@ fn main() {
             );
         }
         results = run_categories(&benches);
+        ran = benches;
     } else if run_all {
         // Benchmarks measure the configured model, not the code — see
         // BENCHMARK_CATEGORIES. Keeping them here made --all fail purely because
@@ -1731,7 +1780,7 @@ fn main() {
         // Slow build checks are excluded for a different reason: they are real
         // gates, but each shells out to `cargo` and takes minutes, which would
         // turn `--all` from a 90-second habit into an hour-long chore nobody runs.
-        let regression: Vec<(&str, fn() -> CategoryResult)> = categories
+        let regression: Vec<(&'static str, fn() -> CategoryResult)> = categories
             .iter()
             .filter(|(name, _)| !is_benchmark_category(name) && !is_slow_build_category(name))
             .cloned()
@@ -1754,12 +1803,14 @@ fn main() {
             );
         }
         results = run_categories(&regression);
+        ran = regression;
     } else if let Some(ref cat_name) = category_filter {
-        if let Some((_, f)) = categories
+        if let Some(one) = categories
             .iter()
             .find(|(name, _)| *name == cat_name.as_str())
         {
-            results = vec![f()];
+            results = vec![one.1()];
+            ran = vec![*one];
         } else {
             eprintln!("Unknown category: '{}'. Use --list.", cat_name);
             std::process::exit(1);
@@ -1769,51 +1820,8 @@ fn main() {
         return;
     }
 
-    // --retry-failed: re-run failed tests
-    if retry_failed > 0 {
-        let mut _flaky_count = 0;
-        for cat in &mut results {
-            let failed_indices: Vec<usize> = cat
-                .results
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| !r.passed && !r.skipped)
-                .map(|(i, _)| i)
-                .collect();
-
-            for idx in failed_indices {
-                let test_name = cat.results[idx].name.clone();
-                let passed_on_retry = false;
-
-                for attempt in 1..=retry_failed {
-                    if !json_mode() {
-                        println!(
-                            "  {} Retrying {} (attempt {}/{})",
-                            yellow("↻"),
-                            test_name,
-                            attempt,
-                            retry_failed
-                        );
-                    }
-                    // We can't re-run the original closure, but we can mark it as flaky
-                    // if the test was a panic or transient failure. For now, just note it.
-                    // Real retry would require storing the closure, which isn't feasible.
-                    // Instead, retry by re-running the entire category isn't practical either.
-                    // Mark as informational.
-                    let _ = (attempt, &test_name);
-                }
-
-                // Since we can't re-invoke the closure, --retry-failed works at the category level
-                // We'll note it in the message for now
-                if !passed_on_retry {
-                    if let Some(ref mut msg) = cat.results[idx].message {
-                        *msg = format!("{} (retried {}x, still failing)", msg, retry_failed);
-                    }
-                }
-                let _ = passed_on_retry;
-                let _ = _flaky_count;
-            }
-        }
+    if retries > 0 {
+        retry_failed(&mut results, &ran, retries);
     }
 
     // Output results
@@ -1865,4 +1873,45 @@ fn main() {
         std::process::exit(2);
     }
     std::process::exit(if failed == 0 { 0 } else { 1 });
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_test_is_really_run_again() {
+        use std::sync::atomic::AtomicUsize;
+        static RUNS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+        fn category() -> CategoryResult {
+            let run = |i: usize| RUNS[i].fetch_add(1, AtomicOrdering::SeqCst);
+            CategoryResult {
+                name: "x".to_string(),
+                results: vec![
+                    run_test("retry: good", || {
+                        run(0);
+                        Ok(())
+                    }),
+                    run_test("retry: second time", || match run(1) {
+                        0 => Err("busy".to_string()),
+                        _ => Ok(()),
+                    }),
+                    run_test("retry: never", || {
+                        run(2);
+                        Err("no".to_string())
+                    }),
+                ],
+            }
+        }
+        let mut results = vec![category()];
+        retry_failed(&mut results, &[("x", category)], 3);
+        let runs = RUNS.each_ref().map(|n| n.load(AtomicOrdering::SeqCst));
+        assert_eq!(runs, [1, 2, 4]);
+        let [good, second, never] = &results[0].results[..] else {
+            panic!("three tests");
+        };
+        assert_eq!((good.passed, &good.message), (true, &None));
+        assert!(second.passed && second.message.as_deref().unwrap().contains("flaky"));
+        assert!(!never.passed && never.message.as_deref().unwrap().contains("still failing"));
+    }
 }

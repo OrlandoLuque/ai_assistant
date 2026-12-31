@@ -1,4 +1,4 @@
-# `ai_optimize` — Demo of the configuration optimiser
+# `ai_optimize` — Configuration optimiser
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Runs the configuration optimiser over a **built-in score**: a formula inside the program. It does not look at your deployment and asks no model, so its advice is a demonstration of the algorithm, not a recommendation for your machine.
+Asks a model questions whose answer you know, with different values of `temperature`, `top_p` and the limit of the reply, and says with which ones it gets more of them right. The rest of the configuration (RAG, cache, guardrails) is not tried: a question to the model does not go through it.
 
 ## Build
 
@@ -19,10 +19,15 @@ cargo build --release --bin ai_optimize --features full
 ## Usage
 
 ```bash
-ai_optimize run --rounds 20
+# tasks.json: [{"prompt": "What is 17 + 25? Only the number.", "expect": "42"}]
+ai_optimize run --tasks tasks.json --model llama3.2:3b --rounds 20
 ai_optimize status
 ai_optimize report --json
 ```
+
+The score is the part of the answers that have the text of `expect`, so a round with ten tasks moves in steps of 0.1: with few tasks, differences between configurations are chance. Each round asks every task once or twice.
+
+The state is kept in `.ai_optimizer_state.json`, in the directory it runs in, with the model and the tasks it was measured on. With others it asks for `ai_optimize reset`.
 
 ## See also
 

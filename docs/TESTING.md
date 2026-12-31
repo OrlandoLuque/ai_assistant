@@ -346,10 +346,10 @@ cargo run --bin ai_test_harness -- --all --diff baseline.json --regression-thres
 |------|-------|-------------|
 | `--verbose` | `-v` | Per-test details (duration, score, details) |
 | `--filter=PATTERN` | | Filter tests by name substring |
-| `--timeout <ms>` | | Per-test timeout in milliseconds |
+| `--timeout <ms>` | | Marks a test as SLOW when it takes longer (default 30000). It does not stop it |
 | `--summary-only` | | Only show final summary |
 | `--sort=duration` | | Sort results by duration (slowest first) |
-| `--retry-failed <N>` | | Retry failed tests up to N times |
+| `--retry-failed <N>` | | Runs failed tests again, up to N times. One that passes counts as passed and its message says it is flaky |
 | `--save-baseline <path>` | | Save report as JSON baseline |
 | `--diff <baseline.json>` | | Compare against a previous baseline |
 | `--regression-threshold <pct>` | | Score drop threshold for regression (default: 10%) |

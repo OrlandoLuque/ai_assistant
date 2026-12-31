@@ -31,13 +31,13 @@
       "task": "Summarise yesterday's open GitHub issues"
     },
     {
-      "id": "rag_daily_brief",
-      "name": "RAG-enhanced daily brief",
+      "id": "daily_brief",
+      "name": "Daily brief",
       "cron": "0 8 * * 1-5",
       "runtime": "embedded",
       "session_id": "daily_brief",
       "type": "agent",
-      "task": "Generate today's daily brief using the team knowledge base"
+      "task": "Write three questions to open today's team meeting"
     }
   ]
 }
