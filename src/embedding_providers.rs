@@ -7,9 +7,40 @@
 //! - HuggingFace (Inference API)
 
 use anyhow::{Context, Result};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::embeddings::{EmbeddingConfig, LocalEmbedder};
+use crate::embeddings::{numbers, EmbeddingConfig, LocalEmbedder};
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+
+/// Asks an embedding service for its JSON, with what it says if it refuses.
+fn ask(client: &dyn HttpClient, request: HttpRequest, who: &str) -> Result<serde_json::Value> {
+    let answer = client.send(&request.timeout(Duration::from_secs(30)));
+    let json = answer.and_then(|response| {
+        response.error_for_status()?;
+        response.json()
+    });
+    json.with_context(|| format!("{who} embeddings request failed"))
+}
+
+/// The vectors of an answer: one for each text that was sent, whole, or an
+/// error. One less would leave every text after it with somebody else's.
+fn vectors<'a>(
+    items: impl Iterator<Item = &'a serde_json::Value>,
+    texts: usize,
+    who: &str,
+) -> Result<Vec<Vec<f32>>> {
+    let found: Option<Vec<_>> = items.map(numbers).collect();
+    let found =
+        found.ok_or_else(|| anyhow::anyhow!("Invalid embedding format in {who} response"))?;
+    if found.len() != texts {
+        anyhow::bail!(
+            "{who} answered {} embeddings for {texts} texts",
+            found.len()
+        );
+    }
+    Ok(found)
+}
 
 // ============================================================================
 // EmbeddingProvider Trait
@@ -100,6 +131,7 @@ pub struct OllamaEmbeddings {
     base_url: String,
     model: String,
     dimensions: usize,
+    client: Arc<dyn HttpClient>,
 }
 
 impl OllamaEmbeddings {
@@ -116,6 +148,7 @@ impl OllamaEmbeddings {
             base_url: base_url.to_string(),
             model: model.to_string(),
             dimensions,
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -125,12 +158,19 @@ impl OllamaEmbeddings {
             base_url: "http://localhost:11434".to_string(),
             model: "nomic-embed-text".to_string(),
             dimensions: 768,
+            client: Arc::new(UreqClient),
         }
     }
 
     /// Get the base URL.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Get the model name.
@@ -161,35 +201,13 @@ impl EmbeddingProvider for OllamaEmbeddings {
             "input": input,
         });
 
-        let mut response = ureq::post(&url)
-            .config()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .send_json(&body)
-            .context("Ollama embed API request failed")?;
-
-        let json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .context("Failed to parse Ollama embed response")?;
-
+        let request = HttpRequest::post_json(&url, &body)?;
+        let json = ask(self.client.as_ref(), request, "Ollama")?;
         let embeddings = json
             .get("embeddings")
             .and_then(|e| e.as_array())
             .ok_or_else(|| anyhow::anyhow!("Ollama response missing 'embeddings' field"))?;
-
-        let mut result = Vec::with_capacity(embeddings.len());
-        for emb in embeddings {
-            let vec = emb
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Invalid embedding format in Ollama response"))?
-                .iter()
-                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                .collect();
-            result.push(vec);
-        }
-
-        Ok(result)
+        vectors(embeddings.iter(), texts.len(), "Ollama")
     }
 }
 
@@ -201,12 +219,23 @@ impl EmbeddingProvider for OllamaEmbeddings {
 ///
 /// Also compatible with Azure OpenAI and other OpenAI-compatible APIs
 /// via `with_base_url`.
-#[derive(Debug)]
 pub struct OpenAIEmbeddings {
     api_key: String,
     base_url: String,
     model: String,
     dimensions: usize,
+    client: Arc<dyn HttpClient>,
+}
+
+/// Without the key.
+impl std::fmt::Debug for OpenAIEmbeddings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAIEmbeddings")
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenAIEmbeddings {
@@ -219,6 +248,7 @@ impl OpenAIEmbeddings {
             base_url: "https://api.openai.com".to_string(),
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -239,6 +269,12 @@ impl OpenAIEmbeddings {
     /// Change the base URL (for Azure OpenAI or compatible APIs).
     pub fn with_base_url(mut self, base_url: &str) -> Self {
         self.base_url = base_url.to_string();
+        self
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
         self
     }
 
@@ -275,40 +311,19 @@ impl EmbeddingProvider for OpenAIEmbeddings {
             "input": input,
         });
 
-        let mut response = ureq::post(&url)
-            .header("Authorization", &format!("Bearer {}", self.api_key))
-            .config()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .send_json(&body)
-            .context("OpenAI embeddings API request failed")?;
-
-        let json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .context("Failed to parse OpenAI embeddings response")?;
-
+        let request = HttpRequest::post_json(&url, &body)?
+            .header("Authorization", format!("Bearer {}", self.api_key));
+        let json = ask(self.client.as_ref(), request, "OpenAI")?;
         let data = json
             .get("data")
             .and_then(|d| d.as_array())
             .ok_or_else(|| anyhow::anyhow!("OpenAI response missing 'data' field"))?;
-
-        // OpenAI returns embeddings in order, each with an "embedding" field
-        let mut result = Vec::with_capacity(data.len());
-        for item in data {
-            let embedding = item
-                .get("embedding")
-                .and_then(|e| e.as_array())
-                .ok_or_else(|| anyhow::anyhow!("Invalid embedding format in OpenAI response"))?;
-
-            let vec: Vec<f32> = embedding
-                .iter()
-                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                .collect();
-            result.push(vec);
-        }
-
-        Ok(result)
+        // In the order they were asked, each with an "embedding" field.
+        vectors(
+            data.iter().map(|item| &item["embedding"]),
+            texts.len(),
+            "OpenAI",
+        )
     }
 }
 
@@ -321,6 +336,7 @@ pub struct HuggingFaceEmbeddings {
     api_key: String,
     model: String,
     dimensions: usize,
+    client: Arc<dyn HttpClient>,
 }
 
 impl HuggingFaceEmbeddings {
@@ -330,6 +346,7 @@ impl HuggingFaceEmbeddings {
             api_key: api_key.to_string(),
             model: model.to_string(),
             dimensions,
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -347,7 +364,14 @@ impl HuggingFaceEmbeddings {
             api_key: api_key.to_string(),
             model: "sentence-transformers/all-MiniLM-L6-v2".to_string(),
             dimensions: 384,
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Get the model name.
@@ -380,36 +404,15 @@ impl EmbeddingProvider for HuggingFaceEmbeddings {
             "inputs": inputs,
         });
 
-        let mut response = ureq::post(&url)
-            .header("Authorization", &format!("Bearer {}", self.api_key))
-            .config()
-            .timeout_global(Some(Duration::from_secs(30)))
-            .build()
-            .send_json(&body)
-            .context("HuggingFace Inference API request failed")?;
-
-        let json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .context("Failed to parse HuggingFace response")?;
-
-        // HF returns [[f32...], ...] for batch input
+        let request = HttpRequest::post_json(&url, &body)?
+            .header("Authorization", format!("Bearer {}", self.api_key));
+        let json = ask(self.client.as_ref(), request, "HuggingFace")?;
+        // [[f32...], ...]. A model without pooling answers a vector per token,
+        // which is not an embedding of the text.
         let outer = json
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("HuggingFace response is not an array"))?;
-
-        let mut result = Vec::with_capacity(outer.len());
-        for item in outer {
-            let vec = item
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("Invalid embedding format in HuggingFace response"))?
-                .iter()
-                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-                .collect();
-            result.push(vec);
-        }
-
-        Ok(result)
+        vectors(outer.iter(), texts.len(), "HuggingFace")
     }
 }
 
@@ -559,6 +562,56 @@ pub fn create_vision_embedding_provider(name: &str) -> Result<Box<dyn VisionEmbe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    fn each_answers(status: u16, body: &str) -> [Result<Vec<Vec<f32>>>; 3] {
+        let served: Arc<dyn HttpClient> = Arc::new(CannedHttpClient::new(status, body));
+        let ollama = OllamaEmbeddings::default().with_http_client(served.clone());
+        let openai = OpenAIEmbeddings::new("k").with_http_client(served.clone());
+        let hf = HuggingFaceEmbeddings::default_model("k").with_http_client(served);
+        let texts = ["a", "b"];
+        [ollama.embed(&texts), openai.embed(&texts), hf.embed(&texts)]
+    }
+
+    #[test]
+    fn a_vector_for_each_text_or_an_error() {
+        let whole =
+            r#"{"embeddings":[[1,2],[3,4]],"data":[{"embedding":[1,2]},{"embedding":[3,4]}]}"#;
+        let [ollama, openai, _] = each_answers(200, whole);
+        let expected = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+        assert_eq!(
+            (ollama.unwrap(), openai.unwrap()),
+            (expected.clone(), expected.clone())
+        );
+        let [_, _, hf] = each_answers(200, "[[1,2],[3,4]]");
+        assert_eq!(hf.unwrap(), expected);
+
+        let one = r#"{"embeddings":[[1,2]],"data":[{"embedding":[1,2]}]}"#;
+        let [ollama, openai, _] = each_answers(200, one);
+        assert!(ollama.is_err() && openai.is_err());
+        let hole = r#"{"embeddings":[[1,2],[3,null]],"data":[{"embedding":[1,2]},{}]}"#;
+        let [ollama, openai, _] = each_answers(200, hole);
+        assert!(ollama.is_err() && openai.is_err());
+        let empty = r#"{"embeddings":[[1,2],[]],"data":[{"embedding":[1,2]},{"embedding":[]}]}"#;
+        let [ollama, openai, _] = each_answers(200, empty);
+        assert!(ollama.is_err() && openai.is_err());
+        let [_, _, per_token] = each_answers(200, "[[[1,2]],[[3,4]]]");
+        assert!(per_token.is_err());
+    }
+
+    #[test]
+    fn a_refusal_says_why() {
+        for refused in each_answers(400, "input is too long") {
+            let error = format!("{:#}", refused.unwrap_err());
+            assert!(error.contains("input is too long"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_key_is_not_printed() {
+        let shown = format!("{:?}", OpenAIEmbeddings::new("sk-secret"));
+        assert!(!shown.contains("sk-secret"), "{shown}");
+    }
 
     #[test]
     fn test_local_tfidf_creation() {

@@ -9,8 +9,33 @@
 //! - Embedding pooling strategies
 //! - Cross-encoder reranking
 
+use crate::embeddings::numbers;
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Asks a model server for its JSON, with what it says if it refuses.
+fn ask(
+    client: &dyn HttpClient,
+    url: &str,
+    key: Option<&str>,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, EmbeddingError> {
+    let read = || {
+        let mut request = HttpRequest::post_json(url, body)?.timeout(Duration::from_secs(120));
+        if let Some(key) = key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = client.send(&request)?;
+        response.error_for_status()?;
+        Ok(response)
+    };
+    let response = read().map_err(|e: anyhow::Error| EmbeddingError::ApiError(format!("{e:#}")))?;
+    let json = response.json();
+    json.map_err(|e| EmbeddingError::ParseError(format!("{e:#}")))
+}
 
 /// Embedding vector type
 pub type EmbeddingVec = Vec<f32>;
@@ -132,6 +157,7 @@ pub struct DenseEmbedder {
     config: DenseEmbeddingConfig,
     api_url: Option<String>,
     api_key: Option<String>,
+    client: Arc<dyn HttpClient>,
 }
 
 impl DenseEmbedder {
@@ -141,7 +167,23 @@ impl DenseEmbedder {
             config,
             api_url: None,
             api_key: None,
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same embedder over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Ask the embedding service at `url`, whole path included.
+    ///
+    /// One that ends in `/api/embeddings` is spoken to as Ollama, a text at a
+    /// time; any other is sent `model` and `input`, as OpenAI has it.
+    pub fn with_api_url(mut self, url: &str) -> Self {
+        self.api_url = Some(url.to_string());
+        self
     }
 
     /// Configure for Ollama embeddings
@@ -233,155 +275,64 @@ impl DenseEmbedder {
 
         // Process in batches
         for chunk in texts.chunks(self.config.batch_size) {
-            let batch_results = if url.contains("ollama") || url.contains("/api/embeddings") {
-                self.embed_ollama(chunk)?
-            } else if url.contains("openai") {
-                self.embed_openai(chunk)?
+            let mut batch_results = if url.ends_with("/api/embeddings") {
+                self.embed_ollama(url, chunk)?
             } else {
-                self.embed_generic_api(url, chunk)?
+                self.embed_openai(url, chunk)?
             };
+            if self.config.normalize {
+                for embedding in &mut batch_results {
+                    *embedding = normalize_l2(embedding);
+                }
+            }
             results.extend(batch_results);
         }
 
         Ok(results)
     }
 
-    fn embed_ollama(&self, texts: &[String]) -> Result<Vec<EmbeddingVec>, EmbeddingError> {
-        let mut results = Vec::with_capacity(texts.len());
-
-        for text in texts {
-            let mut response = ureq::post("http://localhost:11434/api/embeddings")
-                .send_json(serde_json::json!({
-                    "model": self.config.model_id,
-                    "prompt": text
-                }))
-                .map_err(|e| EmbeddingError::ApiError(e.to_string()))?;
-
-            let result: serde_json::Value = response
-                .body_mut()
-                .read_json()
-                .map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
-
-            let embedding: Vec<f32> = result["embedding"]
-                .as_array()
-                .ok_or(EmbeddingError::ParseError("No embedding field".to_string()))?
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-
-            let embedding = if self.config.normalize {
-                normalize_l2(&embedding)
-            } else {
-                embedding
-            };
-
-            results.push(embedding);
-        }
-
-        Ok(results)
-    }
-
-    fn embed_openai(&self, texts: &[String]) -> Result<Vec<EmbeddingVec>, EmbeddingError> {
-        let api_key = self.api_key.as_ref().ok_or(EmbeddingError::ConfigError(
-            "OpenAI API key required".to_string(),
-        ))?;
-
-        let mut response = ureq::post("https://api.openai.com/v1/embeddings")
-            .header("Authorization", &format!("Bearer {}", api_key))
-            .header("Content-Type", "application/json")
-            .send_json(serde_json::json!({
-                "model": self.config.model_id,
-                "input": texts
-            }))
-            .map_err(|e| EmbeddingError::ApiError(e.to_string()))?;
-
-        let result: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
-
-        let data = result["data"]
-            .as_array()
-            .ok_or(EmbeddingError::ParseError("No data field".to_string()))?;
-
-        let mut results: Vec<EmbeddingVec> = data
-            .iter()
-            .filter_map(|item| {
-                item["embedding"].as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_f64().map(|f| f as f32))
-                        .collect()
-                })
-            })
-            .collect();
-
-        // OpenAI returns normalized embeddings, but normalize if configured
-        if self.config.normalize {
-            for emb in &mut results {
-                *emb = normalize_l2(emb);
-            }
-        }
-
-        Ok(results)
-    }
-
-    fn embed_generic_api(
+    fn embed_ollama(
         &self,
         url: &str,
         texts: &[String],
     ) -> Result<Vec<EmbeddingVec>, EmbeddingError> {
-        let mut request = ureq::post(url);
-
-        if let Some(ref key) = self.api_key {
-            request = request.header("Authorization", &format!("Bearer {}", key));
-        }
-
-        let mut response = request
-            .header("Content-Type", "application/json")
-            .send_json(serde_json::json!({
-                "model": self.config.model_id,
-                "input": texts
-            }))
-            .map_err(|e| EmbeddingError::ApiError(e.to_string()))?;
-
-        let result: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
-
-        // Try to parse various response formats
-        let embeddings = if let Some(data) = result["data"].as_array() {
-            data.iter()
-                .filter_map(|item| {
-                    item["embedding"].as_array().map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_f64().map(|f| f as f32))
-                            .collect()
-                    })
-                })
-                .collect()
-        } else if let Some(emb) = result["embedding"].as_array() {
-            vec![emb
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect()]
-        } else if let Some(embs) = result["embeddings"].as_array() {
-            embs.iter()
-                .filter_map(|arr| {
-                    arr.as_array().map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_f64().map(|f| f as f32))
-                            .collect()
-                    })
-                })
-                .collect()
-        } else {
-            return Err(EmbeddingError::ParseError(
-                "Unknown response format".to_string(),
-            ));
+        let one = |text: &String| {
+            let body = serde_json::json!({"model": self.config.model_id, "prompt": text});
+            let answer = ask(self.client.as_ref(), url, self.api_key.as_deref(), &body)?;
+            numbers(&answer["embedding"])
+                .ok_or_else(|| EmbeddingError::ParseError("No embedding field".to_string()))
         };
+        texts.iter().map(one).collect()
+    }
 
-        Ok(embeddings)
+    fn embed_openai(
+        &self,
+        url: &str,
+        texts: &[String],
+    ) -> Result<Vec<EmbeddingVec>, EmbeddingError> {
+        let body = serde_json::json!({"model": self.config.model_id, "input": texts});
+        let answer = ask(self.client.as_ref(), url, self.api_key.as_deref(), &body)?;
+
+        // OpenAI's shape, a single vector, or a plain list of them.
+        let found: Option<Vec<EmbeddingVec>> = if let Some(data) = answer["data"].as_array() {
+            data.iter()
+                .map(|item| numbers(&item["embedding"]))
+                .collect()
+        } else if let Some(embeddings) = answer["embeddings"].as_array() {
+            embeddings.iter().map(numbers).collect()
+        } else {
+            numbers(&answer["embedding"]).map(|only| vec![only])
+        };
+        let found = found
+            .ok_or_else(|| EmbeddingError::ParseError("Unknown response format".to_string()))?;
+        if found.len() != texts.len() {
+            return Err(EmbeddingError::ParseError(format!(
+                "{} embeddings for {} texts",
+                found.len(),
+                texts.len()
+            )));
+        }
+        Ok(found)
     }
 
     fn embed_simple(&self, texts: &[String]) -> Result<Vec<EmbeddingVec>, EmbeddingError> {
@@ -943,20 +894,40 @@ impl DimensionalityReduction {
     }
 }
 
+/// The first number of what the model said, if it is one from 0 to 10.
+fn score_said(said: &str) -> Option<f32> {
+    let from = said.find(|c: char| c.is_ascii_digit())?;
+    if said[..from].ends_with('-') {
+        return None;
+    }
+    let number = &said[from..];
+    let to = number.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let number = number[..to.unwrap_or(number.len())].trim_end_matches('.');
+    number.parse().ok().filter(|score| *score <= 10.0)
+}
+
 /// Cross-encoder for reranking
 pub struct CrossEncoder {
     api_url: String,
     model_id: String,
     api_key: Option<String>,
+    client: Arc<dyn HttpClient>,
 }
 
 impl CrossEncoder {
+    /// The same encoder over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
+    }
+
     /// Create cross-encoder with Ollama
     pub fn with_ollama(model: &str) -> Self {
         Self {
             api_url: "http://localhost:11434/api/generate".to_string(),
             model_id: model.to_string(),
             api_key: None,
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -966,6 +937,7 @@ impl CrossEncoder {
             api_url: api_url.to_string(),
             model_id: model_id.to_string(),
             api_key: None,
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -982,6 +954,9 @@ impl CrossEncoder {
     }
 
     /// Score query against multiple documents
+    ///
+    /// An answer without a number from 0 to 10 is an error, and not a middling
+    /// score.
     pub fn score_batch(
         &self,
         query: &str,
@@ -999,37 +974,18 @@ impl CrossEncoder {
                 query, doc
             );
 
-            let mut request = ureq::post(&self.api_url);
-            if let Some(ref key) = self.api_key {
-                request = request.header("Authorization", &format!("Bearer {}", key));
-            }
-
-            let mut response = request
-                .send_json(serde_json::json!({
-                    "model": self.model_id,
-                    "prompt": prompt,
-                    "stream": false
-                }))
-                .map_err(|e| EmbeddingError::ApiError(e.to_string()))?;
-
-            let result: serde_json::Value = response
-                .body_mut()
-                .read_json()
-                .map_err(|e| EmbeddingError::ParseError(e.to_string()))?;
-
-            let response_text = result["response"]
-                .as_str()
-                .or(result["content"].as_str())
-                .unwrap_or("5");
-
-            // Parse score from response
-            let score: f32 = response_text
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit() || *c == '.')
-                .collect::<String>()
-                .parse()
-                .unwrap_or(5.0);
+            let body = serde_json::json!({
+                "model": self.model_id,
+                "prompt": prompt,
+                "stream": false
+            });
+            let key = self.api_key.as_deref();
+            let result = ask(self.client.as_ref(), &self.api_url, key, &body)?;
+            let said = result["response"].as_str().or(result["content"].as_str());
+            let score = said.and_then(score_said).ok_or_else(|| {
+                let said = said.unwrap_or("nothing").trim();
+                EmbeddingError::ParseError(format!("not a score from 0 to 10: {said}"))
+            })?;
 
             scores.push(score / 10.0); // Normalize to [0, 1]
         }
@@ -1177,6 +1133,57 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn a_score_is_what_the_model_said_or_an_error() {
+        let score = |said: &str| {
+            let body = serde_json::json!({"response": said}).to_string();
+            let served = Arc::new(CannedHttpClient::new(200, &body));
+            let encoder = CrossEncoder::with_ollama("m").with_http_client(served);
+            encoder.score("q", "d")
+        };
+        assert_eq!(score(" 8/10").unwrap(), 0.8);
+        assert_eq!(score("Score: 7.5.").unwrap(), 0.75);
+        for said in ["I cannot rate this", "", "85", "-3"] {
+            assert!(
+                matches!(score(said), Err(EmbeddingError::ParseError(_))),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_configured_service_is_the_one_asked_and_nothing_is_dropped() {
+        let ask = |url: &str, status, body: &str| {
+            let served = Arc::new(CannedHttpClient::new(status, body));
+            let config = DenseEmbeddingConfig::default();
+            let embedder = DenseEmbedder::new(config).with_api_url(url);
+            let embedder = embedder.with_http_client(served.clone());
+            let texts = ["a".to_string(), "b".to_string()];
+            (
+                embedder.embed_batch(&texts),
+                served.seen().url,
+                served.calls(),
+            )
+        };
+        let (found, asked, calls) =
+            ask("http://gpu:1/api/embeddings", 200, r#"{"embedding":[3,4]}"#);
+        assert_eq!((asked.as_str(), calls), ("http://gpu:1/api/embeddings", 2));
+        assert_eq!(found.unwrap().len(), 2);
+        let two = r#"{"data":[{"embedding":[3,4]},{"embedding":[0,1]}]}"#;
+        let (found, asked, calls) = ask("http://gpu:1/v1/embeddings", 200, two);
+        assert_eq!((asked.as_str(), calls), ("http://gpu:1/v1/embeddings", 1));
+        assert!((found.unwrap()[0][0] - 0.6).abs() < 1e-6, "normalized");
+        for hole in [
+            r#"{"data":[{"embedding":[3,4]},{}]}"#,
+            r#"{"embeddings":[[3,4]]}"#,
+        ] {
+            assert!(ask("http://gpu:1/v1/embeddings", 200, hole).0.is_err());
+        }
+        let refused = ask("http://gpu:1/v1/embeddings", 400, "no such model").0;
+        assert!(matches!(refused, Err(EmbeddingError::ApiError(e)) if e.contains("no such model")));
+    }
 
     #[test]
     fn zero_vocab_size_no_panic() {

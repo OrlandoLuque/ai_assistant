@@ -1,0 +1,75 @@
+# Los incrustadores detras del puerto: ni un numero ni un vector inventado.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/embedders_port.toml
+
+features = "full"
+filter = "embedding_providers::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/embeddings.rs"
+invariant = "un hueco no es un cero"
+before = '''Some(n.as_f64()? as f32)'''
+after = '''Some(n.as_f64().unwrap_or(0.0) as f32)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/embedding_providers.rs"
+invariant = "un vector por texto"
+before = '''    if found.len() != texts {'''
+after = '''    if found.len() > texts {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/embedding_providers.rs"
+invariant = "la negativa llega entera"
+before = '''        response.error_for_status()?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/embeddings.rs"
+invariant = "un vector sin numeros no es un vector"
+before = '''.filter(|items| !items.is_empty())?'''
+after = '''?'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/neural_embeddings.rs"
+invariant = "lo que no se puede leer no puntua"
+before = '''.filter(|score| *score <= 10.0)'''
+after = '''.map(|score: f32| score.min(10.0))'''
+occurrences = 1
+filter = "neural_embeddings::tests"
+
+[[mutation]]
+id = "M6"
+file = "src/neural_embeddings.rs"
+invariant = "un negativo no puntua"
+before = '''    if said[..from].ends_with('-') {'''
+after = '''    if said[..from].ends_with('~') {'''
+occurrences = 1
+filter = "neural_embeddings::tests"
+
+[[mutation]]
+id = "M7"
+file = "src/neural_embeddings.rs"
+invariant = "un vector por texto"
+before = '''        if found.len() != texts.len() {'''
+after = '''        if found.len() > texts.len() {'''
+occurrences = 1
+filter = "neural_embeddings::tests"
+
+[[mutation]]
+id = "M8"
+file = "src/neural_embeddings.rs"
+invariant = "lo que se pide normalizado lo sale"
+before = '''                    *embedding = normalize_l2(embedding);'''
+after = '''                    *embedding = embedding.clone();'''
+occurrences = 1
+filter = "neural_embeddings::tests"

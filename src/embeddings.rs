@@ -533,6 +533,13 @@ pub struct HybridSearchResult {
 // Tests
 // ============================================================================
 
+/// The numbers of a vector that came in JSON. `None` if there are none or if
+/// something in it is not a number: a zero in its place would be another vector.
+pub(crate) fn numbers(vector: &serde_json::Value) -> Option<Vec<f32>> {
+    let items = vector.as_array().filter(|items| !items.is_empty())?;
+    items.iter().map(|n| Some(n.as_f64()? as f32)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
