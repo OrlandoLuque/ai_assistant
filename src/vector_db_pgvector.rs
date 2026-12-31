@@ -168,16 +168,19 @@ impl PgVectorDb {
         format!("[{}]", inner)
     }
 
-    /// Parse a pgvector string literal back to Vec<f32>: '[1.0,2.0,3.0]' -> vec![1.0, 2.0, 3.0]
-    pub fn parse_vector(s: &str) -> Vec<f32> {
-        let trimmed = s.trim_start_matches('[').trim_end_matches(']');
-        if trimmed.is_empty() {
-            return Vec::new();
+    /// Parse a pgvector string literal back to its numbers: '[1.0,2.0,3.0]' ->
+    /// [1.0, 2.0, 3.0]. One that is not a number is an error: without it the vector
+    /// would be a different one, and shorter.
+    pub fn parse_vector(s: &str) -> AiResult<Vec<f32>> {
+        let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
+        if inner.trim().is_empty() {
+            return Ok(Vec::new());
         }
-        trimmed
-            .split(',')
-            .filter_map(|v| v.trim().parse::<f32>().ok())
-            .collect()
+        let number = |v: &str| {
+            let why = || AiError::other(format!("`{}` is not a number of a vector", v.trim()));
+            v.trim().parse::<f32>().map_err(|_| why())
+        };
+        inner.split(',').map(number).collect()
     }
 }
 
@@ -339,18 +342,21 @@ mod tests {
     #[test]
     fn test_parse_vector() {
         assert_eq!(
-            PgVectorDb::parse_vector("[1.0,2.5,3.0]"),
+            PgVectorDb::parse_vector("[1.0,2.5, 3.0]").unwrap(),
             vec![1.0, 2.5, 3.0]
         );
-        assert_eq!(PgVectorDb::parse_vector("[]"), Vec::<f32>::new());
-        assert_eq!(PgVectorDb::parse_vector("[0]"), vec![0.0]);
+        assert!(PgVectorDb::parse_vector("[]").unwrap().is_empty());
+        assert_eq!(PgVectorDb::parse_vector("[0]").unwrap(), vec![0.0]);
+        for broken in ["[1.0,x,3.0]", "[1.0,,3.0]"] {
+            assert!(PgVectorDb::parse_vector(broken).is_err(), "{broken}");
+        }
     }
 
     #[test]
     fn test_format_parse_roundtrip() {
         let original = vec![1.5, -2.3, 0.0, 4.7];
         let formatted = PgVectorDb::format_vector(&original);
-        let parsed = PgVectorDb::parse_vector(&formatted);
+        let parsed = PgVectorDb::parse_vector(&formatted).unwrap();
         assert_eq!(parsed.len(), original.len());
         for (a, b) in original.iter().zip(parsed.iter()) {
             assert!((a - b).abs() < 0.01);

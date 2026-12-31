@@ -100,7 +100,7 @@ fn main() {
     println!("  Formatted: {}", formatted);
 
     // Parse back
-    let parsed = PgVectorDb::parse_vector(&formatted);
+    let parsed = PgVectorDb::parse_vector(&formatted).expect("what was just formatted");
     println!("  Parsed:    {:?}", parsed);
     println!("  Round-trip: {}", embedding == parsed);
 

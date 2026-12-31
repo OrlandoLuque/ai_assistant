@@ -1,0 +1,15 @@
+# Un numero ilegible es un error.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_vector_that_is_read.toml
+
+features = "full,vector-pgvector"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/vector_db_pgvector.rs"
+invariant = "no se salta"
+before = '''inner.split(',').map(number).collect()'''
+after = '''inner.split(',').map(number).filter(|n| n.is_ok()).collect()'''
+occurrences = 1
+filter = "test_parse_vector"
