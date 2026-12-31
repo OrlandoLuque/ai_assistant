@@ -596,7 +596,6 @@ pub fn generate_openai_streaming_with(
         AiProvider::OpenAICompatible { base_url } => base_url.clone(),
         AiProvider::OpenAI
         | AiProvider::Anthropic
-        | AiProvider::Bedrock { .. }
         | AiProvider::Groq
         | AiProvider::Together
         | AiProvider::Fireworks
@@ -777,7 +776,6 @@ pub fn generate_openai_response_with(
         AiProvider::OpenAICompatible { base_url } => base_url.clone(),
         AiProvider::OpenAI
         | AiProvider::Anthropic
-        | AiProvider::Bedrock { .. }
         | AiProvider::Groq
         | AiProvider::Together
         | AiProvider::Fireworks
@@ -1521,7 +1519,6 @@ pub fn generate_openai_streaming_cancellable_with(
         AiProvider::OpenAICompatible { base_url } => base_url.clone(),
         AiProvider::OpenAI
         | AiProvider::Anthropic
-        | AiProvider::Bedrock { .. }
         | AiProvider::Groq
         | AiProvider::Together
         | AiProvider::Fireworks

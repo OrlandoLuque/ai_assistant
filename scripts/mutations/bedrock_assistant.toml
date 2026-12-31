@@ -1,0 +1,24 @@
+# El asistente habla con Claude en Bedrock.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/bedrock_assistant.toml
+
+features = "full,aws-bedrock"
+filter = "aws_auth"
+
+[[mutation]]
+id = "M1"
+file = "src/aws_auth.rs"
+filter = "aws_auth"
+invariant = "el texto de sistema va aparte"
+before = '''            conversation.iter().partition(|m| m.role == "system");'''
+after = '''            conversation.iter().partition(|m| m.role == "none");'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/aws_auth.rs"
+filter = "aws_auth"
+invariant = "otro modelo se rechaza sin preguntar"
+before = '''    if !request.model_id.contains("anthropic.") || request.model_id.contains('/') {'''
+after = '''    if request.model_id.contains('/') {'''
+occurrences = 1

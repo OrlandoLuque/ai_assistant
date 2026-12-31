@@ -554,7 +554,8 @@ pub fn generate_cloud_response(
             generate_azure_openai_cloud(config, messages, system_prompt)
         }
         AiProvider::Bedrock { .. } => {
-            anyhow::bail!("AWS Bedrock requires the `aws-bedrock` feature flag.")
+            use crate::llm_provider::LlmProvider;
+            crate::aws_auth::BedrockProvider::new(config.clone()).generate(messages, system_prompt)
         }
         _ => anyhow::bail!(
             "{} is not a cloud provider. Use the standard provider functions.",
@@ -569,13 +570,7 @@ pub fn fetch_cloud_models(config: &AiConfig) -> Result<Vec<String>> {
         AiProvider::OpenAI => fetch_openai_cloud_models(config),
         AiProvider::Anthropic => Ok(fetch_anthropic_cloud_models()),
         AiProvider::Gemini => Ok(fetch_gemini_cloud_models()),
-        AiProvider::Bedrock { .. } => Ok(vec![
-            "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
-            "anthropic.claude-3-5-haiku-20241022-v1:0".to_string(),
-            "anthropic.claude-3-opus-20240229-v1:0".to_string(),
-            "amazon.titan-text-express-v1".to_string(),
-            "meta.llama3-1-70b-instruct-v1:0".to_string(),
-        ]),
+        AiProvider::Bedrock { .. } => Ok(crate::aws_auth::fetch_bedrock_models()),
         AiProvider::Groq => Ok(vec![
             "llama-3.3-70b-versatile".to_string(),
             "llama-3.1-8b-instant".to_string(),
@@ -848,7 +843,7 @@ pub fn generate_gemini_cloud_with_images(
 
 /// Dispatch a vision request to the right cloud provider based on
 /// `config.provider`. Returns an error for non-cloud providers and for
-/// providers without vision support (e.g. Bedrock without the feature).
+/// providers without vision support here (e.g. Bedrock).
 #[cfg(feature = "vision")]
 pub fn generate_cloud_response_with_images(
     config: &AiConfig,
@@ -875,7 +870,7 @@ pub fn generate_cloud_response_with_images(
              generate_openai_cloud_with_images directly with the deployment URL."
         ),
         AiProvider::Bedrock { .. } => {
-            anyhow::bail!("AWS Bedrock vision requires the `aws-bedrock` feature flag.")
+            anyhow::bail!("AWS Bedrock does not support vision here")
         }
         _ => anyhow::bail!(
             "{} is not a cloud provider with vision support.",
@@ -1061,6 +1056,7 @@ mod tests {
             .any(|m| m.contains("claude") || m.contains("anthropic")));
     }
 
+    #[cfg(not(feature = "aws-bedrock"))]
     #[test]
     fn test_generate_cloud_response_bedrock_needs_feature() {
         let mut config = AiConfig::default();
@@ -1213,7 +1209,7 @@ mod tests {
 
     #[cfg(feature = "vision")]
     #[test]
-    fn test_dispatch_with_images_rejects_bedrock_without_feature() {
+    fn test_dispatch_with_images_rejects_bedrock() {
         use crate::vision::{ImageInput, VisionMessage};
         let config = AiConfig {
             provider: AiProvider::Bedrock {
@@ -1228,6 +1224,6 @@ mod tests {
         )];
         let err = generate_cloud_response_with_images(&config, &msgs, "")
             .expect_err("expected bedrock rejection");
-        assert!(format!("{:?}", err).contains("aws-bedrock"));
+        assert!(format!("{:?}", err).contains("does not support vision"));
     }
 }

@@ -165,7 +165,14 @@ pub fn sign_request(params: &SigV4Params, credentials: &AwsCredentials) -> Resul
 
     let mut final_headers = headers_to_sign;
     final_headers.push(("authorization".to_string(), authorization));
-    final_headers.push(("content-type".to_string(), "application/json".to_string()));
+    // Once: AWS joins the values of a repeated header, and that is not what was
+    // signed.
+    if !final_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        final_headers.push(("content-type".to_string(), "application/json".to_string()));
+    }
 
     Ok(SignedRequest {
         url: params.url.clone(),
@@ -203,7 +210,8 @@ pub struct BedrockMessage {
 
 /// Generate a response from AWS Bedrock.
 ///
-/// Supports Claude models on Bedrock using the Messages API format.
+/// Only Claude models: the request is written in their Messages format, and a
+/// `model_id` of another family is an error.
 #[cfg(feature = "aws-bedrock")]
 pub fn generate_bedrock_response(
     request: &BedrockRequest,
@@ -230,6 +238,23 @@ pub fn generate_bedrock_response_with(
     request: &BedrockRequest,
     credentials: &AwsCredentials,
 ) -> Result<String> {
+    ask_bedrock(client, request, credentials).map(|(text, _)| text)
+}
+
+/// The text of the answer, and whether it stopped at `max_tokens`.
+#[cfg(feature = "aws-bedrock")]
+fn ask_bedrock(
+    client: &dyn crate::http_client::HttpClient,
+    request: &BedrockRequest,
+    credentials: &AwsCredentials,
+) -> Result<(String, bool)> {
+    if !request.model_id.contains("anthropic.") || request.model_id.contains('/') {
+        anyhow::bail!(
+            "Bedrock model '{}': only the identifiers of Claude models \
+             (\"anthropic.claude-...\", with or without a region before) are supported",
+            request.model_id
+        );
+    }
     let url = format!(
         "https://bedrock-runtime.{}.amazonaws.com/model/{}/invoke",
         request.region, request.model_id
@@ -294,24 +319,19 @@ pub fn generate_bedrock_response_with(
         .json()
         .context("Failed to parse Bedrock response")?;
 
-    // Parse Anthropic Messages API response format
-    json.get("content")
+    let text: String = json
+        .get("content")
         .and_then(|c| c.as_array())
-        .and_then(|arr| {
-            arr.iter()
-                .filter_map(|block| {
-                    if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        block
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-                .next()
-        })
-        .ok_or_else(|| anyhow::anyhow!("Unexpected Bedrock response format"))
+        .into_iter()
+        .flatten()
+        .filter(|block| block.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(|t| t.as_str()))
+        .collect();
+    if text.is_empty() {
+        anyhow::bail!("Unexpected Bedrock response format");
+    }
+    let cut = json.get("stop_reason").and_then(|r| r.as_str()) == Some("max_tokens");
+    Ok((text, cut))
 }
 
 #[cfg(not(feature = "aws-bedrock"))]
@@ -322,17 +342,161 @@ pub fn generate_bedrock_response(
     anyhow::bail!("AWS Bedrock requires the `aws-bedrock` feature flag")
 }
 
-/// Fetch available Bedrock model IDs.
+#[cfg(not(feature = "aws-bedrock"))]
+fn ask_bedrock(
+    _client: &dyn crate::http_client::HttpClient,
+    _request: &BedrockRequest,
+    _credentials: &AwsCredentials,
+) -> Result<(String, bool)> {
+    anyhow::bail!("AWS Bedrock requires the `aws-bedrock` feature flag")
+}
+
+/// Most tokens [`BedrockProvider`] asks for in one answer.
+const BEDROCK_MAX_TOKENS: u32 = 4096;
+
+/// Claude on AWS Bedrock, as the model of an assistant.
+///
+/// With `AiProvider::Bedrock` in its configuration an [`AiAssistant`] uses this
+/// one by itself, with the credentials of the environment (`AWS_ACCESS_KEY_ID`,
+/// `AWS_SECRET_ACCESS_KEY` and, if there is one, `AWS_SESSION_TOKEN`). Build it
+/// yourself to give it others, and hand it over with `set_llm_provider`.
+///
+/// Bedrock answers here all at once: the streaming methods give one `Complete`.
+/// Images are not sent, and a conversation that has any is an error.
+///
+/// [`AiAssistant`]: crate::AiAssistant
+pub struct BedrockProvider {
+    config: crate::config::AiConfig,
+    credentials: Option<AwsCredentials>,
+    client: std::sync::Arc<dyn crate::http_client::HttpClient>,
+}
+
+impl BedrockProvider {
+    /// Ask the model and region of `config`, with the credentials of the
+    /// environment.
+    pub fn new(config: crate::config::AiConfig) -> Self {
+        Self {
+            config,
+            credentials: None,
+            client: std::sync::Arc::new(crate::http_client::UreqClient),
+        }
+    }
+
+    /// Sign with these credentials and not with those of the environment.
+    pub fn with_credentials(mut self, credentials: AwsCredentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Send through this HTTP client.
+    pub fn with_http_client(
+        mut self,
+        client: std::sync::Arc<dyn crate::http_client::HttpClient>,
+    ) -> Self {
+        self.client = client;
+        self
+    }
+
+    fn ask(
+        &self,
+        conversation: &[crate::messages::ChatMessage],
+        system_prompt: &str,
+    ) -> Result<(String, bool)> {
+        if cfg!(not(feature = "aws-bedrock")) {
+            anyhow::bail!("AWS Bedrock requires the `aws-bedrock` feature flag");
+        }
+        let crate::config::AiProvider::Bedrock { region } = &self.config.provider else {
+            anyhow::bail!("{} is not AWS Bedrock", self.config.provider.display_name());
+        };
+        #[cfg(feature = "vision")]
+        if conversation.iter().any(|m| m.has_images()) {
+            anyhow::bail!("AWS Bedrock does not support vision here: the images were not sent");
+        }
+        // Claude takes the system text apart from the turns.
+        let (system, turns): (Vec<_>, Vec<_>) =
+            conversation.iter().partition(|m| m.role == "system");
+        let system: Vec<&str> = std::iter::once(system_prompt)
+            .chain(system.iter().map(|m| m.content.as_str()))
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        let request = BedrockRequest {
+            model_id: self.config.selected_model.clone(),
+            region: region.clone(),
+            messages: turns
+                .iter()
+                .map(|m| BedrockMessage {
+                    role: m.role.clone(),
+                    content: m.content.clone(),
+                })
+                .collect(),
+            system_prompt: (!system.is_empty()).then(|| system.join("\n\n")),
+            max_tokens: BEDROCK_MAX_TOKENS,
+            temperature: self.config.temperature,
+        };
+        let from_env;
+        let credentials = match &self.credentials {
+            Some(given) => given,
+            None => {
+                from_env = AwsCredentials::from_env().context(
+                    "AWS Bedrock signs with the two keys of an AWS account, from the \
+                     environment; `api_key` is not used",
+                )?;
+                &from_env
+            }
+        };
+        ask_bedrock(self.client.as_ref(), &request, credentials)
+    }
+}
+
+impl crate::llm_provider::LlmProvider for BedrockProvider {
+    fn generate(
+        &self,
+        conversation: &[crate::messages::ChatMessage],
+        system_prompt: &str,
+    ) -> Result<String> {
+        self.ask(conversation, system_prompt).map(|(text, _)| text)
+    }
+
+    fn generate_streaming(
+        &self,
+        conversation: &[crate::messages::ChatMessage],
+        system_prompt: &str,
+        tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+    ) -> Result<()> {
+        use crate::messages::AiResponse;
+        let (text, cut) = self.ask(conversation, system_prompt)?;
+        if cut {
+            let _ = tx.send(AiResponse::CutAtLimit);
+        }
+        let _ = tx.send(AiResponse::Complete(text));
+        Ok(())
+    }
+
+    fn generate_streaming_cancellable(
+        &self,
+        conversation: &[crate::messages::ChatMessage],
+        system_prompt: &str,
+        tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+        cancel_token: &crate::conversation_control::CancellationToken,
+    ) -> Result<()> {
+        if cancel_token.is_cancelled() {
+            let _ = tx.send(crate::messages::AiResponse::Cancelled(String::new()));
+            return Ok(());
+        }
+        self.generate_streaming(conversation, system_prompt, tx)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "bedrock"
+    }
+}
+
+/// Known Bedrock model IDs that this crate can ask: those of Claude.
 pub fn fetch_bedrock_models() -> Vec<String> {
     vec![
         "anthropic.claude-3-5-sonnet-20241022-v2:0".to_string(),
         "anthropic.claude-3-5-haiku-20241022-v1:0".to_string(),
         "anthropic.claude-3-opus-20240229-v1:0".to_string(),
-        "amazon.titan-text-express-v1".to_string(),
-        "amazon.titan-text-premier-v1:0".to_string(),
-        "meta.llama3-1-70b-instruct-v1:0".to_string(),
-        "meta.llama3-1-8b-instruct-v1:0".to_string(),
-        "mistral.mistral-large-2407-v1:0".to_string(),
     ]
 }
 
@@ -559,9 +723,8 @@ mod tests {
     fn test_fetch_bedrock_models() {
         let models = fetch_bedrock_models();
         assert!(!models.is_empty());
-        assert!(models.iter().any(|m| m.contains("claude")));
-        assert!(models.iter().any(|m| m.contains("titan")));
-        assert!(models.iter().any(|m| m.contains("llama")));
+        // The others were on this list and could never be asked anything.
+        assert!(models.iter().all(|m| m.starts_with("anthropic.claude")));
     }
 
     #[test]
@@ -640,7 +803,7 @@ mod tests {
         let (request, credentials) = a_bedrock_request();
         let answer =
             generate_bedrock_response_with(&client, &request, &credentials).expect("answered");
-        assert_eq!(answer, "A language.", "the first text block");
+        assert_eq!(answer, "A language.", "the text, and not the tool call");
 
         let sent = client.seen();
         assert_eq!(sent.method, HttpMethod::Post);
@@ -668,12 +831,104 @@ mod tests {
             "the secret key is in the header"
         );
         assert!(header("x-amz-date").is_some());
+        let times = |name: &str| {
+            let same = |k: &str| k.eq_ignore_ascii_case(name);
+            sent.headers.iter().filter(|(k, _)| same(k)).count()
+        };
+        assert_eq!(times("content-type"), 1, "what was signed is what is sent");
 
         let body: serde_json::Value =
             serde_json::from_slice(sent.body.as_deref().expect("a body")).expect("json");
         assert_eq!(body["system"], "Be brief.");
         assert_eq!(body["messages"][0]["content"], "What is Rust?");
         assert_eq!(body["max_tokens"], 64);
+    }
+
+    #[cfg(feature = "aws-bedrock")]
+    fn a_bedrock_config() -> crate::config::AiConfig {
+        crate::config::AiConfig {
+            provider: crate::config::AiProvider::Bedrock {
+                region: "eu-west-1".to_string(),
+            },
+            selected_model: "eu.anthropic.claude-test-v1:0".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "aws-bedrock")]
+    #[test]
+    fn an_assistant_talks_to_claude_on_bedrock() {
+        use crate::http_client::CannedHttpClient;
+        use crate::messages::{AiResponse, ChatMessage};
+        let client = std::sync::Arc::new(CannedHttpClient::new(
+            200,
+            r#"{"content":[{"type":"text","text":"Four"},{"type":"text","text":"."}],"stop_reason":"max_tokens"}"#,
+        ));
+        let mut ai = crate::AiAssistant::new();
+        ai.config = a_bedrock_config();
+        ai.set_llm_provider(std::sync::Arc::new(
+            BedrockProvider::new(a_bedrock_config())
+                .with_credentials(a_bedrock_request().1)
+                .with_http_client(client.clone()),
+        ));
+        ai.conversation
+            .push(ChatMessage::system("They spoke of sums."));
+        ai.send_message("Two and two?".to_string(), "");
+        let mut got = Vec::new();
+        for _ in 0..500 {
+            match ai.poll_response() {
+                Some(response) => {
+                    let last = matches!(response, AiResponse::Complete(_) | AiResponse::Error(_));
+                    got.push(response);
+                    if last {
+                        break;
+                    }
+                }
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        assert!(
+            matches!(&got[..], [AiResponse::CutAtLimit, AiResponse::Complete(t)] if t == "Four."),
+            "{got:?}"
+        );
+        let sent = client.seen();
+        assert_eq!(
+            sent.url,
+            "https://bedrock-runtime.eu-west-1.amazonaws.com/model/eu.anthropic.claude-test-v1:0/invoke"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+        // Claude has no "system" turn: it would refuse the request.
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([{"role": "user", "content": "Two and two?"}])
+        );
+        assert!(body["system"]
+            .as_str()
+            .unwrap()
+            .contains("They spoke of sums."));
+    }
+
+    #[cfg(feature = "aws-bedrock")]
+    #[test]
+    fn a_model_that_is_not_claude_is_refused_before_it_is_asked() {
+        let (mut request, credentials) = a_bedrock_request();
+        request.model_id = "meta.llama3-1-70b-instruct-v1:0".to_string();
+        let client = crate::http_client::CannedHttpClient::new(200, "{}");
+        let err = generate_bedrock_response_with(&client, &request, &credentials).unwrap_err();
+        assert!(err.to_string().contains("meta.llama3"), "{err}");
+    }
+
+    #[test]
+    fn the_bedrock_provider_is_the_one_of_a_bedrock_configuration() {
+        let config = crate::config::AiConfig {
+            provider: crate::config::AiProvider::Bedrock {
+                region: "eu-west-1".to_string(),
+            },
+            ..Default::default()
+        };
+        let provider = crate::llm_provider::raw_provider_from_config(config);
+        assert_eq!(provider.backend_name(), "bedrock");
     }
 
     #[cfg(feature = "aws-bedrock")]

@@ -2511,8 +2511,8 @@ pub use repl::{
 pub mod aws_auth;
 
 pub use aws_auth::{
-    fetch_bedrock_models, AwsCredentials, BedrockMessage, BedrockRequest, SigV4Params,
-    SignedRequest as AwsSignedRequest,
+    fetch_bedrock_models, AwsCredentials, BedrockMessage, BedrockProvider, BedrockRequest,
+    SigV4Params, SignedRequest as AwsSignedRequest,
 };
 
 // =============================================================================

@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v494 (2026-12-31) - V610: elegir Bedrock en el asistente daba siempre un error (0.2.577)
+
+`AiProvider::Bedrock` se podia configurar y `AiAssistant` no sabia que hacer con el. La
+funcion que firma y pregunta existia aparte.
+
+### Que cambia
+
+- `BedrockProvider` conecta las dos cosas, con las credenciales del entorno o las que se le
+  den. El texto de sistema va en su campo, que es donde Claude lo admite.
+- Solo modelos Claude, que es el formato que se sabe hablar. Los demas se rechazan antes de
+  preguntar, y salen de la lista de modelos conocidos.
+- La cabecera `content-type` iba dos veces, y AWS firma los valores juntos.
+
+### Lo que NO esta probado
+
+Todo contra un servidor de mentira: aqui no hay cuenta de AWS. No transmite a trozos y una
+conversacion con imagenes es un error.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v493 (2026-12-31) - V609: /chat/stream esperaba a tener la respuesta entera para empezar a mandarla (0.2.576)
 
 Los dos servidores generaban toda la respuesta y luego la partian en trozos. El cliente

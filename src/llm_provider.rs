@@ -236,7 +236,7 @@ impl LlmProvider for RawKoboldProvider {
 }
 
 /// The whole OpenAI-compatible family (LM Studio, vLLM, llama.cpp, OpenAI,
-/// Anthropic, Bedrock, Groq, ... — every arm that dispatched to
+/// Anthropic, Groq, ... — every arm that dispatched to
 /// `generate_openai_*`).
 pub(crate) struct RawOpenAiCompatProvider {
     pub config: AiConfig,
@@ -380,7 +380,8 @@ pub(crate) fn raw_provider_from_config(config: AiConfig) -> Box<dyn LlmProvider>
         AiProvider::KoboldCpp => Box::new(RawKoboldProvider { config }),
         AiProvider::AzureOpenAI { .. } => Box::new(RawAzureProvider { config }),
         AiProvider::Gemini => Box::new(RawGeminiProvider { config }),
-        // The whole OpenAI-compatible family (incl. OpenAI/Anthropic/Bedrock).
+        AiProvider::Bedrock { .. } => Box::new(crate::aws_auth::BedrockProvider::new(config)),
+        // The whole OpenAI-compatible family (incl. OpenAI/Anthropic).
         _ => Box::new(RawOpenAiCompatProvider { config }),
     }
 }
