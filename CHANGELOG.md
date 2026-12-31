@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v652 (2026-12-31) - V768: repetir una migracion de sesiones duplicaba los mensajes (0.2.735)
+
+Si se cortaba a medias y se repetia, los que ya estaban entraban otra vez.
+
+### Que cambia
+
+- `SessionMigrator` mira lo que hay de cada sesion y mete solo lo que falta. `messages_migrated` cuenta lo que entra en esa pasada.
+
+**Verificacion:** 2 mutaciones (`moved_only_once`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v651 (2026-12-31) - V767: una cadena de prompts no iba al paso de `next_on_failure` (0.2.734)
 
 Solo lo miraba con `continue_on_error`, y sin eso la cadena acababa ahi. Una condicion `Custom` daba siempre verdadero, y un paso siguiente que no existe acababa la cadena como si hubiera ido bien.

@@ -550,7 +550,9 @@ impl SessionMigrator {
         Self { config }
     }
 
-    /// Migrate sessions from JSON store to RAG database.
+    /// Migrate sessions from JSON store to RAG database. A message that is already in
+    /// the database is not put in again, so one that ended halfway can be repeated:
+    /// `messages_migrated` counts those that are put in now.
     ///
     /// With `delete_after_migration` nothing is migrated and the result has an error:
     /// they can only be deleted from their store, with
@@ -635,8 +637,25 @@ impl SessionMigrator {
             }
 
             let errors_before = result.errors.len();
+            let mut there = match rag_db.messages_there(user_id, &session.id) {
+                Ok(there) => there,
+                Err(e) => {
+                    let why = format!("Failed to read session {}: {}", session.id, e);
+                    result.errors.push(why);
+                    continue;
+                }
+            };
             // Migrate messages
             for msg in &session.messages {
+                let key = (
+                    msg.role.clone(),
+                    msg.content.clone(),
+                    msg.timestamp.to_rfc3339(),
+                );
+                if let Some(left) = there.get_mut(&key).filter(|left| **left > 0) {
+                    *left -= 1;
+                    continue;
+                }
                 match rag_db.store_message(user_id, &session.id, msg, false) {
                     Ok(_) => {
                         result.messages_migrated += 1;
@@ -1829,6 +1848,13 @@ mod tests {
             1
         );
         assert!(there(&kept));
+        // What is there is not put in again, and what is new is
+        let again = migrator.migrate_store(&mut kept, &db, "u");
+        assert_eq!((again.sessions_migrated, again.messages_migrated), (1, 0));
+        let mut longer = kept.find_session("long").unwrap().clone();
+        longer.messages.push(longer.messages[0].clone());
+        let more = migrator.migrate_sessions(&[longer], &db, "u");
+        assert_eq!(more.messages_migrated, 1);
 
         let config = config.with_delete_after_migration(true);
         let migrator = SessionMigrator::new(config.clone());

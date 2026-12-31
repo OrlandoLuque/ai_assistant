@@ -1482,6 +1482,27 @@ impl RagDb {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Role, text and hour of each message of a session, and how many there are the
+    /// same.
+    pub(crate) fn messages_there(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> Result<std::collections::HashMap<(String, String, String), usize>> {
+        let mut query = self.conn.prepare(
+            "SELECT role, content, timestamp FROM conversation_messages
+             WHERE user_id = ?1 AND session_id = ?2",
+        )?;
+        let rows = query.query_map([user_id, session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut there = std::collections::HashMap::new();
+        for row in rows {
+            *there.entry(row?).or_default() += 1;
+        }
+        Ok(there)
+    }
+
     /// Mark messages as out of context (moved to RAG storage)
     pub fn mark_messages_out_of_context(
         &self,

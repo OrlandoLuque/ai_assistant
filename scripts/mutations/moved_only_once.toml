@@ -1,0 +1,28 @@
+# Repetir una migracion no duplica.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/moved_only_once.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/persistence.rs"
+invariant = "lo que ya esta no se repite"
+before = '''                    *left -= 1;
+                    continue;
+'''
+after = '''                    *left -= 1;
+'''
+occurrences = 1
+filter = "a_session_leaves"
+
+[[mutation]]
+id = "M2"
+file = "src/persistence.rs"
+invariant = "y se cuenta cuantos hay iguales"
+before = '''                    *left -= 1;
+'''
+after = ''''''
+occurrences = 1
+filter = "a_session_leaves"
