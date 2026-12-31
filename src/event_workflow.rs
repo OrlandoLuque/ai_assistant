@@ -1170,6 +1170,75 @@ mod inner {
             }
         }
 
+        /// Put the workflow among the tools of `registry`: a call runs `runner`
+        /// with the `input` of the call as the payload of the entry event, and
+        /// answers with the state in which it ends, as JSON.
+        ///
+        /// # Errors
+        /// If `runner` does not run the workflow that this describes.
+        #[cfg(feature = "tools")]
+        pub fn register(
+            self,
+            registry: &mut crate::unified_tools::ToolRegistry,
+            runner: WorkflowRunner,
+        ) -> Result<(), AiError> {
+            use crate::unified_tools::{
+                ParamSchema, ParamType, ToolBuilder, ToolError, ToolOutput,
+            };
+            let mut described: Vec<&str> = self
+                .workflow_def
+                .nodes
+                .iter()
+                .map(|n| n.id.as_str())
+                .collect();
+            described.sort_unstable();
+            let mut runs = runner.graph.node_ids();
+            runs.sort_unstable();
+            if described != runs || self.workflow_def.entry_event != runner.graph.entry_event() {
+                return Err(WorkflowError::InvalidState {
+                    workflow_id: self.workflow_def.id.clone(),
+                    current_state: "it describes another workflow".to_string(),
+                    attempted_action: format!("register '{}'", self.name),
+                }
+                .into());
+            }
+            let described = self.to_tool_definition();
+            let mut tool = ToolBuilder::new(described.name, described.description)
+                .category(described.category);
+            for param in described.parameters {
+                let mut schema = ParamSchema::string(param.name, param.description);
+                if param.param_type == "object" {
+                    schema.param_type = ParamType::Object;
+                }
+                schema.required = param.required;
+                tool = tool.param(schema);
+            }
+            let handler = move |call: &crate::unified_tools::ToolCall| {
+                let failed = |e: String| ToolError::ExecutionFailed(e);
+                let input = call.arguments.get("input").cloned();
+                let input = input.ok_or_else(|| ToolError::MissingParameter("input".into()))?;
+                let id = match call.arguments.get("workflow_id").and_then(|id| id.as_str()) {
+                    Some(id) => id.to_string(),
+                    None => uuid::Uuid::new_v4().to_string(),
+                };
+                let event = SimpleEvent::new(runner.graph.entry_event(), input).to_json();
+                let ended = runner
+                    .run(&id, event, WorkflowState::new())
+                    .map_err(|e| failed(e.to_string()))?;
+                if !ended.completed {
+                    let why = ended.error_snapshot.map(|e| format!(": {e:?}"));
+                    let why = why.unwrap_or_default();
+                    return Err(failed(format!("the workflow {id} did not end{why}")));
+                }
+                let state = serde_json::to_string(&ended.final_state);
+                state
+                    .map(ToolOutput::text)
+                    .map_err(|e| failed(e.to_string()))
+            };
+            registry.register(tool.build(), Arc::new(handler));
+            Ok(())
+        }
+
         /// Produce a tool-definition-like struct that describes how to invoke
         /// this workflow.
         pub fn to_tool_definition(&self) -> WorkflowToolDefinition {
@@ -1711,6 +1780,54 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[cfg(feature = "tools")]
+        #[test]
+        fn a_workflow_is_called_as_a_tool() {
+            let graph = |entry: &str| {
+                let mut graph = WorkflowGraph::new(entry);
+                graph.add_node(WorkflowNode {
+                    id: "count".to_string(),
+                    name: "Count".to_string(),
+                    input_type: entry.to_string(),
+                    output_types: vec![],
+                    timeout_ms: None,
+                    handler: Box::new(|payload, state| {
+                        let Some(items) = payload.as_array() else {
+                            return Err(crate::error::AiError::Other("not a list".to_string()));
+                        };
+                        state.set("count", serde_json::json!(items.len()));
+                        Ok(vec![])
+                    }),
+                });
+                graph
+            };
+            let tool = || {
+                let described = WorkflowDefinition::from_graph("count", "Count", &graph("list"));
+                WorkflowTool::new("count_items", "Count the items of a list", described)
+            };
+            let mut registry = crate::unified_tools::ToolRegistry::new();
+            let another = WorkflowRunner::new(graph("text"));
+            assert!(tool().register(&mut registry, another).is_err());
+            let runner = WorkflowRunner::new(graph("list"));
+            tool().register(&mut registry, runner).unwrap();
+
+            let call = |arguments: &[(&str, serde_json::Value)]| {
+                let arguments = arguments.iter().map(|(k, v)| (k.to_string(), v.clone()));
+                registry.execute(&crate::unified_tools::ToolCall::new(
+                    "count_items",
+                    arguments.collect(),
+                ))
+            };
+            let answer = call(&[("input", serde_json::json!(["a", "b"]))]).unwrap();
+            assert!(
+                answer.content.contains(r#""count":2"#),
+                "{}",
+                answer.content
+            );
+            assert!(call(&[("input", serde_json::json!("a"))]).is_err());
+            assert!(call(&[]).is_err());
+        }
 
         #[test]
         fn a_node_that_takes_too_long_has_failed() {

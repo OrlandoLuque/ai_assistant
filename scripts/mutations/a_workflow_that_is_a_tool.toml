@@ -1,0 +1,24 @@
+# Un flujo como herramienta ejecuta el flujo que describe.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_workflow_that_is_a_tool.toml
+
+features = "full,workflows"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/event_workflow.rs"
+invariant = "el que describe"
+before = '''self.workflow_def.entry_event != runner.graph.entry_event()'''
+after = '''false'''
+occurrences = 1
+filter = "a_workflow_is_called"
+
+[[mutation]]
+id = "M2"
+file = "src/event_workflow.rs"
+invariant = "uno que falla no es un exito"
+before = '''                if !ended.completed {'''
+after = '''                if false {'''
+occurrences = 1
+filter = "a_workflow_is_called"

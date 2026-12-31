@@ -6734,6 +6734,8 @@ let tool = WorkflowTool::new(
 );
 let definition = tool.to_tool_definition(); // name, description, parameters
 
+// `tool.register(&mut registry, runner)` puts it in a ToolRegistry (feature `tools`).
+
 // Run. A checkpoint is kept (in memory) before the first step and after each one.
 let runner = WorkflowRunner::new(graph);
 let result = runner.run(

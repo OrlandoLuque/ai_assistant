@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v615 (2026-12-31) - V731: `WorkflowTool` describia una herramienta que no se podia usar (0.2.698)
+
+Daba la definicion y nada la ejecutaba.
+
+### Que cambia
+
+- `register` pone el flujo en un `ToolRegistry`, y una llamada lo ejecuta y contesta con su estado final.
+- Si el flujo que se ejecuta no es el que se describe, es un error.
+
+**Verificacion:** 2 mutaciones (`a_workflow_that_is_a_tool`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v614 (2026-12-31) - V730: buscar en la memoria decia que miraba el significado y no lo miraba (0.2.697)
 
 El peso de los embeddings no se usaba, y las veces que se usa un recuerdo no las apuntaba nadie.
