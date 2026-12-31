@@ -263,11 +263,11 @@ pub struct GenerationConfig {
     #[serde(default)]
     pub top_p: Option<f32>,
 
-    /// Top-k sampling parameter
+    /// Top-k sampling parameter. Becomes [`crate::config::AiConfig::top_k`].
     #[serde(default)]
     pub top_k: Option<i32>,
 
-    /// Repeat penalty
+    /// Repeat penalty. Becomes [`crate::config::AiConfig::repeat_penalty`].
     #[serde(default)]
     pub repeat_penalty: Option<f32>,
 
@@ -277,7 +277,7 @@ pub struct GenerationConfig {
     #[serde(default)]
     pub max_tokens: Option<usize>,
 
-    /// Stop sequences
+    /// Stop sequences. Become [`crate::config::AiConfig::stop_sequences`].
     #[serde(default)]
     pub stop_sequences: Vec<String>,
 
@@ -943,6 +943,9 @@ impl ConfigFile {
             max_history_messages: self.generation.max_history,
             temperature: self.generation.temperature,
             top_p: self.generation.top_p,
+            top_k: self.generation.top_k.and_then(|k| u32::try_from(k).ok()),
+            repeat_penalty: self.generation.repeat_penalty,
+            stop_sequences: self.generation.stop_sequences.clone(),
             retry_config: crate::retry::RetryConfig::default(),
             mmproj_path: None,
             ollama_num_ctx: None,
@@ -1016,6 +1019,9 @@ impl ConfigFile {
             generation: GenerationConfig {
                 temperature: config.temperature,
                 top_p: config.top_p,
+                top_k: config.top_k.map(|k| i32::try_from(k).unwrap_or(i32::MAX)),
+                repeat_penalty: config.repeat_penalty,
+                stop_sequences: config.stop_sequences.clone(),
                 max_history: config.max_history_messages,
                 seed: config.seed,
                 max_tokens: config.max_reply_tokens.map(|t| t as usize),
@@ -1089,6 +1095,14 @@ impl ConfigFile {
                 field: "generation.temperature".to_string(),
                 value: self.generation.temperature.to_string(),
                 expected: "0.0 to 2.0".to_string(),
+            }
+            .into());
+        }
+        if let Some(top_k) = self.generation.top_k.filter(|k| *k < 0) {
+            return Err(ConfigError::InvalidValue {
+                field: "generation.top_k".to_string(),
+                value: top_k.to_string(),
+                expected: "0 or more".to_string(),
             }
             .into());
         }
@@ -1934,6 +1948,24 @@ knowledge_enabled = true
         assert_eq!(ai_config.top_p, Some(0.8));
         let back = ConfigFile::from_ai_config(&ai_config);
         assert_eq!(back.generation.top_p, Some(0.8));
+    }
+
+    #[test]
+    fn the_other_sampling_options_of_the_file_are_used() {
+        let mut config = ConfigFile::default();
+        config.generation.top_k = Some(40);
+        config.generation.repeat_penalty = Some(1.2);
+        config.generation.stop_sequences = vec!["END".to_string()];
+        assert!(config.validate().is_ok());
+        let used = config.to_ai_config();
+        assert_eq!((used.top_k, used.repeat_penalty), (Some(40), Some(1.2)));
+        assert_eq!(used.stop_sequences, ["END"]);
+        let back = ConfigFile::from_ai_config(&used).generation;
+        assert_eq!((back.top_k, back.repeat_penalty), (Some(40), Some(1.2)));
+        assert_eq!(back.stop_sequences, ["END"]);
+
+        config.generation.top_k = Some(-1);
+        assert!(config.validate().is_err());
     }
 
     #[test]

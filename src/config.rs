@@ -277,6 +277,21 @@ pub struct AiConfig {
     /// server. A model that does not take it answers with its own error.
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// Pick from the `top_k` likeliest tokens only, or `None` to leave it to the
+    /// server.
+    ///
+    /// Like the two below, it is sent to every provider when it is set, under the
+    /// name each one uses. A service that does not have it answers with its own
+    /// error, as OpenAI does for this one.
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    /// How much a token that was already used is held back: 1.0 is not at all.
+    /// `None` leaves it to the server, except Kobold.cpp, which gets 1.1.
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+    /// The reply ends before the first of these texts. Empty by default.
+    #[serde(default)]
+    pub stop_sequences: Vec<String>,
     /// Retry configuration for network operations.
     /// Skipped during serialization; defaults to `RetryConfig::default()` on deserialization.
     #[serde(skip)]
@@ -365,8 +380,11 @@ with_setters!(AiConfig {
     with_mmproj_path -> mmproj_path: Option<std::path::PathBuf>,
     with_ollama_num_ctx -> ollama_num_ctx: Option<usize>,
     with_ollama_url -> ollama_url: String,
+    with_repeat_penalty -> repeat_penalty: Option<f32>,
+    with_stop_sequences -> stop_sequences: Vec<String>,
     with_stream_timeouts -> stream_timeouts: StreamTimeouts,
     with_text_gen_webui_url -> text_gen_webui_url: String,
+    with_top_k -> top_k: Option<u32>,
     with_top_p -> top_p: Option<f32>,
     with_vllm_url -> vllm_url: String,
 });
@@ -455,6 +473,9 @@ impl std::fmt::Debug for AiConfig {
             .field("max_history_messages", &self.max_history_messages)
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
+            .field("top_k", &self.top_k)
+            .field("repeat_penalty", &self.repeat_penalty)
+            .field("stop_sequences", &self.stop_sequences)
             .field(
                 "mmproj_path",
                 &self
@@ -488,6 +509,9 @@ impl Default for AiConfig {
             max_history_messages: 20,
             temperature: 0.7,
             top_p: None,
+            top_k: None,
+            repeat_penalty: None,
+            stop_sequences: Vec::new(),
             retry_config: RetryConfig::default(),
             mmproj_path: None,
             ollama_num_ctx: None,
@@ -690,6 +714,7 @@ impl AiConfig {
     ///
     /// * `temperature` outside the documented `0.0..=2.0` range, or `top_p`
     ///   outside `0.0..=1.0`,
+    /// * a `repeat_penalty` that is not above zero, or an empty stop sequence,
     /// * a cloud provider selected with no API key (neither configured nor
     ///   reachable via the provider's `*_API_KEY` environment variable),
     /// * a provider that resolves to an empty base URL.
@@ -709,6 +734,21 @@ impl AiConfig {
                 field: "top_p".to_string(),
                 value: top_p.to_string(),
                 expected: "a value in 0.0..=1.0".to_string(),
+            }));
+        }
+        let above_zero = |p: &f32| p.is_finite() && *p > 0.0;
+        if let Some(penalty) = self.repeat_penalty.filter(|p| !above_zero(p)) {
+            return Err(AiError::Config(ConfigError::InvalidValue {
+                field: "repeat_penalty".to_string(),
+                value: penalty.to_string(),
+                expected: "a value above 0.0".to_string(),
+            }));
+        }
+        if self.stop_sequences.iter().any(String::is_empty) {
+            return Err(AiError::Config(ConfigError::InvalidValue {
+                field: "stop_sequences".to_string(),
+                value: String::new(),
+                expected: "a text that is not empty".to_string(),
             }));
         }
         if self.provider.is_cloud() && self.get_api_key().is_none() {
@@ -814,6 +854,18 @@ mod tests {
         // A seed is orthogonal to temperature — reproducibility does not require
         // giving up sampling.
         assert!(cfg.with_temperature(0.5).validate().is_ok());
+    }
+
+    #[test]
+    fn a_penalty_of_nothing_and_an_empty_stop_are_refused() {
+        let with = |p| AiConfig::default().with_repeat_penalty(Some(p)).validate();
+        assert!(with(1.1).is_ok());
+        for bad in [0.0, -1.0, f32::NAN] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let stop = |text: &str| AiConfig::default().with_stop_sequences(vec![text.into()]);
+        assert!(stop("END").validate().is_ok());
+        assert!(stop("").validate().is_err());
     }
 
     #[test]

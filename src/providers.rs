@@ -419,7 +419,7 @@ fn ollama_options_with_ctx(config: &AiConfig, num_ctx: usize) -> serde_json::Val
 }
 
 /// Add to an Ollama `options` object what is only sent when it is configured:
-/// `num_predict` ([`AiConfig::max_reply_tokens`], V529) and `top_p`. One rule
+/// `num_predict` ([`AiConfig::max_reply_tokens`], V529) and how to sample. One rule
 /// for every Ollama path, for the same reason as [`apply_ollama_seed`].
 pub(crate) fn apply_ollama_options(options: &mut serde_json::Value, config: &AiConfig) {
     if let Some(limit) = config.max_reply_tokens {
@@ -428,13 +428,43 @@ pub(crate) fn apply_ollama_options(options: &mut serde_json::Value, config: &AiC
     if let Some(top_p) = config.top_p {
         options["top_p"] = serde_json::json!(top_p);
     }
+    put_sampling(options, config, ["top_k", "repeat_penalty", "stop"]);
 }
 
-/// Add `top_p` and the reply limit to an OpenAI-compatible request body when
+/// Put `top_k`, the penalty and the stop sequences in `body` under these three
+/// names, each only if it was set.
+pub(crate) fn put_sampling(body: &mut serde_json::Value, config: &AiConfig, names: [&str; 3]) {
+    let [top_k, penalty, stop] = names;
+    if let Some(value) = config.top_k {
+        body[top_k] = serde_json::json!(value);
+    }
+    if let Some(value) = config.repeat_penalty {
+        body[penalty] = serde_json::json!(value);
+    }
+    if !config.stop_sequences.is_empty() {
+        body[stop] = serde_json::json!(config.stop_sequences);
+    }
+}
+
+/// Add how to sample and the reply limit to an OpenAI-compatible request body when
 /// they are configured, so the server keeps its own default when they are not
 /// --- see [`AiConfig::max_reply_tokens`] for what that is. And take
 /// `temperature` out for a cloud model that refuses one.
 pub(crate) fn apply_openai_options(body: &mut serde_json::Value, config: &AiConfig) {
+    if !body.is_object() {
+        return;
+    }
+    // OpenAI has no penalty of this kind, and those that added one did not agree
+    // on its name.
+    let penalty = match config.provider {
+        AiProvider::VLLM
+        | AiProvider::TextGenWebUI
+        | AiProvider::OpenRouter
+        | AiProvider::Together
+        | AiProvider::Fireworks => "repetition_penalty",
+        _ => "repeat_penalty",
+    };
+    put_sampling(body, config, ["top_k", penalty, "stop"]);
     let Some(map) = body.as_object_mut() else {
         return;
     };
@@ -464,6 +494,7 @@ pub(crate) fn apply_claude_options(body: &mut serde_json::Value, config: &AiConf
     } else if takes_temperature(&config.selected_model) {
         body["temperature"] = serde_json::json!(config.temperature);
     }
+    put_sampling(body, config, ["top_k", "repeat_penalty", "stop_sequences"]);
 }
 
 /// The `generationConfig` of a request for Gemini.
@@ -475,6 +506,8 @@ pub(crate) fn gemini_generation_config(config: &AiConfig) -> serde_json::Value {
     if let Some(top_p) = config.top_p {
         generation["topP"] = serde_json::json!(top_p);
     }
+    let names = ["topK", "repeatPenalty", "stopSequences"];
+    put_sampling(&mut generation, config, names);
     generation
 }
 
@@ -483,6 +516,9 @@ const CLOUD_REPLY_TOKENS: u32 = 4096;
 
 /// The same for Kobold.cpp, which writes 80 or so if it is not told.
 pub(crate) const KOBOLD_REPLY_TOKENS: u32 = 2048;
+
+/// The names that Kobold.cpp has for what [`put_sampling`] puts.
+pub(crate) const KOBOLD_SAMPLING: [&str; 3] = ["top_k", "rep_pen", "stop_sequence"];
 
 /// Whether a cloud model takes a `temperature` other than its own.
 ///
@@ -1274,6 +1310,7 @@ fn kobold_response(
         "top_p": config.top_p.unwrap_or(0.9),
         "rep_pen": 1.1
     });
+    put_sampling(&mut request_body, config, KOBOLD_SAMPLING);
     if let Some((name, value)) = more {
         request_body[name] = value;
     }
@@ -5123,6 +5160,48 @@ mod images_on_the_wire_tests {
             (&json!(0.5), &json!(99))
         );
         assert!(ollama_options_with_ctx(&unset, 8192).get("top_p").is_none());
+    }
+
+    #[test]
+    fn each_provider_gets_the_rest_of_the_sampling_under_its_own_names() {
+        use serde_json::json;
+        let config = |provider: AiProvider| {
+            let mut config = AiConfig::default()
+                .with_top_k(Some(40))
+                .with_repeat_penalty(Some(1.5))
+                .with_stop_sequences(vec!["END".to_string()]);
+            config.provider = provider;
+            config
+        };
+        let sent = |body: serde_json::Value, names: [&str; 3]| {
+            for (name, value) in names.iter().zip([json!(40), json!(1.5), json!(["END"])]) {
+                assert_eq!(body[name], value, "{name} in {body}");
+            }
+        };
+        let openai = |provider| {
+            let mut body = json!({});
+            apply_openai_options(&mut body, &config(provider));
+            body
+        };
+        let llama_cpp = openai(AiProvider::LlamaCpp);
+        sent(llama_cpp, ["top_k", "repeat_penalty", "stop"]);
+        let vllm = openai(AiProvider::VLLM);
+        sent(vllm, ["top_k", "repetition_penalty", "stop"]);
+        let ollama = ollama_options_with_ctx(&config(AiProvider::Ollama), 8192);
+        sent(ollama, ["top_k", "repeat_penalty", "stop"]);
+        let gemini = gemini_generation_config(&config(AiProvider::Gemini));
+        sent(gemini, ["topK", "repeatPenalty", "stopSequences"]);
+        let mut claude = json!({});
+        apply_claude_options(&mut claude, &config(AiProvider::Anthropic));
+        sent(claude, ["top_k", "repeat_penalty", "stop_sequences"]);
+
+        let answer = r#"{"results":[{"text":"ok"}]}"#;
+        let client = crate::http_client::CannedHttpClient::new(200, answer);
+        let kobold = config(AiProvider::KoboldCpp);
+        kobold_response(&client, &kobold, &[], "", None).unwrap();
+        let body = client.seen().body.unwrap_or_default();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        sent(body, ["top_k", "rep_pen", "stop_sequence"]);
     }
 
     #[test]

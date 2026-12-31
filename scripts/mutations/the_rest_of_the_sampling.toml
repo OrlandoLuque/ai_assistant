@@ -1,0 +1,43 @@
+# `top_k`, la penalizacion y las paradas llegan con el nombre de cada uno.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_rest_of_the_sampling.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/providers.rs"
+invariant = "Kobold la recibe"
+before = '''KOBOLD_SAMPLING: [&str; 3] = ["top_k", "rep_pen"'''
+after = '''KOBOLD_SAMPLING: [&str; 3] = ["top_k", "repeat_penalty"'''
+occurrences = 1
+filter = "each_provider_gets_the_rest"
+
+[[mutation]]
+id = "M2"
+file = "src/providers.rs"
+invariant = "Claude la recibe"
+before = '''    put_sampling(body, config, ["top_k", "repeat_penalty", "stop_sequences"]);
+'''
+after = ''''''
+occurrences = 1
+filter = "each_provider_gets_the_rest"
+
+[[mutation]]
+id = "M3"
+file = "src/config_file.rs"
+invariant = "del fichero a la peticion"
+before = '''            repeat_penalty: self.generation.repeat_penalty,'''
+after = '''            repeat_penalty: None,'''
+occurrences = 1
+filter = "the_other_sampling"
+
+[[mutation]]
+id = "M4"
+file = "src/config.rs"
+invariant = "una parada vacia es un error"
+before = '''self.stop_sequences.iter().any(String::is_empty)'''
+after = '''false'''
+occurrences = 1
+filter = "a_penalty_of_nothing"

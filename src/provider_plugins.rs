@@ -1090,6 +1090,7 @@ impl ProviderPlugin for KoboldCppProvider {
         if let Some(top_p) = config.top_p {
             payload["top_p"] = serde_json::json!(top_p);
         }
+        crate::providers::put_sampling(&mut payload, config, crate::providers::KOBOLD_SAMPLING);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -1128,6 +1129,7 @@ impl ProviderPlugin for KoboldCppProvider {
         if let Some(top_p) = config.top_p {
             payload["top_p"] = serde_json::json!(top_p);
         }
+        crate::providers::put_sampling(&mut payload, config, crate::providers::KOBOLD_SAMPLING);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),

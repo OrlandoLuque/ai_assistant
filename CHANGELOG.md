@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v638 (2026-12-31) - V754: `top_k`, `repeat_penalty` y `stop_sequences` se leian del fichero y no se mandaban (0.2.721)
+
+`AiConfig` no los tenia.
+
+### Que cambia
+
+- Estan en `AiConfig` y van a cada servicio con el nombre que usa.
+- Uno que no los tiene contesta con su propio error: no se quitan en silencio.
+
+**Verificacion:** 4 mutaciones (`the_rest_of_the_sampling`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v637 (2026-12-31) - V753: las opciones de ordenar por tema no las usaba nadie (0.2.720)
 
 Tampoco la emocion de la voz, ni la vista de los fotogramas, ni la seleccion multiple.
