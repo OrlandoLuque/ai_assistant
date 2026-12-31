@@ -1,0 +1,60 @@
+# Una palabra dentro de otra no cuenta, y lo que nadie comprobo se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/advanced_guardrails.toml
+
+features = "full"
+filter = "advanced_guardrails"
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_guardrails.rs"
+invariant = "kill no esta en skill"
+before = '''        .any(|end| crate::text_util::contains_words(text, &format!("{pattern}{end}")))'''
+after = '''        .any(|end| text.contains(&format!("{pattern}{end}")))'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/advanced_guardrails.rs"
+invariant = "sin espacios entre palabras se busca igual"
+before = '''    if pattern.chars().any(|c| c >= '\u{2E80}') {'''
+after = '''    if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/advanced_guardrails.rs"
+invariant = "un principio sin comprobar se dice"
+before = '''                evaluation.not_checked.push(principle.id.clone());
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/advanced_guardrails.rs"
+invariant = "una palabra bloqueada basta"
+before = ''' || !result.blocklist_matches.is_empty();'''
+after = ''';'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/advanced_guardrails.rs"
+invariant = "el foco decide que se evalua"
+before = '''                        || self
+                            .config
+                            .focus_categories
+                            .iter()
+                            .any(|c| categories.contains(c))'''
+after = '''                        || categories.is_empty()'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/advanced_guardrails.rs"
+invariant = "la prioridad minima se aplica"
+before = '''            .filter(|p| p.priority >= self.config.min_priority)
+'''
+after = ''''''
+occurrences = 1

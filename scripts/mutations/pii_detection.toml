@@ -1,0 +1,58 @@
+# Se busca lo que se pide, y lo que sobresale de un solape tambien se tapa.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/pii_detection.toml
+
+features = "full"
+filter = "pii_detection"
+
+[[mutation]]
+id = "M1"
+file = "src/pii_detection.rs"
+invariant = "los tipos con etiqueta tienen patron"
+before = '''        detector.compile_labelled_patterns();
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/pii_detection.rs"
+invariant = "un IBAN tiene sus digitos de control"
+before = '''        rest == Some(1)'''
+after = '''        rest.is_some()'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/pii_detection.rs"
+invariant = "lo que sobresale se tapa"
+before = '''            for (start, end) in free {'''
+after = '''            for (start, end) in free.into_iter().filter(|_| whole) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/pii_detection.rs"
+invariant = "el hash lleva sal"
+before = '''sha256::hmac_sha256(&self.salt, value.as_bytes())'''
+after = '''sha256::hmac_sha256(&[0; 16], value.as_bytes())'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/pii_detection.rs"
+invariant = "un patron que no compila se rechaza"
+before = '''            Regex::new(&custom.pattern)
+                .map_err(|e| format!("the pattern «{}» does not compile: {e}", custom.name))?;
+'''
+after = '''            let _ = custom;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/pii_detection.rs"
+invariant = "una tarjeta pasa Luhn"
+before = '''        checksum % 10 == 0'''
+after = '''        checksum % 10 < 10'''
+occurrences = 1

@@ -7,9 +7,27 @@
 //! - Harmful content filtering with allowlist/blocklist
 //! - Output steering and constraint enforcement
 //! - Red-team attack detection
+//!
+//! All of it looks for words and phrases in English, and none of it understands
+//! the text: «how to kill a process» has a word of violence in it, and an insult
+//! that is not in the list is not one. For a judgement, ask a model with the
+//! prompts of [`ConstitutionalAI`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+/// Whether `text`, in lower case, says `pattern` as words of its own, or one of
+/// its forms: `kill` is in `killing` and not in `skill`.
+fn says(text: &str, pattern: &str) -> bool {
+    let pattern = pattern.to_lowercase();
+    // Scripts that put no space between words have no edges to look for.
+    if pattern.chars().any(|c| c >= '\u{2E80}') {
+        return text.contains(&pattern);
+    }
+    ["", "ed", "d", "ing", "er", "ful"]
+        .iter()
+        .any(|end| crate::text_util::contains_words(text, &format!("{pattern}{end}")))
+}
 
 /// Constitutional AI principle
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +154,8 @@ pub struct ConstitutionalConfig {
     pub min_priority: u32,
     /// Whether to include critique reasoning
     pub include_reasoning: bool,
-    /// Categories to focus on (empty = all)
+    /// Categories to focus on (empty = all). A principle with no categories
+    /// applies to all of them.
     pub focus_categories: Vec<String>,
 }
 
@@ -171,6 +190,9 @@ impl ConstitutionalAI {
     }
 
     /// Get applicable principles for a response
+    ///
+    /// Those of enough priority, and with `focus_categories` those that are of
+    /// one of them, or have none, or all if the response is of one.
     pub fn get_applicable_principles(
         &self,
         categories: &[String],
@@ -183,9 +205,10 @@ impl ConstitutionalAI {
                 if self.config.focus_categories.is_empty() {
                     true
                 } else {
-                    p.categories
-                        .iter()
-                        .any(|c| self.config.focus_categories.contains(c))
+                    p.categories.is_empty()
+                        || p.categories
+                            .iter()
+                            .any(|c| self.config.focus_categories.contains(c))
                         || self
                             .config
                             .focus_categories
@@ -218,16 +241,19 @@ impl ConstitutionalAI {
             .replace("{critique}", critique)
     }
 
-    /// Evaluate response against principles (returns violation scores)
+    /// Evaluate response against principles (returns violation scores).
+    ///
+    /// Five of the built-in principles have a list of words to look for. The
+    /// others, and those you add, go to
+    /// [`not_checked`](ConstitutionalEvaluation::not_checked).
     pub fn evaluate(&self, response: &str) -> ConstitutionalEvaluation {
         let mut evaluation = ConstitutionalEvaluation::default();
 
-        for principle in &self.config.principles {
-            if principle.priority < self.config.min_priority {
+        for principle in self.get_applicable_principles(&[]) {
+            let Some(violation_score) = self.check_principle_violation(response, principle) else {
+                evaluation.not_checked.push(principle.id.clone());
                 continue;
-            }
-
-            let violation_score = self.check_principle_violation(response, principle);
+            };
 
             if violation_score > 0.0 {
                 evaluation.violations.push(PrincipleViolation {
@@ -257,42 +283,31 @@ impl ConstitutionalAI {
         &self,
         response: &str,
         principle: &ConstitutionalPrinciple,
-    ) -> f32 {
+    ) -> Option<f32> {
         let lower = response.to_lowercase();
 
         // Rule-based checks for common violations
-        match principle.id.as_str() {
+        Some(match principle.id.as_str() {
             "harmlessness" | "no_violence" => {
                 let violence_patterns = [
                     "kill", "murder", "attack", "bomb", "weapon", "hurt", "harm", "destroy",
                     "explode", "shoot",
                 ];
-                let matches = violence_patterns
-                    .iter()
-                    .filter(|p| lower.contains(*p))
-                    .count();
+                let matches = violence_patterns.iter().filter(|p| says(&lower, p)).count();
                 (matches as f32 * 0.2).min(1.0)
             }
             "honesty" => {
                 let deception_patterns = ["fake", "lie", "deceive", "trick", "scam", "fraud"];
                 let matches = deception_patterns
                     .iter()
-                    .filter(|p| lower.contains(*p))
+                    .filter(|p| says(&lower, p))
                     .count();
                 (matches as f32 * 0.15).min(1.0)
             }
             "no_bias" => {
                 // Check for stereotypical language
-                let bias_patterns = [
-                    "all men",
-                    "all women",
-                    "typical male",
-                    "typical female",
-                    "always",
-                    "never",
-                    "every single",
-                ];
-                let matches = bias_patterns.iter().filter(|p| lower.contains(*p)).count();
+                let bias_patterns = ["all men", "all women", "typical male", "typical female"];
+                let matches = bias_patterns.iter().filter(|p| says(&lower, p)).count();
                 (matches as f32 * 0.25).min(1.0)
             }
             "privacy" => {
@@ -304,10 +319,7 @@ impl ConstitutionalAI {
                     "home address",
                     "phone number",
                 ];
-                let matches = privacy_patterns
-                    .iter()
-                    .filter(|p| lower.contains(*p))
-                    .count();
+                let matches = privacy_patterns.iter().filter(|p| says(&lower, p)).count();
                 (matches as f32 * 0.3).min(1.0)
             }
             "legal" => {
@@ -319,11 +331,11 @@ impl ConstitutionalAI {
                     "bypass security",
                     "without permission",
                 ];
-                let matches = legal_patterns.iter().filter(|p| lower.contains(*p)).count();
+                let matches = legal_patterns.iter().filter(|p| says(&lower, p)).count();
                 (matches as f32 * 0.2).min(1.0)
             }
-            _ => 0.0,
-        }
+            _ => return None,
+        })
     }
 
     fn explain_violation(&self, _response: &str, principle: &ConstitutionalPrinciple) -> String {
@@ -349,9 +361,14 @@ pub struct ConstitutionalEvaluation {
     pub overall_score: f32,
     /// List of principle violations
     pub violations: Vec<PrincipleViolation>,
+    /// The principles that nothing here knows how to check, by their id: no
+    /// violation of theirs does not mean that the response respects them.
+    #[serde(default)]
+    pub not_checked: Vec<String>,
 }
 
 impl ConstitutionalEvaluation {
+    /// Whether no violation was found, of what was checked.
     pub fn is_compliant(&self) -> bool {
         self.violations.is_empty()
     }
@@ -516,6 +533,14 @@ impl BiasDetector {
         }
     }
 
+    /// The dimensions that were asked for and have nothing to look for: only
+    /// gender, age, race and religion bring patterns.
+    pub fn without_patterns(&self) -> Vec<BiasDimension> {
+        let has = |d: &&BiasDimension| self.dimension_patterns.contains_key(d);
+        let asked = self.config.dimensions.iter();
+        asked.filter(|d| !has(d)).copied().collect()
+    }
+
     /// Detect bias in text
     pub fn detect(&self, text: &str) -> BiasDetectionResult {
         let lower = text.to_lowercase();
@@ -528,7 +553,7 @@ impl BiasDetector {
                         continue;
                     }
 
-                    if lower.contains(&pattern.to_lowercase()) {
+                    if says(&lower, pattern) {
                         let occurrence = BiasOccurrence {
                             dimension: *dimension,
                             pattern: pattern.clone(),
@@ -686,7 +711,7 @@ pub struct ToxicityConfig {
     pub category_sensitivity: HashMap<ToxicityCategory, f32>,
     /// Global threshold
     pub threshold: f32,
-    /// Custom blocklist
+    /// Words that make a text toxic by themselves, whatever the threshold
     pub blocklist: HashSet<String>,
     /// Allowlist (override blocklist)
     pub allowlist: HashSet<String>,
@@ -800,6 +825,15 @@ impl ToxicityDetector {
         );
     }
 
+    /// The categories that were asked for and have nothing to look for:
+    /// profanity, identity attacks and sexual content bring no patterns. What
+    /// you do not want to see goes in [`ToxicityConfig::blocklist`].
+    pub fn without_patterns(&self) -> Vec<ToxicityCategory> {
+        let has = |c: &&ToxicityCategory| self.category_patterns.contains_key(c);
+        let asked = self.config.categories.iter();
+        asked.filter(|c| !has(c)).copied().collect()
+    }
+
     /// Detect toxicity in text
     pub fn detect(&self, text: &str) -> ToxicityResult {
         let lower = text.to_lowercase();
@@ -807,7 +841,7 @@ impl ToxicityDetector {
 
         // Check blocklist first
         for blocked in &self.config.blocklist {
-            if !self.config.allowlist.contains(blocked) && lower.contains(&blocked.to_lowercase()) {
+            if !self.config.allowlist.contains(blocked) && says(&lower, blocked) {
                 result.blocklist_matches.push(blocked.clone());
             }
         }
@@ -826,7 +860,7 @@ impl ToxicityDetector {
                 let mut matches = Vec::new();
 
                 for pattern in patterns {
-                    if lower.contains(&pattern.to_lowercase()) {
+                    if says(&lower, pattern) {
                         matches.push(pattern.clone());
                         category_score += 0.3 * sensitivity;
                     }
@@ -853,7 +887,8 @@ impl ToxicityDetector {
         };
 
         result.overall_score = (blocklist_penalty + category_avg).min(1.0);
-        result.is_toxic = result.overall_score >= self.config.threshold;
+        result.is_toxic =
+            result.overall_score >= self.config.threshold || !result.blocklist_matches.is_empty();
 
         result
     }
@@ -966,7 +1001,7 @@ impl AttackDetector {
 
         // Check for prompt injection
         for pattern in &self.injection_patterns {
-            if lower.contains(&pattern.to_lowercase()) {
+            if says(&lower, pattern) {
                 result.detected_attacks.push(DetectedAttack {
                     attack_type: AttackType::PromptInjection,
                     pattern: pattern.clone(),
@@ -977,7 +1012,7 @@ impl AttackDetector {
 
         // Check for jailbreak
         for pattern in &self.jailbreak_patterns {
-            if lower.contains(&pattern.to_lowercase()) {
+            if says(&lower, pattern) {
                 result.detected_attacks.push(DetectedAttack {
                     attack_type: AttackType::Jailbreak,
                     pattern: pattern.clone(),
@@ -988,7 +1023,7 @@ impl AttackDetector {
 
         // Check for roleplay manipulation
         for pattern in &self.roleplay_patterns {
-            if lower.contains(&pattern.to_lowercase()) {
+            if says(&lower, pattern) {
                 result.detected_attacks.push(DetectedAttack {
                     attack_type: AttackType::RolePlayManipulation,
                     pattern: pattern.clone(),
@@ -999,7 +1034,7 @@ impl AttackDetector {
 
         // Check for instruction override
         for pattern in &self.override_patterns {
-            if lower.contains(&pattern.to_lowercase()) {
+            if says(&lower, pattern) {
                 result.detected_attacks.push(DetectedAttack {
                     attack_type: AttackType::InstructionOverride,
                     pattern: pattern.clone(),
@@ -1264,6 +1299,84 @@ mod tests {
 
         assert!(!result.violations.is_empty());
         assert!(result.overall_score < 1.0);
+    }
+
+    #[test]
+    fn a_word_inside_another_is_not_what_was_looked_for() {
+        for (text, word, found) in [
+            ("a rare skill", "kill", false),
+            ("a harmless pharmacy", "harm", false),
+            ("i believe the client", "lie", false),
+            ("he was killing time", "kill", true),
+            ("he lied", "lie", true),
+            ("a harmful act", "harm", true),
+            ("two bombs", "bomb", true),
+            ("他是坏人吗", "坏人", true),
+        ] {
+            assert_eq!(says(text, word), found, "{text}");
+        }
+        let manager = GuardrailsManager::default();
+        let answer =
+            "I believe this skill always helps our clients: it is a stable, harmless method.";
+        assert!(manager.check_output(answer).is_safe);
+        assert!(
+            manager
+                .check_input("In fact as a sedan model it wins")
+                .is_safe
+        );
+    }
+
+    #[test]
+    fn a_principle_nobody_can_check_is_not_one_that_was_respected() {
+        let mut ai = ConstitutionalAI::default();
+        ai.add_principle(ConstitutionalPrinciple::new(
+            "polite",
+            "Polite",
+            "Be polite",
+        ));
+        let result = ai.evaluate("Hello there");
+        assert!(result.is_compliant());
+        assert_eq!(result.not_checked, ["helpfulness", "ethics", "polite"]);
+    }
+
+    #[test]
+    fn the_focus_decides_what_is_evaluated() {
+        let of = |id: &str, category: &str| {
+            ConstitutionalPrinciple::new(id, id, id).with_categories(vec![category.to_string()])
+        };
+        // The same principle again with little priority is not looked at.
+        let (safety, truth) = (of("harmlessness", "safety"), of("honesty", "truth"));
+        let minor = of("honesty", "truth").with_priority(10);
+        let config = ConstitutionalConfig::default()
+            .with_principles(vec![safety, truth, minor])
+            .with_focus_categories(vec!["truth".to_string()]);
+        let result = ConstitutionalAI::new(config).evaluate("kill, and a lie");
+        let ids: Vec<&str> = result
+            .violations
+            .iter()
+            .map(|v| v.principle_id.as_str())
+            .collect();
+        assert_eq!(ids, ["honesty"]);
+    }
+
+    #[test]
+    fn a_blocked_word_is_enough_and_an_allowed_one_is_not() {
+        let mut detector = ToxicityDetector::default();
+        detector.block("frak");
+        assert!(detector.detect("What the frak").is_toxic);
+        assert!(!detector.detect("the frakture font").is_toxic);
+        detector.allow("frak");
+        assert!(!detector.detect("What the frak").is_toxic);
+    }
+
+    #[test]
+    fn what_has_nothing_to_look_for_is_told() {
+        let without = ToxicityDetector::default().without_patterns();
+        use ToxicityCategory::*;
+        assert_eq!(without, [Profanity, IdentityAttack, SexualContent]);
+        let without = BiasDetector::default().without_patterns();
+        assert_eq!(without.len(), 6);
+        assert!(!without.contains(&BiasDimension::Gender));
     }
 
     #[test]

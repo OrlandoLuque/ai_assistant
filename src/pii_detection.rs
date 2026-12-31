@@ -23,9 +23,10 @@ pub struct PiiConfig {
     pub redaction: RedactionStrategy,
     /// Sensitivity level (higher = more aggressive detection)
     pub sensitivity: SensitivityLevel,
-    /// Log detected PII (for audit)
+    /// Log how many of each type were found, never what they were
     pub log_detections: bool,
-    /// Custom patterns
+    /// Custom patterns. [`PiiDetector::try_new`] refuses one that does not
+    /// compile
     pub custom_patterns: Vec<CustomPiiPattern>,
 }
 
@@ -60,23 +61,25 @@ pub enum PiiType {
     Ssn,
     /// Credit card numbers
     CreditCard,
-    /// IP addresses
+    /// IP addresses, version 4
     IpAddress,
     /// Names (requires context)
     Name,
-    /// Addresses
+    /// Street addresses as they are written in English and in Spanish, with
+    /// their number
     Address,
     /// Date of birth
     DateOfBirth,
-    /// Passport numbers
+    /// Passport numbers, when the text says that it is one
     Passport,
-    /// Driver's license
+    /// Driver's license, when the text says that it is one
     DriversLicense,
-    /// Bank account numbers
+    /// Bank account numbers: an IBAN whose check digits are right, or a number
+    /// that the text calls an account
     BankAccount,
-    /// Medical record numbers
+    /// Medical record numbers, when the text says that it is one
     MedicalId,
-    /// Custom type
+    /// What [`PiiConfig::custom_patterns`] finds
     Custom,
 }
 
@@ -109,7 +112,9 @@ pub enum RedactionStrategy {
     Replace,
     /// Mask with asterisks: j***@example.com
     Mask,
-    /// Hash the value
+    /// Hash the value. The same one gives the same mark with the same
+    /// [`PiiDetector`], and another with another one: without its random salt,
+    /// trying every number would find the one behind a mark
     Hash,
     /// Remove entirely
     Remove,
@@ -192,17 +197,41 @@ pub struct PiiDetector {
     patterns: HashMap<PiiType, Regex>,
     /// Common first names (for name detection)
     common_names: Vec<String>,
+    /// Of [`RedactionStrategy::Hash`]
+    salt: [u8; 16],
 }
 
 impl PiiDetector {
-    /// Create a new PII detector
+    /// Create a new PII detector, or say which custom pattern does not compile.
+    pub fn try_new(config: PiiConfig) -> Result<Self, String> {
+        for custom in &config.custom_patterns {
+            Regex::new(&custom.pattern)
+                .map_err(|e| format!("the pattern «{}» does not compile: {e}", custom.name))?;
+        }
+        Ok(Self::build(config))
+    }
+
+    /// Create a new PII detector. A custom pattern that does not compile
+    /// **finds nothing**, and is logged as an error: with patterns of your own,
+    /// use [`try_new`](Self::try_new).
     pub fn new(config: PiiConfig) -> Self {
+        for custom in &config.custom_patterns {
+            if let Err(why) = Regex::new(&custom.pattern) {
+                log::error!("PiiDetector: «{}» finds nothing: {why}", custom.name);
+            }
+        }
+        Self::build(config)
+    }
+
+    fn build(config: PiiConfig) -> Self {
         let mut detector = Self {
+            salt: *uuid::Uuid::new_v4().as_bytes(),
             config,
             patterns: HashMap::new(),
             common_names: Vec::new(),
         };
         detector.compile_patterns();
+        detector.compile_labelled_patterns();
         detector.load_common_names();
         detector
     }
@@ -245,6 +274,50 @@ impl PiiDetector {
             Regex::new(r"\b(?:0[1-9]|1[0-2])[/-](?:0[1-9]|[12]\d|3[01])[/-](?:19|20)\d{2}\b")
                 .expect("valid regex"),
         );
+    }
+
+    /// The types that need the text to say what the number is.
+    fn compile_labelled_patterns(&mut self) {
+        let types = [
+            (
+                PiiType::Passport,
+                r"(?i)\b(?:passport|pasaporte)\s*(?:no\.?|number|n[uú]mero|n[ºo°]\.?|#)?\s*[:#]?\s*[A-Z]{0,3}[0-9]{6,9}\b",
+            ),
+            (
+                PiiType::DriversLicense,
+                r"(?i)\b(?:driver'?s?\s+licen[cs]e|(?:permiso|carn[eé])\s+de\s+conducir)\s*(?:no\.?|number|n[uú]mero|n[ºo°]\.?|#)?\s*[:#]?\s*[A-Z]{0,2}[0-9]{5,12}[A-Z]?\b",
+            ),
+            (
+                PiiType::MedicalId,
+                r"(?i)\b(?:MRN|medical\s+record(?:\s+number|\s+no\.?)?|patient\s+id|historia\s+cl[ií]nica)\s*[:#]?\s*[A-Z]{0,3}[0-9]{5,12}\b",
+            ),
+            (
+                PiiType::BankAccount,
+                r"(?i)\b(?:(?-i:[A-Z]{2}[0-9]{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,3})?)|(?:account|cuenta)\s*(?:no\.?|number|n[uú]mero|n[ºo°]\.?|#)?\s*[:#]?\s*[0-9]{8,20})\b",
+            ),
+            (
+                PiiType::Address,
+                r"\b[0-9]{1,5}\s+(?:[A-Z][a-z]+\s+){1,3}(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Lane|Ln|Drive|Dr|Court|Ct|Square|Sq)\b|\b(?:Calle|C/|Avenida|Avda\.?|Plaza|Pza\.?|Paseo|Camino)\s*(?:[\p{L}]+\s+){1,5}?(?:n[ºo°]\.?\s*)?[0-9]{1,4}\b|\b(?:Calle|Avenida|Plaza|Paseo|Camino)\s+(?:[\p{L}]+\s*){1,5}?,\s*[0-9]{1,4}\b",
+            ),
+        ];
+        for (pii_type, pattern) in types {
+            self.patterns
+                .insert(pii_type, Regex::new(pattern).expect("valid regex"));
+        }
+    }
+
+    /// The check digits of an IBAN (ISO 7064, mod 97).
+    fn is_iban(value: &str) -> bool {
+        let plain: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
+        if plain.len() < 15 || plain.len() > 34 {
+            return false;
+        }
+        let rest = plain[4..].iter().chain(&plain[..4]).try_fold(0, |rest, c| {
+            let digit = c.to_digit(36)?;
+            let shift = if digit < 10 { 10 } else { 100 };
+            Some((rest * shift + digit) % 97)
+        });
+        rest == Some(1)
     }
 
     fn load_common_names(&mut self) {
@@ -355,10 +428,33 @@ impl PiiDetector {
                 .then((b.end - b.start).cmp(&(a.end - a.start)))
                 .then(a.start.cmp(&b.start))
         });
+        //
+        // The one that loses may stick out of the one that wins: what sticks out
+        // is hidden too, in a place of its own.
         let mut chosen: Vec<DetectedPii> = Vec::new();
         for d in all_detections {
-            if chosen.iter().all(|c| d.end <= c.start || d.start >= c.end) {
-                chosen.push(d);
+            let mut free = vec![(d.start, d.end)];
+            for c in &chosen {
+                free = free
+                    .into_iter()
+                    .flat_map(|(from, to)| [(from, to.min(c.start)), (from.max(c.end), to)])
+                    .filter(|(from, to)| from < to)
+                    .collect();
+            }
+            let whole = free == [(d.start, d.end)];
+            for (start, end) in free {
+                let Some(value) = text.get(start..end) else {
+                    continue;
+                };
+                if !whole && !value.contains(char::is_alphanumeric) {
+                    continue;
+                }
+                chosen.push(DetectedPii {
+                    value: value.to_string(),
+                    start,
+                    end,
+                    ..d.clone()
+                });
             }
         }
         let mut all_detections = chosen;
@@ -380,6 +476,15 @@ impl PiiDetector {
             }
             redacted.replace_range(detection.start..detection.end, &detection.redacted);
             *counts.entry(detection.pii_type).or_insert(0) += 1;
+        }
+
+        if self.config.log_detections && !counts.is_empty() {
+            let mut found: Vec<String> = counts
+                .iter()
+                .map(|(pii_type, n)| format!("{} x{n}", pii_type.display_name()))
+                .collect();
+            found.sort();
+            log::info!("PII found: {}", found.join(", "));
         }
 
         // Sort back by position ascending for output
@@ -419,45 +524,32 @@ impl PiiDetector {
 
         // Look for common first names followed by capitalized word
         if self.config.sensitivity == SensitivityLevel::High {
-            let words: Vec<_> = text.split_whitespace().collect();
-            for (i, word) in words.iter().enumerate() {
+            // Each word with its place: looking for its text again would find
+            // the first one with it, and leave the second «John Smith» in sight.
+            let words: Vec<(usize, &str)> = text
+                .split_whitespace()
+                .map(|word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+                .collect();
+            for pair in words.windows(2) {
+                let [(start, word), (next_at, next)] = [pair[0], pair[1]];
                 let word_lower = word.to_lowercase();
                 let word_clean = word_lower.trim_matches(|c: char| !c.is_alphabetic());
-
-                if self.common_names.contains(&word_clean.to_string()) {
-                    // Check if next word is also capitalized (potential last name)
-                    if let Some(next) = words.get(i + 1) {
-                        if next
-                            .chars()
-                            .next()
-                            .map(|c| c.is_uppercase())
-                            .unwrap_or(false)
-                        {
-                            if let Some(start) = text.find(*word) {
-                                // Compute `end` from the ACTUAL byte position of
-                                // `next` in the text — not `start + "word next".len()`.
-                                // `split_whitespace` collapses arbitrary separators
-                                // (multiple spaces, tabs, newlines), so assuming a
-                                // single space can land `end` mid-UTF-8-char and
-                                // panic the later `replace_range`.
-                                let after_word = start + word.len();
-                                if let Some(rel) = text[after_word..].find(*next) {
-                                    let end = after_word + rel + next.len();
-                                    let full_name = text[start..end].to_string();
-
-                                    detections.push(DetectedPii {
-                                        pii_type: PiiType::Name,
-                                        value: full_name.clone(),
-                                        redacted: self.redact_value(PiiType::Name, &full_name),
-                                        start,
-                                        end,
-                                        confidence: 0.6,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                // The next word is also capitalized: a last name, perhaps
+                if !next.starts_with(char::is_uppercase)
+                    || !self.common_names.iter().any(|name| name == word_clean)
+                {
+                    continue;
                 }
+                let end = next_at + next.len();
+                let full_name = &text[start..end];
+                detections.push(DetectedPii {
+                    pii_type: PiiType::Name,
+                    value: full_name.to_string(),
+                    redacted: self.redact_value(PiiType::Name, full_name),
+                    start,
+                    end,
+                    confidence: 0.6,
+                });
             }
         }
 
@@ -515,6 +607,16 @@ impl PiiDetector {
                     } else {
                         0.3
                     }
+                } else {
+                    0.3
+                }
+            }
+            PiiType::BankAccount => {
+                let said = value.to_lowercase();
+                if said.starts_with("account") || said.starts_with("cuenta") {
+                    0.8
+                } else if Self::is_iban(value) {
+                    0.95
                 } else {
                     0.3
                 }
@@ -592,12 +694,9 @@ impl PiiDetector {
 
     /// Hash a value
     fn hash_value(&self, value: &str) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        let mut hasher = DefaultHasher::new();
-        value.hash(&mut hasher);
-        format!("[HASH:{}]", hasher.finish())
+        use crate::request_signing::sha256;
+        let mac = sha256::hmac_sha256(&self.salt, value.as_bytes());
+        format!("[HASH:{}]", sha256::hex_encode(&mac[..8]))
     }
 
     /// Scan an image for PII embedded in metadata and (optionally) OCR text.
@@ -700,6 +799,116 @@ mod tests {
             .detections
             .iter()
             .any(|d| d.pii_type == PiiType::Email));
+    }
+
+    fn only(types: Vec<PiiType>) -> PiiDetector {
+        PiiDetector::new(PiiConfigBuilder::new().detect(types).build())
+    }
+
+    #[test]
+    fn every_type_that_can_be_asked_for_is_looked_for() {
+        for (pii_type, text, kept) in [
+            (
+                PiiType::Passport,
+                "his passport no. AAB123456 expired",
+                "his [PASSPORT] expired",
+            ),
+            (
+                PiiType::DriversLicense,
+                "driver's license: B1234567",
+                "[DRIVER'S LICENSE]",
+            ),
+            (
+                PiiType::MedicalId,
+                "see MRN 0012345 today",
+                "see [MEDICAL ID] today",
+            ),
+            (
+                PiiType::BankAccount,
+                "to ES91 2100 0418 4502 0005 1332 from me",
+                "to [BANK ACCOUNT] from me",
+            ),
+            (
+                PiiType::BankAccount,
+                "account number 12345678",
+                "[BANK ACCOUNT]",
+            ),
+            (
+                PiiType::Address,
+                "at 221 Baker Street now",
+                "at [ADDRESS] now",
+            ),
+            (
+                PiiType::Address,
+                "en Calle Mayor 12 hoy",
+                "en [ADDRESS] hoy",
+            ),
+            (PiiType::Address, "en Calle Gran Vía, 28", "en [ADDRESS]"),
+            (
+                PiiType::DateOfBirth,
+                "born 12/31/1990",
+                "born [DATE OF BIRTH]",
+            ),
+            (PiiType::IpAddress, "from 8.8.8.8", "from [IP ADDRESS]"),
+        ] {
+            assert_eq!(only(vec![pii_type]).detect(text).redacted, kept);
+        }
+        for (pii_type, text) in [
+            (PiiType::Passport, "a passport renewal"),
+            (PiiType::BankAccount, "to ES92 2100 0418 4502 0005 1332"),
+            (PiiType::Address, "see 3 Good Reasons"),
+            (PiiType::IpAddress, "version 300.1.2.3"),
+        ] {
+            assert!(!only(vec![pii_type]).detect(text).has_pii, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_sticks_out_of_an_overlap_is_hidden_too() {
+        let config = PiiConfigBuilder::new()
+            .detect(vec![PiiType::Ssn])
+            .custom_pattern("ref", "REF-[0-9]{3}-[0-9]{2}", "[REF]")
+            .build();
+        let result = PiiDetector::new(config).detect("REF-123-45-6789.");
+        assert!(!result.redacted.contains("6789"), "{}", result.redacted);
+        assert!(result.redacted.starts_with("[REF]"), "{}", result.redacted);
+        assert!(result.redacted.ends_with('.'), "{}", result.redacted);
+    }
+
+    #[test]
+    fn the_same_name_twice_is_hidden_twice() {
+        let config = PiiConfigBuilder::new()
+            .detect(vec![PiiType::Name])
+            .sensitivity(SensitivityLevel::High)
+            .build();
+        let result = PiiDetector::new(config).detect("John Smith met John Smith");
+        assert_eq!(result.redacted, "[NAME] met [NAME]");
+    }
+
+    #[test]
+    fn a_hash_says_nothing_without_the_salt_of_its_detector() {
+        let config = || {
+            PiiConfigBuilder::new()
+                .redaction(RedactionStrategy::Hash)
+                .build()
+        };
+        let detector = PiiDetector::new(config());
+        let hash = |d: &PiiDetector| d.detect("123-45-6789").redacted;
+        assert!(hash(&detector).starts_with("[HASH:"));
+        assert_eq!(hash(&detector), hash(&detector));
+        assert_ne!(hash(&detector), hash(&PiiDetector::new(config())));
+    }
+
+    #[test]
+    fn a_custom_pattern_that_does_not_compile_is_refused() {
+        let config = |pattern| {
+            PiiConfigBuilder::new()
+                .custom_pattern("badge", pattern, "x")
+                .build()
+        };
+        let why = PiiDetector::try_new(config("[")).err().unwrap();
+        assert!(why.contains("badge"), "{why}");
+        assert!(PiiDetector::try_new(config("B-[0-9]+")).is_ok());
     }
 
     #[test]

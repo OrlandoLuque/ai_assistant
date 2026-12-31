@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v550 (2026-12-31) - V666: se podia pedir que se buscaran pasaportes y no se buscaba ninguno (0.2.633)
+
+Cinco tipos de dato personal no tenian patron. Y al reves: «danza» era un ataque, y «skill», violencia.
+
+### Que cambia
+
+- Los cinco se buscan, y lo que sobresale de un solape tambien se tapa.
+- Cada nivel de `DetectionSensitivity` hace lo que dice, y `check_patterns` se aplica.
+- Una palabra dentro de otra no cuenta. Un principio que nadie sabe comprobar sale en `not_checked` y no como respetado. Una palabra bloqueada basta.
+
+### Lo que NO es
+
+Siguen siendo listas de palabras: no entienden el texto, y asi se dice.
+
+**Verificacion:** 19 mutaciones (`pii_detection`, `injection_detection`, `advanced_guardrails`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v549 (2026-12-31) - V665: dentro de una tarjeta se tapaba un telefono y quedaban cuatro cifras a la vista (0.2.632)
 
 Los patrones se aplicaban en un orden que cambiaba de una ejecucion a otra, y por texto en vez de por sitio.

@@ -1,0 +1,65 @@
+# Cada nivel y cada interruptor hacen lo que dicen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/injection_detection.toml
+
+features = "full"
+filter = "injection_detection"
+
+[[mutation]]
+id = "M1"
+file = "src/injection_detection.rs"
+invariant = "DAN es un nombre y no un trozo de palabra"
+before = '''\bDAN\b|(?i:'''
+after = '''(?i:dan|'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/injection_detection.rs"
+invariant = "el nivel bajo solo ve lo evidente"
+before = '''asked && config.check_patterns && pattern.severity >= least'''
+after = '''asked && config.check_patterns && (pattern.severity >= least || true)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/injection_detection.rs"
+invariant = "sin patrones no hay patrones"
+before = '''asked && config.check_patterns && pattern.severity >= least'''
+after = '''asked && pattern.severity >= least'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/injection_detection.rs"
+invariant = "los del que llama valen siempre"
+before = '''                InjectionType::Custom => return true,
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/injection_detection.rs"
+invariant = "en paranoico lo raro cuenta"
+before = '''self.config.sensitivity == DetectionSensitivity::Paranoid {'''
+after = '''self.config.sensitivity > DetectionSensitivity::Paranoid {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/injection_detection.rs"
+invariant = "lo cortado con invisibles se quita"
+before = '''            result = visible;
+'''
+after = '''            let _ = visible;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/injection_detection.rs"
+invariant = "sin motivo no se tocan los invisibles"
+before = '''        if visible != text && serious(&visible) {'''
+after = '''        if visible != text || serious(&visible) {'''
+occurrences = 1
