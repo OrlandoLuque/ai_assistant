@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v597 (2026-12-31) - V713: el RAG correctivo media que la busqueda no servia y seguia con ella (0.2.680)
+
+La nota se apuntaba y nada mas.
+
+### Que cambia
+
+- Con mala nota se pide al modelo otra forma de buscar, se busca otra vez y se juntan los resultados, si quedan llamadas.
+- La pregunta de la persona va siempre la primera: antes, al quitar repetidas, podia quedarse fuera al azar.
+- Los documentos de un paquete se llaman `kpkg:<paquete>:<ruta>`, asi que dos paquetes no se pisan.
+
+### Lo que NO es
+
+No renombra lo ya indexado: un paquete que se vuelva a indexar queda tambien con el nombre viejo hasta que se borre.
+
+**Verificacion:** 2 mutaciones (`rag_corrects`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v596 (2026-12-31) - V712: guardar y borrar hacian algo distinto de lo que decian (0.2.679)
 
 Fallos sueltos del mismo tamano en lo que se guarda.

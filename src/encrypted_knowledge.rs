@@ -190,8 +190,9 @@ impl ExamplePair {
 
 /// RAG configuration specific to a knowledge package
 ///
-/// Allows packages to specify their preferred RAG settings that override
-/// or merge with the global configuration.
+/// What whoever made the package recommends. Indexing it applies `priority_boost`;
+/// the others are for the program that searches, which finds them in the manifest
+/// that `RagDbKpkgExt::index_kpkg_ext` gives back.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[non_exhaustive]
 pub struct RagPackageConfig {
@@ -1075,7 +1076,8 @@ pub trait RagDbKpkgExt {
     /// Index all documents from an encrypted knowledge package
     ///
     /// Documents are extracted in memory, chunked, and indexed.
-    /// Source names are prefixed with "kpkg:" for identification.
+    /// Each source is called `kpkg:<package>:<path>`, so two packages can have a
+    /// document with the same path.
     fn index_kpkg(&self, encrypted_data: &[u8]) -> Result<KpkgIndexResult, KpkgError>;
 
     /// Index a package with a custom key provider
@@ -1110,45 +1112,8 @@ impl RagDbKpkgExt for crate::rag::RagDb {
         encrypted_data: &[u8],
         key_provider: K,
     ) -> Result<KpkgIndexResult, KpkgError> {
-        let reader = KpkgReader::with_key_provider(key_provider);
-        let docs = reader.read(encrypted_data)?;
-
-        // Try to get package name from first document's metadata or use default
-        let package_name = docs
-            .first()
-            .map(|_| "Knowledge Package".to_string())
-            .unwrap_or_default();
-
-        let mut documents_indexed = 0;
-        let mut chunks_created = 0;
-        let mut failed = Vec::new();
-
-        for doc in docs {
-            let source = format!("kpkg:{}", doc.path);
-
-            // Index the document
-            match self.index_document(&source, &doc.content) {
-                Ok(count) => {
-                    documents_indexed += 1;
-                    chunks_created += count;
-
-                    // Set priority for this source if non-zero
-                    if doc.priority != 0 {
-                        let _ = self.set_source_priority(&source, doc.priority);
-                    }
-                }
-                Err(_) => {
-                    failed.push(doc.path);
-                }
-            }
-        }
-
-        Ok(KpkgIndexResult {
-            package_name,
-            documents_indexed,
-            chunks_created,
-            failed,
-        })
+        self.index_kpkg_ext_with_key(encrypted_data, key_provider)
+            .map(|indexed| indexed.result)
     }
 
     fn index_kpkg_ext(&self, encrypted_data: &[u8]) -> Result<KpkgIndexResultExt, KpkgError> {
@@ -1177,7 +1142,7 @@ impl RagDbKpkgExt for crate::rag::RagDb {
             .unwrap_or(0);
 
         for doc in docs {
-            let source = format!("kpkg:{}", doc.path);
+            let source = format!("kpkg:{package_name}:{}", doc.path);
 
             match self.index_document(&source, &doc.content) {
                 Ok(count) => {

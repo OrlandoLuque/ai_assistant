@@ -1,0 +1,28 @@
+# Una busqueda que no sirve se repite con otras palabras.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/rag_corrects.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/rag_pipeline.rs"
+invariant = "lo que encuentra se anade"
+before = '''        all.extend(found);
+        Ok(self.dedup'''
+after = '''        let _ = found;
+        Ok(self.dedup'''
+occurrences = 1
+filter = "a_search_that_does_not_do"
+
+[[mutation]]
+id = "M2"
+file = "src/rag_pipeline.rs"
+invariant = "sin llamadas no se pregunta"
+before = '''        if *llm_calls == 0 {
+            debug.log_warning("search_again"'''
+after = '''        if false {
+            debug.log_warning("search_again"'''
+occurrences = 1
+filter = "a_search_that_does_not_do"

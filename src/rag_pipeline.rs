@@ -909,11 +909,12 @@ impl RagPipeline {
             }
         }
 
-        // Deduplicate queries
+        // Without repetitions and in order: what the user asked is the first one,
+        // so it is never the one that does not fit
+        let mut seen = HashSet::new();
         let unique: Vec<String> = queries
             .into_iter()
-            .collect::<HashSet<_>>()
-            .into_iter()
+            .filter(|query| seen.insert(query.clone()))
             .take(self.config.max_query_variants + self.config.max_sub_queries + 2)
             .collect();
 
@@ -1727,7 +1728,15 @@ impl RagPipeline {
                     if !sufficient && confidence < self.config.rag_config.self_reflection_threshold
                     {
                         triggered = true;
-                        // Could trigger re-retrieval here
+                        current_chunks = self.search_again(
+                            query,
+                            current_chunks,
+                            llm,
+                            embeddings,
+                            retrieval,
+                            llm_calls,
+                            debug,
+                        )?;
                     }
                 }
                 Err(e) if self.config.continue_on_error => {
@@ -1753,7 +1762,15 @@ impl RagPipeline {
 
                     if quality < self.config.rag_config.crag_quality_threshold {
                         triggered = true;
-                        // CRAG would trigger corrective action here
+                        current_chunks = self.search_again(
+                            query,
+                            current_chunks,
+                            llm,
+                            embeddings,
+                            retrieval,
+                            llm_calls,
+                            debug,
+                        )?;
                     }
                 }
                 Err(e) if self.config.continue_on_error => {
@@ -1787,6 +1804,49 @@ impl RagPipeline {
         }
 
         Ok((current_chunks, triggered))
+    }
+
+    /// What was found does not do: ask the model for another way to search for it, and
+    /// add what that finds. Without calls left, or if it fails and the pipeline goes on
+    /// with errors, what there was is what there is.
+    fn search_again(
+        &self,
+        query: &str,
+        chunks: Vec<RetrievedChunk>,
+        llm: &dyn LlmCallback,
+        embeddings: Option<&dyn EmbeddingCallback>,
+        retrieval: &dyn RetrievalCallback,
+        llm_calls: &mut usize,
+        debug: &RagQuerySession<'_>,
+    ) -> Result<Vec<RetrievedChunk>, RagPipelineError> {
+        if *llm_calls == 0 {
+            debug.log_warning("search_again", "no calls left to correct the search");
+            return Ok(chunks);
+        }
+        let prompt = format!(
+            "A search for \"{query}\" found nothing useful.\n\
+             Write another search with other words. Reply with the search only."
+        );
+        let another = match llm.generate(&prompt, 60) {
+            Ok(answer) => answer,
+            Err(e) if self.config.continue_on_error => {
+                debug.log_warning("search_again", &e);
+                return Ok(chunks);
+            }
+            Err(e) => return Err(RagPipelineError::LlmError(e)),
+        };
+        *llm_calls -= 1;
+        let another = another.lines().map(str::trim).find(|l| !l.is_empty());
+        let Some(another) = another.map(|l| l.trim_matches('"')) else {
+            return Ok(chunks);
+        };
+        let mut found = retrieval.keyword_search(another, 5).unwrap_or_default();
+        if let Some(embedding) = embeddings.and_then(|e| e.embed(another).ok()) {
+            found.extend(retrieval.semantic_search(&embedding, 5).unwrap_or_default());
+        }
+        let mut all = chunks;
+        all.extend(found);
+        Ok(self.deduplicate_chunks(all))
     }
 
     fn evaluate_sufficiency(
@@ -2266,6 +2326,65 @@ mod vector_db_retrieval_tests {
         )
         .expect("insert z");
         db
+    }
+
+    #[test]
+    fn a_search_that_does_not_do_is_done_again_with_other_words() {
+        struct Asked;
+        impl LlmCallback for Asked {
+            fn generate(&self, prompt: &str, _max: usize) -> Result<String, String> {
+                Ok(if prompt.contains("Rate the overall") {
+                    "10|retry"
+                } else {
+                    "\"otras palabras\""
+                }
+                .to_string())
+            }
+            fn model_name(&self) -> &str {
+                "asked"
+            }
+        }
+        struct Index(std::sync::Mutex<Vec<String>>);
+        impl RetrievalCallback for Index {
+            fn keyword_search(&self, q: &str, n: usize) -> Result<Vec<RetrievedChunk>, String> {
+                self.0.lock().unwrap().push(q.to_string());
+                LexicalStub.keyword_search(q, n)
+            }
+            fn semantic_search(
+                &self,
+                _e: &[f32],
+                _n: usize,
+            ) -> Result<Vec<RetrievedChunk>, String> {
+                Ok(Vec::new())
+            }
+            fn get_chunk(&self, _id: &str) -> Result<Option<RetrievedChunk>, String> {
+                Ok(None)
+            }
+        }
+        let mut features = RagFeatures::none();
+        features.corrective_rag = true;
+        let pipeline = RagPipeline::new(RagTierConfig::with_features(features.clone()));
+        let debug = crate::rag_debug::RagDebugLogger::new(Default::default());
+        let session = debug.start_query("q");
+        for (calls, searches) in [(2, 1), (1, 0)] {
+            let index = Index(Default::default());
+            let mut left = calls;
+            let (chunks, corrected) = pipeline
+                .self_improve(
+                    "q",
+                    Vec::new(),
+                    &features,
+                    &Asked,
+                    None,
+                    &index,
+                    &mut left,
+                    &session,
+                )
+                .unwrap();
+            assert!(corrected);
+            assert_eq!(chunks.len(), searches * 2);
+            assert_eq!(*index.0.lock().unwrap(), vec!["otras palabras"; searches]);
+        }
     }
 
     #[test]
