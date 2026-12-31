@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v663 (2026-12-31) - V779: saludar contaba como enfado, y preguntar como confusion (0.2.746)
+
+`KeywordEmotionDetector` buscaba trozos de palabra, y `hello` lleva `hell` dentro. Un signo de interrogacion bastaba para `Confused`.
+
+### Que cambia
+
+- Busca palabras enteras, y hacen falta tres interrogaciones seguidas.
+
+### Lo que NO es
+
+Sigue mirando las palabras y no la voz.
+
+**Verificacion:** El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v662 (2026-12-31) - V778: `ai_setup check` decia que Ollama estaba en marcha con Ollama parado (0.2.745)
 
 Leia la respuesta de `ollama list` sin mirar si habia fallado, y la version de llama.cpp salia vacia. Y `ai_setup start` detras de una tuberia no volvia hasta que se paraba el servidor.

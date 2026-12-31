@@ -6,6 +6,7 @@
 //!
 //! Feature-gated behind the `audio` feature flag.
 
+use crate::text_util::contains_words;
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -345,7 +346,8 @@ impl EmotionDetector for KeywordEmotionDetector {
                     "unclear",
                     "lost",
                     "huh",
-                    "?",
+                    // One is only a question
+                    "???",
                     // Spanish
                     "confundido",
                     "perdido",
@@ -386,7 +388,9 @@ impl EmotionDetector for KeywordEmotionDetector {
         let has_negation = negation_prefixes.iter().any(|neg| lower.contains(neg));
 
         for (category, keywords, base_confidence) in &patterns {
-            let matches = keywords.iter().filter(|kw| lower.contains(*kw)).count();
+            // As words: «hello» is not «hell», nor «permission» «miss».
+            let matches = keywords.iter().filter(|kw| contains_words(&lower, kw));
+            let matches = matches.count();
             if matches > 0 {
                 let mut score = base_confidence + (matches as f32 - 1.0) * 0.1;
 
@@ -663,6 +667,24 @@ impl Default for IntentClassifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_inside_another_and_a_plain_question_are_no_emotion() {
+        let felt = |text| {
+            let state = KeywordEmotionDetector.detect_from_text(text).unwrap();
+            state.category
+        };
+        for text in [
+            "Hello, everybody",
+            "The permission is missing",
+            "What time is it?",
+        ] {
+            assert_eq!(felt(text), EmotionCategory::Neutral, "{text}");
+        }
+        assert_eq!(felt("What the hell"), EmotionCategory::Angry);
+        assert_eq!(felt("I miss them"), EmotionCategory::Sad);
+        assert_eq!(felt("So it goes there???"), EmotionCategory::Confused);
+    }
 
     #[test]
     fn test_emotion_state_new() {
