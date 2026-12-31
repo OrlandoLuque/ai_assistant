@@ -10802,7 +10802,7 @@ Errors follow the OpenAI format:
 
 ## 142. Enrichment Config — Full Pipeline Configuration
 
-The `EnrichmentConfig` exposes **52 configurable fields** across 7 sub-configs, giving full control over the enrichment pipeline applied to OpenAI-compatible endpoints.
+The `EnrichmentConfig` exposes **52 configurable fields** across 7 sub-configs, giving full control over the enrichment pipeline of the server. The guardrails and the budget (`cost`) hold in every route that asks the model: the OpenAI-compatible ones, `/chat`, `/chat/stream`, `/ws` and the Ollama ones. RAG, compaction and thinking are applied in the OpenAI-compatible ones.
 
 ### Overview
 
@@ -10932,14 +10932,14 @@ Not done yet: with `enabled` on the server does not start.
 | `per_request_limit` | Option\<f64\> | None | Maximum cost per request (USD) |
 | `warning_threshold` | f64 | 0.8 | Percentage of limit to trigger warnings |
 
-When the budget is exceeded, the server returns HTTP 429 with:
+Before each request the server estimates its cost from the price of the model, and after the answer it notes what it cost. A request that does not fit gets HTTP 429 and is not sent. A model that runs on this machine costs nothing; one whose price is not known is refused, because a limit in dollars cannot be kept for it. Days and months are UTC, and what is spent is kept in memory: a server that restarts begins at zero.
 
 ```json
 {
   "error": {
-    "message": "Cost budget exceeded",
+    "message": "Request not sent, over budget: daily budget exceeded: $10.0312 / $10.00 limit",
     "type": "rate_limit_error",
-    "code": 429
+    "code": "budget_exceeded"
   }
 }
 ```

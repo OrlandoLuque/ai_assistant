@@ -708,7 +708,7 @@ curl -X POST http://localhost:8090/api/generate   -d '{"model":"llama3","prompt"
 
 ## Enrichment Pipeline
 
-When enrichment is enabled via `ServerConfig.enrichment`, both OpenAI-compatible endpoints apply a full processing pipeline:
+When enrichment is enabled via `ServerConfig.enrichment`, both OpenAI-compatible endpoints apply a full processing pipeline (the guardrails and the budget hold in `/chat`, `/chat/stream`, `/ws` and the Ollama endpoints too):
 
 ### Pipeline Flow
 

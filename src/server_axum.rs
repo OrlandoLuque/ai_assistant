@@ -398,6 +398,17 @@ impl IntoResponse for AppError {
     }
 }
 
+/// The answer to a request that the model did not answer, because of `error`.
+fn failed_generation(error: String) -> AppError {
+    if crate::server::is_over_budget(&error) {
+        return AppError::TooManyRequests {
+            message: error,
+            retry_after: 3600,
+        };
+    }
+    AppError::Internal(format!("Generation error: {error}"))
+}
+
 /// Build an OpenAI-format error response.
 fn openai_error_response(
     status: StatusCode,
@@ -1074,6 +1085,11 @@ async fn chat_handler(
         )));
     }
 
+    let config = state.server_config.read().await.clone();
+    if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+        return Err(AppError::BadRequest(why));
+    }
+
     // Run the blocking LLM call in spawn_blocking
     let assistant = state.assistant.clone();
     let message = chat_req.message;
@@ -1110,9 +1126,9 @@ async fn chat_handler(
     .await
     .map_err(|e| AppError::Internal(format!("Task join error: {}", e)))?;
 
-    result
-        .map(Json)
-        .map_err(|e| AppError::Internal(format!("Generation error: {}", e)))
+    let mut answer = result.map_err(failed_generation)?;
+    answer.content = crate::server::guarded_answer(&config, answer.content);
+    Ok(Json(answer))
 }
 
 /// POST /chat/stream — SSE streaming with real token-by-token output.
@@ -1143,6 +1159,11 @@ async fn chat_stream_handler(
             chat_req.message.len(),
             max_len,
         )));
+    }
+
+    let config = state.server_config.read().await.clone();
+    if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+        return Err(AppError::BadRequest(why));
     }
 
     // Create channel to bridge blocking LLM thread → async SSE stream
@@ -1682,6 +1703,14 @@ async fn openai_completions_handler(
 
     let (response_text, model, user_msg, sys_prompt, knowledge_ctx) = match result {
         Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) if crate::server::is_over_budget(&e) => {
+            return openai_error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &e,
+                "rate_limit_error",
+                "budget_exceeded",
+            );
+        }
         Ok(Err(e)) => {
             return openai_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1874,6 +1903,16 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                     }
                 };
 
+                let config = state.server_config.read().await.clone();
+                if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+                    let err_json = serde_json::json!({"type": "error", "error": why});
+                    let _ = socket
+                        .send(WsMessage::Text(err_json.to_string().into()))
+                        .await;
+                    continue;
+                }
+                let mut answer = crate::server::AnswerStream::new(&config.enrichment);
+
                 // Create channel for streaming
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
 
@@ -1911,38 +1950,38 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                     }
                 });
 
-                // Forward token events as individual WS messages
+                // Forward token events as individual WS messages, through the
+                // output guards.
                 let mut had_error = false;
                 while let Some(event) = rx.recv().await {
-                    let ws_msg = match event {
-                        StreamEvent::Token(token) => {
-                            serde_json::json!({"type": "chunk", "content": token})
-                        }
-                        StreamEvent::Done(_) => {
-                            let model = {
-                                let ass = state.assistant.lock().await;
-                                ass.config.selected_model.clone()
-                            };
-                            let msg = serde_json::json!({"type": "complete", "model": model});
-                            if socket
-                                .send(WsMessage::Text(msg.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                had_error = true;
-                            }
+                    let (tokens, ended) = match event {
+                        StreamEvent::Token(token) => (answer.token(token), false),
+                        StreamEvent::Done(text) => (answer.finish(&text), true),
+                        StreamEvent::Error(e) => {
+                            let msg = serde_json::json!({"type": "error", "error": e});
+                            let sent = socket.send(WsMessage::Text(msg.to_string().into()));
+                            had_error = sent.await.is_err();
                             break;
                         }
-                        StreamEvent::Error(e) => {
-                            serde_json::json!({"type": "error", "error": e})
-                        }
                     };
-                    if socket
-                        .send(WsMessage::Text(ws_msg.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        had_error = true;
+                    let stopped = tokens.is_none();
+                    let mut frames: Vec<_> = tokens
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|token| serde_json::json!({"type": "chunk", "content": token}))
+                        .collect();
+                    if stopped {
+                        let why = "response withheld by content policy";
+                        frames.push(serde_json::json!({"type": "error", "error": why}));
+                    } else if ended {
+                        let model = state.assistant.lock().await.config.selected_model.clone();
+                        frames.push(serde_json::json!({"type": "complete", "model": model}));
+                    }
+                    for frame in frames {
+                        let sent = socket.send(WsMessage::Text(frame.to_string().into()));
+                        had_error |= sent.await.is_err();
+                    }
+                    if had_error || stopped || ended {
                         break;
                     }
                 }
@@ -2481,14 +2520,13 @@ pub struct AxumServer {
 impl AxumServer {
     /// Create a new AxumServer with default AiAssistant.
     pub fn new(config: ServerConfig) -> Self {
-        let config = init_enrichment(config);
-        let state = build_app_state(config.clone(), AiAssistant::new());
-        Self { config, state }
+        Self::with_assistant(config, AiAssistant::new())
     }
 
     /// Create a new AxumServer with a pre-configured AiAssistant.
     pub fn with_assistant(config: ServerConfig, assistant: AiAssistant) -> Self {
         let config = init_enrichment(config);
+        let assistant = crate::server::with_the_budget(&config, assistant);
         let state = build_app_state(config.clone(), assistant);
         Self { config, state }
     }
@@ -3042,6 +3080,50 @@ mod tests {
         assert_eq!(state.metrics.requests_total.load(Ordering::Relaxed), 0);
         assert!(state.sessions.is_empty());
         assert!(state.rate_limiter.is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_goes_through_the_guards_and_the_budget() {
+        let ask = |config: ServerConfig, answer: &str, message: &str, times: usize| {
+            let mut ai = AiAssistant::new();
+            ai.config.provider = crate::AiProvider::OpenAI;
+            ai.config.selected_model = "gpt-4".to_string();
+            ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new(answer)));
+            let state = AxumServer::with_assistant(config, ai).state();
+            let body = serde_json::json!({ "message": message });
+            async move {
+                let mut last = None;
+                for _ in 0..times {
+                    let request = serde_json::from_value(body.clone()).unwrap();
+                    last = Some(chat_handler(State(state.clone()), Json(request)).await);
+                }
+                last.unwrap().map(|Json(answer)| answer.content)
+            }
+        };
+        let mut guarded = ServerConfig::default();
+        guarded.enrichment.enable_guardrails = true;
+        guarded.enrichment.guardrails.blocked_patterns = vec!["hunter2".to_string()];
+        let refused = ask(guarded.clone(), "fine", "say hunter2", 1).await;
+        assert!(matches!(refused, Err(AppError::BadRequest(_))));
+        let state = AxumServer::with_assistant(guarded.clone(), AiAssistant::new()).state();
+        let body = serde_json::json!({ "message": "say hunter2" });
+        let request = Json(serde_json::from_value(body).unwrap());
+        let refused = chat_stream_handler(State(state), request).await;
+        assert!(matches!(refused, Err(AppError::BadRequest(_))));
+        let withheld = ask(guarded.clone(), "it is hunter2", "say it", 1).await;
+        assert!(!withheld.ok().unwrap().contains("hunter2"));
+        assert_eq!(
+            ask(guarded, "fine", "say it", 1).await.ok().unwrap(),
+            "fine"
+        );
+
+        let mut limited = ServerConfig::default();
+        limited.enrichment.cost.enabled = true;
+        limited.enrichment.cost.daily_limit = Some(0.05);
+        let long = "word ".repeat(2000);
+        assert!(ask(limited.clone(), &long, "x", 1).await.is_ok());
+        let second = ask(limited, &long, "x", 2).await;
+        assert!(matches!(second, Err(AppError::TooManyRequests { .. })));
     }
 
     #[test]

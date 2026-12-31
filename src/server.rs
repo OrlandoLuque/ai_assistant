@@ -793,7 +793,7 @@ fn default_output_violation_message() -> String {
 /// `true` in the second slot means the caller must report
 /// `finish_reason: "content_filter"` — the value an OpenAI-compatible client
 /// already knows how to handle.
-#[cfg(all(feature = "security", feature = "adapters"))]
+#[cfg(feature = "security")]
 pub(crate) fn apply_output_guardrails(
     enrichment: &EnrichmentConfig,
     pipeline: Option<&Arc<Mutex<crate::guardrail_pipeline::GuardrailPipeline>>>,
@@ -852,6 +852,74 @@ pub(crate) fn apply_output_guardrails(
             );
             (text, false)
         }
+    }
+}
+
+/// Why the input guards refuse `message`, if they do. Every route that asks the
+/// model something calls it: until V691 only the OpenAI ones did, so with the
+/// guards on `/chat`, `/ws` and the two of Ollama were a way around them.
+pub(crate) fn refused_message(config: &ServerConfig, message: &str) -> Option<String> {
+    #[cfg(feature = "security")]
+    if config.enrichment.enable_guardrails && config.enrichment.block_on_input_violation {
+        let mut pipeline = config
+            .guardrail_pipeline
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let result = pipeline.check_input(message);
+        if !result.passed {
+            let guard = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
+            return Some(format!("Request blocked by {guard}"));
+        }
+    }
+    let _ = (config, message);
+    None
+}
+
+/// A whole answer as the output guards let it out: redacted, or the notice that
+/// it is withheld.
+pub(crate) fn guarded_answer(config: &ServerConfig, answer: String) -> String {
+    #[cfg(feature = "security")]
+    let answer = apply_output_guardrails(
+        &config.enrichment,
+        config.guardrail_pipeline.as_ref(),
+        answer,
+    )
+    .0;
+    let _ = config;
+    answer
+}
+
+/// The assistant with the limits of `enrichment.cost`. It is the one that knows
+/// what each request costs, so it holds them to the budget and notes what is
+/// spent, whatever route they come by. Until V691 the server had a budget that
+/// nobody spent from.
+pub(crate) fn with_the_budget(config: &ServerConfig, assistant: AiAssistant) -> AiAssistant {
+    let cost = &config.enrichment.cost;
+    if !cost.enabled {
+        return assistant;
+    }
+    assistant.with_cost_config(
+        crate::cost_integration::CostAwareConfig::default()
+            .with_daily_budget(cost.daily_limit)
+            .with_monthly_budget(cost.monthly_limit)
+            .with_per_request_limit(cost.per_request_limit)
+            .with_alert_threshold_pct(f64::from(cost.warning_threshold)),
+    )
+}
+
+/// Whether the assistant did not send a request because of the budget: a 429 and
+/// not a fault of the server.
+pub(crate) fn is_over_budget(error: &str) -> bool {
+    error.contains("over budget")
+}
+
+/// The status of a request whose answer never came because of `error`.
+fn status_of_failure(error: &str) -> String {
+    if is_over_budget(error) {
+        "429 Too Many Requests".to_string()
+    } else {
+        "500 Internal Server Error".to_string()
     }
 }
 
@@ -1678,6 +1746,13 @@ fn handle_chat_stream(
         ));
     }
 
+    if let Some(error) = refused_message(config, &chat_req.message) {
+        return Err((
+            "400 Bad Request".to_string(),
+            serde_json::to_string(&ErrorResponse { error }).unwrap_or_default(),
+        ));
+    }
+
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
 
     let cancel = ass.send_message_cancellable_with_notes(
@@ -1696,7 +1771,7 @@ fn handle_chat_stream(
             Some(crate::messages::AiResponse::Complete(text))
             | Some(crate::messages::AiResponse::Cancelled(text)) => (answer.finish(&text), true),
             Some(crate::messages::AiResponse::Error(e)) => {
-                return stream_failure(started, "500 Internal Server Error", &e, send);
+                return stream_failure(started, &status_of_failure(&e), &e, send);
             }
             Some(_) => continue,
             None if !ass.is_generating => {
@@ -1963,6 +2038,12 @@ fn handle_ws_chat(
                     continue;
                 }
 
+                if let Some(e) = refused_message(config, &req.message) {
+                    let err = serde_json::json!({"type": "error", "message": e});
+                    let _ = write_ws_frame(stream, &WsFrame::text(&err.to_string()));
+                    continue;
+                }
+
                 let response_text = {
                     let mut guard = assistant.lock().unwrap_or_else(|e| e.into_inner());
                     let sys = req.system_prompt.as_deref().unwrap_or("");
@@ -1986,7 +2067,7 @@ fn handle_ws_chat(
                 };
 
                 let response_text = match response_text {
-                    Ok(text) => text,
+                    Ok(text) => guarded_answer(config, text),
                     Err(e) => {
                         let err = serde_json::json!({"type": "error", "message": e});
                         let _ = write_ws_frame(stream, &WsFrame::text(&err.to_string()));
@@ -2100,6 +2181,7 @@ impl AiServer {
     /// Create a server with a pre-configured assistant.
     pub fn with_assistant(config: ServerConfig, assistant: AiAssistant) -> Self {
         let config = Self::init_enrichment(config);
+        let assistant = with_the_budget(&config, assistant);
         #[cfg(feature = "server-tls")]
         let (tls_server_config, tls_error) = match config.tls.as_ref().map(load_tls_config) {
             Some(Ok(loaded)) => (Some(loaded), None),
@@ -3313,6 +3395,13 @@ fn handle_chat(
         );
     }
 
+    if let Some(error) = refused_message(config, &chat_req.message) {
+        return (
+            "400 Bad Request".to_string(),
+            serde_json::to_string(&ErrorResponse { error }).unwrap_or_default(),
+        );
+    }
+
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
 
     // send_message_with_notes(user_message: String, knowledge_context, session_notes, knowledge_notes)
@@ -3339,7 +3428,7 @@ fn handle_chat(
         match ass.poll_response() {
             Some(crate::messages::AiResponse::Complete(text)) => {
                 let resp = ChatResponse {
-                    content: text,
+                    content: guarded_answer(config, text),
                     model,
                 };
                 return (
@@ -3349,13 +3438,13 @@ fn handle_chat(
             }
             Some(crate::messages::AiResponse::Error(e)) => {
                 return (
-                    "500 Internal Server Error".to_string(),
+                    status_of_failure(&e),
                     serde_json::to_string(&ErrorResponse { error: e }).unwrap_or_default(),
                 );
             }
             Some(crate::messages::AiResponse::Cancelled(partial)) => {
                 let resp = ChatResponse {
-                    content: partial,
+                    content: guarded_answer(config, partial),
                     model,
                 };
                 return (
@@ -3702,6 +3791,12 @@ fn handle_openai_chat_completions(
         }
         match ass.poll_response() {
             Some(crate::messages::AiResponse::Complete(text)) => break text,
+            Some(crate::messages::AiResponse::Error(e)) if is_over_budget(&e) => {
+                return (
+                    status_of_failure(&e),
+                    openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
+                );
+            }
             Some(crate::messages::AiResponse::Error(e)) => {
                 return (
                     "500 Internal Server Error".to_string(),
@@ -3952,6 +4047,12 @@ fn handle_openai_chat_completions_stream(
         }
         match ass.poll_response() {
             Some(crate::messages::AiResponse::Complete(text)) => break text,
+            Some(crate::messages::AiResponse::Error(e)) if is_over_budget(&e) => {
+                return Err((
+                    status_of_failure(&e),
+                    openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
+                ));
+            }
             Some(crate::messages::AiResponse::Error(e)) => {
                 return Err((
                     "500 Internal Server Error".to_string(),
@@ -4101,10 +4202,17 @@ fn ollama_size_bytes(size: &Option<String>) -> Option<u64> {
 /// case and the error case are decided once. `Err` carries an already-formed
 /// `(status, body)` so the caller does not re-invent the failure shapes.
 fn ollama_generate_blocking(
+    config: &ServerConfig,
     assistant: &Arc<Mutex<AiAssistant>>,
     prompt: String,
     system: &str,
 ) -> Result<(String, String), (String, String)> {
+    if let Some(e) = refused_message(config, &prompt) {
+        return Err((
+            "400 Bad Request".to_string(),
+            serde_json::to_string(&serde_json::json!({ "error": e })).unwrap_or_default(),
+        ));
+    }
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
     ass.send_message_with_notes(prompt, "", system, "");
     let model = ass.config.selected_model.clone();
@@ -4121,14 +4229,18 @@ fn ollama_generate_blocking(
             ));
         }
         match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => return Ok((model, text)),
+            Some(crate::messages::AiResponse::Complete(text)) => {
+                return Ok((model, guarded_answer(config, text)))
+            }
             // A cancelled generation still produced text, and Ollama has no "partial"
             // state on the wire — it is returned as the answer with `done: true`, which
             // is what actually happened.
-            Some(crate::messages::AiResponse::Cancelled(partial)) => return Ok((model, partial)),
+            Some(crate::messages::AiResponse::Cancelled(partial)) => {
+                return Ok((model, guarded_answer(config, partial)))
+            }
             Some(crate::messages::AiResponse::Error(e)) => {
                 return Err((
-                    "500 Internal Server Error".to_string(),
+                    status_of_failure(&e),
                     serde_json::to_string(&serde_json::json!({ "error": e })).unwrap_or_default(),
                 ))
             }
@@ -4248,7 +4360,7 @@ fn handle_ollama_chat(
         );
     }
 
-    match ollama_generate_blocking(assistant, prompt, &system) {
+    match ollama_generate_blocking(config, assistant, prompt, &system) {
         Ok((model, text)) => (
             "200 OK".to_string(),
             serde_json::to_string(&serde_json::json!({
@@ -4311,7 +4423,7 @@ fn handle_ollama_generate(
 
     let system = body.get("system").and_then(|s| s.as_str()).unwrap_or("");
 
-    match ollama_generate_blocking(assistant, prompt, system) {
+    match ollama_generate_blocking(config, assistant, prompt, system) {
         Ok((model, text)) => (
             "200 OK".to_string(),
             serde_json::to_string(&serde_json::json!({
@@ -7017,6 +7129,75 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             &server.metrics,
         );
         String::from_utf8_lossy(&stream.output).into_owned()
+    }
+
+    /// `POST path` with `body`, as it goes out.
+    fn post(server: &AiServer, path: &str, body: &str) -> String {
+        let length = body.len();
+        let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}");
+        answer_to(server, &format!("{head}\r\n\r\n{body}"))
+    }
+
+    /// The routes that ask the model something, with a body that says `words`.
+    #[cfg(feature = "adapters")]
+    fn questions(words: &str) -> [(&'static str, String); 6] {
+        let openai = format!(r#""messages": [{{"role": "user", "content": "{words}"}}]"#);
+        [
+            ("/chat", format!(r#"{{"message": "{words}"}}"#)),
+            ("/chat/stream", format!(r#"{{"message": "{words}"}}"#)),
+            ("/api/chat", format!("{{{openai}}}")),
+            ("/api/generate", format!(r#"{{"prompt": "{words}"}}"#)),
+            ("/v1/chat/completions", format!("{{{openai}}}")),
+            (
+                "/v1/chat/completions",
+                format!(r#"{{{openai}, "stream": true}}"#),
+            ),
+        ]
+    }
+
+    #[cfg(all(feature = "adapters", feature = "security"))]
+    #[test]
+    fn with_the_guards_on_no_route_goes_around_them() {
+        let mut config = ServerConfig::default();
+        config.enrichment.enable_guardrails = true;
+        config.enrichment.guardrails.blocked_patterns = vec!["hunter2".to_string()];
+        let server = |answer: &str| {
+            let mut ai = AiAssistant::new();
+            ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new(answer)));
+            AiServer::with_assistant(config.clone(), ai)
+        };
+        for (path, body) in questions("say hunter2") {
+            let answer = post(&server("fine"), path, &body);
+            assert!(answer.starts_with("HTTP/1.1 400"), "{path}: {answer}");
+        }
+        for (path, body) in questions("say it") {
+            let answer = post(&server("it is hunter2"), path, &body);
+            assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+            assert!(!answer.contains("hunter2"), "{path}: {answer}");
+            let answer = post(&server("fine"), path, &body);
+            assert!(answer.contains("fine"), "{path}: {answer}");
+        }
+    }
+
+    #[cfg(feature = "adapters")]
+    #[test]
+    fn what_a_request_costs_counts_for_the_next_one() {
+        for (path, body) in questions("hello") {
+            let mut config = ServerConfig::default();
+            config.enrichment.cost.enabled = true;
+            // The first answer costs more than this, and the question does not.
+            config.enrichment.cost.daily_limit = Some(0.05);
+            let mut ai = AiAssistant::new();
+            ai.config.provider = crate::AiProvider::OpenAI;
+            ai.config.selected_model = "gpt-4".to_string();
+            let long = "word ".repeat(2000);
+            ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new(long)));
+            let server = AiServer::with_assistant(config, ai);
+            let first = post(&server, path, &body);
+            assert!(first.starts_with("HTTP/1.1 200"), "{path}: {first}");
+            let second = post(&server, path, &body);
+            assert!(second.starts_with("HTTP/1.1 429"), "{path}: {second}");
+        }
     }
 
     #[test]
