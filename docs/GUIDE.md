@@ -3817,6 +3817,8 @@ assert_eq!(result.iterations, 1);
 assert!(result.tools_called.is_empty());
 ```
 
+The model is told its tools at the start of a run, in the same system message as the system prompt: name, description and JSON Schema of the arguments of each one that is enabled and that the policy does not forbid by name, `ask_user` if there is somebody to ask, and how to call them. Turn it off with `.describe_tools(false)` if your prompt says it already, or if your generator passes the tools to the model natively. In chat mode there are no tools and none are listed.
+
 The loop supports multi-format tool call parsing:
 - **JSON array**: `[{"name":"tool","arguments":{"key":"val"}}]`
 - **OpenAI-style**: `{"tool_calls":[{"function":{"name":"x","arguments":"{...}"}}]}`

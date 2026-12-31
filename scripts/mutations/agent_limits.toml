@@ -12,8 +12,10 @@ id = "M1"
 file = "src/autonomous_loop.rs"
 filter = "autonomous_loop::string_state_tests::chat_mode_runs_no_tool"
 invariant = "el modo Chat no ejecuta herramientas"
-before = '''        if self.mode == OperationMode::Chat {'''
-after = '''        if self.mode == OperationMode::Chat && self.iteration == 0 {'''
+before = '''        if self.mode == OperationMode::Chat {
+            let names'''
+after = '''        if self.mode == OperationMode::Chat && self.iteration == 0 {
+            let names'''
 occurrences = 1
 
 [[mutation]]

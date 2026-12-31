@@ -665,6 +665,9 @@ fn run_one_task(py: &'static str, task: &AgenticTask) -> Result<(), String> {
     let registry = build_tools(workspace.clone(), py);
     let mut agent = AutonomousAgent::builder("coder", generator)
         .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
+        // The prompt of the bench has them, in the words its results were
+        // measured with.
+        .describe_tools(false)
         .max_iterations(MAX_ITERS)
         .system_prompt(AGENT_SYSTEM_PROMPT)
         .policy(policy)
@@ -1052,6 +1055,9 @@ fn run_multi_task(py: &'static str, task: &MultiStepTask) -> Result<(), String> 
     let registry = build_tools(workspace.clone(), py);
     let mut agent = AutonomousAgent::builder("coder", generator)
         .repair_unclosed_tool_calls(crate::bench_util::repair_unclosed_enabled())
+        // The prompt of the bench has them, in the words its results were
+        // measured with.
+        .describe_tools(false)
         .max_iterations(MAX_ITERS)
         .system_prompt(AGENT_SYSTEM_PROMPT)
         .policy(policy)

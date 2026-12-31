@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v499 (2026-12-31) - V615: el agente autonomo tenia herramientas y el modelo no sabia cuales (0.2.582)
+
+El bucle ejecutaba las llamadas que leia en la respuesta, y en el prompt no estaban ni los
+nombres ni el formato. Tenia que contarselo quien lo usaba.
+
+Ahora van en el mensaje de sistema: las que estan activadas y la politica no prohibe, con sus
+parametros. `describe_tools(false)` lo quita, para quien ya las explica; los bancos de prueba
+lo hacen, y sus medidas siguen siendo comparables.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v498 (2026-12-31) - V614: el servidor A2A no escuchaba en ningun puerto (0.2.581)
 
 `A2AServer` sabia contestar mensajes, y nadie los recibia. Las tareas se hacian mientras el

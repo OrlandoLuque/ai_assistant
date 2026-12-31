@@ -1,0 +1,26 @@
+# El modelo sabe que herramientas tiene.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/tools_in_prompt.toml
+
+features = "full"
+filter = "autonomous_loop"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop"
+invariant = "las prohibidas no salen"
+before = '''            .filter(|def| denied.get(&def.name) != Some(&false))'''
+after = '''            .filter(|def| denied.get(&def.name) != Some(&true))'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/autonomous_loop.rs"
+filter = "autonomous_loop"
+invariant = "en modo charla no hay"
+before = '''        if self.mode == OperationMode::Chat {
+            return String::new();'''
+after = '''        if self.mode == OperationMode::Chat && self.interaction.is_some() {
+            return String::new();'''
+occurrences = 1

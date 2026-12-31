@@ -1890,14 +1890,11 @@ mod tests {
         assert_eq!(result.output, "No issues found.");
         assert_eq!(result.iterations, 1);
         let seen = seen.lock().unwrap().clone();
-        assert_eq!(
-            seen,
-            vec![
-                "You are a security auditor. Analyze code for vulnerabilities.",
-                "Audit src/auth.rs",
-            ],
-            "the model sees the definition's system prompt, then the task"
-        );
+        assert_eq!(seen.len(), 2, "the system prompt, then the task");
+        assert!(seen[0].starts_with(
+            "You are a security auditor. Analyze code for vulnerabilities.\n\nTo call tools"
+        ));
+        assert_eq!(seen[1], "Audit src/auth.rs");
 
         let factory = make_response_generator_factory(|model| {
             let model = model.unwrap_or("default").to_string();

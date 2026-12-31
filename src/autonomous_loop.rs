@@ -43,7 +43,7 @@ use crate::agent_sandbox::SandboxValidator;
 use crate::agentic_loop::{LoopMessage, LoopRole};
 use crate::mode_manager::OperationMode;
 use crate::task_board::{BoardCommand, TaskBoard};
-use crate::unified_tools::{ToolCall, ToolRegistry};
+use crate::unified_tools::{ToolBuilder, ToolCall, ToolRegistry};
 use crate::user_interaction::{InteractionManager, NotifyLevel, UserQuery, UserResponse};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,6 +262,12 @@ pub struct AutonomousAgentConfig {
     /// slip stays visible to whoever reads the run. Turn it off to measure a
     /// model's own reliability.
     pub repair_unclosed_tool_calls: bool,
+    /// Tell the model, after the system prompt, which tools it has, what they
+    /// take and how to call them. On by default: the generator receives the
+    /// conversation and nothing else, so a model that is not told there cannot
+    /// know. Turn it off if your system prompt says it, or if your generator
+    /// passes the tools to the model by itself.
+    pub describe_tools: bool,
 }
 
 impl Default for AutonomousAgentConfig {
@@ -274,6 +280,7 @@ impl Default for AutonomousAgentConfig {
             sampling: SamplingParams::default(),
             parallel_read_only_tools: false,
             repair_unclosed_tool_calls: true,
+            describe_tools: true,
         }
     }
 }
@@ -541,11 +548,22 @@ impl AutonomousAgent {
             }
         }
 
-        // Inject system prompt
-        if !self.config.system_prompt.is_empty() {
+        // Inject system prompt, and the tools in the same message: not every
+        // model takes two
+        let tools = if self.config.describe_tools {
+            self.tool_instructions()
+        } else {
+            String::new()
+        };
+        let instructions = [self.config.system_prompt.as_str(), &tools]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !instructions.is_empty() {
             self.conversation.push(LoopMessage {
                 role: LoopRole::System,
-                content: self.config.system_prompt.clone(),
+                content: instructions,
                 tool_calls: None,
                 tool_results: None,
                 #[cfg(feature = "vision")]
@@ -1309,6 +1327,44 @@ impl AutonomousAgent {
         self.mode
     }
 
+    /// What the model is told of its tools: those that are enabled, that the
+    /// policy does not forbid by name and that the mode allows.
+    fn tool_instructions(&self) -> String {
+        if self.mode == OperationMode::Chat {
+            return String::new();
+        }
+        let denied = match self.sandbox.read() {
+            Ok(sandbox) => sandbox.policy().tool_permissions.clone(),
+            Err(e) => e.into_inner().policy().tool_permissions.clone(),
+        };
+        let mut tools: Vec<(String, serde_json::Value)> = self
+            .tool_registry
+            .list_enabled()
+            .into_iter()
+            .filter(|def| denied.get(&def.name) != Some(&false))
+            .map(|def| (def.name.clone(), def.to_json_schema()))
+            .collect();
+        if self.interaction.is_some() && !tools.iter().any(|(name, _)| name == "ask_user") {
+            let ask = ToolBuilder::new("ask_user", "Ask the user a question and wait")
+                .required_string("question", "What to ask")
+                .build();
+            tools.push((ask.name.clone(), ask.to_json_schema()));
+        }
+        if tools.is_empty() {
+            return String::new();
+        }
+        // Always in the same order, for the caches that go by prefix.
+        tools.sort_by(|a, b| a.0.cmp(&b.0));
+        let listed: Vec<String> = tools.iter().map(|(_, tool)| tool.to_string()).collect();
+        format!(
+            "To call tools, reply with ONLY a JSON array (no prose, no code fences) of \
+             {{\"name\": <tool>, \"arguments\": {{<args>}}}} objects, and wait for the results. \
+             When you have the final answer, reply with it in plain text. The tools, one per \
+             line, with the JSON Schema of their arguments:\n{}",
+            listed.join("\n")
+        )
+    }
+
     /// What a tool call is, for the sandbox (V569).
     ///
     /// A tool that declares its effect
@@ -1967,6 +2023,7 @@ pub struct AutonomousAgentBuilder {
     sampling: SamplingParams,
     parallel_read_only_tools: bool,
     repair_unclosed_tool_calls: bool,
+    describe_tools: bool,
     policy: AgentPolicy,
     sandbox: Option<Arc<RwLock<SandboxValidator>>>,
     tool_registry: ToolRegistry,
@@ -1998,6 +2055,7 @@ impl AutonomousAgentBuilder {
             sampling: SamplingParams::default(),
             parallel_read_only_tools: false,
             repair_unclosed_tool_calls: true,
+            describe_tools: true,
             policy: AgentPolicy::default(),
             sandbox: None,
             tool_registry: ToolRegistry::new(),
@@ -2113,6 +2171,13 @@ impl AutonomousAgentBuilder {
         self
     }
 
+    /// Whether the model is told which tools it has: see
+    /// [`AutonomousAgentConfig::describe_tools`].
+    pub fn describe_tools(mut self, on: bool) -> Self {
+        self.describe_tools = on;
+        self
+    }
+
     pub fn policy(mut self, policy: AgentPolicy) -> Self {
         self.policy = policy;
         self
@@ -2201,6 +2266,7 @@ impl AutonomousAgentBuilder {
                 sampling: self.sampling,
                 parallel_read_only_tools: self.parallel_read_only_tools,
                 repair_unclosed_tool_calls: self.repair_unclosed_tool_calls,
+                describe_tools: self.describe_tools,
             },
             policy: self.policy,
             sandbox,
@@ -2283,7 +2349,7 @@ mod tests {
     use crate::agent_sandbox::SandboxValidator;
     use crate::task_board::TaskBoard;
     use crate::task_planning::StepPriority;
-    use crate::unified_tools::{ToolBuilder, ToolOutput, ToolRegistry};
+    use crate::unified_tools::{ToolOutput, ToolRegistry};
     use crate::user_interaction::{AutoApproveHandler, InteractionManager};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -3062,6 +3128,70 @@ Let me process the results."#;
     // -----------------------------------------------------------------------
     // 10. test_ask_user_tool
     // -----------------------------------------------------------------------
+    /// What an agent with three tools tells its model before the task.
+    fn told(change: impl Fn(AutonomousAgentBuilder) -> AutonomousAgentBuilder) -> Vec<LoopMessage> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let model: AgentGenerator = Arc::new(move |messages: &[LoopMessage], _| {
+            *log.lock().unwrap() = messages.to_vec();
+            "done".to_string()
+        });
+        let mut registry = ToolRegistry::new();
+        for name in ["zip", "add", "off"] {
+            let def = ToolBuilder::new(name, "Does its thing")
+                .required_string("path", "Where")
+                .build();
+            registry.register(def, Arc::new(|_| Ok(ToolOutput::text("ok"))));
+        }
+        registry.set_enabled("off", false);
+        let builder = AutonomousAgent::builder("a", model)
+            .system_prompt("Be brief.")
+            .tool_registry(registry);
+        change(builder).build().run("go").unwrap();
+        let seen = seen.lock().unwrap().clone();
+        seen
+    }
+
+    #[test]
+    fn the_model_is_told_the_tools_it_can_use() {
+        let messages = told(|b| b);
+        assert_eq!(messages.len(), 2);
+        let system = &messages[0].content;
+        assert!(system.starts_with("Be brief.\n\n"), "{system}");
+        let tools: Vec<serde_json::Value> = system
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            ["add", "zip"],
+            "enabled, and always in the same order"
+        );
+        assert_eq!(tools[0]["parameters"]["required"][0], "path");
+
+        let mut policy = AgentPolicy::autonomous();
+        policy.tool_permissions.insert("zip".to_string(), false);
+        let system = told(|b| b.policy(policy.clone()))[0].content.clone();
+        assert!(system.contains("\"add\"") && !system.contains("\"zip\""));
+
+        let asker = Arc::new(InteractionManager::new(
+            Arc::new(AutoApproveHandler::new()),
+            1,
+        ));
+        let system = told(|b| b.interaction(Arc::clone(&asker)))[0]
+            .content
+            .clone();
+        assert!(system.contains("ask_user"));
+
+        for messages in [
+            told(|b| b.describe_tools(false)),
+            told(|b| b.mode(OperationMode::Chat)),
+        ] {
+            assert_eq!(messages[0].content, "Be brief.");
+        }
+    }
+
     #[test]
     fn test_ask_user_tool() {
         let call_count = Arc::new(AtomicUsize::new(0));
