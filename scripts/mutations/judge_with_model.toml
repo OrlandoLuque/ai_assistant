@@ -1,0 +1,24 @@
+# Una nota que no se dio no se inventa.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/judge_with_model.toml
+
+features = "full,prompt-signatures"
+filter = "prompt_signature"
+
+[[mutation]]
+id = "M1"
+file = "src/prompt_signature/judge.rs"
+filter = "prompt_signature"
+invariant = "fuera de la escala no es una nota"
+before = '''            Ok(grade) if (a.min(b)..=a.max(b)).contains(&grade.score) => {'''
+after = '''            Ok(grade) if grade.score.is_finite() => {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_signature/types.rs"
+filter = "prompt_signature"
+invariant = "una metrica sin nota para la busqueda"
+before = '''        if let Some(i) = scores.iter().position(|s| !s.is_finite()) {'''
+after = '''        if let Some(i) = scores.iter().position(|s| s.is_infinite()) {'''
+occurrences = 1

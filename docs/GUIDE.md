@@ -8484,7 +8484,7 @@ assert_eq!(engine.evaluate(&request), PolicyAction::RequireHumanApproval);
 
 ## 116. Advanced Prompt Optimization v2
 
-**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, adaptive) that control exploration vs. exploitation over generations; it scores each variant by asking your model (`with_model`; without one it is an error) up to `population_size * (generations + 1)` times `mini_batch_size`, less the variants that come up again. The original instruction is one of the variants, so the result is never worse than it on those examples. `ReasoningTrace` stores reasoning steps you record, or that `TraceExtractor` splits out of a model's text, and `TraceAnalyzer` computes statistics over them. `JudgeMetric` grades an output against a weighted rubric: you supply the function that scores one criterion (typically a model call) and it returns the per-criterion grades, their weighted mean normalised to 0-1, and how much the criteria agree. It does not call a model itself, and per-criterion justifications are not produced (`reasoning` is `None`).
+**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, adaptive) that control exploration vs. exploitation over generations; it scores each variant by asking your model (`with_model`; without one it is an error) up to `population_size * (generations + 1)` times `mini_batch_size`, less the variants that come up again. The original instruction is one of the variants, so the result is never worse than it on those examples. `ReasoningTrace` stores reasoning steps you record, or that `TraceExtractor` splits out of a model's text, and `TraceAnalyzer` computes statistics over them. `JudgeMetric` grades an output against a weighted rubric: it returns the per-criterion grades, their weighted mean normalised to 0-1, and how much the criteria agree. `JudgeMetric::with_model` asks your model for each criterion and keeps its reason; `JudgeMetric::new` takes a function of yours, and then there are no reasons (`reasoning` is `None`). A model that fails, or answers without a grade inside the scale, is an error in `try_evaluate` and `NaN` as a metric, never a made-up grade. Compare its grades with those of people (`CalibrationSet`) before trusting them.
 
 **Why**: Manual prompt engineering does not scale. Evolutionary optimization explores the prompt space systematically, finding high-performing templates that a human might miss. Cooling schedules prevent premature convergence. Reasoning traces make prompt behavior transparent, and LLM-as-Judge provides scalable evaluation without human annotation.
 
@@ -8577,8 +8577,7 @@ for (name, description, weight) in [
 }
 
 // The scorer grades ONE criterion at a time, on that criterion's own scale.
-// This closure is where your model call goes: the crate does not call a
-// provider for you. Here a stand-in so the example runs.
+// Here a rule of our own; `JudgeMetric::with_model(config, model)` asks a model.
 let judge = JudgeMetric::new(
     JudgeConfig::default().with_rubric(rubric),
     Box::new(|_input: &str, output: &str, criterion: &JudgeCriterion| -> f64 {

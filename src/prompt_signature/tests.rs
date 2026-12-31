@@ -4043,3 +4043,101 @@ fn a_proposed_instruction_can_quote_an_input_with_accents() {
     let proposed = InstructionProposer::propose(&make_qa_signature(), &[demo], 1);
     assert!(proposed[0].contains(&"ñ".repeat(30)), "{}", proposed[0]);
 }
+
+/// A judge of one criterion, from 0 to 10, whose model always replies `reply`.
+fn judge_that_replies(reply: Result<&'static str, &'static str>) -> JudgeMetric {
+    let mut rubric = JudgeRubric::new("Grade the answer".to_string());
+    rubric.add_criterion(JudgeCriterion {
+        name: "accuracy".to_string(),
+        description: "Is it correct?".to_string(),
+        weight: 1.0,
+        scale: (0.0, 10.0),
+    });
+    let model: PromptModel =
+        std::sync::Arc::new(move |_| reply.map(String::from).map_err(String::from));
+    JudgeMetric::with_model(JudgeConfig::default().with_rubric(rubric), model).unwrap()
+}
+
+#[test]
+fn a_judge_with_a_model_takes_its_grade_and_its_reason() {
+    let judge = judge_that_replies(Ok("Sure: {\"score\": 8, \"reason\": \"Nearly.\"}"));
+    let result = judge.try_evaluate("2+2?", "5").unwrap();
+    assert_eq!(result.overall_score, 0.8);
+    assert_eq!(result.per_criterion[0].score, 8.0);
+    assert_eq!(
+        result.per_criterion[0].reasoning.as_deref(),
+        Some("Nearly.")
+    );
+}
+
+#[test]
+fn a_judge_that_gives_no_grade_is_not_a_grade() {
+    for reply in [
+        Ok("I would say it is fine"),
+        Ok("{\"score\": 80, \"reason\": \"out of 100\"}"),
+        Ok("{\"reason\": \"no number\"}"),
+        Err("timeout"),
+    ] {
+        let judge = judge_that_replies(reply);
+        assert!(judge.try_evaluate("2+2?", "4").is_err(), "{reply:?}");
+        let result = judge.evaluate("2+2?", "4");
+        assert!(result.overall_score.is_nan());
+        assert!(result.reasoning.contains("Not graded"));
+        assert!(judge.score("4", "4").is_nan());
+
+        let mut people = CalibrationSet::new();
+        people.add(CalibrationExample {
+            input: "2+2?".to_string(),
+            output: "4".to_string(),
+            human_score: 1.0,
+        });
+        assert_eq!(people.calibration_error(&judge), None);
+
+        let error = GridSearchOptimizer::new(vec!["Be brief.".to_string()], Box::new(judge))
+            .with_model(knows_the_answers())
+            .optimize(
+                &make_qa_signature(),
+                &make_training_examples(),
+                &mut EvaluationBudget::new(1, 1),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("judge_metric"), "{error}");
+    }
+}
+
+#[test]
+fn the_judge_model_sees_the_rubric_the_examples_and_what_to_grade() {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let model: PromptModel = std::sync::Arc::new(move |prompt| {
+        log.lock().unwrap().push(prompt.to_string());
+        Ok("{\"score\": 1}".to_string())
+    });
+    let mut rubric = JudgeRubric::new("Grade the answer to the user".to_string());
+    rubric.add_criterion(JudgeCriterion {
+        name: "tone".to_string(),
+        description: "Is it kind?".to_string(),
+        weight: 1.0,
+        scale: (0.0, 1.0),
+    });
+    let config = JudgeConfig::default()
+        .with_rubric(rubric)
+        .with_few_shot_examples(vec![JudgeExample {
+            input: "Hi".to_string(),
+            output: "Go away".to_string(),
+            expected_score: 0.0,
+            reasoning: "Rude".to_string(),
+        }]);
+    let judge = JudgeMetric::with_model(config, model).unwrap();
+    judge.evaluate("How are you?", "Fine, thanks");
+    judge.score("what the model said", "what was expected");
+    let seen = seen.lock().unwrap();
+    for part in ["to the user", "tone", "Is it kind?", "Go away", "Rude"] {
+        assert!(seen[0].contains(part), "{part}: {}", seen[0]);
+    }
+    assert!(seen[0].contains("<input>\nHow are you?\n</input>"));
+    assert!(seen[0].contains("<answer>\nFine, thanks\n</answer>"));
+    // As a metric, what is graded is the prediction.
+    assert!(seen[1].contains("<answer>\nwhat the model said\n</answer>"));
+    assert!(seen[1].contains("<reference>\nwhat was expected\n</reference>"));
+}

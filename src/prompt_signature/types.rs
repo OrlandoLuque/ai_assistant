@@ -346,6 +346,9 @@ pub struct PromptExample {
 ///
 /// Metrics compare a predicted output against an expected output and return
 /// a score between 0.0 (worst) and 1.0 (best).
+///
+/// A metric that cannot score, such as a judge whose model failed, answers `NaN`:
+/// optimizers stop there instead of taking it for a bad score.
 pub trait EvalMetric: Send + Sync {
     /// The name of this metric.
     fn name(&self) -> &str;
@@ -527,7 +530,14 @@ impl<'a> Trials<'a> {
                 .sum();
             total / expected.len() as f64
         };
-        Ok(Some(metrics.iter().map(score).collect()))
+        let scores: Vec<f64> = metrics.iter().map(score).collect();
+        if let Some(i) = scores.iter().position(|s| !s.is_finite()) {
+            return Err(AiError::other(format!(
+                "the metric '{}' could not score an answer",
+                metrics[i].name()
+            )));
+        }
+        Ok(Some(scores))
     }
 
     /// The mean score of a prompt, one per metric.

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v486 (2026-12-31) - V602: el juez que pone notas con un modelo no tenia modelo (0.2.569)
+
+`JudgeMetric` recibia una rubrica, un modelo por nombre y ejemplos, y la nota salia de
+contar palabras. Nada en el resultado lo decia.
+
+### Que cambia
+
+- `JudgeMetric::with_model` pregunta por cada criterio, con su instruccion y los ejemplos
+  en el prompt.
+- Una respuesta sin nota, o fuera de la escala, es un error (`try_evaluate`) o `NaN`. **No
+  se inventa una nota.** Un optimizador que recibe `NaN` se para.
+- La calibracion no da resultado si el juez dejo un ejemplo sin nota.
+
+Ningun modelo local de los que hemos medido puntua lo bastante bien para decidir solo, y la
+documentacion lo dice: hay que compararlo antes con notas de personas.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v485 (2026-12-31) - V601: un experimento con tres variantes solo comparaba las dos primeras (0.2.568)
 
 `ExperimentManager` admite las que se quieran y el analisis miraba la 0 contra la 1: la
