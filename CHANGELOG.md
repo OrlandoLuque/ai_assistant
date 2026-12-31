@@ -5,6 +5,42 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v478 (2026-12-31) - V594: la red distribuida solo escuchaba en un sentido, y el testigo de entrada no lo presentaba nadie (0.2.561)
+
+Dos nodos conectados tienen una conexion en la que cualquiera puede escribir. Solo
+leia el que la habia aceptado: lo que ese enviaba de vuelta, replicas incluidas, se
+perdia, y con escritura sincrona la confirmacion no llegaba nunca.
+
+Con `join_token` puesto no entraba nadie: el nodo esperaba un `JoinRequest` que ningun
+cliente mandaba, y esperaba **en el bucle principal y sin plazo**. Bastaba con conectar y
+callarse, con un certificado del cluster, para parar un nodo, tuviera testigo o no.
+
+### Que cambia
+
+- Los dos lados escuchan.
+- Al conectar se presenta el testigo de la configuracion, y `connect` devuelve el
+  motivo si lo rechazan. `join_token` admite el texto del testigo o lo que da
+  `JoinToken::encode`.
+- Cada conexion la atiende su propia tarea, con el plazo de `message_timeout`, tanto
+  la que llega como la que se abre: dos nodos que se conectaban a la vez el uno al
+  otro se esperaban mutuamente.
+- Una conexion que se acaba deja libre su hueco. Antes contaba para
+  `max_connections` hasta apagar el nodo.
+- `disconnect` cierra la conexion, y un nodo no se conecta a si mismo.
+- El descubrimiento en red local conecta de verdad. Antes abria la conexion, la
+  soltaba y anunciaba `PeerConnected` con un identificador inventado.
+
+### Cambio que se nota
+
+Desde el primer `generate_join_token`, ese nodo no admite a nadie sin testigo. Antes el
+testigo generado no se pedia nunca.
+
+### Lo que NO es
+
+El descubrimiento por difusion no se ha probado con dos maquinas: aqui solo hay una.
+
+**Verificacion:** 8 pruebas nuevas con nodos de verdad por QUIC en esta maquina; las 4 mutaciones de `scripts/mutations/network_links.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v477 (2026-12-31) - V593: deshacer lo que hizo una herramienta podia hacerlo en el orden equivocado y perder uno de dos ficheros con el mismo nombre (0.2.560)
 
 `SnapshotStore` guarda lo que una herramienta va a cambiar para poder deshacerlo.

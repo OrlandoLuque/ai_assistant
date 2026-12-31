@@ -3487,7 +3487,7 @@ for event in node.poll_events() {
 
 ### Join Tokens (Cluster Security)
 
-**Not usable yet.** What admits a node is a certificate signed by the cluster's CA. Join tokens can be generated and read back, but no node presents one when it connects, and setting `join_token` on a node makes it wait for a token that never comes, so nobody can join it.
+A node needs a certificate signed by the cluster's CA and, if the node it connects to asks for one, a join token. A node asks for a token when it has `join_token` in its configuration, or from the first one it makes with `generate_join_token`. The new node sets the token as its own `join_token`: it shows it when it connects, and asks the next ones for it.
 
 ```rust
 use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
@@ -3495,17 +3495,19 @@ use ai_assistant::node_security::{CertificateManager, JoinToken};
 
 // What admits a node to the cluster is a certificate signed by the cluster's CA
 let (ca_cert, ca_key) = CertificateManager::generate_ca()?;
-let start_node = |name: &str| -> Result<NetworkNode, String> {
+let start_node = |name: &str, token: Option<String>| -> Result<NetworkNode, String> {
     let dir = std::env::temp_dir().join(format!("guide_join_{}_{}", std::process::id(), name));
     let identity = CertificateManager::generate_node_cert(&ca_cert, &ca_key)?;
     CertificateManager::save_identity(&identity, &dir)?;
-    let mut config = NetworkConfig::default().with_identity_dir(dir);
+    let mut config = NetworkConfig::default()
+        .with_identity_dir(dir)
+        .with_join_token(token);
     config.discovery.enable_broadcast = false; // this example stays on this machine
     NetworkNode::new(config)
 };
 
 // Admin node generates a join token (valid 24h, max 10 uses)
-let admin = start_node("admin")?;
+let admin = start_node("admin", None)?;
 let token = admin.generate_join_token(24, Some(10));
 let token_string = token.encode(); // Share this with new nodes
 
@@ -3514,9 +3516,11 @@ let received = JoinToken::decode(&token_string)?;
 assert!(received.is_valid());
 assert_eq!(received.remaining_uses(), Some(10));
 
-// `connect` does not present the token, and the admin node does not ask for it:
-// the certificate is enough
-let new_node = start_node("new_node")?;
+// The certificate alone is not enough any more
+let stranger = start_node("stranger", None)?;
+assert!(stranger.connect(admin.local_addr()).is_err());
+
+let new_node = start_node("new_node", Some(token_string))?;
 new_node.connect(admin.local_addr())?;
 assert_eq!(new_node.peer_count(), 1);
 ```

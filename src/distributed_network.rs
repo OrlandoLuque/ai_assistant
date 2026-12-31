@@ -53,7 +53,12 @@ pub struct NetworkConfig {
     pub replication: ReplicationConfig,
     /// Discovery configuration.
     pub discovery: DiscoveryConfig,
-    /// Join token required to join an existing cluster (None for first node).
+    /// The cluster's join token: this node shows it when it connects to another,
+    /// and asks for it when another connects. Either the text of a token or what
+    /// [`JoinToken::encode`] gives.
+    ///
+    /// A node without one admits any certificate signed by the cluster's CA,
+    /// until it makes a token with [`NetworkNode::generate_join_token`].
     pub join_token: Option<String>,
     /// Maximum concurrent connections.
     pub max_connections: usize,
@@ -299,6 +304,8 @@ pub enum NetworkEvent {
 enum NetworkCommand {
     /// Connect to a peer at the given address.
     Connect(SocketAddr, oneshot::Sender<Result<NodeId, String>>),
+    /// Close the connection with a peer.
+    Disconnect(NodeId),
     /// Send a message to a peer (fire-and-forget).
     SendMessage(NodeId, NodeMessage),
     /// Send a message and wait for a reply.
@@ -634,8 +641,9 @@ impl NetworkNode {
         // Initialize join tokens from config
         let join_tokens = Arc::new(RwLock::new(Vec::new()));
         if let Some(ref token_str) = config.join_token {
-            // Treat the config token as a raw token string for simple matching
-            let token = JoinToken {
+            // An encoded token brings its own expiry; anything else is the text
+            // of one that lasts.
+            let token = JoinToken::decode(token_str).unwrap_or_else(|_| JoinToken {
                 token: token_str.clone(),
                 created_at: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -648,7 +656,7 @@ impl NetworkNode {
                     + 365 * 24 * 3600,
                 max_uses: None,
                 uses: 0,
-            };
+            });
             join_tokens
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -745,8 +753,9 @@ impl NetworkNode {
         self.recv_response(rx)?
     }
 
-    /// Disconnect from a specific peer.
+    /// Disconnect from a specific peer, closing the connection with it.
     pub fn disconnect(&self, peer: &NodeId) {
+        let _ = self.send_command(NetworkCommand::Disconnect(*peer));
         let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
         peers.remove(peer);
         let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
@@ -919,7 +928,11 @@ impl NetworkNode {
     /// Generate a join token for admitting new nodes to the cluster.
     ///
     /// The token is valid for `validity_hours` and can be used `max_uses` times.
-    /// Share the encoded token string with new nodes via out-of-band channels.
+    /// Share the encoded token string with new nodes via out-of-band channels;
+    /// they set it as [`NetworkConfig::join_token`].
+    ///
+    /// **From the first one on, this node admits nobody without a token**, not
+    /// even after they expire.
     pub fn generate_join_token(&self, validity_hours: u64, max_uses: Option<usize>) -> JoinToken {
         let token = JoinToken::generate(validity_hours, max_uses);
         self.join_tokens
@@ -979,6 +992,39 @@ impl Drop for NetworkNode {
 // Event Loop — Async internals
 // =============================================================================
 
+/// Where the outcome of a `connect` goes.
+type ConnectReply = oneshot::Sender<Result<NodeId, String>>;
+
+/// What the tasks that look after a connection tell the event loop.
+enum LinkEvent {
+    /// This node has connected to a peer, for whoever is waiting to know.
+    Connected(quinn::Connection, NodeId, SocketAddr, Option<ConnectReply>),
+    /// A peer that connected to this node has been admitted.
+    Admitted(quinn::Connection, NodeId, SocketAddr),
+    /// The connection with this `stable_id` is over.
+    Closed(NodeId, usize),
+    /// A node has announced itself on the local network.
+    Discovered(SocketAddr),
+}
+
+/// What a task that looks after one connection needs from the node.
+///
+/// These tasks exist so that no peer can stop the event loop: until V594 the
+/// loop itself waited for whoever connected to say who they were, and one that
+/// said nothing stopped the node.
+#[derive(Clone)]
+struct Link {
+    node_id: NodeId,
+    peers: Arc<RwLock<HashMap<NodeId, PeerState>>>,
+    storage: Arc<RwLock<MeshStore>>,
+    join_tokens: Arc<RwLock<Vec<JoinToken>>>,
+    config_join_token: Option<String>,
+    messages_received: Arc<std::sync::atomic::AtomicU64>,
+    message_timeout: Duration,
+    event_tx: mpsc::Sender<NetworkEvent>,
+    link_tx: mpsc::Sender<LinkEvent>,
+}
+
 /// The async event loop that runs in the background tokio runtime.
 struct EventLoop {
     node_id: NodeId,
@@ -1008,12 +1054,24 @@ impl EventLoop {
         mut command_rx: mpsc::Receiver<NetworkCommand>,
         event_tx: mpsc::Sender<NetworkEvent>,
     ) {
+        let (link_tx, mut link_rx) = mpsc::channel::<LinkEvent>(64);
+        let link = Link {
+            node_id: self.node_id,
+            peers: self.peers.clone(),
+            storage: self.storage.clone(),
+            join_tokens: self.join_tokens.clone(),
+            config_join_token: self.config.join_token.clone(),
+            messages_received: self.messages_received.clone(),
+            message_timeout: self.config.message_timeout,
+            event_tx: event_tx.clone(),
+            link_tx,
+        };
         let mut heartbeat_interval = tokio::time::interval(self.config.heartbeat_interval);
         let mut cleanup_interval = tokio::time::interval(Duration::from_secs(30));
 
         // Spawn LAN discovery task if enabled
-        let discovery_command_tx = if self.config.discovery.enable_broadcast {
-            let (disc_tx, mut disc_rx) = mpsc::channel::<SocketAddr>(32);
+        if self.config.discovery.enable_broadcast {
+            let link_tx = link.link_tx.clone();
             let broadcast_port = self.config.discovery.broadcast_port;
             let broadcast_interval = self.config.discovery.broadcast_interval;
             let node_id = self.node_id;
@@ -1031,63 +1089,11 @@ impl EventLoop {
                     broadcast_port,
                     broadcast_interval,
                     shutdown_flag,
-                    disc_tx,
+                    link_tx,
                 )
                 .await;
             });
-
-            // Spawn task to process discovered peers by connecting to them
-            let cmd_tx = event_tx.clone();
-            let peers_ref = self.peers.clone();
-            let identity_ref = self.identity.clone();
-            let mut endpoint_ref = self.endpoint.clone();
-            let msg_sent = self.messages_sent.clone();
-            let shutdown2 = self.shutdown_flag.clone();
-
-            tokio::spawn(async move {
-                while let Some(addr) = disc_rx.recv().await {
-                    if shutdown2.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    // Check if we're already connected to this address
-                    let already_connected = {
-                        let peers = peers_ref.read().unwrap_or_else(|e| e.into_inner());
-                        peers.values().any(|p| p.addr == addr)
-                    };
-                    if already_connected {
-                        continue;
-                    }
-                    // Try to connect
-                    let client_config = match CertificateManager::make_client_config(&identity_ref)
-                    {
-                        Ok(cfg) => cfg,
-                        Err(_) => continue,
-                    };
-                    endpoint_ref.set_default_client_config(client_config);
-                    match endpoint_ref.connect(addr, "node") {
-                        Ok(connecting) => {
-                            if let Ok(conn) = connecting.await {
-                                // We connected — but full registration happens via the main event loop
-                                // For simplicity, emit PeerConnected event
-                                let _ = cmd_tx
-                                    .send(NetworkEvent::PeerConnected(
-                                        NodeId::from_string(&addr.to_string()),
-                                        addr,
-                                    ))
-                                    .await;
-                                let _ = conn;
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                }
-            });
-
-            Some(msg_sent)
-        } else {
-            None
-        };
-        let _ = discovery_command_tx; // Suppress unused warning when broadcast disabled
+        }
 
         loop {
             tokio::select! {
@@ -1099,7 +1105,7 @@ impl EventLoop {
                             break;
                         }
                         Some(cmd) => {
-                            self.handle_command(cmd, &event_tx).await;
+                            self.handle_command(cmd, &link).await;
                         }
                     }
                 }
@@ -1107,8 +1113,13 @@ impl EventLoop {
                 // Accept incoming connections
                 incoming = self.endpoint.accept() => {
                     if let Some(incoming) = incoming {
-                        self.handle_incoming(incoming, &event_tx).await;
+                        self.handle_incoming(incoming, &link).await;
                     }
+                }
+
+                // What the tasks of the connections have to say
+                Some(event) = link_rx.recv() => {
+                    self.handle_link_event(event, &link).await;
                 }
 
                 // Send heartbeats periodically
@@ -1122,7 +1133,7 @@ impl EventLoop {
                     self.check_dead_peers(&event_tx).await;
                     self.run_anti_entropy_sync().await;
                     if self.config.discovery.enable_peer_exchange {
-                        self.run_peer_exchange(&event_tx).await;
+                        self.run_peer_exchange(&link).await;
                     }
                     self.enforce_min_copies(&event_tx).await;
                 }
@@ -1138,11 +1149,15 @@ impl EventLoop {
     }
 
     /// Handle a command from the sync API.
-    async fn handle_command(&mut self, cmd: NetworkCommand, event_tx: &mpsc::Sender<NetworkEvent>) {
+    async fn handle_command(&mut self, cmd: NetworkCommand, link: &Link) {
         match cmd {
             NetworkCommand::Connect(addr, reply) => {
-                let result = self.connect_to_peer(addr, event_tx).await;
-                let _ = reply.send(result);
+                self.dial(addr, Some(reply), link);
+            }
+            NetworkCommand::Disconnect(peer_id) => {
+                if let Some(connection) = self.connections.remove(&peer_id) {
+                    connection.close(0u32.into(), b"disconnected");
+                }
             }
             NetworkCommand::SendMessage(peer_id, msg) => {
                 let _ = self.send_to_peer(&peer_id, &msg).await;
@@ -1152,7 +1167,7 @@ impl EventLoop {
                 let _ = reply.send(result);
             }
             NetworkCommand::Store(key, value, ttl, reply) => {
-                let result = self.handle_store(&key, value, ttl, event_tx).await;
+                let result = self.handle_store(&key, value, ttl, &link.event_tx).await;
                 let _ = reply.send(result);
             }
             NetworkCommand::Get(key, reply) => {
@@ -1169,29 +1184,49 @@ impl EventLoop {
         }
     }
 
-    /// Connect to a peer at the given address.
-    async fn connect_to_peer(
+    /// Connect to a peer at the given address, in a task of its own: a node that
+    /// waited here for another would not be answering it meanwhile, and two that
+    /// connected to each other at once would both wait.
+    ///
+    /// Whoever asked gets the answer in `reply`; otherwise a failure is an event.
+    fn dial(&self, addr: SocketAddr, reply: Option<ConnectReply>, link: &Link) {
+        let config = CertificateManager::make_client_config(&self.identity)
+            .map_err(|e| format!("Failed to create client config: {}", e));
+        let endpoint = self.endpoint.clone();
+        let link = link.clone();
+        tokio::spawn(async move {
+            let connected = match config {
+                Ok(config) => link.connect(&endpoint, config, addr).await,
+                Err(e) => Err(e),
+            };
+            match (connected, reply) {
+                (Ok((connection, peer_id)), reply) => {
+                    let event = LinkEvent::Connected(connection.clone(), peer_id, addr, reply);
+                    // Both sides listen. Until V594 only the one that accepted
+                    // did, and what that one sent --- replicas included --- was
+                    // never read.
+                    if link.link_tx.send(event).await.is_ok() {
+                        link.listen(connection, peer_id).await;
+                    }
+                }
+                (Err(e), Some(reply)) => {
+                    let _ = reply.send(Err(e));
+                }
+                (Err(e), None) => {
+                    let _ = link.event_tx.send(NetworkEvent::Error(e)).await;
+                }
+            }
+        });
+    }
+
+    /// Take note of a connected peer, and give it what was waiting for it.
+    async fn register_peer(
         &mut self,
+        connection: quinn::Connection,
+        peer_id: NodeId,
         addr: SocketAddr,
-        event_tx: &mpsc::Sender<NetworkEvent>,
-    ) -> Result<NodeId, String> {
-        // Build client config
-        let client_config = CertificateManager::make_client_config(&self.identity)
-            .map_err(|e| format!("Failed to create client config: {}", e))?;
-
-        self.endpoint.set_default_client_config(client_config);
-
-        let connection = self
-            .endpoint
-            .connect(addr, "node")
-            .map_err(|e| format!("Failed to initiate connection to {}: {}", addr, e))?
-            .await
-            .map_err(|e| format!("Connection to {} failed: {}", addr, e))?;
-
-        // Exchange identity: send our node ID, receive theirs
-        let peer_id = self.exchange_identity(&connection).await?;
-
-        // Register the peer
+        link: &Link,
+    ) {
         {
             let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
             peers.insert(peer_id, PeerState::new(peer_id, addr));
@@ -1203,29 +1238,24 @@ impl EventLoop {
 
         self.connections.insert(peer_id, connection);
 
-        let _ = event_tx
+        let _ = link
+            .event_tx
             .send(NetworkEvent::PeerConnected(peer_id, addr))
             .await;
 
         // Deliver any hinted handoffs queued for this peer while it was
         // unreachable — without this the handoff queue only ever grows.
         self.drain_handoffs_for_peer(&peer_id).await;
-
-        Ok(peer_id)
     }
 
     /// Handle an incoming QUIC connection.
     ///
-    /// Enforces max_connections limit and validates join tokens if configured.
-    async fn handle_incoming(
-        &mut self,
-        incoming: quinn::Incoming,
-        event_tx: &mpsc::Sender<NetworkEvent>,
-    ) {
-        // Enforce max_connections limit
+    /// Enforces the max_connections limit; the rest is for a task of its own.
+    async fn handle_incoming(&mut self, incoming: quinn::Incoming, link: &Link) {
         let current_connections = self.connections.len();
         if current_connections >= self.config.max_connections {
-            let _ = event_tx
+            let _ = link
+                .event_tx
                 .send(NetworkEvent::Error(format!(
                     "Rejecting connection: at max capacity ({}/{})",
                     current_connections, self.config.max_connections
@@ -1234,247 +1264,59 @@ impl EventLoop {
             // Drop the incoming connection by not awaiting it
             return;
         }
-
-        let connection = match incoming.await {
-            Ok(conn) => conn,
-            Err(e) => {
-                let _ = event_tx
-                    .send(NetworkEvent::Error(format!(
-                        "Failed to accept connection: {}",
-                        e
-                    )))
-                    .await;
-                return;
-            }
-        };
-
-        let addr = connection.remote_address();
-
-        // Exchange identity
-        let peer_id = match self.exchange_identity_server(&connection).await {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = event_tx
-                    .send(NetworkEvent::Error(format!(
-                        "Identity exchange failed with {}: {}",
-                        addr, e
-                    )))
-                    .await;
-                connection.close(1u32.into(), b"identity exchange failed");
-                return;
-            }
-        };
-
-        // Validate join token if the cluster requires one
-        if self.config.join_token.is_some() {
-            match self.validate_join_token(&connection, peer_id).await {
-                Ok(true) => {} // Token valid
-                Ok(false) => {
-                    let _ = event_tx
-                        .send(NetworkEvent::Error(format!(
-                            "Join token validation failed for {} at {}",
-                            peer_id, addr
-                        )))
-                        .await;
-                    connection.close(2u32.into(), b"invalid join token");
-                    return;
-                }
-                Err(e) => {
-                    let _ = event_tx
-                        .send(NetworkEvent::Error(format!(
-                            "Join handshake error with {}: {}",
-                            addr, e
-                        )))
-                        .await;
-                    connection.close(2u32.into(), b"join handshake error");
-                    return;
-                }
-            }
-        }
-
-        // Register the peer
-        {
-            let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
-            peers.insert(peer_id, PeerState::new(peer_id, addr));
-        }
-        {
-            let mut ring = self.ring.write().unwrap_or_else(|e| e.into_inner());
-            ring.add_node(peer_id);
-        }
-
-        self.connections.insert(peer_id, connection.clone());
-
-        let _ = event_tx
-            .send(NetworkEvent::PeerConnected(peer_id, addr))
-            .await;
-
-        // Deliver any hinted handoffs queued for this peer while it was
-        // unreachable (mirrors connect_to_peer).
-        self.drain_handoffs_for_peer(&peer_id).await;
-
-        // Emit JoinRequestReceived event
-        let _ = event_tx
-            .send(NetworkEvent::JoinRequestReceived(peer_id, addr))
-            .await;
-
-        // Spawn a task to handle incoming messages from this peer
-        let peers = self.peers.clone();
-        let storage = self.storage.clone();
-        let join_tokens = self.join_tokens.clone();
-        let config_join_token = self.config.join_token.clone();
-        let messages_received = self.messages_received.clone();
-        let event_tx_clone = event_tx.clone();
-        let node_id = self.node_id;
-
-        tokio::spawn(async move {
-            Self::handle_peer_messages(
-                connection,
-                peer_id,
-                node_id,
-                peers,
-                storage,
-                join_tokens,
-                config_join_token,
-                messages_received,
-                event_tx_clone,
-            )
-            .await;
-        });
+        let link = link.clone();
+        tokio::spawn(async move { link.receive(incoming).await });
     }
 
-    /// Validate a join token from an incoming peer.
-    ///
-    /// The server sends a JoinRequest prompt and the client must respond
-    /// with a valid token. Returns true if the token is valid.
-    async fn validate_join_token(
-        &self,
-        connection: &quinn::Connection,
-        _peer_id: NodeId,
-    ) -> Result<bool, String> {
-        // Wait for the client to send a JoinRequest
-        let (mut send, mut recv) = connection
-            .accept_bi()
-            .await
-            .map_err(|e| format!("Failed to accept join stream: {}", e))?;
-
-        let msg = tokio::time::timeout(self.config.message_timeout, Self::read_message(&mut recv))
-            .await
-            .map_err(|_| "Join token exchange timed out".to_string())?
-            .map_err(|e| format!("Failed to read join request: {}", e))?;
-
-        match msg {
-            NodeMessage::JoinRequest { token, .. } => {
-                // Validate token inside a block so the write guard is dropped before await
-                let (valid, resp) = {
-                    let mut tokens = self.join_tokens.write().unwrap_or_else(|e| e.into_inner());
-                    // Constant-time token comparison: `==` on String leaks
-                    // match length via timing. Matches the challenge-response
-                    // path's use of constant_time_eq (node_security.rs).
-                    let valid = tokens.iter_mut().any(|t| {
-                        constant_time_eq(t.token.as_bytes(), token.as_bytes()) && t.consume()
-                    });
-                    if valid {
-                        let peer_list: Vec<(Vec<u8>, String)> = self
-                            .peers
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .values()
-                            .map(|p| (p.node_id.0.to_vec(), p.addr.to_string()))
-                            .collect();
-                        (
-                            true,
-                            NodeMessage::JoinAccepted {
-                                node_id: self.node_id.0.to_vec(),
-                                peers: peer_list,
-                            },
-                        )
-                    } else {
-                        (
-                            false,
-                            NodeMessage::JoinRejected {
-                                reason: "Invalid or expired join token".to_string(),
-                            },
-                        )
-                    }
-                }; // Lock dropped here
-
-                let _ = Self::write_message(&mut send, &resp).await;
-                Ok(valid)
-            }
-            _ => Err("Expected JoinRequest message".to_string()),
-        }
-    }
-
-    /// Handle messages from a connected peer until the connection closes.
-    async fn handle_peer_messages(
-        connection: quinn::Connection,
-        peer_id: NodeId,
-        self_node_id: NodeId,
-        peers: Arc<RwLock<HashMap<NodeId, PeerState>>>,
-        storage: Arc<RwLock<MeshStore>>,
-        join_tokens: Arc<RwLock<Vec<JoinToken>>>,
-        config_join_token: Option<String>,
-        messages_received: Arc<std::sync::atomic::AtomicU64>,
-        event_tx: mpsc::Sender<NetworkEvent>,
-    ) {
-        loop {
-            match connection.accept_bi().await {
-                Ok((mut send, mut recv)) => {
-                    // Read length-prefixed message
-                    match Self::read_message(&mut recv).await {
-                        Ok(msg) => {
-                            messages_received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            // Update peer stats: increment received count and reputation
-                            {
-                                let mut peers_w = peers.write().unwrap_or_else(|e| e.into_inner());
-                                if let Some(peer) = peers_w.get_mut(&peer_id) {
-                                    peer.messages_received += 1;
-                                    // Successful message exchange improves reputation
-                                    peer.reputation = (peer.reputation + 0.001).min(1.0);
-                                    // After 100 successful messages, exit probation
-                                    if peer.messages_received >= 100 {
-                                        peer.probation = false;
-                                    }
-                                }
-                            }
-
-                            // Handle the message and generate response
-                            let response = Self::process_message(
-                                &msg,
-                                self_node_id,
-                                peer_id,
-                                &storage,
-                                &peers,
-                                &join_tokens,
-                                &config_join_token,
-                            );
-
-                            // Send response if any
-                            if let Some(resp) = response {
-                                let _ = Self::write_message(&mut send, &resp).await;
-                            }
-
-                            // Forward to event channel
-                            let _ = event_tx
-                                .send(NetworkEvent::MessageReceived(peer_id, msg))
-                                .await;
-                        }
-                        Err(_) => {
-                            // Connection error — degrade reputation slightly
-                            let mut peers_w = peers.write().unwrap_or_else(|e| e.into_inner());
-                            if let Some(peer) = peers_w.get_mut(&peer_id) {
-                                peer.reputation = (peer.reputation - 0.01).max(0.0);
-                            }
-                            break;
-                        }
-                    }
+    /// Handle what the task of a connection says.
+    async fn handle_link_event(&mut self, event: LinkEvent, link: &Link) {
+        match event {
+            LinkEvent::Admitted(connection, peer_id, addr) => {
+                // Several may have been let in at once.
+                if self.connections.len() >= self.config.max_connections
+                    && !self.connections.contains_key(&peer_id)
+                {
+                    connection.close(3u32.into(), b"at max capacity");
+                    return;
                 }
-                Err(_) => break, // Connection closed
+                self.register_peer(connection, peer_id, addr, link).await;
+                let _ = link
+                    .event_tx
+                    .send(NetworkEvent::JoinRequestReceived(peer_id, addr))
+                    .await;
+            }
+            LinkEvent::Connected(connection, peer_id, addr, reply) => {
+                self.register_peer(connection, peer_id, addr, link).await;
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(peer_id));
+                }
+            }
+            LinkEvent::Closed(peer_id, stable_id) => {
+                // Not if the peer has connected again since.
+                if self
+                    .connections
+                    .get(&peer_id)
+                    .is_some_and(|c| c.stable_id() == stable_id)
+                {
+                    self.connections.remove(&peer_id);
+                }
+                if !self.connections.contains_key(&peer_id) {
+                    let _ = link
+                        .event_tx
+                        .send(NetworkEvent::PeerDisconnected(peer_id))
+                        .await;
+                }
+            }
+            LinkEvent::Discovered(addr) => {
+                let known = {
+                    let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+                    peers.values().any(|p| p.addr == addr)
+                };
+                if !known && self.connections.len() < self.config.max_connections {
+                    self.dial(addr, None, link);
+                }
             }
         }
-
-        // Peer disconnected
-        let _ = event_tx.send(NetworkEvent::PeerDisconnected(peer_id)).await;
     }
 
     /// V157/V158: admission control for an incoming store from `owner`.
@@ -1810,7 +1652,6 @@ impl EventLoop {
         tree_data
     }
 
-    /// Exchange identity with a peer (client side).
     /// V157: derive the peer's NodeId from the leaf certificate it
     /// presented during the (already-verified) mTLS handshake. Returns
     /// `None` only if the connection somehow exposes no certificate —
@@ -1841,66 +1682,6 @@ impl EventLoop {
             )),
             None => Err("peer presented no TLS certificate to bind its NodeId".to_string()),
         }
-    }
-
-    async fn exchange_identity(&self, connection: &quinn::Connection) -> Result<NodeId, String> {
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|e| format!("Failed to open stream: {}", e))?;
-
-        // Send our node ID
-        let id_msg = NodeMessage::Ping {
-            sender: self.node_id,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-        Self::write_message(&mut send, &id_msg).await?;
-
-        // Receive their response
-        let response = Self::read_message(&mut recv).await?;
-        match response {
-            NodeMessage::Pong { sender, .. } => {
-                // Bind the claimed id to the peer's TLS certificate.
-                Self::verify_claimed_node_id(connection, sender)?;
-                Ok(sender)
-            }
-            _ => Err("Unexpected response during identity exchange".to_string()),
-        }
-    }
-
-    /// Exchange identity with a peer (server side).
-    async fn exchange_identity_server(
-        &self,
-        connection: &quinn::Connection,
-    ) -> Result<NodeId, String> {
-        let (mut send, mut recv) = connection
-            .accept_bi()
-            .await
-            .map_err(|e| format!("Failed to accept stream: {}", e))?;
-
-        // Receive their identity
-        let msg = Self::read_message(&mut recv).await?;
-        let peer_id = match msg {
-            NodeMessage::Ping { sender, .. } => sender,
-            _ => return Err("Expected Ping for identity exchange".to_string()),
-        };
-        // Bind the claimed id to the peer's TLS certificate.
-        Self::verify_claimed_node_id(connection, peer_id)?;
-
-        // Send our response
-        let response = NodeMessage::Pong {
-            sender: self.node_id,
-            timestamp: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        };
-        Self::write_message(&mut send, &response).await?;
-
-        Ok(peer_id)
     }
 
     /// Send a message to a specific peer.
@@ -2206,7 +1987,7 @@ impl EventLoop {
         broadcast_port: u16,
         broadcast_interval: Duration,
         shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
-        discovered_tx: mpsc::Sender<SocketAddr>,
+        discovered_tx: mpsc::Sender<LinkEvent>,
     ) {
         // Bind to the broadcast port for receiving
         let recv_addr: SocketAddr = format!("0.0.0.0:{}", broadcast_port)
@@ -2251,7 +2032,7 @@ impl EventLoop {
                     let _ = socket.send_to(&announce_bytes, broadcast_addr).await;
                 }
                 result = socket.recv_from(&mut buf) => {
-                    if let Ok((len, _src)) = result {
+                    if let Ok((len, src)) = result {
                         // Try to decode as DiscoveryAnnounce
                         if let Ok(msg) = bincode::deserialize::<NodeMessage>(&buf[..len]) {
                             if let NodeMessage::DiscoveryAnnounce {
@@ -2267,8 +2048,13 @@ impl EventLoop {
                                     continue;
                                 }
                                 // Parse the QUIC address and notify the main loop
-                                if let Ok(addr) = quic_addr.parse::<SocketAddr>() {
-                                    let _ = discovered_tx.send(addr).await;
+                                if let Ok(mut addr) = quic_addr.parse::<SocketAddr>() {
+                                    // A node that listens on every address does
+                                    // not know which one it is seen at.
+                                    if addr.ip().is_unspecified() {
+                                        addr.set_ip(src.ip());
+                                    }
+                                    let _ = discovered_tx.send(LinkEvent::Discovered(addr)).await;
                                 }
                             }
                         }
@@ -2347,7 +2133,7 @@ impl EventLoop {
 
     /// Run peer exchange: ask a connected peer for its peer list and
     /// discover new peers to connect to.
-    async fn run_peer_exchange(&mut self, event_tx: &mpsc::Sender<NetworkEvent>) {
+    async fn run_peer_exchange(&mut self, link: &Link) {
         // Pick a random connected peer to ask
         let peer_id = match self.connections.keys().next().copied() {
             Some(id) => id,
@@ -2384,7 +2170,7 @@ impl EventLoop {
                     }
 
                     // Try to connect to the discovered peer
-                    let _ = self.connect_to_peer(addr, event_tx).await;
+                    self.dial(addr, None, link);
                 }
             }
             _ => {} // Exchange failed, try next time
@@ -2533,6 +2319,245 @@ impl EventLoop {
             .map_err(|e| format!("Failed to read data: {}", e))?;
 
         bincode::deserialize(&data).map_err(|e| format!("Failed to deserialize message: {}", e))
+    }
+}
+
+impl Link {
+    /// Connect to the node at `addr` and be let in, in no more time than any
+    /// message has.
+    async fn connect(
+        &self,
+        endpoint: &quinn::Endpoint,
+        config: quinn::ClientConfig,
+        addr: SocketAddr,
+    ) -> Result<(quinn::Connection, NodeId), String> {
+        let connecting = endpoint
+            .connect_with(config, addr, "node")
+            .map_err(|e| format!("Failed to initiate connection to {}: {}", addr, e))?;
+        let joined = async {
+            let connection = connecting
+                .await
+                .map_err(|e| format!("Connection to {} failed: {}", addr, e))?;
+            // Both sides look at the certificate, so neither has to be told.
+            if EventLoop::peer_cert_node_id(&connection) == Some(self.node_id) {
+                return Err(format!("{addr} is this same node"));
+            }
+            // Exchange identity: send our node ID, receive theirs
+            let peer_id = self.exchange_identity(&connection).await?;
+            self.ask_to_join(&connection).await?;
+            Ok((connection, peer_id))
+        };
+        tokio::time::timeout(self.message_timeout, joined)
+            .await
+            .map_err(|_| format!("Connection to {addr} timed out"))?
+    }
+
+    /// Say who this node is, and find out who the other one is.
+    async fn exchange_identity(&self, connection: &quinn::Connection) -> Result<NodeId, String> {
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| format!("Failed to open stream: {e}"))?;
+        let ping = NodeMessage::Ping {
+            sender: self.node_id,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        EventLoop::write_message(&mut send, &ping).await?;
+        match EventLoop::read_message(&mut recv).await? {
+            NodeMessage::Pong { sender, .. } => {
+                // Bind the claimed id to the peer's TLS certificate.
+                EventLoop::verify_claimed_node_id(connection, sender)?;
+                Ok(sender)
+            }
+            _ => Err("Unexpected response during identity exchange".to_string()),
+        }
+    }
+
+    /// Ask the other node to let this one in, showing the join token if there is
+    /// one. A node that asks for no token says yes.
+    async fn ask_to_join(&self, connection: &quinn::Connection) -> Result<(), String> {
+        let token = self.config_join_token.as_deref().unwrap_or_default();
+        let request = NodeMessage::JoinRequest {
+            token: JoinToken::decode(token).map_or_else(|_| token.to_string(), |t| t.token),
+            cert_der: Vec::new(), // the other side has it from the TLS handshake
+        };
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| format!("Failed to open stream: {e}"))?;
+        EventLoop::write_message(&mut send, &request).await?;
+        match EventLoop::read_message(&mut recv).await? {
+            NodeMessage::JoinAccepted { .. } => Ok(()),
+            NodeMessage::JoinRejected { reason } => Err(format!("Join rejected: {reason}")),
+            _ => Err("Unexpected answer to the join request".to_string()),
+        }
+    }
+
+    /// Look after a connection somebody has opened: find out who it is, ask for
+    /// the token if one is needed, tell the event loop and listen until it ends.
+    async fn receive(self, incoming: quinn::Incoming) {
+        let error = |text: String| self.event_tx.send(NetworkEvent::Error(text));
+        let addr = incoming.remote_address();
+        let connection = match tokio::time::timeout(self.message_timeout, incoming).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(e)) => {
+                let _ = error(format!("Failed to accept connection: {e}")).await;
+                return;
+            }
+            Err(_) => {
+                let _ = error(format!("Connection from {addr} timed out")).await;
+                return;
+            }
+        };
+        let admitted = tokio::time::timeout(self.message_timeout, self.admit(&connection)).await;
+        let peer_id = match admitted.unwrap_or_else(|_| Err("timed out".to_string())) {
+            Ok(peer_id) => peer_id,
+            Err(e) => {
+                let _ = error(format!("{addr} was not admitted: {e}")).await;
+                connection.close(2u32.into(), b"not admitted");
+                return;
+            }
+        };
+        let admitted = LinkEvent::Admitted(connection.clone(), peer_id, addr);
+        if self.link_tx.send(admitted).await.is_ok() {
+            self.listen(connection, peer_id).await;
+        }
+    }
+
+    /// Who is at the other side, if it may come in.
+    async fn admit(&self, connection: &quinn::Connection) -> Result<NodeId, String> {
+        if EventLoop::peer_cert_node_id(connection) == Some(self.node_id) {
+            return Err("it is this same node".to_string());
+        }
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(|e| format!("Failed to accept stream: {e}"))?;
+        let peer_id = match EventLoop::read_message(&mut recv).await? {
+            NodeMessage::Ping { sender, .. } => sender,
+            _ => return Err("Expected Ping for identity exchange".to_string()),
+        };
+        // Bind the claimed id to the peer's TLS certificate.
+        EventLoop::verify_claimed_node_id(connection, peer_id)?;
+        let pong = NodeMessage::Pong {
+            sender: self.node_id,
+            timestamp: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        };
+        EventLoop::write_message(&mut send, &pong).await?;
+
+        let token_needed = !self
+            .join_tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if token_needed {
+            self.check_join_token(connection).await?;
+        }
+        Ok(peer_id)
+    }
+
+    /// Wait for the join request and answer it.
+    async fn check_join_token(&self, connection: &quinn::Connection) -> Result<(), String> {
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(|e| format!("Failed to accept join stream: {e}"))?;
+        let NodeMessage::JoinRequest { token, .. } = EventLoop::read_message(&mut recv).await?
+        else {
+            return Err("Expected JoinRequest message".to_string());
+        };
+        let valid = {
+            let mut tokens = self.join_tokens.write().unwrap_or_else(|e| e.into_inner());
+            // Constant-time token comparison: `==` on String leaks match length
+            // via timing. Matches the challenge-response path's use of
+            // constant_time_eq (node_security.rs).
+            tokens
+                .iter_mut()
+                .any(|t| constant_time_eq(t.token.as_bytes(), token.as_bytes()) && t.consume())
+        };
+        if !valid {
+            let reason = "Invalid or expired join token".to_string();
+            let rejected = NodeMessage::JoinRejected {
+                reason: reason.clone(),
+            };
+            // Closing the connection drops what has not arrived yet.
+            if EventLoop::write_message(&mut send, &rejected).await.is_ok() {
+                let _ = send.stopped().await;
+            }
+            return Err(reason);
+        }
+        let peers = self
+            .peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|p| (p.node_id.0.to_vec(), p.addr.to_string()))
+            .collect();
+        let accepted = NodeMessage::JoinAccepted {
+            node_id: self.node_id.0.to_vec(),
+            peers,
+        };
+        EventLoop::write_message(&mut send, &accepted).await
+    }
+
+    /// Read and answer what the peer sends until the connection closes.
+    async fn listen(&self, connection: quinn::Connection, peer_id: NodeId) {
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let msg = match EventLoop::read_message(&mut recv).await {
+                Ok(msg) => msg,
+                Err(_) => {
+                    // Not a message: reputation goes down slightly, and that is
+                    // the end of the connection.
+                    let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(peer) = peers.get_mut(&peer_id) {
+                        peer.reputation = (peer.reputation - 0.01).max(0.0);
+                    }
+                    break;
+                }
+            };
+            self.messages_received
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            {
+                let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
+                if let Some(peer) = peers.get_mut(&peer_id) {
+                    peer.messages_received += 1;
+                    // Successful message exchange improves reputation
+                    peer.reputation = (peer.reputation + 0.001).min(1.0);
+                    // After 100 successful messages, exit probation
+                    if peer.messages_received >= 100 {
+                        peer.probation = false;
+                    }
+                }
+            }
+
+            let response = EventLoop::process_message(
+                &msg,
+                self.node_id,
+                peer_id,
+                &self.storage,
+                &self.peers,
+                &self.join_tokens,
+                &self.config_join_token,
+            );
+            if let Some(response) = response {
+                let _ = EventLoop::write_message(&mut send, &response).await;
+            }
+
+            // Forward to event channel
+            let _ = self
+                .event_tx
+                .send(NetworkEvent::MessageReceived(peer_id, msg))
+                .await;
+        }
+        connection.close(0u32.into(), b"done");
+        let closed = LinkEvent::Closed(peer_id, connection.stable_id());
+        let _ = self.link_tx.send(closed).await;
     }
 }
 
@@ -3172,6 +3197,156 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
 
         assert!(node2.peer_count() >= 1, "Node2 should have at least 1 peer");
+    }
+
+    /// Nodes of one cluster (the same CA), each set up by its closure.
+    fn a_cluster<const N: usize>(
+        set_up: [fn(NetworkConfig) -> NetworkConfig; N],
+    ) -> ([NetworkNode; N], Vec<tempfile::TempDir>) {
+        let (ca_cert, ca_key) = CertificateManager::generate_ca().unwrap();
+        let mut dirs = Vec::new();
+        let nodes = set_up.map(|set_up| {
+            let dir = tempfile::tempdir().unwrap();
+            let id = CertificateManager::generate_node_cert(&ca_cert, &ca_key).unwrap();
+            CertificateManager::save_identity(&id, dir.path()).unwrap();
+            let mut config = test_config(dir.path());
+            config.message_timeout = Duration::from_secs(2);
+            dirs.push(dir);
+            NetworkNode::new(set_up(config)).unwrap()
+        });
+        (nodes, dirs)
+    }
+
+    /// Wait for `what` to be true, for as long as ten seconds.
+    fn eventually(what: &str, mut is_it: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if is_it() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("never: {what}");
+    }
+
+    #[test]
+    fn a_value_reaches_the_other_node_whoever_connected() {
+        let ([accepts, connects], _dirs) = a_cluster([|c| c, |c| c]);
+        connects.connect(accepts.local_addr()).unwrap();
+        eventually("each has the other", || {
+            accepts.peer_count() == 1 && connects.peer_count() == 1
+        });
+        connects.store("there", b"1".to_vec()).unwrap();
+        eventually("the one that accepted has it", || {
+            accepts.local_get("there").is_some()
+        });
+        // Until V594 this one was sent and nobody read it.
+        accepts.store("back", b"2".to_vec()).unwrap();
+        eventually("the one that connected has it", || {
+            connects.local_get("back").is_some()
+        });
+    }
+
+    #[test]
+    fn a_synchronous_write_is_confirmed_by_the_node_that_connected() {
+        let sure = |mut c: NetworkConfig| {
+            c.replication.write_mode = WriteMode::Synchronous;
+            c.replication.write_quorum = 2;
+            c
+        };
+        let ([accepts, connects], _dirs) = a_cluster([sure, sure]);
+        connects.connect(accepts.local_addr()).unwrap();
+        eventually("connected", || accepts.peer_count() == 1);
+        assert_eq!(accepts.store("k", b"v".to_vec()), Ok(()));
+        assert_eq!(connects.local_get("k"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn two_nodes_that_connect_to_each_other_at_once_both_get_in() {
+        let ([a, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let (to_a, to_b) = (a.local_addr(), b.local_addr());
+        std::thread::scope(|s| {
+            let first = s.spawn(|| a.connect(to_b));
+            let second = s.spawn(|| b.connect(to_a));
+            assert_eq!(first.join().unwrap(), Ok(b.node_id()));
+            assert_eq!(second.join().unwrap(), Ok(a.node_id()));
+        });
+    }
+
+    #[test]
+    fn a_join_token_opens_the_door_and_nothing_else_does() {
+        let ([door, right, wrong, none], _dirs) = a_cluster([
+            |c| c.with_join_token(Some("cluster-token".to_string())),
+            |c| c.with_join_token(Some("cluster-token".to_string())),
+            |c| c.with_join_token(Some("another".to_string())),
+            |c| c,
+        ]);
+        assert_eq!(right.connect(door.local_addr()), Ok(door.node_id()));
+        for refused in [&wrong, &none] {
+            let err = refused.connect(door.local_addr()).unwrap_err();
+            assert!(err.contains("Invalid or expired"), "{err}");
+            assert_eq!(refused.peer_count(), 0);
+        }
+        eventually("the one with the token is in", || door.peer_count() == 1);
+    }
+
+    #[test]
+    fn a_token_made_by_a_node_is_asked_for_and_runs_out() {
+        let ([door, late], dirs) = a_cluster([|c| c, |c| c]);
+        let token = door.generate_join_token(1, Some(1)).encode();
+        assert!(late.connect(door.local_addr()).is_err(), "it has no token");
+        drop(late);
+
+        let mut config = test_config(dirs[1].path());
+        config.join_token = Some(token);
+        let guest = NetworkNode::new(config).unwrap();
+        assert_eq!(guest.connect(door.local_addr()), Ok(door.node_id()));
+        assert!(guest.connect(door.local_addr()).is_err(), "it was for once");
+    }
+
+    #[test]
+    fn somebody_who_connects_and_says_nothing_does_not_stop_the_node() {
+        let ([door, guest], dirs) = a_cluster([|c| c, |c| c]);
+        let silent = CertificateManager::load_identity(dirs[1].path()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _connection = rt.block_on(async {
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(
+                CertificateManager::make_client_config(&silent).unwrap(),
+            );
+            let connection = endpoint.connect(door.local_addr(), "node").unwrap().await;
+            (endpoint, connection.unwrap())
+        });
+        let asked = Instant::now();
+        guest.connect(door.local_addr()).expect("the door is open");
+        door.store("k", b"v".to_vec()).unwrap();
+        assert!(asked.elapsed() < Duration::from_millis(1500), "it waited");
+    }
+
+    #[test]
+    fn a_connection_that_ends_is_forgotten_by_both() {
+        let ([door, guest], _dirs) = a_cluster([|c| c.with_max_connections(1), |c| c]);
+        let id = guest.connect(door.local_addr()).unwrap();
+        eventually("connected", || door.peer_count() == 1);
+        guest.disconnect(&id);
+        let is_over = |node: &NetworkNode| {
+            let events = node.poll_events();
+            events
+                .iter()
+                .any(|e| matches!(e, NetworkEvent::PeerDisconnected(_)))
+        };
+        eventually("the door knows", || is_over(&door));
+        // There is room for one: it would be refused if the old one still counted.
+        guest
+            .connect(door.local_addr())
+            .expect("there is room again");
+    }
+
+    #[test]
+    fn a_node_does_not_join_itself() {
+        let ([node], _dirs) = a_cluster([|c| c]);
+        let err = node.connect(node.local_addr()).unwrap_err();
+        assert!(err.contains("this same node"), "{err}");
+        assert_eq!(node.peer_count(), 0);
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# La red escucha en los dos sentidos y pide el testigo (V594).
+#
+# El que conectaba no leia, y nadie presentaba el testigo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/network_links.toml
+
+features = "full,distributed-network"
+filter = "distributed_network::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_value_reaches_the_other_node_whoever_connected"
+invariant = "el que conecta tambien escucha"
+before = '''                    if link.link_tx.send(event).await.is_ok() {'''
+after = '''                    if link.link_tx.send(event).await.is_ok() && peer_id == link.node_id {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_join_token_opens_the_door_and_nothing_else_does"
+invariant = "sin el testigo no se entra"
+before = '''        if token_needed {'''
+after = '''        if token_needed && self.config_join_token.is_none() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_token_made_by_a_node_is_asked_for_and_runs_out"
+invariant = "un testigo gastado no vale"
+before = '''token.as_bytes()) && t.consume())
+        };
+        if !valid {'''
+after = '''token.as_bytes()) && t.max_uses != Some(0))
+        };
+        if !valid {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_connection_that_ends_is_forgotten_by_both"
+invariant = "una conexion acabada deja su hueco"
+before = '''                    self.connections.remove(&peer_id);
+                }
+                if !self'''
+after = '''                    let _ = stable_id;
+                }
+                if !self'''
+occurrences = 1
