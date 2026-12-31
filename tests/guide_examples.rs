@@ -2530,7 +2530,7 @@ let config = EnsembleConfigBuilder::new()
 let ensemble = Ensemble::new(config);
 
 // Stand-in: in real use this closure calls the model named by `model_id`
-let result = ensemble.execute("Explain backpropagation", |prompt, model_id, provider| {
+let result = ensemble.execute_concurrently("Explain backpropagation", |prompt, model_id, provider| {
     Ok(format!("[{provider}/{model_id}] response to: {prompt}"))
 });
 

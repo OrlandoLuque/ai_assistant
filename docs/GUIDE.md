@@ -4807,13 +4807,15 @@ let config = EnsembleConfigBuilder::new()
 let ensemble = Ensemble::new(config);
 
 // Stand-in: in real use this closure calls the model named by `model_id`
-let result = ensemble.execute("Explain backpropagation", |prompt, model_id, provider| {
+let result = ensemble.execute_concurrently("Explain backpropagation", |prompt, model_id, provider| {
     Ok(format!("[{provider}/{model_id}] response to: {prompt}"))
 });
 
 println!("Winner: {:?}", result.winning_model);
 println!("Agreement: {:.0}%", result.agreement * 100.0);
 ```
+
+`execute_concurrently` asks all the models at once (`parallel`) and stops waiting for one after `timeout`. `execute` takes a closure that need not be `Send`, so it goes one by one and waits for each. In both, with fewer than `min_models` answers `response` is empty and `winning_model` is `None`.
 
 ### Available Strategies
 

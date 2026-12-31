@@ -21,11 +21,15 @@ pub struct EnsembleConfig {
     pub strategy: EnsembleStrategy,
     /// Models in the ensemble
     pub models: Vec<EnsembleModel>,
-    /// Timeout per model
+    /// The most each model may take. Only
+    /// [`Ensemble::execute_concurrently`] can stop waiting for one:
+    /// [`Ensemble::execute`] runs in the caller's thread and waits.
     pub model_timeout: Duration,
-    /// Minimum models required
+    /// How many models have to answer. With fewer there is no combined answer:
+    /// `response` is empty and `winning_model` is `None`.
     pub min_models: usize,
-    /// Enable parallel execution
+    /// Ask all the models at once, in [`Ensemble::execute_concurrently`].
+    /// [`Ensemble::execute`] always goes one by one.
     pub parallel: bool,
 }
 
@@ -192,7 +196,8 @@ impl Ensemble {
         self.execute(prompt, |p, id, provider| generate(p, id, provider, images))
     }
 
-    /// Execute ensemble on a prompt
+    /// Execute ensemble on a prompt, one model after another and without a time
+    /// limit. See [`execute_concurrently`](Self::execute_concurrently).
     pub fn execute<F>(&self, prompt: &str, generate: F) -> EnsembleResult
     where
         F: Fn(&str, &str, &str) -> Result<String, String>,
@@ -205,34 +210,108 @@ impl Ensemble {
             let model_start = Instant::now();
             let result = generate(prompt, &model.id, &model.provider);
 
-            let response = match result {
-                Ok(text) => {
-                    let confidence = self.scorer.as_ref().map(|s| s(&text)).unwrap_or(0.8);
-
-                    ModelResponse {
-                        model_id: model.id.clone(),
-                        response: text,
-                        duration: model_start.elapsed(),
-                        confidence,
-                        success: true,
-                        error: None,
-                    }
-                }
-                Err(e) => ModelResponse {
-                    model_id: model.id.clone(),
-                    response: String::new(),
-                    duration: model_start.elapsed(),
-                    confidence: 0.0,
-                    success: false,
-                    error: Some(e),
-                },
-            };
-
-            responses.push(response);
+            responses.push(self.response_of(model, result, model_start.elapsed()));
         }
 
-        // Apply ensemble strategy
+        self.combine(prompt, responses, start)
+    }
+
+    /// Execute ensemble on a prompt with `parallel` and `model_timeout`
+    /// applied: each model runs in a thread of its own, and one that takes too
+    /// long is a failed response. Its thread is not killed, only not waited for.
+    pub fn execute_concurrently<F>(&self, prompt: &str, generate: F) -> EnsembleResult
+    where
+        F: Fn(&str, &str, &str) -> Result<String, String> + Send + Sync + 'static,
+    {
+        let start = Instant::now();
+        let generate = std::sync::Arc::new(generate);
+        let ask = |model: &EnsembleModel| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let generate = std::sync::Arc::clone(&generate);
+            let (prompt, id, provider) =
+                (prompt.to_string(), model.id.clone(), model.provider.clone());
+            let begun = Instant::now();
+            std::thread::spawn(move || {
+                let result = generate(&prompt, &id, &provider);
+                // Nobody listens any more if it was late.
+                let _ = send.send((result, begun.elapsed()));
+            });
+            (begun, receive)
+        };
+        type Asked = (
+            Instant,
+            std::sync::mpsc::Receiver<(Result<String, String>, Duration)>,
+        );
+        let wait = |model: &EnsembleModel, (begun, receive): Asked| {
+            let left = self.config.model_timeout.saturating_sub(begun.elapsed());
+            let (result, took) = receive.recv_timeout(left).unwrap_or_else(|e| {
+                let why = match e {
+                    std::sync::mpsc::RecvTimeoutError::Timeout => {
+                        format!("no answer in {:?}", self.config.model_timeout)
+                    }
+                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        "the call to the model panicked".to_string()
+                    }
+                };
+                (Err(why), begun.elapsed())
+            });
+            self.response_of(model, result, took)
+        };
+
+        let models = &self.config.models;
+        let responses = if self.config.parallel {
+            let asked: Vec<_> = models.iter().map(ask).collect();
+            models
+                .iter()
+                .zip(asked)
+                .map(|(model, asked)| wait(model, asked))
+                .collect()
+        } else {
+            models.iter().map(|model| wait(model, ask(model))).collect()
+        };
+        self.combine(prompt, responses, start)
+    }
+
+    /// What a model said, or why it did not.
+    fn response_of(
+        &self,
+        model: &EnsembleModel,
+        result: Result<String, String>,
+        duration: Duration,
+    ) -> ModelResponse {
+        let (response, confidence, error) = match result {
+            Ok(text) => {
+                let confidence = self.scorer.as_ref().map(|s| s(&text)).unwrap_or(0.8);
+                (text, confidence, None)
+            }
+            Err(e) => (String::new(), 0.0, Some(e)),
+        };
+        ModelResponse {
+            model_id: model.id.clone(),
+            response,
+            duration,
+            confidence,
+            success: error.is_none(),
+            error,
+        }
+    }
+
+    /// One answer out of all of them.
+    fn combine(
+        &self,
+        prompt: &str,
+        responses: Vec<ModelResponse>,
+        start: Instant,
+    ) -> EnsembleResult {
+        let answered = responses.iter().filter(|r| r.success).count();
         let (final_response, winning_model) = match &self.config.strategy {
+            _ if answered < self.config.min_models => {
+                log::warn!(
+                    "ensemble: {answered} models answered and {} were required",
+                    self.config.min_models
+                );
+                (String::new(), None)
+            }
             EnsembleStrategy::Voting => self.voting(&responses),
             EnsembleStrategy::WeightedVoting => self.weighted_voting(&responses),
             EnsembleStrategy::BestOfN => self.best_of_n(&responses),
@@ -677,6 +756,79 @@ mod tests {
 
         let agreement = ensemble.calculate_agreement(&responses);
         assert_eq!(agreement, 1.0); // Identical responses
+    }
+
+    /// Two models, and the second one is slow or fails.
+    fn two_models(min: usize, parallel: bool, timeout: Duration) -> Ensemble {
+        let config = EnsembleConfigBuilder::new()
+            .strategy(EnsembleStrategy::Cascade)
+            .add_model(EnsembleModel::new("good", "p"))
+            .add_model(EnsembleModel::new("bad", "p"))
+            .min_models(min)
+            .parallel(parallel)
+            .timeout(timeout)
+            .build();
+        Ensemble::new(config)
+    }
+
+    #[test]
+    fn with_fewer_answers_than_required_there_is_no_answer() {
+        let ask = |min| {
+            two_models(min, false, Duration::from_secs(5)).execute("q", |_, id, _| match id {
+                "good" => Ok("yes".to_string()),
+                _ => Err("down".to_string()),
+            })
+        };
+        assert_eq!(ask(1).response, "yes");
+        let refused = ask(2);
+        assert_eq!(
+            (refused.response.as_str(), refused.winning_model),
+            ("", None)
+        );
+        assert_eq!(refused.model_responses[0].response, "yes");
+    }
+
+    #[test]
+    fn a_model_that_takes_too_long_is_not_waited_for() {
+        for parallel in [true, false] {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            let held = std::sync::Mutex::new(held);
+            let ensemble = two_models(1, parallel, Duration::from_millis(500));
+            let result = ensemble.execute_concurrently("q", move |_, id, _| {
+                if id == "bad" {
+                    // Until the test lets go of the other end.
+                    let _ = held.lock().map(|held| held.recv());
+                }
+                Ok(id.to_string())
+            });
+            drop(hold);
+            assert_eq!(result.response, "good");
+            let late = &result.model_responses[1];
+            assert!(!late.success);
+            assert!(late
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("no answer")));
+        }
+    }
+
+    #[test]
+    fn in_parallel_the_models_are_asked_at_once() {
+        // Each one waits for the other to have started.
+        let met = |parallel| {
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ensemble = two_models(1, parallel, Duration::from_millis(500));
+            let result = ensemble.execute_concurrently("q", move |_, id, _| {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                while started.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(id.to_string())
+            });
+            result.model_responses[0].success
+        };
+        assert!(met(true));
+        assert!(!met(false));
     }
 
     #[test]

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v505 (2026-12-31) - V621: un conjunto de modelos respondia aunque contestaran menos de los pedidos (0.2.588)
+
+`min_models`, `model_timeout` y `parallel` de `EnsembleConfig` no los leia nadie.
+
+### Que cambia
+
+- Con menos respuestas de `min_models` no hay respuesta combinada: es un error.
+- `Ensemble::execute_concurrently` pregunta a la vez y no espera al que tarda mas de `model_timeout`. `execute` corre en el hilo de quien llama, y se dice que ahi no hay plazo.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v504 (2026-12-31) - V620: `IntegrityConfig` admitia una clave publica y decia «valido» sin comprobar ninguna firma (0.2.587)
 
 Quien la ponia creia que el binario se verificaba con ella.
