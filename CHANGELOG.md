@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v577 (2026-12-31) - V693: dos nodos de un cluster no podian conocerse (0.2.660)
+
+Cada uno se hacia su propia CA y rechazaba al otro, y QUIC escuchaba solo en la propia maquina.
+
+### Que cambia
+
+- `--ca-dir` comparte la CA, y QUIC escucha en `--host`.
+- `--assistant-config` da el proveedor y el modelo a los dos servidores.
+- La imagen de Docker tiene la version de Rust y los ficheros que le faltaban, y el `docker-compose.yml` arranca nodos.
+
+### Lo que NO es
+
+La imagen no se ha construido: aqui no hay Docker.
+
+**Verificacion:** 4 mutaciones (`nodes_of_one_cluster`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v576 (2026-12-31) - V692: lo que escribia un cliente llegaba al modelo con lo del siguiente (0.2.659)
 
 Las rutas compatibles con OpenAI y con Ollama contestaban todas en la misma conversacion, y no usaban `model`, `temperature` ni los mensajes de la peticion.

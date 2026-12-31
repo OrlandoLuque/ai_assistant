@@ -13,6 +13,11 @@
 //! ai_cluster_node --node-id node2 --port 8092 --quic-port 9002 \
 //!   --bootstrap-peers 192.168.1.10:9001 --join-token <TOKEN>
 //!
+//! # In different machines: --host is where it listens, HTTP and QUIC, and
+//! # --ca-dir has the CA (ca.der, ca_key.der) that the first node made
+//! ai_cluster_node --node-id node2 --host 0.0.0.0 --ca-dir ./ca \
+//!   --bootstrap-peers 192.168.1.10:9001 --join-token <TOKEN>
+//!
 //! # With P2P knowledge sharing (requires --features p2p)
 //! ai_cluster_node --node-id node1 --port 8091 --quic-port 9001 \
 //!   --enable-p2p --p2p-port 12345   # and AI_P2P_KEY, the same in all of them
@@ -21,13 +26,14 @@
 //! ## Required features
 //! `full,server-cluster` (add `p2p` for P2P knowledge sharing)
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ai_assistant::cluster::{ClusterConfig, ClusterManager};
 use ai_assistant::server::{AuthConfig, ServerConfig, TlsConfig};
 use ai_assistant::server_axum::AxumServer;
+use ai_assistant::{AiAssistant, CertificateManager};
 
 #[cfg(feature = "p2p")]
 use ai_assistant::p2p::{P2PConfig, P2PManager, P2PTransport};
@@ -44,6 +50,7 @@ struct CliArgs {
     host: Option<String>,
     port: Option<u16>,
     config_path: Option<String>,
+    assistant_config: Option<String>,
     api_key: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
@@ -53,6 +60,7 @@ struct CliArgs {
     join_token: Option<String>,
     quic_port: Option<u16>,
     data_dir: Option<String>,
+    ca_dir: Option<String>,
     // P2P config
     enable_p2p: bool,
     p2p_port: Option<u16>,
@@ -94,6 +102,14 @@ fn main() -> ExitCode {
 
     let server_config = match build_config(&cli) {
         Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let assistant = match build_assistant(cli.assistant_config.as_deref()) {
+        Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {}", e);
             return ExitCode::FAILURE;
@@ -146,21 +162,42 @@ fn main() -> ExitCode {
     // Initialize ClusterManager (sync context — NetworkNode creates its own runtime)
     // ========================================================================
 
-    let quic_addr: SocketAddr = match format!("127.0.0.1:{}", quic_port).parse() {
+    // The log goes to stderr, and RUST_LOG says how much of it.
+    #[cfg(feature = "diagnostic-logging")]
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // Until V693 it listened on 127.0.0.1, whatever --host said, and every node
+    // made a CA of its own: no two of them could be one cluster.
+    let host = cli.host.as_deref().unwrap_or("127.0.0.1");
+    let quic_addr = match resolve(&format!("{host}:{quic_port}")) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: invalid QUIC address: {}", e);
             return ExitCode::FAILURE;
         }
     };
+    let bootstrap_addrs: Result<Vec<_>, _> = bootstrap_peers.iter().map(|p| resolve(p)).collect();
+    let bootstrap_addrs = match bootstrap_addrs {
+        Ok(addrs) => addrs,
+        Err(e) => {
+            eprintln!("Error: invalid bootstrap peer: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let identity_dir = Path::new(&data_dir).join("identity");
+    let ca_dir = cli
+        .ca_dir
+        .as_ref()
+        .map_or(identity_dir.clone(), PathBuf::from);
+    if let Err(e) = CertificateManager::load_or_create_with_ca(&ca_dir, &identity_dir) {
+        eprintln!("Error: {}", e);
+        return ExitCode::FAILURE;
+    }
 
     let mut cluster_config = ClusterConfig::default();
     cluster_config.node_id = node_id.clone();
     cluster_config.quic_addr = quic_addr;
-    cluster_config.bootstrap_peers = bootstrap_peers
-        .iter()
-        .filter_map(|p| p.parse().ok())
-        .collect();
+    cluster_config.bootstrap_peers = bootstrap_addrs.clone();
     cluster_config.join_token = cli.join_token.clone();
     cluster_config.data_dir = PathBuf::from(&data_dir);
 
@@ -239,7 +276,7 @@ fn main() -> ExitCode {
             std::process::exit(1);
         });
 
-    let server = AxumServer::new(server_config);
+    let server = AxumServer::with_assistant(server_config, assistant);
     let addr = server.config().bind_address();
 
     if let Ok(info) = update_rx.try_recv() {
@@ -254,7 +291,7 @@ fn main() -> ExitCode {
     eprintln!("AI Assistant Cluster Node v{}", env!("CARGO_PKG_VERSION"));
     eprintln!("Node ID: {}", node_id);
     eprintln!("HTTP server: http://{}", addr);
-    eprintln!("QUIC mesh: 0.0.0.0:{}", quic_port);
+    eprintln!("QUIC mesh: {}", quic_addr);
     if bootstrap_peers.is_empty() {
         eprintln!("Mode: seed node (waiting for peers to join)");
     } else {
@@ -283,15 +320,13 @@ fn main() -> ExitCode {
         eprintln!("Cluster background tasks started.");
 
         // Connect to bootstrap peers (QUIC)
-        for peer_addr in &bootstrap_peers {
-            if let Ok(addr) = peer_addr.parse::<SocketAddr>() {
-                match cluster.network_node().connect(addr) {
-                    Ok(peer_id) => {
-                        eprintln!("Connected to bootstrap peer: {} ({})", peer_id, addr);
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: failed to connect to {}: {}", addr, e);
-                    }
+        for addr in &bootstrap_addrs {
+            match cluster.network_node().connect(*addr) {
+                Ok(peer_id) => {
+                    eprintln!("Connected to bootstrap peer: {} ({})", peer_id, addr);
+                }
+                Err(e) => {
+                    eprintln!("Warning: failed to connect to {}: {}", addr, e);
                 }
             }
         }
@@ -330,6 +365,26 @@ fn main() -> ExitCode {
 // ============================================================================
 // Config building
 // ============================================================================
+
+/// The address of `host:port`, where the host can be a name.
+fn resolve(host_and_port: &str) -> Result<SocketAddr, String> {
+    host_and_port
+        .to_socket_addrs()
+        .map_err(|e| format!("'{host_and_port}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("'{host_and_port}' has no address"))
+}
+
+/// The assistant of `--assistant-config`: the provider, its addresses, the model
+/// and the settings of generation. Without the flag, Ollama on this machine.
+fn build_assistant(path: Option<&str>) -> Result<AiAssistant, String> {
+    let mut assistant = AiAssistant::new();
+    if let Some(path) = path {
+        assistant.config = ai_assistant::load_config(Path::new(path))
+            .map_err(|e| format!("Failed to load assistant config '{path}': {e}"))?;
+    }
+    Ok(assistant)
+}
 
 fn build_config(cli: &CliArgs) -> Result<ServerConfig, String> {
     let mut config = if let Some(ref path) = cli.config_path {
@@ -374,6 +429,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         host: None,
         port: None,
         config_path: None,
+        assistant_config: None,
         api_key: None,
         tls_cert: None,
         tls_key: None,
@@ -382,6 +438,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         join_token: None,
         quic_port: None,
         data_dir: None,
+        ca_dir: None,
         enable_p2p: false,
         p2p_port: None,
         p2p_bootstrap: None,
@@ -407,6 +464,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--config" => {
                 i += 1;
                 cli.config_path = Some(next_val(args, i, "--config")?);
+            }
+            "--assistant-config" => {
+                i += 1;
+                cli.assistant_config = Some(next_val(args, i, "--assistant-config")?);
             }
             "--api-key" => {
                 i += 1;
@@ -444,6 +505,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 i += 1;
                 cli.data_dir = Some(next_val(args, i, "--data-dir")?);
             }
+            "--ca-dir" => {
+                i += 1;
+                cli.ca_dir = Some(next_val(args, i, "--ca-dir")?);
+            }
             "--enable-p2p" => cli.enable_p2p = true,
             "--p2p-port" => {
                 i += 1;
@@ -478,9 +543,10 @@ fn print_usage() {
     eprintln!("Usage: ai_cluster_node [OPTIONS]");
     eprintln!();
     eprintln!("Server Options:");
-    eprintln!("  --host <HOST>               Host to bind HTTP server (default: 127.0.0.1)");
+    eprintln!("  --host <HOST>               Address of HTTP and QUIC (default: 127.0.0.1)");
     eprintln!("  --port <PORT>               HTTP port (default: 8090)");
-    eprintln!("  --config <PATH>             JSON config file");
+    eprintln!("  --config <PATH>             JSON config file of the server");
+    eprintln!("  --assistant-config <PATH>   TOML or JSON file with the provider and the model");
     eprintln!("  --api-key <KEY>             API key for authentication");
     eprintln!("  --tls-cert <PATH>           PEM certificate (requires --tls-key)");
     eprintln!("  --tls-key <PATH>            PEM private key (requires --tls-cert)");
@@ -490,7 +556,10 @@ fn print_usage() {
     eprintln!("  --bootstrap-peers <ADDRS>   Comma-separated peer addresses (host:port)");
     eprintln!("  --join-token <TOKEN>        Cluster admission token");
     eprintln!("  --quic-port <PORT>          QUIC mesh port (default: 9001)");
-    eprintln!("  --data-dir <PATH>           CRDT persistence directory (default: ./data)");
+    eprintln!("  --data-dir <PATH>           Its state and its certificate (default: ./data)");
+    eprintln!("  --ca-dir <PATH>             The CA of the cluster, the same in every node");
+    eprintln!("                              (default: <data-dir>/identity). The first node");
+    eprintln!("                              makes it; copy ca.der and ca_key.der to the rest");
     eprintln!();
     eprintln!("P2P Options (requires --features p2p):");
     eprintln!("  --enable-p2p                Enable P2P knowledge sharing layer");
@@ -514,6 +583,34 @@ mod tests {
 
     fn args(strs: &[&str]) -> Vec<String> {
         strs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_assistant_is_the_one_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("assistant.toml");
+        std::fs::write(
+            &file,
+            "[provider]\ntype = \"lm_studio\"\nmodel = \"mine\"\n\n[urls]\nlm_studio = \"http://10.0.0.7:1234\"\n",
+        )
+        .unwrap();
+        let ai = build_assistant(file.to_str()).unwrap();
+        assert_eq!(ai.config.selected_model, "mine");
+        assert_eq!(ai.config.lm_studio_url, "http://10.0.0.7:1234");
+
+        std::fs::write(&file, "[provider]\nmodle = \"mine\"\n").unwrap();
+        assert!(build_assistant(file.to_str()).is_err());
+        assert!(build_assistant(Some("not/there.toml")).is_err());
+    }
+
+    #[test]
+    fn a_peer_can_be_a_name() {
+        assert_eq!(
+            resolve("10.0.0.1:9001").unwrap().to_string(),
+            "10.0.0.1:9001"
+        );
+        assert!(resolve("localhost:9001").unwrap().ip().is_loopback());
+        assert!(resolve("10.0.0.1").is_err());
     }
 
     #[test]
@@ -587,6 +684,7 @@ mod tests {
             host: None,
             port: None,
             config_path: None,
+            assistant_config: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,
@@ -595,6 +693,7 @@ mod tests {
             join_token: None,
             quic_port: None,
             data_dir: None,
+            ca_dir: None,
             enable_p2p: false,
             p2p_port: None,
             p2p_bootstrap: None,
@@ -611,6 +710,7 @@ mod tests {
             host: Some("0.0.0.0".to_string()),
             port: Some(8091),
             config_path: None,
+            assistant_config: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,
@@ -619,6 +719,7 @@ mod tests {
             join_token: Some("tok".to_string()),
             quic_port: Some(9001),
             data_dir: Some("/tmp/data".to_string()),
+            ca_dir: None,
             enable_p2p: false,
             p2p_port: None,
             p2p_bootstrap: None,

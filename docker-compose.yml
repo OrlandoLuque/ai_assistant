@@ -1,23 +1,30 @@
 # docker-compose.yml — 3-node AI Assistant cluster with optional services
 #
 # Usage:
+#   export AI_JOIN_TOKEN=...                   # a long secret of yours
 #   docker compose up                          # 3-node cluster
 #   docker compose --profile redis up          # cluster + Redis
 #   docker compose --profile pgvector up       # cluster + pgvector
 #   docker compose --profile redis --profile pgvector up  # all services
 #
-# Build with custom features:
-#   FEATURES="full,server-axum,server-cluster" docker compose build
+# The provider and the model of the three are in ./config/assistant.toml (see
+# docs/DEPLOYMENT.md). From a container, the Ollama of this machine is at
+# http://host.docker.internal:11434
+#
+# The ports are published on this machine only. To let others in, put a key
+# (--api-key) and TLS first.
 
 x-node-common: &node-common
   build:
     context: .
     args:
-      FEATURES: "${FEATURES:-full,server-axum}"
-      BINARY: ai_assistant_server
+      FEATURES: "${FEATURES:-full,server-cluster,diagnostic-logging}"
+      BINARY: ai_cluster_node
   restart: unless-stopped
   environment:
     RUST_LOG: "${RUST_LOG:-info}"
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   networks:
     - ai-cluster
   healthcheck:
@@ -37,16 +44,28 @@ services:
     container_name: ai-node-1
     hostname: node1
     ports:
-      - "8091:8090"
-    command: ["--host", "0.0.0.0", "--port", "8090"]
+      - "127.0.0.1:8091:8090"
+    command: ["--host", "0.0.0.0", "--node-id", "node1", "--data-dir", "/app/data/node",
+              "--ca-dir", "/app/data/ca", "--join-token", "${AI_JOIN_TOKEN:?a long secret}",
+              "--assistant-config", "/app/config/assistant.toml"]
+    volumes:
+      - ./config:/app/config:ro
+      - node1-data:/app/data/node
+      - cluster-ca:/app/data/ca
 
   node2:
     <<: *node-common
     container_name: ai-node-2
     hostname: node2
     ports:
-      - "8092:8090"
-    command: ["--host", "0.0.0.0", "--port", "8090"]
+      - "127.0.0.1:8092:8090"
+    command: ["--host", "0.0.0.0", "--node-id", "node2", "--data-dir", "/app/data/node",
+              "--ca-dir", "/app/data/ca", "--join-token", "${AI_JOIN_TOKEN:?a long secret}",
+              "--assistant-config", "/app/config/assistant.toml", "--bootstrap-peers", "node1:9001"]
+    volumes:
+      - ./config:/app/config:ro
+      - node2-data:/app/data/node
+      - cluster-ca:/app/data/ca
     depends_on:
       node1:
         condition: service_healthy
@@ -56,8 +75,14 @@ services:
     container_name: ai-node-3
     hostname: node3
     ports:
-      - "8093:8090"
-    command: ["--host", "0.0.0.0", "--port", "8090"]
+      - "127.0.0.1:8093:8090"
+    command: ["--host", "0.0.0.0", "--node-id", "node3", "--data-dir", "/app/data/node",
+              "--ca-dir", "/app/data/ca", "--join-token", "${AI_JOIN_TOKEN:?a long secret}",
+              "--assistant-config", "/app/config/assistant.toml", "--bootstrap-peers", "node1:9001"]
+    volumes:
+      - ./config:/app/config:ro
+      - node3-data:/app/data/node
+      - cluster-ca:/app/data/ca
     depends_on:
       node1:
         condition: service_healthy
@@ -71,7 +96,7 @@ services:
     container_name: ai-redis
     profiles: ["redis"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis-data:/data
     networks:
@@ -91,7 +116,7 @@ services:
     container_name: ai-pgvector
     profiles: ["pgvector"]
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ai_assistant
       POSTGRES_PASSWORD: ai_assistant_dev
@@ -111,5 +136,9 @@ networks:
     driver: bridge
 
 volumes:
+  cluster-ca:
+  node1-data:
+  node2-data:
+  node3-data:
   redis-data:
   pgvector-data:

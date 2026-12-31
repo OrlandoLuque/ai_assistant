@@ -73,37 +73,40 @@ docker build -t ai-assistant:latest .
 ```
 
 The Dockerfile uses multi-stage builds:
-- **Builder**: `rust:1.82-slim-bookworm` — compiles with `--features full`
-- **Runtime**: `debian:bookworm-slim` — minimal runtime (~80MB)
+- **Builder**: `rust:1.98.0-slim-bookworm`, the version of `rust-toolchain.toml`. It compiles `ai_assistant_server` with `full,server-axum,diagnostic-logging`; `--build-arg BINARY=...` and `--build-arg FEATURES=...` change it.
+- **Runtime**: `debian:bookworm-slim`, with a user that is not root.
 
 ### Run the Container
 
 ```bash
 docker run -d \
   --name ai-assistant \
-  -p 8090:8090 \
-  -v ./config:/app/config \
-  -v ./data:/app/data \
-  -e RUST_LOG=info \
-  -e AI_CONFIG_PATH=/app/config/config.toml \
-  ai-assistant:latest
+  -p 127.0.0.1:8090:8090 \
+  -v ./config:/app/config:ro \
+  --add-host host.docker.internal:host-gateway \
+  ai-assistant:latest \
+  --host 0.0.0.0 --assistant-config /app/config/assistant.toml
 ```
+
+The provider and the model come from `--assistant-config` ([format](#configuration)). From a container, `localhost` is the container: the Ollama of the machine is at `http://host.docker.internal:11434`, and it has to listen there too (`OLLAMA_HOST=0.0.0.0` in Ollama).
+
+`-p 127.0.0.1:8090:8090` publishes the port on this machine only. To let others in, put a key and TLS first: a server without `--api-key` answers to anyone.
 
 ### Docker Compose Example
 
 ```yaml
-version: '3.8'
 services:
   ai-assistant:
     image: ai-assistant:latest
     ports:
-      - "8090:8090"
+      - "127.0.0.1:8090:8090"
+    command: ["--host", "0.0.0.0", "--assistant-config", "/app/config/assistant.toml"]
     volumes:
-      - ./config:/app/config
-      - ./data:/app/data
+      - ./config:/app/config:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - RUST_LOG=info
-      - AI_CONFIG_PATH=/app/config/config.toml
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8090/health"]
@@ -114,7 +117,22 @@ services:
 
 ---
 
+### A Cluster
+
+The `docker-compose.yml` of the repository starts three nodes of `ai_cluster_node`:
+
+```bash
+export AI_JOIN_TOKEN="$(openssl rand -hex 32)"
+docker compose up --build
+```
+
+They share a volume with the CA of the cluster, which the first node makes: a node whose certificate is of another CA is not let in. In different machines, copy `ca.der` and `ca_key.der` of the first node to the others and give them with `--ca-dir`. Whoever has `ca_key.der` and the token can add nodes.
+
+---
+
 ## Configuration
+
+`ai_assistant_server` and `ai_cluster_node` take two files: `--config`, a JSON with the settings of the server (address, keys, TLS, limits), and `--assistant-config`, a TOML or JSON with the assistant, which is the one below. Of this one the servers use `[provider]`, `[urls]` and `[generation]`. A key that does not exist is an error and they do not start.
 
 ### TOML Format (recommended)
 
@@ -157,17 +175,9 @@ conversation_tokens = 1500
 
 ### Config Hot-Reload
 
-The server supports hot-reloading certain configuration fields without restart:
+The server binaries read their files once, when they start. While they run, `POST /config` changes `model` and `temperature`; the rest needs a restart.
 
-| Field | Hot-reloadable? |
-|-------|----------------|
-| `model` | Yes |
-| `temperature` | Yes |
-| `log level` | Yes |
-| `host` / `port` | No (requires restart) |
-| `TLS cert/key` | No (requires restart) |
-
-Use `ConfigWatcher` to poll for file changes by modification time.
+In your own program, `ConfigWatcher` looks at the file from time to time and says which fields changed and whether each one can be applied without a restart. Applying them is up to you.
 
 ---
 
@@ -277,16 +287,16 @@ server {
 
 ## Logging
 
-The server uses the `log` crate. Set the log level via the `RUST_LOG` environment variable:
+The library uses the `log` crate. `ai_assistant_server` and `ai_cluster_node` write the log to stderr if they are built with `diagnostic-logging`, as the Docker image is; without that feature `RUST_LOG` does nothing. Its level is `info` unless `RUST_LOG` says another:
 
 ```bash
 # Basic levels
-RUST_LOG=info ./ai_assistant
-RUST_LOG=debug ./ai_assistant
-RUST_LOG=warn ./ai_assistant
+RUST_LOG=info ./ai_assistant_server
+RUST_LOG=debug ./ai_assistant_server
+RUST_LOG=warn ./ai_assistant_server
 
 # Per-module filtering
-RUST_LOG=ai_assistant=debug,ai_assistant::server=trace ./ai_assistant
+RUST_LOG=ai_assistant=debug,ai_assistant::server=trace ./ai_assistant_server
 ```
 
 ### What Gets Logged
@@ -472,8 +482,8 @@ When the limit is exceeded, the server returns `429 Too Many Requests` with a `R
 
 - [ ] **Authentication enabled** — Set `auth.enabled = true` with strong tokens
 - [ ] **CORS restricted** — Replace `*` with specific allowed origins
-- [ ] **TLS termination** — Use reverse proxy (nginx/Caddy) or wait for `server-tls` feature
-- [ ] **Logging configured** — Set `RUST_LOG=info` at minimum
+- [ ] **TLS termination** — Use a reverse proxy (nginx/Caddy) or the `server-tls` feature
+- [ ] **Logging configured** — Build with `diagnostic-logging`
 - [ ] **Metrics scraped** — Configure Prometheus to scrape `/metrics`
 - [ ] **Memory persisted** — Enable `AutoPersistenceConfig` with appropriate `base_dir`
 - [ ] **Rate limiting** — Configure `ServerRateLimiter` to prevent abuse

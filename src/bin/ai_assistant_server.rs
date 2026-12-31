@@ -6,18 +6,21 @@
 //! Options:
 //!   --host <HOST>      Host to bind to (default: 127.0.0.1)
 //!   --port <PORT>      Port to bind to (default: 8090)
-//!   --config <PATH>    Path to JSON config file
+//!   --config <PATH>    Path to JSON config file of the server
+//!   --assistant-config <PATH>  TOML or JSON file with the provider and the model
 //!   --api-key <KEY>    API key for Bearer authentication
 //!   --tls-cert <PATH>  Path to PEM certificate file
 //!   --tls-key <PATH>   Path to PEM private key file
 //!   --dry-run          Validate config and print it, then exit
 //!   -h, --help         Print this help message
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ai_assistant::server::{AiServer, AuthConfig, ServerConfig, TlsConfig};
+use ai_assistant::AiAssistant;
 
 // ============================================================================
 // CLI argument types
@@ -29,6 +32,7 @@ struct CliArgs {
     host: Option<String>,
     port: Option<u16>,
     config_path: Option<String>,
+    assistant_config: Option<String>,
     api_key: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
@@ -69,6 +73,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let assistant = match build_assistant(cli.assistant_config.as_deref()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+
     if cli.dry_run {
         // Print the resolved config as pretty JSON (excluding non-serializable fields).
         match serde_json::to_string_pretty(&config) {
@@ -83,8 +95,12 @@ fn main() -> ExitCode {
         }
     }
 
+    // The log goes to stderr, and RUST_LOG says how much of it.
+    #[cfg(feature = "diagnostic-logging")]
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
     // Start server with graceful shutdown on Ctrl-C.
-    let server = Arc::new(AiServer::new(config));
+    let server = Arc::new(AiServer::with_assistant(config, assistant));
 
     listen_for_the_signals();
     let to_stop = Arc::clone(&server);
@@ -212,6 +228,17 @@ fn build_config(cli: &CliArgs) -> Result<ServerConfig, String> {
     Ok(config)
 }
 
+/// The assistant of `--assistant-config`: the provider, its addresses, the model
+/// and the settings of generation. Without the flag, Ollama on this machine.
+fn build_assistant(path: Option<&str>) -> Result<AiAssistant, String> {
+    let mut assistant = AiAssistant::new();
+    if let Some(path) = path {
+        assistant.config = ai_assistant::load_config(Path::new(path))
+            .map_err(|e| format!("Failed to load assistant config '{path}': {e}"))?;
+    }
+    Ok(assistant)
+}
+
 /// Load a `ServerConfig` from a JSON file.
 fn load_config_file(path: &str) -> Result<ServerConfig, String> {
     let content = std::fs::read_to_string(path)
@@ -229,6 +256,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         host: None,
         port: None,
         config_path: None,
+        assistant_config: None,
         api_key: None,
         tls_cert: None,
         tls_key: None,
@@ -256,6 +284,11 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
                 i += 1;
                 let val = next_value(args, i, "--config")?;
                 cli.config_path = Some(val);
+            }
+            "--assistant-config" => {
+                i += 1;
+                let val = next_value(args, i, "--assistant-config")?;
+                cli.assistant_config = Some(val);
             }
             "--api-key" => {
                 i += 1;
@@ -308,7 +341,9 @@ fn print_usage() {
     eprintln!("Options:");
     eprintln!("  --host <HOST>      Host to bind to (default: 127.0.0.1)");
     eprintln!("  --port <PORT>      Port to bind to (default: 8090)");
-    eprintln!("  --config <PATH>    Path to JSON config file");
+    eprintln!("  --config <PATH>    Path to JSON config file of the server");
+    eprintln!("  --assistant-config <PATH>");
+    eprintln!("                     TOML or JSON file with the provider and the model");
     eprintln!("  --api-key <KEY>    API key for Bearer authentication");
     eprintln!("  --tls-cert <PATH>  Path to PEM certificate file");
     eprintln!("  --tls-key <PATH>   Path to PEM private key file");
@@ -326,6 +361,24 @@ mod tests {
 
     fn args(strs: &[&str]) -> Vec<String> {
         strs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_assistant_is_the_one_of_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("assistant.toml");
+        std::fs::write(
+            &file,
+            "[provider]\ntype = \"lm_studio\"\nmodel = \"mine\"\n\n[urls]\nlm_studio = \"http://10.0.0.7:1234\"\n",
+        )
+        .unwrap();
+        let ai = build_assistant(file.to_str()).unwrap();
+        assert_eq!(ai.config.selected_model, "mine");
+        assert_eq!(ai.config.lm_studio_url, "http://10.0.0.7:1234");
+
+        std::fs::write(&file, "[provider]\nmodle = \"mine\"\n").unwrap();
+        assert!(build_assistant(file.to_str()).is_err());
+        assert!(build_assistant(Some("not/there.toml")).is_err());
     }
 
     #[test]
@@ -410,6 +463,7 @@ mod tests {
             host: None,
             port: None,
             config_path: None,
+            assistant_config: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,
@@ -429,6 +483,7 @@ mod tests {
             host: Some("0.0.0.0".to_string()),
             port: Some(3000),
             config_path: None,
+            assistant_config: None,
             api_key: Some("mykey".to_string()),
             tls_cert: Some("c.pem".to_string()),
             tls_key: Some("k.pem".to_string()),
@@ -451,6 +506,7 @@ mod tests {
             host: None,
             port: None,
             config_path: None,
+            assistant_config: None,
             api_key: None,
             tls_cert: Some("c.pem".to_string()),
             tls_key: None,
@@ -471,6 +527,7 @@ mod tests {
             host: None,
             port: None,
             config_path: None,
+            assistant_config: None,
             api_key: None,
             tls_cert: None,
             tls_key: Some("k.pem".to_string()),
@@ -547,6 +604,7 @@ mod tests {
             host: Some("0.0.0.0".to_string()),
             port: None, // keep file value
             config_path: Some(path.to_str().unwrap().to_string()),
+            assistant_config: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,

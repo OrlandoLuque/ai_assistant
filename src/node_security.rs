@@ -199,17 +199,7 @@ impl CertificateManager {
 
         std::fs::write(dir.join("cert.der"), &identity.cert_der)
             .map_err(|e| format!("Failed to write cert: {}", e))?;
-        std::fs::write(dir.join("key.der"), &identity.key_der)
-            .map_err(|e| format!("Failed to write key: {}", e))?;
-        // Restrict private key file to owner-only access on Unix
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                dir.join("key.der"),
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
+        write_private(&dir.join("key.der"), &identity.key_der)?;
         std::fs::write(dir.join("ca.der"), &identity.ca_cert_der)
             .map_err(|e| format!("Failed to write CA cert: {}", e))?;
 
@@ -239,25 +229,71 @@ impl CertificateManager {
     ///
     /// If no CA exists in the directory, generates a new CA and node cert.
     /// Returns `(identity, is_new)` — `is_new` is true if a new identity was created.
+    ///
+    /// Two nodes that each make their own CA do not accept each other: for a
+    /// cluster, use [`load_or_create_with_ca`](Self::load_or_create_with_ca).
     pub fn load_or_create(dir: &Path) -> SecurityResult<(NodeIdentity, bool)> {
+        Self::load_or_create_with_ca(dir, dir)
+    }
+
+    /// Like [`load_or_create`](Self::load_or_create), with the CA in a directory
+    /// of its own (`ca.der` and `ca_key.der`) that the nodes of a cluster share
+    /// or copy. The first one makes the CA there and the others are signed by it.
+    ///
+    /// Whoever has `ca_key.der` can add nodes to the cluster.
+    ///
+    /// # Errors
+    ///
+    /// If `dir` has an identity that another CA signed, or `ca_dir` has a CA
+    /// without its key and this node has no identity yet.
+    pub fn load_or_create_with_ca(
+        ca_dir: &Path,
+        dir: &Path,
+    ) -> SecurityResult<(NodeIdentity, bool)> {
+        let ca_file = ca_dir.join("ca.der");
+        let ca_key_file = ca_dir.join("ca_key.der");
         // Try loading existing
         if dir.join("cert.der").exists()
             && dir.join("key.der").exists()
             && dir.join("ca.der").exists()
         {
             let identity = Self::load_identity(dir)?;
+            if ca_file.exists() {
+                let ca = std::fs::read(&ca_file).map_err(|e| format!("Failed to read CA: {e}"))?;
+                if ca != identity.ca_cert_der {
+                    return Err(format!(
+                        "The identity in {} is not of the cluster of {}: remove it to join that one",
+                        dir.display(),
+                        ca_dir.display()
+                    ));
+                }
+            }
             return Ok((identity, false));
         }
 
-        // Generate new CA and node cert
-        let (ca_cert_der, ca_key_der) = Self::generate_ca()?;
+        let (ca_cert_der, ca_key_der) = if ca_file.exists() {
+            let read = |file: &Path| {
+                std::fs::read(file).map_err(|e| {
+                    format!(
+                        "A new node needs the CA and its key: {}: {e}",
+                        file.display()
+                    )
+                })
+            };
+            (read(&ca_file)?, read(&ca_key_file)?)
+        } else {
+            let (ca_cert_der, ca_key_der) = Self::generate_ca()?;
+            std::fs::create_dir_all(ca_dir)
+                .map_err(|e| format!("Failed to create CA dir: {}", e))?;
+            // Kept for the nodes to come. The key goes first: who sees the
+            // certificate finds the key too.
+            write_private(&ca_key_file, &ca_key_der)?;
+            std::fs::write(&ca_file, &ca_cert_der)
+                .map_err(|e| format!("Failed to write CA cert: {}", e))?;
+            (ca_cert_der, ca_key_der)
+        };
         let identity = Self::generate_node_cert(&ca_cert_der, &ca_key_der)?;
         Self::save_identity(&identity, dir)?;
-
-        // Also save CA key for future node generation
-        std::fs::write(dir.join("ca_key.der"), &ca_key_der)
-            .map_err(|e| format!("Failed to write CA key: {}", e))?;
-
         Ok((identity, true))
     }
 
@@ -353,6 +389,18 @@ impl CertificateManager {
         bytes.copy_from_slice(&hash[..20]);
         NodeId::from_bytes(bytes)
     }
+}
+
+/// Write a private key that, on Unix, only its owner can read.
+fn write_private(file: &Path, key: &[u8]) -> SecurityResult<()> {
+    std::fs::write(file, key).map_err(|e| format!("Failed to write key: {}", e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Failed to protect {}: {e}", file.display()))?;
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -684,6 +732,33 @@ mod tests {
         let (identity, is_new) = CertificateManager::load_or_create(dir.path()).unwrap();
         assert!(is_new, "First call should create new identity");
         assert!(!identity.cert_der.is_empty());
+    }
+
+    #[test]
+    fn nodes_with_one_ca_are_of_one_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        let with = |ca: &Path, node: &str| {
+            CertificateManager::load_or_create_with_ca(ca, &dir.path().join(node))
+        };
+        let (one, _) = with(&ca, "one").unwrap();
+        let (two, is_new) = with(&ca, "two").unwrap();
+        assert!(is_new);
+        assert_eq!(one.ca_cert_der, two.ca_cert_der);
+        assert_ne!(one.node_id, two.node_id);
+        assert_eq!(with(&ca, "two").unwrap().0.node_id, two.node_id);
+
+        // A node of another cluster is not taken for one of this.
+        let other = dir.path().join("other");
+        with(&other, "three").unwrap();
+        assert!(with(&ca, "three")
+            .unwrap_err()
+            .contains("not of the cluster"));
+
+        // Without the key nobody new gets in, and who was in stays.
+        std::fs::remove_file(ca.join("ca_key.der")).unwrap();
+        assert!(with(&ca, "four").unwrap_err().contains("ca_key.der"));
+        assert!(with(&ca, "one").is_ok());
     }
 
     #[test]

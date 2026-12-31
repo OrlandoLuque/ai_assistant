@@ -19,13 +19,18 @@ cargo build --release --bin ai_cluster_node --features "full,server-cluster"
 ## Usage
 
 ```bash
-# First node
-ai_cluster_node --node-id node1 --port 8091 --quic-port 9001
+# First node: makes the CA of the cluster in ./ca
+ai_cluster_node --node-id node1 --host 0.0.0.0 --port 8091 --quic-port 9001 \
+    --ca-dir ./ca --join-token "$AI_JOIN_TOKEN"
 
-# Joining node (bootstraps from a known peer)
-ai_cluster_node --node-id node2 --port 8092 --quic-port 9002 \
-    --bootstrap-peers 192.168.1.10:9001
+# Another machine, with ca.der and ca_key.der copied to ./ca
+ai_cluster_node --node-id node2 --host 0.0.0.0 --port 8092 --quic-port 9002 \
+    --ca-dir ./ca --join-token "$AI_JOIN_TOKEN" --bootstrap-peers 192.168.1.10:9001
 ```
+
+- `--host` is where HTTP and QUIC listen, `127.0.0.1` by default.
+- Two nodes accept each other if the same CA signed their certificates. Without `--ca-dir` each one makes its own and stays alone. Whoever has `ca_key.der` can add nodes: keep it as a password.
+- `--assistant-config` is a TOML or JSON file with the provider and the model ([format](../DEPLOYMENT.md#configuration)).
 
 ## See also
 

@@ -1,0 +1,44 @@
+# Los nodos de un cluster comparten la CA, y los servidores leen su proveedor y su modelo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/nodes_of_one_cluster.toml
+
+features = "full,server-cluster"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/node_security.rs"
+invariant = "la CA que hay es la que firma"
+before = '''        let (ca_cert_der, ca_key_der) = if ca_file.exists() {'''
+after = '''        let (ca_cert_der, ca_key_der) = if false && ca_file.exists() {'''
+occurrences = 1
+filter = "nodes_with_one_ca"
+
+[[mutation]]
+id = "M2"
+file = "src/node_security.rs"
+invariant = "otro cluster no vale"
+before = '''                if ca != identity.ca_cert_der {'''
+after = '''                if false && ca != identity.ca_cert_der {'''
+occurrences = 1
+filter = "nodes_with_one_ca"
+
+[[mutation]]
+id = "M3"
+file = "src/bin/ai_assistant_server.rs"
+invariant = "el servidor usa el fichero del asistente"
+before = '''        assistant.config = ai_assistant::load_config'''
+after = '''        let _ = ai_assistant::load_config'''
+occurrences = 1
+filter = "the_assistant_is"
+bin = "ai_assistant_server"
+
+[[mutation]]
+id = "M4"
+file = "src/bin/ai_cluster_node.rs"
+invariant = "y el nodo"
+before = '''        assistant.config = ai_assistant::load_config'''
+after = '''        let _ = ai_assistant::load_config'''
+occurrences = 1
+filter = "the_assistant_is"
+bin = "ai_cluster_node"
