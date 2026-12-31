@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v661 (2026-12-31) - V777: nadie sabia que parte del codigo ejecutan las pruebas (0.2.744)
+
+Se ejecuta el 87,7 % de 290.446 lineas; sin contar el codigo de las propias pruebas, el 79,6 % de 166.100.
+
+### Que cambia
+
+- `scripts/coverage.py` lo mide, con `llvm-tools-preview`, y dice que ficheros tienen mas lineas sin ejecutar.
+- El CI comprueba que el lector sabe leer, no la cifra.
+
+### Lo que NO es
+
+Una linea que se ejecuta no es una linea comprobada: eso lo miran las mutaciones. No hay un minimo que haga fallar al CI.
+
+**Verificacion:** El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v660 (2026-12-31) - V776: quedaban dos avisos de los que V775 daba por quitados (0.2.743)
 
 V775 decia que la matriz compilaba sin avisos. Al medir otra vez salieron dos: un campo de `ai_jobs` que solo lee el runtime empotrado y un import de las pruebas de la suite de evaluacion.

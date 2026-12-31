@@ -335,6 +335,8 @@ jobs:
         run: python3 scripts/mutate.py --self-test
       - name: Every mutation spec still matches its code
         run: python3 scripts/mutate.py --all --dry-run
+      - name: The reader of the coverage proves it reads
+        run: python3 scripts/coverage.py --self-test
 
   openapi-routes:
     name: OpenAPI vs routes

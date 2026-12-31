@@ -203,6 +203,31 @@ Unit tests live inside each source file in `crates/ai_assistant/src/` using `#[c
 - `eval_suite/config_search.rs` - ConfigSearchEngine, coordinate descent, evolution tracking, budget guard, significance gating, cost tracking + 1 `#[ignore]` Ollama integration test (17 tests)
 - `eval_suite/feature_combos.rs` - Cross-feature integration tests: decision tree routing, embeddings+VDB, KG+RAG pipeline, episodic/procedural memory, multi-agent, full-stack combos, plus 7 heavy multi-document integration tests (Urban Sustainability domain with DocumentParser, KG, RAG, VDB, ContextComposer, LlmJudge, AgentOrchestrator, EpisodicStore) (39 tests)
 
+## Line coverage (`scripts/coverage.py`)
+
+| What is counted | Lines that ran | Of |
+|-----------------|----------------|----|
+| Every line of `src/`, tests included | 87.7 % | 290,446 |
+| Without the code of the tests | 79.6 % | 166,100 |
+
+Measured on 2026-12-31 at 0.2.742, with the unit tests of the set CI runs:
+
+```bash
+rustup component add llvm-tools-preview     # once
+python scripts/coverage.py
+```
+
+The second row is the one that says something of the code: a test runs by definition. It
+counts only what that set of features compiles, and only the unit tests of the library: the
+integration tests, the documentation examples and `ai_test_harness` run lines that this
+does not see. Some of the files with more lines that did not run talk to something that is
+not here, such as a vector database or a cloud service (`vector_db.rs`,
+`provider_plugins.rs`). Others only lack tests: the indexing of documents of
+`assistant/rag.rs`, and the tables, PPTX and XLSX of `document_parsing/parser.rs`.
+
+A line that ran is not a line that was checked. `scripts/mutate.py` looks at that: it
+breaks the code on purpose and sees whether a test notices.
+
 ## Benchmarks (`cargo bench`)
 
 The project includes a Criterion benchmark suite with 42 benchmarks covering core operations:
