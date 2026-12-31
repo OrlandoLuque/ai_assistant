@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v549 (2026-12-31) - V665: dentro de una tarjeta se tapaba un telefono y quedaban cuatro cifras a la vista (0.2.632)
+
+Los patrones se aplicaban en un orden que cambiaba de una ejecucion a otra, y por texto en vez de por sitio.
+
+### Que cambia
+
+- Se tapa donde se encontro, y dos coincidencias que se solapan se tapan enteras.
+- El hash lleva sal. `replacement` se usa. Una regla que no encontraria nada se rechaza con `try_add_rule`.
+- Deshacer solo devuelve lo que se puede: con dos correos detras de la misma marca, ninguno.
+
+**Verificacion:** 8 mutaciones (`data_anonymization`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v548 (2026-12-31) - V664: las claves de hoy pasaban al registro sin tapar (0.2.631)
 
 Las de OpenAI y Anthropic llevan guiones y el patron no los admitia. Tampoco se tapaba `"api_key": "..."` en JSON, ni `redis://:clave@`, ni una clave EC u OpenSSH.

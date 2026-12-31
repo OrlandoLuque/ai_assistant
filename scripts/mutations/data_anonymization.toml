@@ -1,0 +1,72 @@
+# Se tapa donde se encontro, y solo vuelve lo que se puede devolver.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/data_anonymization.toml
+
+features = "full"
+filter = "data_anonymization"
+
+[[mutation]]
+id = "M1"
+file = "src/data_anonymization.rs"
+invariant = "lo que sobresale tambien se tapa"
+before = '''                        last.3 = next.3;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/data_anonymization.rs"
+invariant = "el hash lleva sal"
+before = '''sha256::hmac_sha256(&self.salt, value.as_bytes())'''
+after = '''sha256::hmac_sha256(&[0; 16], value.as_bytes())'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/data_anonymization.rs"
+invariant = "una marca compartida no se devuelve a nadie"
+before = '''                .and_modify(|known| *known = None)
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/data_anonymization.rs"
+invariant = "PSEUDO_1 no es el principio de PSEUDO_10"
+before = '''                (!cut).then_some((*original, after))'''
+after = '''                (cut || !cut).then_some((*original, after))'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/data_anonymization.rs"
+invariant = "el reemplazo de la regla se usa"
+before = '''                }) => replacement,'''
+after = '''                }) => replacement.chars().rev().collect(),'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/data_anonymization.rs"
+invariant = "una regla que no encontraria nada se rechaza"
+before = '''            None if self.patterns.contains_key(&rule.data_type) => None,'''
+after = '''            None if !self.patterns.is_empty() => None,'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/data_anonymization.rs"
+invariant = "la mascara ensena la mitad como mucho"
+before = '''(chars.len() / 4).min(2)'''
+after = '''(chars.len() / 2).min(2)'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/data_anonymization.rs"
+invariant = "los seudonimos no se repiten"
+before = '''                format!("10.{a}.{b}.{c}")'''
+after = '''                { let _ = (a, b); format!("10.0.0.{c}") }'''
+occurrences = 1
