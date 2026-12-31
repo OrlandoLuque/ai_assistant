@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v472 (2026-12-31) - V588: quien pedia firmar con SHA-512 recibia una firma SHA-256, y una peticion fechada en el futuro no caducaba (0.2.555)
+
+`SignatureAlgorithm::HmacSha512` firmaba con HMAC-SHA256. Y `verify` calculaba la
+edad de la peticion con una resta que se queda en cero, asi que una fechada para
+dentro de un anio era valida todo el anio.
+
+### Que cambia
+
+- HMAC-SHA512 de verdad, comprobado con los vectores del RFC 4231.
+- Una peticion fechada mas de 60 segundos por delante del reloj de la maquina se
+  rechaza con `SignatureError::NotYetValid`.
+
+### Cambio que rompe
+
+Una firma hecha con `HmacSha512` por una version anterior no la acepta esta, ni al
+reves: aquella era de otro algoritmo. Las de `HmacSha256` no cambian.
+
+**Verificacion:** 3 pruebas nuevas; las 2 mutaciones de `scripts/mutations/request_signing.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v471 (2026-12-31) - V587: exportar una conversacion con los datos sensibles quitados los dejaba en JSON, que es el formato por defecto (0.2.554)
 
 | defecto | donde |

@@ -58,6 +58,27 @@ pub(crate) mod sha256 {
         sha256(&outer_data)
     }
 
+    /// Compute HMAC-SHA512 per RFC 2104, over `sha2`'s SHA-512.
+    pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
+        use sha2::{Digest, Sha512};
+        const BLOCK_SIZE: usize = 128;
+        let mut padded = [0u8; BLOCK_SIZE];
+        if key.len() > BLOCK_SIZE {
+            padded[..64].copy_from_slice(&Sha512::digest(key));
+        } else {
+            padded[..key.len()].copy_from_slice(key);
+        }
+        let inner = Sha512::new()
+            .chain_update(padded.map(|b| b ^ 0x36))
+            .chain_update(message)
+            .finalize();
+        Sha512::new()
+            .chain_update(padded.map(|b| b ^ 0x5c))
+            .chain_update(inner)
+            .finalize()
+            .into()
+    }
+
     /// Hex-encode a byte slice.
     pub fn hex_encode(bytes: &[u8]) -> String {
         let mut s = String::with_capacity(bytes.len() * 2);
@@ -67,6 +88,9 @@ pub(crate) mod sha256 {
         s
     }
 }
+
+/// How far ahead of this machine's clock the signer's may be.
+const MAX_CLOCK_SKEW_SECS: u64 = 60;
 
 /// Signature algorithm
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +154,11 @@ impl RequestSigner {
         if now.saturating_sub(request.timestamp) > max_age_secs {
             return Err(SignatureError::Expired);
         }
+        // A date ahead of this clock is an age of zero until it arrives: a
+        // request signed for next year would be good all year.
+        if request.timestamp > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(SignatureError::NotYetValid);
+        }
 
         // Verify signature
         let message = format!(
@@ -146,8 +175,15 @@ impl RequestSigner {
     }
 
     fn compute_signature(&self, message: &str) -> String {
-        let mac = sha256::hmac_sha256(&self.secret, message.as_bytes());
-        sha256::hex_encode(&mac)
+        // Until V588 this was HMAC-SHA256 whatever the algorithm said.
+        match self.algorithm {
+            SignatureAlgorithm::HmacSha256 => {
+                sha256::hex_encode(&sha256::hmac_sha256(&self.secret, message.as_bytes()))
+            }
+            SignatureAlgorithm::HmacSha512 => {
+                sha256::hex_encode(&sha256::hmac_sha512(&self.secret, message.as_bytes()))
+            }
+        }
     }
 }
 
@@ -217,6 +253,8 @@ pub enum SignatureError {
     MissingFields,
     /// The nonce has already been used (replay attack).
     ReplayedNonce,
+    /// The request is dated more than a minute ahead of this machine's clock.
+    NotYetValid,
 }
 
 impl std::fmt::Display for SignatureError {
@@ -225,6 +263,7 @@ impl std::fmt::Display for SignatureError {
             Self::Invalid => write!(f, "Invalid signature"),
             Self::Expired => write!(f, "Signature expired"),
             Self::MissingFields => write!(f, "Missing required fields"),
+            Self::NotYetValid => write!(f, "Signature is dated in the future"),
             Self::ReplayedNonce => {
                 write!(f, "Nonce has already been used (possible replay attack)")
             }
@@ -286,6 +325,54 @@ mod tests {
             hex,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn hmac_sha512_matches_the_published_vectors() {
+        // RFC 4231, test cases 2 and 6 (a key longer than the block).
+        assert_eq!(
+            sha256::hex_encode(&sha256::hmac_sha512(
+                b"Jefe",
+                b"what do ya want for nothing?"
+            )),
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea250554\
+             9758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+        );
+        assert_eq!(
+            sha256::hex_encode(&sha256::hmac_sha512(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352\
+             6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+        );
+    }
+
+    #[test]
+    fn the_algorithm_asked_for_is_the_one_that_signs() {
+        let sign = |algorithm| RequestSigner::new(b"secret", algorithm).sign("payload");
+        let signed = sign(SignatureAlgorithm::HmacSha512);
+        assert_eq!(signed.signature.len(), 128, "512 bits in hex");
+        let verify = |algorithm| RequestSigner::new(b"secret", algorithm).verify(&signed, 60);
+        assert_eq!(verify(SignatureAlgorithm::HmacSha512), Ok(()));
+        assert_eq!(
+            verify(SignatureAlgorithm::HmacSha256),
+            Err(SignatureError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_request_dated_in_the_future_is_not_valid_until_then() {
+        let signer = RequestSigner::new(b"secret", SignatureAlgorithm::HmacSha256);
+        let dated = |ahead: u64| {
+            let mut signed = signer.sign("payload");
+            signed.timestamp += ahead;
+            let message = format!("{}:{}:{}", signed.timestamp, signed.nonce, signed.payload);
+            signed.signature = signer.compute_signature(&message);
+            signer.verify(&signed, 60)
+        };
+        assert_eq!(dated(30), Ok(()), "clocks differ a little");
+        assert_eq!(dated(3600), Err(SignatureError::NotYetValid));
     }
 
     #[test]

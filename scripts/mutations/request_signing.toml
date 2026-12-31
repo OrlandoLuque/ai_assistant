@@ -1,0 +1,26 @@
+# La firma es la del algoritmo pedido, y no antes de su hora (V588).
+#
+# HmacSha512 firmaba con SHA-256; una fecha futura no caducaba nunca.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/request_signing.toml
+
+features = "full"
+filter = "request_signing::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/request_signing.rs"
+filter = "request_signing::tests::a_request_dated_in_the_future_is_not_valid_until_then"
+invariant = "una peticion fechada en el futuro no vale"
+before = '''        if request.timestamp > now.saturating_add(MAX_CLOCK_SKEW_SECS) {'''
+after = '''        if request.timestamp > now.saturating_add(u64::MAX) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/request_signing.rs"
+filter = "request_signing::tests::hmac_sha512_matches_the_published_vectors"
+invariant = "la clave larga se resume antes"
+before = '''            padded[..64].copy_from_slice(&Sha512::digest(key));'''
+after = '''            padded.copy_from_slice(&key[..BLOCK_SIZE]);'''
+occurrences = 1
