@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v471 (2026-12-31) - V587: exportar una conversacion con los datos sensibles quitados los dejaba en JSON, que es el formato por defecto (0.2.554)
+
+| defecto | donde |
+|---|---|
+| `redact_sensitive` no hacia nada en JSON, ni en el titulo ni en los metadatos de ningun formato | `export` |
+| exportar varias conversaciones a CSV o HTML guardaba solo la primera, sin decirlo | `export_multiple` |
+| el texto de un mensaje era HTML vivo en la pagina exportada | `to_html` |
+| un mensaje con el rol vacio hacia fallar la exportacion a HTML con un panico | `to_html` |
+
+### Que cambia
+
+- La conversacion se limpia una vez, antes de mirar el formato, asi que ningun
+  formato puede olvidarlo.
+- CSV y HTML llevan todas las conversaciones pedidas.
+- En HTML todo el texto se escapa antes de convertir los bloques de codigo.
+
+### Lo que NO es
+
+Lo que se reconoce como sensible sigue siendo lo mismo: direcciones de correo y
+palabras largas con forma de clave. No es una anonimizacion.
+
+**Verificacion:** 3 pruebas nuevas, cada una sobre los formatos afectados. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v470 (2026-12-31) - V586: un servidor MCP que no respondia dejaba al cliente «conectado» a una simulacion que daba por hecha cada llamada (0.2.553)
 
 `RemoteMcpClient::connect` caia a un modo simulado si no habia nadie al otro lado,

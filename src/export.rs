@@ -73,7 +73,11 @@ pub struct ExportOptions {
     pub max_items: Option<usize>,
     /// Include system messages
     pub include_system_messages: bool,
-    /// Redact sensitive information
+    /// Redact sensitive information: e-mail addresses and long key-like words,
+    /// in the title, the messages and the metadata, in every format.
+    ///
+    /// Until V587 JSON, the default format, ignored it and wrote the text as it
+    /// was.
     pub redact_sensitive: bool,
 }
 
@@ -142,6 +146,7 @@ impl ConversationExporter {
 
     /// Export a single conversation to the specified format
     pub fn export(&self, conversation: &ExportedConversation) -> Result<String> {
+        let conversation = &self.redacted(conversation);
         match self.options.format {
             ExportFormat::Json => self.to_json(conversation),
             ExportFormat::JsonCompressed => self.to_json(conversation), // Compression done at file level
@@ -151,34 +156,68 @@ impl ConversationExporter {
         }
     }
 
-    /// Export multiple conversations
+    /// Export multiple conversations: all those within the date range, up to
+    /// `max_items`, in one text.
+    ///
+    /// Until V587 CSV and HTML held only the first one, and said nothing.
     pub fn export_all(&self, conversations: &[ExportedConversation]) -> Result<String> {
+        let chosen: Vec<ExportedConversation> = self
+            .filter_conversations(conversations)
+            .iter()
+            .map(|c| self.redacted(c))
+            .collect();
         match self.options.format {
             ExportFormat::Json | ExportFormat::JsonCompressed => {
-                let filtered = self.filter_conversations(conversations);
                 if self.options.pretty_print {
-                    Ok(serde_json::to_string_pretty(&filtered)?)
+                    Ok(serde_json::to_string_pretty(&chosen)?)
                 } else {
-                    Ok(serde_json::to_string(&filtered)?)
+                    Ok(serde_json::to_string(&chosen)?)
                 }
             }
             ExportFormat::Markdown => {
                 let mut output = String::new();
-                for conv in self.filter_conversations(conversations) {
-                    output.push_str(&self.to_markdown(&conv)?);
+                for conv in &chosen {
+                    output.push_str(&self.to_markdown(conv)?);
                     output.push_str("\n---\n\n");
                 }
                 Ok(output)
             }
-            _ => {
-                // For other formats, export first conversation
-                if let Some(first) = conversations.first() {
-                    self.export(first)
-                } else {
-                    Ok(String::new())
+            ExportFormat::Csv => {
+                let mut output = String::from(CSV_HEADER);
+                for conv in &chosen {
+                    self.csv_rows(conv, &mut output);
+                }
+                Ok(output)
+            }
+            ExportFormat::Html => {
+                let mut output = html_head("Conversations");
+                for conv in &chosen {
+                    self.html_body(conv, &mut output);
+                }
+                output.push_str("</body></html>\n");
+                Ok(output)
+            }
+        }
+    }
+
+    /// The conversation as it may leave: a copy without what `redact_sensitive`
+    /// asks to take out. Done once, before the format is looked at, so that no
+    /// format can forget it.
+    fn redacted(&self, conversation: &ExportedConversation) -> ExportedConversation {
+        let mut copy = conversation.clone();
+        if self.options.redact_sensitive {
+            copy.title = self.redact_content(&copy.title);
+            for value in copy.metadata.values_mut() {
+                *value = self.redact_content(value);
+            }
+            for message in &mut copy.messages {
+                message.content = self.redact_content(&message.content);
+                for value in message.metadata.iter_mut().flat_map(|m| m.values_mut()) {
+                    *value = self.redact_content(value);
                 }
             }
         }
+        copy
     }
 
     /// Export to file
@@ -273,13 +312,7 @@ impl ConversationExporter {
                 }
             }
 
-            let content = if self.options.redact_sensitive {
-                self.redact_content(&msg.content)
-            } else {
-                msg.content.clone()
-            };
-
-            output.push_str(&content);
+            output.push_str(&msg.content);
             output.push_str("\n\n");
         }
 
@@ -287,12 +320,12 @@ impl ConversationExporter {
     }
 
     fn to_csv(&self, conversation: &ExportedConversation) -> Result<String> {
-        let mut output = String::new();
+        let mut output = String::from(CSV_HEADER);
+        self.csv_rows(conversation, &mut output);
+        Ok(output)
+    }
 
-        // Header
-        output.push_str("timestamp,role,content\n");
-
-        // Messages
+    fn csv_rows(&self, conversation: &ExportedConversation, output: &mut String) {
         for msg in &conversation.messages {
             if !self.options.include_system_messages && msg.role == "system" {
                 continue;
@@ -300,40 +333,32 @@ impl ConversationExporter {
 
             let timestamp = msg.timestamp.map(|ts| ts.to_rfc3339()).unwrap_or_default();
 
-            let content = if self.options.redact_sensitive {
-                self.redact_content(&msg.content)
+            let quoted =
+                |text: &str| format!("\"{}\"", text.replace('"', "\"\"").replace('\n', "\\n"));
+            // The role is an open text too: quoted when it could break the row.
+            let role = if msg.role.contains([',', '"', '\n']) {
+                quoted(&msg.role)
             } else {
-                msg.content.clone()
+                msg.role.clone()
             };
-
-            // Escape CSV
-            let escaped_content =
-                format!("\"{}\"", content.replace('"', "\"\"").replace('\n', "\\n"));
-
-            output.push_str(&format!("{},{},{}\n", timestamp, msg.role, escaped_content));
+            output.push_str(&format!(
+                "{},{},{}\n",
+                timestamp,
+                role,
+                quoted(&msg.content)
+            ));
         }
-
-        Ok(output)
     }
 
     fn to_html(&self, conversation: &ExportedConversation) -> Result<String> {
-        let mut output = String::new();
+        let mut output = html_head(&conversation.title);
+        self.html_body(conversation, &mut output);
+        output.push_str("</body></html>\n");
+        Ok(output)
+    }
 
-        output.push_str("<!DOCTYPE html>\n<html><head>\n");
-        output.push_str("<meta charset=\"UTF-8\">\n");
-        output.push_str(&format!("<title>{}</title>\n", conversation.title));
-        output.push_str("<style>\n");
-        output.push_str("body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }\n");
-        output.push_str(".message { margin: 10px 0; padding: 10px; border-radius: 8px; }\n");
-        output.push_str(".user { background: #e3f2fd; }\n");
-        output.push_str(".assistant { background: #f5f5f5; }\n");
-        output.push_str(".system { background: #fff3e0; font-style: italic; }\n");
-        output.push_str(".role { font-weight: bold; margin-bottom: 5px; }\n");
-        output.push_str(".timestamp { font-size: 0.8em; color: #666; }\n");
-        output.push_str("pre { background: #282c34; color: #abb2bf; padding: 10px; border-radius: 4px; overflow-x: auto; }\n");
-        output.push_str("</style>\n</head><body>\n");
-
-        output.push_str(&format!("<h1>{}</h1>\n", conversation.title));
+    fn html_body(&self, conversation: &ExportedConversation, output: &mut String) {
+        output.push_str(&format!("<h1>{}</h1>\n", html_escape(&conversation.title)));
 
         if self.options.include_metadata {
             output.push_str(&format!(
@@ -357,12 +382,7 @@ impl ConversationExporter {
             output.push_str(&format!("<div class=\"message {}\">\n", class));
             output.push_str(&format!(
                 "<div class=\"role\">{}</div>\n",
-                msg.role
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_default()
-                    + &msg.role[1..]
+                html_escape(&capitalized(&msg.role))
             ));
 
             if self.options.include_timestamps {
@@ -374,24 +394,20 @@ impl ConversationExporter {
                 }
             }
 
-            let content = if self.options.redact_sensitive {
-                self.redact_content(&msg.content)
-            } else {
-                msg.content.clone()
-            };
-
             // Convert markdown code blocks to HTML
-            let html_content = self.markdown_to_html(&content);
+            let html_content = self.markdown_to_html(&msg.content);
             output.push_str(&format!("<div class=\"content\">{}</div>\n", html_content));
             output.push_str("</div>\n");
         }
-
-        output.push_str("</body></html>\n");
-        Ok(output)
     }
 
+    /// The text escaped, then its code blocks and line breaks as HTML.
+    ///
+    /// Escaped first and whole: until V587 only what was inside a code block
+    /// was, and any other text --- a user's, or a model's --- was live HTML in
+    /// whoever opened the file.
     fn markdown_to_html(&self, content: &str) -> String {
-        let mut result = content.to_string();
+        let mut result = html_escape(content);
 
         // Convert code blocks
         while let Some(start) = result.find("```") {
@@ -405,8 +421,7 @@ impl ConversationExporter {
 
                 let html = format!(
                     "<pre><code class=\"language-{}\">{}</code></pre>",
-                    lang,
-                    html_escape(code_content)
+                    lang, code_content
                 );
 
                 result = format!(
@@ -427,7 +442,7 @@ impl ConversationExporter {
                 result[result.find('`').expect("char verified above") + 1..].find('`'),
             ) {
                 let code = &result[start + 1..start + 1 + end];
-                let html = format!("<code>{}</code>", html_escape(code));
+                let html = format!("<code>{}</code>", code);
                 result = format!(
                     "{}{}{}",
                     &result[..start],
@@ -472,7 +487,35 @@ impl ConversationExporter {
     }
 }
 
-// Helper function
+const CSV_HEADER: &str = "timestamp,role,content\n";
+
+/// Everything of the page up to the opening of its body.
+fn html_head(title: &str) -> String {
+    let mut output = String::new();
+    output.push_str("<!DOCTYPE html>\n<html><head>\n");
+    output.push_str("<meta charset=\"UTF-8\">\n");
+    output.push_str(&format!("<title>{}</title>\n", html_escape(title)));
+    output.push_str("<style>\n");
+    output.push_str("body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }\n");
+    output.push_str(".message { margin: 10px 0; padding: 10px; border-radius: 8px; }\n");
+    output.push_str(".user { background: #e3f2fd; }\n");
+    output.push_str(".assistant { background: #f5f5f5; }\n");
+    output.push_str(".system { background: #fff3e0; font-style: italic; }\n");
+    output.push_str(".role { font-weight: bold; margin-bottom: 5px; }\n");
+    output.push_str(".timestamp { font-size: 0.8em; color: #666; }\n");
+    output.push_str("pre { background: #282c34; color: #abb2bf; padding: 10px; border-radius: 4px; overflow-x: auto; }\n");
+    output.push_str("</style>\n</head><body>\n");
+    output
+}
+
+/// `role` with its first letter in upper case. An empty one stays empty.
+fn capitalized(role: &str) -> String {
+    let mut chars = role.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>() + chars.as_str()
+    })
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -615,6 +658,91 @@ mod tests {
             updated_at: Utc::now(),
             metadata: HashMap::new(),
         }
+    }
+
+    fn chat(title: &str, role: &str, content: &str) -> ExportedConversation {
+        let now = Utc::now();
+        ExportedConversation {
+            id: "c".to_string(),
+            title: title.to_string(),
+            messages: vec![ExportedMessage {
+                role: role.to_string(),
+                content: content.to_string(),
+                timestamp: None,
+                metadata: Some(HashMap::from([("from".to_string(), content.to_string())])),
+                #[cfg(feature = "vision")]
+                images: Vec::new(),
+            }],
+            created_at: now,
+            updated_at: now,
+            metadata: HashMap::from([("contact".to_string(), "bob@example.com".to_string())]),
+        }
+    }
+
+    const FORMATS: [ExportFormat; 5] = [
+        ExportFormat::Json,
+        ExportFormat::JsonCompressed,
+        ExportFormat::Markdown,
+        ExportFormat::Csv,
+        ExportFormat::Html,
+    ];
+
+    fn exporter(format: ExportFormat, redact_sensitive: bool) -> ConversationExporter {
+        ConversationExporter::new(ExportOptions {
+            format,
+            redact_sensitive,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn what_is_asked_to_be_redacted_leaves_in_no_format() {
+        let secret = chat(
+            "From ana@example.com",
+            "user",
+            "Write to ana@example.com now",
+        );
+        for format in FORMATS {
+            let exporter = exporter(format.clone(), true);
+            for text in [
+                exporter.export(&secret).unwrap(),
+                exporter.export_all(std::slice::from_ref(&secret)).unwrap(),
+            ] {
+                assert!(!text.contains("example.com"), "{format:?}: {text}");
+                assert!(text.contains("[EMAIL REDACTED]"), "{format:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn exporting_several_conversations_exports_them_all_in_every_format() {
+        let chats: Vec<_> = ["first one", "second one", "third one"]
+            .map(|text| chat(text, "user", text))
+            .to_vec();
+        for format in FORMATS {
+            let text = exporter(format.clone(), false).export_all(&chats).unwrap();
+            for expected in ["first one", "second one", "third one"] {
+                assert!(text.contains(expected), "{format:?} lost {expected:?}");
+            }
+            // One document, not three glued together.
+            assert!(text.matches("<!DOCTYPE").count() <= 1);
+            assert!(text.matches("timestamp,role").count() <= 1);
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_conversation_is_not_live_html() {
+        let attack = "<script>alert(1)</script> and `a < b` and\n```html\n<b>x</b>\n```";
+        let html = exporter(ExportFormat::Html, false)
+            .export(&chat("<img src=x onerror=y>", "", attack))
+            .unwrap();
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("&lt;script&gt;"));
+        // Escaped once, not twice, and the code still is code.
+        assert!(html.contains("<code>a &lt; b</code>"), "{html}");
+        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"), "{html}");
+        assert!(!html.contains("&amp;lt;"), "{html}");
     }
 
     #[test]
