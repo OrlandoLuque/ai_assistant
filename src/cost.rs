@@ -386,12 +386,18 @@ impl CostEstimator {
             .push(ModelPricing::new("claude-3-sonnet", 3.00, 15.00).with_provider("anthropic"));
         self.pricing
             .push(ModelPricing::new("claude-3-haiku", 0.25, 1.25).with_provider("anthropic"));
+        self.pricing
+            .push(ModelPricing::new("claude-3.5-sonnet", 3.00, 15.00).with_provider("anthropic"));
 
         // Google models
         self.pricing
             .push(ModelPricing::new("gemini-pro", 0.50, 1.50).with_provider("google"));
         self.pricing
             .push(ModelPricing::new("gemini-ultra", 7.00, 21.00).with_provider("google"));
+        self.pricing
+            .push(ModelPricing::new("gemini-1.5-pro", 1.25, 5.00).with_provider("google"));
+        self.pricing
+            .push(ModelPricing::new("gemini-1.5-flash", 0.075, 0.30).with_provider("google"));
 
         // Together.ai / Replicate pricing examples
         self.pricing
@@ -405,7 +411,14 @@ impl CostEstimator {
 
         // Groq (very fast, lower cost)
         self.pricing
+            .push(ModelPricing::new("llama-3.1-70b", 0.59, 0.79).with_provider("groq"));
+        self.pricing
             .push(ModelPricing::new("groq", 0.05, 0.08).with_provider("groq"));
+    }
+
+    /// The prices it has.
+    pub(crate) fn prices(&self) -> &[ModelPricing] {
+        &self.pricing
     }
 
     /// Add custom pricing. It replaces a built-in price with the same pattern.

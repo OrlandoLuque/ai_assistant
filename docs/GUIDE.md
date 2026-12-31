@@ -5213,7 +5213,7 @@ let assignment = manager.assign_user(&id, "user_123")?;
 println!("{} gets '{}'", assignment.user_id, assignment.variant_name);
 
 // Record a metric against the variant that user was given
-manager.record_metric(&id, assignment.variant_index, 4.5); // e.g., satisfaction score
+manager.record_metric(&id, assignment.variant_index, 4.5)?; // e.g., satisfaction score
 
 // Welch's t-test of every variant against every other, at 95% confidence. The
 // p-values are multiplied by the number of comparisons (Bonferroni), and there is
@@ -7751,9 +7751,9 @@ tracer.end_span(&trace_id, &root_span, SpanStatus::Ok);
 let mut attributor = CostAttributor::new(PricingTable::with_defaults());
 attributor.set_budget("project-alpha", 50.0); // $50 budget
 
-// 1,000 input tokens at $0.005 per 1k and 2,000 output tokens at $0.015 per 1k
+// 1,000 input tokens at $0.0025 per 1k and 2,000 output tokens at $0.010 per 1k
 let cost = attributor.attribute_cost("project-alpha", "gpt-4o", 1000, 2000)?;
-assert!((cost - 0.035).abs() < 1e-9);
+assert!((cost - 0.0225).abs() < 1e-9);
 println!("This call cost: ${:.4}", cost);
 ```
 

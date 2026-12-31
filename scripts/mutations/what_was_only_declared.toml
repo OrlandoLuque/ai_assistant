@@ -1,0 +1,83 @@
+# Latidos, limite de tiempo de un nodo, reglas de memoria, experimentos, precios, CSV y A2A hacen lo que dicen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/what_was_only_declared.toml
+
+features = "full,eval-suite,workflows,a2a,autonomous"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/keepalive.rs"
+invariant = "la vigilancia contacta"
+before = '''                } else if self.config.auto_reconnect && conn.state'''
+after = '''                } else if false && conn.state'''
+occurrences = 1
+filter = "the_watch_contacts"
+
+[[mutation]]
+id = "M2"
+file = "src/keepalive.rs"
+invariant = "un asa no para la vigilancia de otra"
+before = '''.compare_exchange(self.mine, 0,'''
+after = '''.compare_exchange(self.running.load(Ordering::SeqCst), 0,'''
+occurrences = 1
+filter = "the_watch_contacts"
+
+[[mutation]]
+id = "M3"
+file = "src/event_workflow.rs"
+invariant = "el limite de un nodo"
+before = '''node.timeout_ms.filter(late)'''
+after = '''node.timeout_ms.filter(|_| false)'''
+occurrences = 1
+filter = "a_node_that_takes"
+
+[[mutation]]
+id = "M4"
+file = "src/advanced_memory/extraction.rs"
+invariant = "la regla propia usa su patron"
+before = '''                Some(pattern) => Self::apply_pattern(rule, pattern, text),'''
+after = '''                Some(_) => self.apply_rule(rule, text),'''
+occurrences = 1
+filter = "a_rule_of_ones_own"
+
+[[mutation]]
+id = "M5"
+file = "src/ab_testing.rs"
+invariant = "la variante existe"
+before = '''        if variant_index < experiment.variants.len() {'''
+after = '''        if true || variant_index < experiment.variants.len() {'''
+occurrences = 1
+filter = "what_has_no_experiment"
+
+[[mutation]]
+id = "M6"
+file = "src/ab_testing.rs"
+invariant = "otra media sin dispersion es distinta"
+before = '''    if mean_a == mean_b {
+        (0.0, 1.0)'''
+after = '''    if true || mean_a == mean_b {
+        (0.0, 1.0)'''
+occurrences = 1
+filter = "groups_without_spread"
+
+[[mutation]]
+id = "M7"
+file = "src/a2a_protocol.rs"
+invariant = "los estados van como en el protocolo"
+before = '''#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum A2ATaskStatus'''
+after = '''#[non_exhaustive]
+pub enum A2ATaskStatus'''
+occurrences = 1
+filter = "a2a"
+
+[[mutation]]
+id = "M8"
+file = "src/autonomous_loop.rs"
+invariant = "las instrucciones van una vez"
+before = '''!self.conversation.iter().any(said)'''
+after = '''(true || !self.conversation.iter().any(said))'''
+occurrences = 1
+filter = "test_run_simple_task"

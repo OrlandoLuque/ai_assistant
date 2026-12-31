@@ -87,7 +87,9 @@ mod inner {
         pub input_type: String,
         /// Event types this node may produce.
         pub output_types: Vec<String>,
-        /// Optional per-node timeout in milliseconds.
+        /// The most this node may take, in milliseconds. One that takes longer is a
+        /// failure and what it returned is not used, but nothing can interrupt it: a
+        /// handler that never ends has to have a limit of its own.
         pub timeout_ms: Option<u64>,
     }
 
@@ -927,7 +929,18 @@ mod inner {
                         .cloned()
                         .unwrap_or(serde_json::Value::Null);
 
-                    match (node.handler)(&payload, &mut state) {
+                    let started = std::time::Instant::now();
+                    let answer = (node.handler)(&payload, &mut state);
+                    let late = |limit: &u64| started.elapsed().as_millis() > u128::from(*limit);
+                    let answer = match node.timeout_ms.filter(late) {
+                        Some(timeout_ms) => answer.and(Err(WorkflowError::TimeoutExceeded {
+                            node_id: node_id.clone(),
+                            timeout_ms,
+                        }
+                        .into())),
+                        None => answer,
+                    };
+                    match answer {
                         Ok(outputs) => {
                             pending.extend(outputs);
                         }
@@ -1698,6 +1711,28 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_node_that_takes_too_long_has_failed() {
+            for (timeout_ms, failed) in [(Some(5), true), (Some(60_000), false), (None, false)] {
+                let mut graph = WorkflowGraph::new("go");
+                graph.add_node(WorkflowNode {
+                    id: "slow".to_string(),
+                    name: "Slow".to_string(),
+                    input_type: "go".to_string(),
+                    output_types: vec![],
+                    timeout_ms,
+                    handler: Box::new(|_, _| {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        Ok(vec![])
+                    }),
+                });
+                let event = SimpleEvent::new("go", serde_json::json!({})).to_json();
+                let result = WorkflowRunner::new(graph).run("w", event, WorkflowState::new());
+                let result = result.expect("the run ends");
+                assert_eq!(result.error_snapshot.is_some(), failed, "{timeout_ms:?}");
+            }
+        }
 
         #[test]
         fn the_guides_workflow_example_runs() {

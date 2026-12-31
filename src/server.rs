@@ -4711,7 +4711,7 @@ mod tests {
             .header("X-API-Key", "key")
             .header("X-Agent-Token", "t-ana");
         let answer = UreqClient.send(&request).unwrap().json().unwrap();
-        assert_eq!(answer["result"]["status"], "Working");
+        assert_eq!(answer["result"]["status"], "working");
         // The card is there too, for whoever has the key.
         let card = HttpRequest::get(format!("{}/.well-known/agent.json", handle.url()));
         assert_eq!(UreqClient.send(&card).unwrap().status, 401);

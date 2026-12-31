@@ -345,19 +345,13 @@ impl ConversationExporter {
 
             let timestamp = msg.timestamp.map(|ts| ts.to_rfc3339()).unwrap_or_default();
 
-            let quoted =
-                |text: &str| format!("\"{}\"", text.replace('"', "\"\"").replace('\n', "\\n"));
-            // The role is an open text too: quoted when it could break the row.
-            let role = if msg.role.contains([',', '"', '\n']) {
-                quoted(&msg.role)
-            } else {
-                msg.role.clone()
-            };
+            // A line break is written as `\\n`: one message is one line.
+            let field = |text: &str| crate::text_util::csv_field(&text.replace('\n', "\\n"));
             output.push_str(&format!(
                 "{},{},{}\n",
                 timestamp,
-                role,
-                quoted(&msg.content)
+                field(&msg.role),
+                field(&msg.content)
             ));
         }
     }

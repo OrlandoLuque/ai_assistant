@@ -23,6 +23,16 @@ pub enum AbTestError {
     InsufficientData,
 }
 
+/// The test of two groups where every value is the same: with one mean they are
+/// equal, and with two there is no chance in it.
+pub(crate) fn no_spread(mean_a: f64, mean_b: f64) -> (f64, f64) {
+    if mean_a == mean_b {
+        (0.0, 1.0)
+    } else {
+        ((mean_a - mean_b).signum() * f64::INFINITY, 0.0)
+    }
+}
+
 impl std::fmt::Display for AbTestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -228,7 +238,7 @@ impl SignificanceCalculator {
 
         let se_sq = var_a / n_a + var_b / n_b;
         if se_sq == 0.0 {
-            return (0.0, 1.0);
+            return no_spread(mean_a, mean_b);
         }
         let se = se_sq.sqrt();
         let t = (mean_a - mean_b).abs() / se;
@@ -579,7 +589,13 @@ impl ExperimentManager {
     }
 
     /// Record a metric value for a variant.
-    pub fn record_metric(&mut self, experiment_id: &str, variant_index: usize, value: f64) {
+    pub fn record_metric(
+        &mut self,
+        experiment_id: &str,
+        variant_index: usize,
+        value: f64,
+    ) -> Result<(), AbTestError> {
+        self.known(experiment_id, variant_index)?;
         let record = MetricRecord {
             variant_index,
             value,
@@ -589,10 +605,29 @@ impl ExperimentManager {
             .entry(experiment_id.to_string())
             .or_insert_with(Vec::new)
             .push(record);
+        Ok(())
+    }
+
+    /// An error if there is no such experiment, or it has no such variant.
+    fn known(&self, experiment_id: &str, variant_index: usize) -> Result<(), AbTestError> {
+        let experiment = self
+            .experiments
+            .get(experiment_id)
+            .ok_or(AbTestError::ExperimentNotFound)?;
+        if variant_index < experiment.variants.len() {
+            Ok(())
+        } else {
+            Err(AbTestError::InvalidVariants)
+        }
     }
 
     /// Record a conversion event for a variant.
-    pub fn record_conversion(&mut self, experiment_id: &str, variant_index: usize) {
+    pub fn record_conversion(
+        &mut self,
+        experiment_id: &str,
+        variant_index: usize,
+    ) -> Result<(), AbTestError> {
+        self.known(experiment_id, variant_index)?;
         *self
             .conversions
             .entry(experiment_id.to_string())
@@ -606,16 +641,23 @@ impl ExperimentManager {
             .or_insert_with(HashMap::new)
             .entry(variant_index)
             .or_insert(0) += 1;
+        Ok(())
     }
 
     /// Record a non-conversion observation (user was exposed but did not convert).
-    pub fn record_exposure(&mut self, experiment_id: &str, variant_index: usize) {
+    pub fn record_exposure(
+        &mut self,
+        experiment_id: &str,
+        variant_index: usize,
+    ) -> Result<(), AbTestError> {
+        self.known(experiment_id, variant_index)?;
         *self
             .observations
             .entry(experiment_id.to_string())
             .or_insert_with(HashMap::new)
             .entry(variant_index)
             .or_insert(0) += 1;
+        Ok(())
     }
 
     /// Compute experiment results with the given confidence level (e.g. 0.95).
@@ -857,17 +899,19 @@ mod tests {
             AbTestError::InsufficientData
         );
 
-        manager.record_metric(&id, assignment.variant_index, 4.5);
+        manager
+            .record_metric(&id, assignment.variant_index, 4.5)
+            .unwrap();
         let result = manager.get_results(&id, 0.95).expect("one metric is data");
         assert!(!result.is_significant, "one sample proves nothing");
         assert_eq!(result.recommended_variant, None);
         assert_eq!(manager.check_early_stopping(&id, 0.05), Ok(None));
 
         for v in [4.4, 4.6, 4.5, 4.7, 4.5, 4.6] {
-            manager.record_metric(&id, 0, v);
+            manager.record_metric(&id, 0, v).unwrap();
         }
         for v in [2.0, 2.1, 1.9, 2.2, 2.0, 2.1] {
-            manager.record_metric(&id, 1, v);
+            manager.record_metric(&id, 1, v).unwrap();
         }
 
         let result = manager.get_results(&id, 0.95).unwrap();
@@ -1016,6 +1060,36 @@ mod tests {
     }
 
     #[test]
+    fn what_has_no_experiment_or_variant_is_not_recorded() {
+        let mut mgr = ExperimentManager::new();
+        let two = vec![
+            ExperimentVariant::new("a", "", 0.5),
+            ExperimentVariant::new("b", "", 0.5),
+        ];
+        let id = mgr.create_experiment("t", two).unwrap();
+        assert!(mgr.record_metric(&id, 1, 1.0).is_ok());
+        assert_eq!(
+            mgr.record_metric("none", 0, 1.0),
+            Err(AbTestError::ExperimentNotFound)
+        );
+        assert_eq!(
+            mgr.record_exposure(&id, 2),
+            Err(AbTestError::InvalidVariants)
+        );
+        assert_eq!(
+            mgr.record_conversion(&id, 2),
+            Err(AbTestError::InvalidVariants)
+        );
+    }
+
+    #[test]
+    fn groups_without_spread_and_with_another_mean_are_different() {
+        let welch = SignificanceCalculator::welch_t_test;
+        assert_eq!(welch(&[1.0, 1.0], &[2.0, 2.0]).1, 0.0);
+        assert_eq!(welch(&[1.0, 1.0], &[1.0, 1.0]), (0.0, 1.0));
+    }
+
+    #[test]
     fn test_record_metric() {
         let mut mgr = ExperimentManager::new();
         let variants = vec![
@@ -1023,9 +1097,9 @@ mod tests {
             ExperimentVariant::new("B", "", 0.5),
         ];
         let id = mgr.create_experiment("test", variants).unwrap();
-        mgr.record_metric(&id, 0, 1.0);
-        mgr.record_metric(&id, 0, 2.0);
-        mgr.record_metric(&id, 1, 3.0);
+        mgr.record_metric(&id, 0, 1.0).unwrap();
+        mgr.record_metric(&id, 0, 2.0).unwrap();
+        mgr.record_metric(&id, 1, 3.0).unwrap();
 
         let records = mgr.metrics.get(&id).unwrap();
         assert_eq!(records.len(), 3);
@@ -1042,11 +1116,11 @@ mod tests {
         ];
         let id = mgr.create_experiment("stats", variants).unwrap();
         for v in [1.0, 2.0, 3.0, 4.0, 5.0] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         // Also add some data for B so we can get results
         for v in [10.0, 20.0] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.get_results(&id, 0.95).unwrap();
@@ -1076,11 +1150,11 @@ mod tests {
 
         // Group A: high values
         for v in [10.0, 11.0, 12.0, 10.0, 11.0] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         // Group B: low values
         for v in [1.0, 2.0, 3.0, 1.0, 2.0] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.get_results(&id, 0.95).unwrap();
@@ -1103,10 +1177,10 @@ mod tests {
 
         // Very similar groups
         for v in [5.0, 5.1, 4.9, 5.0, 5.1] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         for v in [5.0, 4.9, 5.1, 5.0, 4.9] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.get_results(&id, 0.95).unwrap();
@@ -1124,17 +1198,17 @@ mod tests {
 
         // 10 exposures for variant 0, 3 conversions
         for _ in 0..7 {
-            mgr.record_exposure(&id, 0);
+            mgr.record_exposure(&id, 0).unwrap();
         }
         for _ in 0..3 {
-            mgr.record_conversion(&id, 0);
+            mgr.record_conversion(&id, 0).unwrap();
         }
 
         // Need metric data too so get_results doesn't fail with InsufficientData
-        mgr.record_metric(&id, 0, 1.0);
-        mgr.record_metric(&id, 0, 0.0);
-        mgr.record_metric(&id, 1, 0.5);
-        mgr.record_metric(&id, 1, 0.5);
+        mgr.record_metric(&id, 0, 1.0).unwrap();
+        mgr.record_metric(&id, 0, 0.0).unwrap();
+        mgr.record_metric(&id, 1, 0.5).unwrap();
+        mgr.record_metric(&id, 1, 0.5).unwrap();
 
         let result = mgr.get_results(&id, 0.95).unwrap();
         let a_stats = &result.variants[0];
@@ -1209,10 +1283,10 @@ mod tests {
 
         // Clear winner
         for v in [100.0, 101.0, 99.0, 100.0, 102.0] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         for v in [1.0, 2.0, 1.0, 2.0, 1.0] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.check_early_stopping(&id, 0.05).unwrap();
@@ -1230,10 +1304,10 @@ mod tests {
 
         // Very similar
         for v in [5.0, 5.1, 4.9, 5.0, 5.1] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         for v in [5.0, 4.9, 5.1, 5.0, 4.9] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.check_early_stopping(&id, 0.05).unwrap();
@@ -1282,10 +1356,10 @@ mod tests {
 
         // Record metrics
         for v in [8.0, 9.0, 7.0, 8.5, 8.0] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         for v in [3.0, 4.0, 2.0, 3.5, 3.0] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         // Get results
@@ -1319,10 +1393,10 @@ mod tests {
 
         // Variant 1 ("better") has clearly higher values
         for v in [1.0, 2.0, 1.0, 2.0, 1.0] {
-            mgr.record_metric(&id, 0, v);
+            mgr.record_metric(&id, 0, v).unwrap();
         }
         for v in [100.0, 101.0, 99.0, 100.0, 102.0] {
-            mgr.record_metric(&id, 1, v);
+            mgr.record_metric(&id, 1, v).unwrap();
         }
 
         let result = mgr.get_results(&id, 0.95).unwrap();
@@ -1337,7 +1411,7 @@ mod tests {
         let id = mgr.create_experiment("many", names.collect()).unwrap();
         for (i, values) in values.iter().enumerate() {
             for value in *values {
-                mgr.record_metric(&id, i, *value);
+                mgr.record_metric(&id, i, *value).unwrap();
             }
         }
         (mgr, id)

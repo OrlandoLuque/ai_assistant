@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v591 (2026-12-31) - V707: ocho cosas que se declaraban y no se hacian (0.2.674)
+
+`KeepaliveManager::start` solo ponia un indicador. Ahora un hilo vigila y vuelve a conectar.
+
+### Que cambia
+
+- `WorkflowNode::timeout_ms`: un nodo que tarda mas ha fallado, aunque no se le puede interrumpir.
+- `MemoryExtractor::add_rule` no leia el patron de la regla.
+- Un experimento o una variante que no existen son un error al apuntar datos, y dos grupos sin dispersion con distinta media ya no salen iguales.
+- Habia dos tablas de precios y no coincidian en `gpt-4o`. Queda la de `cost.rs`.
+- El CSV de una conversacion protege las formulas, los estados de A2A van en minusculas y un agente que se usa dos veces no repite sus instrucciones.
+
+### Lo que NO es
+
+**Cambia la API**: `add_rule`, `record_metric`, `record_conversion` y `record_exposure` devuelven `Result`.
+
+**Verificacion:** 8 mutaciones (`what_was_only_declared`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v590 (2026-12-31) - V706: el cliente MCP no reintentaba, no pedia el token y tomaba por inofensiva una herramienta que no lo es (0.2.673)
 
 `max_retries` se aplica cuando no contesta nadie o la respuesta es 429, 502, 503 o 504. Una llamada a una herramienta no se repite nunca: puede haberse hecho.

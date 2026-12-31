@@ -2183,28 +2183,66 @@ fn test_memory_extractor_respects_max_extractions() {
         pattern: "test".to_string(),
         extraction_type: ExtractionRuleType::NamePattern,
         confidence: 0.9,
-    });
+    })
+    .unwrap();
     ext.add_rule(ExtractionRule {
         name: "r2".to_string(),
         pattern: "test".to_string(),
         extraction_type: ExtractionRuleType::PreferencePattern,
         confidence: 0.9,
-    });
+    })
+    .unwrap();
     // Use a text that matches the name rule
     let results = ext.extract("my name is Bob and I prefer tea");
     assert!(results.len() <= 1);
 }
 
 #[test]
+fn a_rule_of_ones_own_takes_what_its_pattern_says() {
+    let rule = |pattern: &str, extraction_type| ExtractionRule {
+        name: "likes".to_string(),
+        pattern: pattern.to_string(),
+        extraction_type,
+        confidence: 0.9,
+    };
+    let of = |rule: ExtractionRule, text: &str| {
+        let mut extractor = MemoryExtractor::new(ExtractionConfig::default());
+        extractor.add_rule(rule).unwrap();
+        extractor.extract(text)
+    };
+    let fact = rule(r"(\w+) likes (\w+)", ExtractionRuleType::FactPattern);
+    let found = of(fact, "Ana likes tea");
+    let MemoryExtraction::NewFact { fact } = &found[0] else {
+        panic!("{found:?}");
+    };
+    let said = (&*fact.subject, &*fact.predicate, &*fact.object);
+    assert_eq!(said, ("Ana", "likes", "tea"));
+    // What the pattern does not match is not taken, whatever the type of the rule.
+    let name = rule(r"call me (\w+)", ExtractionRuleType::NamePattern);
+    assert!(of(name.clone(), "my name is Bob").is_empty());
+    let found = of(name, "please call me Bob");
+    assert!(
+        matches!(&found[0], MemoryExtraction::EntityUpdate { value, .. } if value == "Bob"),
+        "{found:?}"
+    );
+    let broken = rule("(", ExtractionRuleType::NamePattern);
+    let mut extractor = MemoryExtractor::new(ExtractionConfig::default());
+    assert!(extractor.add_rule(broken).is_err());
+    assert_eq!(extractor.rule_count(), 0);
+}
+
+#[test]
 fn test_memory_extractor_add_rule_increases_count() {
     let mut extractor = MemoryExtractor::new(ExtractionConfig::default());
     assert_eq!(extractor.rule_count(), 0);
-    extractor.add_rule(ExtractionRule {
-        name: "custom".to_string(),
-        pattern: "test".to_string(),
-        extraction_type: ExtractionRuleType::FactPattern,
-        confidence: 0.8,
-    });
+    extractor
+        .add_rule(ExtractionRule {
+            name: "custom".to_string(),
+            pattern: "test".to_string(),
+            extraction_type: ExtractionRuleType::FactPattern,
+            confidence: 0.8,
+        })
+        .unwrap();
     assert_eq!(extractor.rule_count(), 1);
 }
 

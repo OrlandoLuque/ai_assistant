@@ -249,7 +249,7 @@ fn welch_t_test(group_a: &[f64], group_b: &[f64]) -> (f64, f64) {
 
     let se = (var_a / n_a + var_b / n_b).sqrt();
     if se == 0.0 {
-        return (0.0, 1.0);
+        return crate::ab_testing::no_spread(mean_a, mean_b);
     }
 
     let t = (mean_a - mean_b) / se;

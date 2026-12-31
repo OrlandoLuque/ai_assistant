@@ -38,24 +38,30 @@ fn main() {
     let treatment_scores = [8.1, 7.9, 8.5, 8.0, 7.8, 8.3, 8.2, 7.6, 8.4, 8.0];
 
     for &v in &control_scores {
-        mgr.record_metric(&exp_id, 0, v);
+        mgr.record_metric(&exp_id, 0, v)
+            .expect("a variant of the experiment");
     }
     for &v in &treatment_scores {
-        mgr.record_metric(&exp_id, 1, v);
+        mgr.record_metric(&exp_id, 1, v)
+            .expect("a variant of the experiment");
     }
 
     // 4. Record some conversions
     for _ in 0..7 {
-        mgr.record_exposure(&exp_id, 0);
+        mgr.record_exposure(&exp_id, 0)
+            .expect("a variant of the experiment");
     }
     for _ in 0..3 {
-        mgr.record_conversion(&exp_id, 0); // 3/10 = 30% conversion
+        mgr.record_conversion(&exp_id, 0)
+            .expect("a variant of the experiment"); // 3/10 = 30% conversion
     }
     for _ in 0..3 {
-        mgr.record_exposure(&exp_id, 1);
+        mgr.record_exposure(&exp_id, 1)
+            .expect("a variant of the experiment");
     }
     for _ in 0..7 {
-        mgr.record_conversion(&exp_id, 1); // 7/10 = 70% conversion
+        mgr.record_conversion(&exp_id, 1)
+            .expect("a variant of the experiment"); // 7/10 = 70% conversion
     }
 
     // 5. Get results at 95% confidence

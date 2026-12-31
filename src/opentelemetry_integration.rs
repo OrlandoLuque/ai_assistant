@@ -1677,20 +1677,17 @@ impl PricingTable {
         }
     }
 
-    /// Create a pricing table pre-populated with standard model pricing.
+    /// Create a pricing table with the prices of
+    /// [`CostEstimator`](crate::cost::CostEstimator), so that both say the same.
     pub fn with_defaults() -> Self {
         let mut table = Self::new();
-        // OpenAI
-        table.add("gpt-4o", 0.005, 0.015);
-        table.add("gpt-4o-mini", 0.00015, 0.0006);
-        // Anthropic
-        table.add("claude-3.5-sonnet", 0.003, 0.015);
-        table.add("claude-3-haiku", 0.00025, 0.00125);
-        // Google
-        table.add("gemini-1.5-pro", 0.00125, 0.005);
-        table.add("gemini-1.5-flash", 0.000075, 0.0003);
-        // Open source
-        table.add("llama-3.1-70b", 0.00059, 0.00079);
+        for price in crate::cost::CostEstimator::new().prices() {
+            table.add(
+                &price.model_pattern,
+                price.input_cost_per_million / 1000.0,
+                price.output_cost_per_million / 1000.0,
+            );
+        }
         table
     }
 
@@ -3343,6 +3340,27 @@ mod tests {
 
     // --- 6.3 Cost Attribution & Budget Enforcement ---
 
+    /// Prices of these tests, so that a new one of a provider does not change them.
+    fn prices() -> PricingTable {
+        let mut table = PricingTable::new();
+        table.add("gpt-4o", 0.005, 0.015);
+        table.add("claude-3.5-sonnet", 0.003, 0.015);
+        table
+    }
+
+    #[test]
+    fn there_is_one_table_of_prices() {
+        let table = PricingTable::with_defaults();
+        let estimator = crate::cost::CostEstimator::new();
+        assert_eq!(table.entries.len(), estimator.prices().len());
+        let one = estimator
+            .prices()
+            .iter()
+            .find(|p| p.model_pattern == "gpt-4o");
+        let same = table.find_pricing("gpt-4o").unwrap().input_cost_per_1k * 1000.0;
+        assert!((same - one.unwrap().input_cost_per_million).abs() < 1e-9);
+    }
+
     #[test]
     fn test_pricing_table_defaults() {
         let table = PricingTable::with_defaults();
@@ -3371,7 +3389,7 @@ mod tests {
 
     #[test]
     fn test_pricing_table_get_cost() {
-        let table = PricingTable::with_defaults();
+        let table = prices();
 
         // gpt-4o: $0.005/1k input, $0.015/1k output
         let cost = table.get_cost("gpt-4o", 1000, 1000).unwrap();
@@ -3497,7 +3515,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_set_budget() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
         attributor.set_budget("session-1", 5.0);
 
         let result = attributor.check_budget("session-1", "gpt-4o", 1000, 1000);
@@ -3507,7 +3525,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_attribute_cost() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
         attributor.set_budget("session-1", 1.0);
 
         let cost = attributor
@@ -3520,7 +3538,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_budget_enforcement() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
         attributor.set_budget("session-1", 0.01);
 
         // First call should succeed
@@ -3534,7 +3552,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_cost_report() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
         attributor.set_budget("session-1", 10.0);
 
         attributor
@@ -3561,7 +3579,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_total_cost() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
 
         attributor
             .attribute_cost("session-1", "gpt-4o", 1000, 1000)
@@ -3578,7 +3596,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_multiple_scopes() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
         attributor.set_budget("user-alice", 5.0);
         attributor.set_budget("user-bob", 10.0);
 
@@ -3599,7 +3617,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_no_budget_scope() {
-        let mut attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut attributor = CostAttributor::new(prices());
 
         // No budget set — should still track costs
         let cost = attributor
@@ -3635,7 +3653,7 @@ mod tests {
 
     #[test]
     fn test_cost_attributor_check_budget_no_scope() {
-        let attributor = CostAttributor::new(PricingTable::with_defaults());
+        let attributor = CostAttributor::new(prices());
         // No budget set for this scope — should be Allowed
         let result = attributor.check_budget("unknown-scope", "gpt-4o", 1000, 1000);
         assert_eq!(result, BudgetCheckResult::Allowed);
@@ -3646,7 +3664,7 @@ mod tests {
     #[test]
     fn test_full_session_trace_with_cost() {
         // Set up cost tracking
-        let mut cost_attributor = CostAttributor::new(PricingTable::with_defaults());
+        let mut cost_attributor = CostAttributor::new(prices());
         cost_attributor.set_budget("session-integration", 1.0);
 
         // Set up agent tracer

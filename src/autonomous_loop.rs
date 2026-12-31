@@ -597,7 +597,9 @@ impl AutonomousAgent {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
-        if !instructions.is_empty() {
+        // An agent that is run again has them already.
+        let said = |m: &LoopMessage| m.role == LoopRole::System && m.content == instructions;
+        if !instructions.is_empty() && !self.conversation.iter().any(said) {
             self.conversation.push(LoopMessage {
                 role: LoopRole::System,
                 content: instructions,
@@ -2456,6 +2458,10 @@ mod tests {
         let mut agent = make_agent(gen);
 
         let result = agent.run("What is the meaning of life?").unwrap();
+        agent.run("And of the rest?").unwrap();
+        let system = agent.conversation().iter();
+        let system = system.filter(|m| m.role == LoopRole::System);
+        assert_eq!(system.count(), 1, "the instructions are said once");
         assert_eq!(result.output, "The answer is 42.");
         assert_eq!(result.iterations, 1);
         assert!(result.tools_called.is_empty());

@@ -116,14 +116,24 @@ impl AgentSkill {
 
 /// Task status in the A2A lifecycle:
 /// Submitted -> Working -> (InputRequired ->) Completed | Failed | Canceled
+///
+/// They travel as the protocol writes them (`input-required`). Until V707 they
+/// went as `InputRequired`, which is still read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum A2ATaskStatus {
+    #[serde(alias = "Submitted")]
     Submitted,
+    #[serde(alias = "Working")]
     Working,
+    #[serde(alias = "InputRequired")]
     InputRequired,
+    #[serde(alias = "Completed")]
     Completed,
+    #[serde(alias = "Failed")]
     Failed,
+    #[serde(alias = "Canceled")]
     Canceled,
 }
 
@@ -2591,7 +2601,7 @@ mod tests {
         let result = resp.result.expect("tasks/send result present");
         assert_eq!(
             result.get("status").and_then(|v| v.as_str()),
-            Some("Completed")
+            Some("completed")
         );
         // Should have 2 messages: user + agent echo
         let messages = result
@@ -2695,7 +2705,7 @@ mod tests {
         let result = resp.result.expect("cancel working task result");
         assert_eq!(
             result.get("status").and_then(|v| v.as_str()),
-            Some("Canceled")
+            Some("canceled")
         );
     }
 
@@ -3273,12 +3283,12 @@ mod tests {
         let (server, open) = waiting_server();
         let send = hello(serde_json::json!({ "blocking": false }));
         let task = ask(&server, None, "tasks/send", send).unwrap();
-        assert_eq!(task["status"], "Working");
+        assert_eq!(task["status"], "working");
         let id = serde_json::json!({ "task_id": task["id"] });
         let status = || ask(&server, None, "tasks/get", id.clone()).unwrap()["status"].clone();
-        assert_eq!(status(), "Working");
+        assert_eq!(status(), "working");
         open.send(()).unwrap();
-        wait_until(|| status() == "Completed");
+        wait_until(|| status() == "completed");
         let task = ask(&server, None, "tasks/get", id).unwrap();
         assert_eq!(task["messages"].as_array().unwrap().len(), 2);
         wait_until(|| server.running.load(Ordering::SeqCst) == 0);
@@ -3294,7 +3304,7 @@ mod tests {
         open.send(()).unwrap();
         wait_until(|| server.running.load(Ordering::SeqCst) == 0);
         let task = ask(&server, None, "tasks/get", id).unwrap();
-        assert_eq!(task["status"], "Canceled");
+        assert_eq!(task["status"], "canceled");
         assert_eq!(task["messages"].as_array().unwrap().len(), 1);
     }
 
@@ -3568,7 +3578,7 @@ mod tests {
         let result = resp.result.expect("result present");
         assert_eq!(
             result.get("status").and_then(|v| v.as_str()),
-            Some("Completed")
+            Some("completed")
         );
     }
 

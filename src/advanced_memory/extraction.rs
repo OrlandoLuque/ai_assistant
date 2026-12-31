@@ -122,6 +122,10 @@ impl MemoryExtraction {
 }
 
 /// A single extraction rule that maps a regex pattern to an extraction type.
+///
+/// What it takes is the first group of the pattern, or all it matched if it has
+/// none. A fact with two groups is a subject and an object, and a preference with
+/// two is the first over the second.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractionRule {
     /// Human-readable name for this rule.
@@ -137,7 +141,8 @@ pub struct ExtractionRule {
 /// Automatic memory extractor that applies rules to conversational text.
 pub struct MemoryExtractor {
     config: ExtractionConfig,
-    rules: Vec<ExtractionRule>,
+    /// Each rule, with its pattern if it is one of the caller's.
+    rules: Vec<(ExtractionRule, Option<regex::Regex>)>,
 }
 
 impl MemoryExtractor {
@@ -204,12 +209,74 @@ impl MemoryExtractor {
                 confidence: 0.95,
             },
         ];
+        let rules = rules.into_iter().map(|rule| (rule, None)).collect();
         Self { config, rules }
     }
 
-    /// Add a custom extraction rule.
-    pub fn add_rule(&mut self, rule: ExtractionRule) {
-        self.rules.push(rule);
+    /// Add a custom extraction rule. A pattern that is not a regular expression is
+    /// an error, and the rule is not added.
+    pub fn add_rule(&mut self, rule: ExtractionRule) -> Result<(), regex::Error> {
+        // The built-in ones are not read from their pattern: they know Spanish too.
+        let built_in = Self::with_defaults()
+            .rules
+            .iter()
+            .any(|(known, _)| (&known.name, &known.pattern) == (&rule.name, &rule.pattern));
+        let pattern = if built_in {
+            None
+        } else {
+            Some(regex::Regex::new(&rule.pattern)?)
+        };
+        self.rules.push((rule, pattern));
+        Ok(())
+    }
+
+    /// What a rule of the caller's takes from the text.
+    fn apply_pattern(
+        rule: &ExtractionRule,
+        pattern: &regex::Regex,
+        text: &str,
+    ) -> Option<MemoryExtraction> {
+        let found = pattern.captures(text)?;
+        let group = |n: usize| found.get(n).map(|g| g.as_str().trim().to_string());
+        let first = group(1).or_else(|| group(0)).filter(|t| !t.is_empty())?;
+        let fact = |subject: String, predicate: &str, object: String| {
+            let now = chrono::Utc::now();
+            MemoryExtraction::NewFact {
+                fact: SemanticFact {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    subject,
+                    predicate: predicate.to_string(),
+                    object,
+                    confidence: rule.confidence,
+                    source_episodes: Vec::new(),
+                    created_at: now,
+                    last_confirmed: now,
+                },
+            }
+        };
+        let about_the_user = |attribute: &str, value: String| MemoryExtraction::EntityUpdate {
+            entity_name: "user".to_string(),
+            attribute: attribute.to_string(),
+            value,
+        };
+        Some(match &rule.extraction_type {
+            ExtractionRuleType::NamePattern => about_the_user("name", first),
+            ExtractionRuleType::EntityPattern => about_the_user(&rule.name, first),
+            ExtractionRuleType::PreferencePattern => MemoryExtraction::Preference {
+                key: format!("preference:{}", first.to_lowercase()),
+                value: match group(2) {
+                    Some(other) => format!("{first} over {other}"),
+                    None => first,
+                },
+            },
+            ExtractionRuleType::DatePattern => {
+                fact("date_reference".to_string(), "mentioned", first)
+            }
+            ExtractionRuleType::FactPattern => match group(2) {
+                Some(object) => fact(first, &rule.name, object),
+                None => fact("user".to_string(), "stated", first),
+            },
+        })
     }
 
     /// Return the number of rules currently loaded.
@@ -235,7 +302,7 @@ impl MemoryExtractor {
 
         let mut results: Vec<MemoryExtraction> = Vec::new();
 
-        for rule in &self.rules {
+        for (rule, pattern) in &self.rules {
             if rule.confidence < self.config.min_confidence {
                 continue;
             }
@@ -255,7 +322,11 @@ impl MemoryExtractor {
             }
 
             // Try to match the rule's regex pattern against the text
-            if let Some(extraction) = self.apply_rule(rule, text) {
+            let extraction = match pattern {
+                Some(pattern) => Self::apply_pattern(rule, pattern, text),
+                None => self.apply_rule(rule, text),
+            };
+            if let Some(extraction) = extraction {
                 if let Some(known) = results.iter_mut().find(|r| r.says_the_same(&extraction)) {
                     if let (
                         MemoryExtraction::NewFact { fact: known },
@@ -765,12 +836,14 @@ mod tests {
         };
         let mut extractor = MemoryExtractor::new(config);
         // Manually add the name rule so heuristic fallback works
-        extractor.add_rule(ExtractionRule {
-            name: "name_introduction".to_string(),
-            pattern: r"(?i)my name is (\w+)".to_string(),
-            extraction_type: ExtractionRuleType::NamePattern,
-            confidence: 0.9,
-        });
+        extractor
+            .add_rule(ExtractionRule {
+                name: "name_introduction".to_string(),
+                pattern: r"(?i)my name is (\w+)".to_string(),
+                extraction_type: ExtractionRuleType::NamePattern,
+                confidence: 0.9,
+            })
+            .unwrap();
         let failing = crate::llm_enhance::FailingMockLlm;
         let entities = extractor.extract_entities_with_llm("My name is Bob", Some(&failing));
         // Should fall back to heuristic (not crash), and find Bob via NamePattern

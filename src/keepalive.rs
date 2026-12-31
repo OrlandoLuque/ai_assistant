@@ -35,7 +35,8 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::http_client::{HttpClient, HttpRequest, UreqClient};
@@ -226,9 +227,10 @@ pub type EventCallback = Box<dyn Fn(KeepaliveEvent) + Send + Sync>;
 /// Keepalive manager
 pub struct KeepaliveManager {
     config: KeepaliveConfig,
-    connections: RwLock<HashMap<String, ConnectionInfo>>,
-    running: Arc<Mutex<bool>>,
-    callbacks: RwLock<Vec<EventCallback>>,
+    connections: Arc<RwLock<HashMap<String, ConnectionInfo>>>,
+    /// Which `start` is watching, and 0 when none is.
+    running: Arc<AtomicU64>,
+    callbacks: Arc<RwLock<Vec<EventCallback>>>,
 }
 
 impl KeepaliveManager {
@@ -236,9 +238,9 @@ impl KeepaliveManager {
     pub fn new(config: KeepaliveConfig) -> Self {
         Self {
             config,
-            connections: RwLock::new(HashMap::new()),
-            running: Arc::new(Mutex::new(false)),
-            callbacks: RwLock::new(Vec::new()),
+            connections: Arc::new(RwLock::new(HashMap::new())),
+            running: Arc::new(AtomicU64::new(0)),
+            callbacks: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
@@ -488,23 +490,81 @@ impl KeepaliveManager {
         beat(endpoint, self.config.heartbeat_timeout)
     }
 
-    /// Start the keepalive monitoring loop
+    /// Watch the registered connections in a thread until the handle is stopped or
+    /// dropped. Called again, the new watch takes the place of the one before.
+    ///
+    /// The ones in use get a heartbeat every `heartbeat_interval`. With
+    /// `auto_reconnect`, the others are tried every `reconnect_delay`, up to
+    /// `max_reconnect_attempts` times.
     pub fn start(&self) -> KeepaliveHandle {
-        let running = self.running.clone();
-        *running.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        static STARTS: AtomicU64 = AtomicU64::new(0);
+        let mine = STARTS.fetch_add(1, Ordering::Relaxed) + 1;
+        self.running.store(mine, Ordering::SeqCst);
+        let watched = Self {
+            config: self.config.clone(),
+            connections: self.connections.clone(),
+            running: self.running.clone(),
+            callbacks: self.callbacks.clone(),
+        };
+        std::thread::spawn(move || watched.watch(mine));
+        KeepaliveHandle {
+            running: self.running.clone(),
+            mine,
+        }
+    }
 
-        KeepaliveHandle { running }
+    fn watch(&self, mine: u64) {
+        let mut last: HashMap<String, Instant> = HashMap::new();
+        while self.running.load(Ordering::SeqCst) == mine {
+            for conn in self.all_connections() {
+                if self.running.load(Ordering::SeqCst) != mine {
+                    return;
+                }
+                let wait = if conn.state.is_usable() {
+                    self.config.heartbeat_interval
+                } else {
+                    self.config.reconnect_delay
+                };
+                let provider = conn.provider.as_str();
+                if last.get(provider).is_some_and(|at| at.elapsed() < wait) {
+                    continue;
+                }
+                if conn.state.is_usable() {
+                    self.heartbeat(provider);
+                } else if self.config.auto_reconnect && conn.state != ConnectionState::Closing {
+                    self.reconnect(provider);
+                }
+                last.insert(provider.to_string(), Instant::now());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// One attempt, unless there are none left.
+    fn reconnect(&self, provider: &str) {
+        if !self.attempt_reconnect(provider) {
+            return;
+        }
+        let answer = self.heartbeat(provider);
+        if answer.as_ref().is_some_and(|answer| answer.success) {
+            self.reset_reconnect_counter(provider);
+            self.mark_connected(provider);
+        } else if let Some(answer) = answer {
+            self.emit_event(KeepaliveEvent::ReconnectFailed {
+                provider: provider.to_string(),
+                reason: answer.error.unwrap_or_default(),
+            });
+        }
     }
 
     /// Stop the keepalive monitoring
     pub fn stop(&self) {
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        *running = false;
+        self.running.store(0, Ordering::SeqCst);
     }
 
     /// Check if monitoring is running
     pub fn is_running(&self) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner())
+        self.running.load(Ordering::SeqCst) != 0
     }
 }
 
@@ -516,19 +576,21 @@ impl Default for KeepaliveManager {
 
 /// Handle for stopping keepalive
 pub struct KeepaliveHandle {
-    running: Arc<Mutex<bool>>,
+    running: Arc<AtomicU64>,
+    mine: u64,
 }
 
 impl KeepaliveHandle {
-    /// Stop the keepalive monitoring
+    /// Stop the watch this handle started, and no later one.
     pub fn stop(&self) {
-        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        *running = false;
+        let _ = self
+            .running
+            .compare_exchange(self.mine, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// Check if still running
     pub fn is_running(&self) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner())
+        self.running.load(Ordering::SeqCst) == self.mine
     }
 }
 
@@ -691,6 +753,31 @@ mod tests {
         let info = manager.get_info("test").unwrap();
         assert_eq!(info.consecutive_failures, 0);
         assert!(info.last_latency.is_some());
+    }
+
+    #[test]
+    fn the_watch_contacts_what_is_registered() {
+        let server = crate::http_client::MockHttpServer::start();
+        for _ in 0..200 {
+            server.enqueue_text(200, "{}");
+        }
+        let quick = Duration::from_millis(1);
+        let config = KeepaliveConfig::default()
+            .with_heartbeat_interval(quick)
+            .with_reconnect_delay(quick);
+        let manager = KeepaliveManager::new(config);
+        manager.register("up", &server.url());
+        let watch = manager.start();
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until && server.request_count() < 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(server.request_count() >= 3);
+        assert_eq!(manager.get_state("up"), Some(ConnectionState::Connected));
+        // A later watch is not stopped by the handle of an earlier one.
+        let later = manager.start();
+        drop(watch);
+        assert!(later.is_running() && manager.is_running());
     }
 
     #[test]
