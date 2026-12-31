@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v589 (2026-12-31) - V705: las sondas de salud del cluster estaban en la documentacion y en ninguna ruta (0.2.672)
+
+`/health/ready`, `/health/live` y `/debug/cluster` no existian: una sonda apuntada ahi veia un 404. Ahora estan en `ai_cluster_node`.
+
+### Que cambia
+
+- `/butler/features` tampoco existia y sale de la documentacion.
+- El WebSocket hablaba distinto en los dos servidores. El de axum usa ahora los campos documentados: `data`, `done` y `message`.
+
+### Lo que NO es
+
+**Cambia**: un cliente que leyera `content` y `complete` en el servidor axum tiene que leer `data` y `done`.
+
+**Verificacion:** 2 mutaciones (`the_routes_of_a_cluster`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v588 (2026-12-31) - V704: el limite de peticiones de un modelo virtual no llegaba nunca (0.2.671)
 
 Sus filtros se construian en cada peticion, y el que cuenta empezaba de cero.

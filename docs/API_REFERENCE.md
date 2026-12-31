@@ -931,7 +931,7 @@ Sec-WebSocket-Version: 13
 {"type": "done"}
 ```
 
-The chunks are sent when the whole answer is ready; for the text as the model writes it use `POST /chat/stream`. If the model fails there is one frame, `{"type": "error", "message": "..."}`, and no `done`.
+On the axum server the chunks are sent as the model writes them, and `done` says the `model`. On the standard one they are sent when the whole answer is ready; for the text as the model writes it use `POST /chat/stream`. If the model fails there is one frame, `{"type": "error", "message": "..."}`, and no `done`.
 
 ### JavaScript Example
 
@@ -973,7 +973,7 @@ Also available at `/openapi.json`.
 
 ## Axum Server Endpoints (server-axum feature)
 
-The axum-based server provides the same endpoints as the standard server, plus additional cluster and tooling endpoints.
+It has the endpoints of the standard server except `/hardware`, `/benchmarks`, `/recommend-model` and the Ollama-compatible ones, and it does not send `X-Request-Id` nor `X-API-Version`: the name of a request is its trace (below). It adds virtual models, verification, research and the ones that follow.
 
 ### Swagger UI
 
@@ -983,35 +983,40 @@ GET /swagger-ui
 
 Interactive API documentation (requires `server-openapi` feature).
 
-### Cluster Debug (server-cluster feature)
+### Request Traces (distributed-network feature)
+
+```
+GET /v1/logs/traces
+GET /v1/logs/traces/{trace_id}?format=json&min_level=info
+```
+
+Every answer has an `x-trace-id` header: the one the request brought, if it is an identifier (letters, digits, `-`, `_` and `.`, up to 128), or a new one. The trace has the method, the route, the status and the time of each request, never its content. `format` is `json`, `text` or `csv`; `min_level` is `trace`, `debug`, `info`, `warn` or `error`. They are kept in memory: the last 100 traces, with 500 entries each.
+
+In a cluster the log of a trace is asked to every node, and `x-trace-silent-peers` says how many did not give theirs.
+
+### Cluster Debug (server-cluster feature, in `ai_cluster_node`)
 
 ```
 GET /debug/cluster
 ```
 
-Returns JSON with node ID, uptime, peers, ring state, CRDT sizes, sync lag.
+Returns JSON with the node ID, uptime, peers, ring state and published models.
 
-### Health Probes (server-cluster feature)
+### Health Probes (server-cluster feature, in `ai_cluster_node`)
 
 ```
 GET /health/ready
 ```
 
-Readiness probe: returns 200 if the node is synced and accepting traffic, 503 otherwise.
+Readiness probe: 200 if the node takes requests, and 503 with the reason if it is shutting down or overloaded.
 
 ```
 GET /health/live
 ```
 
-Liveness probe: returns 200 if the node process is alive.
+Liveness probe: 200 while the process answers.
 
-### Butler Feature Analysis (butler feature)
-
-```
-GET /butler/features
-```
-
-Returns a `FeatureFlagAnalysis` JSON with active flags, unnecessary flags, missing flags, and recommended compilation profile.
+With authentication on they need a key like the rest: add them to `exempt_paths` if your probe has none.
 
 ---
 

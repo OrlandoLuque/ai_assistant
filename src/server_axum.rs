@@ -954,6 +954,15 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
             .route("/v1/logs/traces/{trace_id}", get(get_trace_handler));
     }
 
+    // The routes of a node of a cluster, only where there is one
+    #[cfg(feature = "server-cluster")]
+    if state.cluster.is_some() {
+        app = app
+            .route("/health/ready", get(ready_handler))
+            .route("/health/live", get(live_handler))
+            .route("/debug/cluster", get(cluster_handler));
+    }
+
     // Swagger UI (behind server-openapi feature)
     #[cfg(feature = "server-openapi")]
     {
@@ -1990,9 +1999,12 @@ async fn ws_handler(State(state): State<AppState>, ws: WebSocketUpgrade) -> Resp
 ///
 /// ## Message format
 /// - Client → Server: `{"message":"Hello","system_prompt":"...","knowledge_context":"..."}`
-/// - Server → Client (token): `{"type":"chunk","content":"token"}`
-/// - Server → Client (done):  `{"type":"complete","model":"llama3"}`
-/// - Server → Client (error): `{"type":"error","error":"message"}`
+/// - Server → Client (token): `{"type":"chunk","data":"token"}`
+/// - Server → Client (done):  `{"type":"done","model":"llama3"}`
+/// - Server → Client (error): `{"type":"error","message":"why"}`
+///
+/// The same frames as the other server, so that a client of one is a client of
+/// both.
 async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
     while let Some(msg) = socket.recv().await {
         let msg = match msg {
@@ -2006,7 +2018,7 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                 let chat_req: ChatRequest = match serde_json::from_str(&text) {
                     Ok(r) => r,
                     Err(e) => {
-                        let err_json = serde_json::json!({"type": "error", "error": format!("Invalid JSON: {}", e)});
+                        let err_json = serde_json::json!({"type": "error", "message": format!("Invalid JSON: {}", e)});
                         let _ = socket
                             .send(WsMessage::Text(err_json.to_string().into()))
                             .await;
@@ -2020,7 +2032,7 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                     &chat_req.message,
                     [chat_req.knowledge_context.as_str()],
                 ) {
-                    let err_json = serde_json::json!({"type": "error", "error": why});
+                    let err_json = serde_json::json!({"type": "error", "message": why});
                     let _ = socket
                         .send(WsMessage::Text(err_json.to_string().into()))
                         .await;
@@ -2073,7 +2085,7 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                         StreamEvent::Token(token) => (answer.token(token), false),
                         StreamEvent::Done(text) => (answer.finish(&text), true),
                         StreamEvent::Error(e) => {
-                            let msg = serde_json::json!({"type": "error", "error": e});
+                            let msg = serde_json::json!({"type": "error", "message": e});
                             let sent = socket.send(WsMessage::Text(msg.to_string().into()));
                             had_error = sent.await.is_err();
                             break;
@@ -2083,14 +2095,14 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                     let mut frames: Vec<_> = tokens
                         .unwrap_or_default()
                         .into_iter()
-                        .map(|token| serde_json::json!({"type": "chunk", "content": token}))
+                        .map(|token| serde_json::json!({"type": "chunk", "data": token}))
                         .collect();
                     if stopped {
                         let why = "response withheld by content policy";
-                        frames.push(serde_json::json!({"type": "error", "error": why}));
+                        frames.push(serde_json::json!({"type": "error", "message": why}));
                     } else if ended {
                         let model = state.assistant.lock().await.config.selected_model.clone();
-                        frames.push(serde_json::json!({"type": "complete", "model": model}));
+                        frames.push(serde_json::json!({"type": "done", "model": model}));
                     }
                     for frame in frames {
                         let sent = socket.send(WsMessage::Text(frame.to_string().into()));
@@ -2385,6 +2397,37 @@ struct TraceQuery {
 #[cfg(feature = "distributed-network")]
 fn default_format() -> String {
     "json".to_string()
+}
+
+/// The cluster of this server; the routes that ask for it exist only with one.
+#[cfg(feature = "server-cluster")]
+fn cluster_of(state: &AppState) -> Result<&crate::cluster::ClusterManager, AppError> {
+    let none = || AppError::ServiceUnavailable("this server is not in a cluster".into());
+    state.cluster.as_deref().ok_or_else(none)
+}
+
+/// GET /health/ready — 200 if the node takes requests, and 503 if not, with why.
+#[cfg(feature = "server-cluster")]
+async fn ready_handler(State(state): State<AppState>) -> Result<Response, AppError> {
+    let info = cluster_of(&state)?.health().readiness_info();
+    let status = if info.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    Ok((status, Json(info)).into_response())
+}
+
+/// GET /health/live — 200 while the process answers.
+#[cfg(feature = "server-cluster")]
+async fn live_handler(State(state): State<AppState>) -> Result<Response, AppError> {
+    Ok(Json(cluster_of(&state)?.health().liveness_info()).into_response())
+}
+
+/// GET /debug/cluster — What this node knows of its cluster.
+#[cfg(feature = "server-cluster")]
+async fn cluster_handler(State(state): State<AppState>) -> Result<Response, AppError> {
+    Ok(Json(cluster_of(&state)?.debug_info().await).into_response())
 }
 
 /// GET /v1/logs/traces — The traces this node has now, the most recent first.
@@ -3324,6 +3367,43 @@ mod tests {
         assert_eq!(ai.conversation[0].content, "mine");
         assert_eq!(ai.config.selected_model, "house");
         assert!(!ai.adaptive_thinking.enabled);
+    }
+
+    #[cfg(feature = "server-cluster")]
+    #[test]
+    fn a_node_of_a_cluster_says_if_it_is_ready() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity");
+        crate::CertificateManager::load_or_create_with_ca(&identity, &identity).unwrap();
+        let cluster = crate::cluster::ClusterManager::new(crate::cluster::ClusterConfig {
+            node_id: "one".to_string(),
+            quic_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let cluster = Arc::new(cluster.unwrap());
+        let server = AxumServer::new(ServerConfig::default()).with_cluster(cluster.clone());
+        let app = build_router(server.state(), server.config());
+        let alone = AxumServer::new(ServerConfig::default());
+        let alone = build_router(alone.state(), alone.config());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ask = |app: &Router, path: &str| {
+            let request = axum::http::Request::get(path).body(Body::empty());
+            let answer = rt.block_on(app.clone().oneshot(request.unwrap())).unwrap();
+            let status = answer.status().as_u16();
+            let body = rt.block_on(axum::body::to_bytes(answer.into_body(), 1 << 20));
+            let body = serde_json::from_slice(&body.unwrap()).unwrap_or(serde_json::Value::Null);
+            (status, body)
+        };
+
+        assert_eq!(ask(&app, "/health/live").0, 200);
+        assert_eq!(ask(&app, "/debug/cluster").1["node_id"], "one");
+        cluster.health().start_drain();
+        let (status, info) = ask(&app, "/health/ready");
+        assert_eq!((status, info["draining"].as_bool()), (503, Some(true)));
+        // A server that is not in a cluster does not have them.
+        assert_eq!(ask(&alone, "/health/ready").0, 404);
     }
 
     #[cfg(feature = "distributed-network")]
@@ -4466,20 +4546,6 @@ mod tests {
     }
 
     // ── v31: WebSocket streaming format Tests ───────────────────────────
-
-    #[test]
-    fn test_ws_chunk_message_format() {
-        let msg = serde_json::json!({"type": "chunk", "content": "Hello"});
-        assert_eq!(msg["type"], "chunk");
-        assert_eq!(msg["content"], "Hello");
-    }
-
-    #[test]
-    fn test_ws_complete_message_format() {
-        let msg = serde_json::json!({"type": "complete", "model": "llama3:8b"});
-        assert_eq!(msg["type"], "complete");
-        assert_eq!(msg["model"], "llama3:8b");
-    }
 
     #[test]
     fn test_ws_error_message_format() {

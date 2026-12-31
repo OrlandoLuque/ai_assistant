@@ -1,0 +1,24 @@
+# Un nodo de un cluster dice si admite peticiones, y un servidor suelto no tiene esas rutas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_routes_of_a_cluster.toml
+
+features = "full,server-cluster"
+filter = "a_node_of_a_cluster_says"
+
+[[mutation]]
+id = "M1"
+file = "src/server_axum.rs"
+invariant = "el que se apaga no admite peticiones"
+before = '''    let status = if info.ready {'''
+after = '''    let status = if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server_axum.rs"
+invariant = "solo donde hay cluster"
+before = '''    if state.cluster.is_some() {
+        app = app'''
+after = '''    if true {
+        app = app'''
+occurrences = 1
