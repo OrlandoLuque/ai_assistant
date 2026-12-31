@@ -1,0 +1,19 @@
+# Un numero que llega a trozos se mira hasta el final.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/numbers_in_pieces.toml
+
+features = "full,constrained-decoding"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/constrained_decoding.rs"
+invariant = "completo no es terminado"
+before = '''                self.completed = false;
+            }
+            if self.errored'''
+after = '''                return ValidationState::Complete;
+            }
+            if self.errored'''
+occurrences = 1
+filter = "a_number_that_arrives"

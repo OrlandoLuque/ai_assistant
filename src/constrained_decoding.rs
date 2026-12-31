@@ -1495,9 +1495,22 @@ mod inner {
         }
 
         /// Feed a token (a string fragment) into the validator.
+        ///
+        /// `Complete` says that what has arrived is a whole value. A number can still
+        /// go on: after `4` it is complete, and `2` or `x` are looked at too.
         pub fn feed_token(&mut self, token: &str) -> ValidationState {
             if self.completed {
-                return ValidationState::Complete;
+                let is_number = self
+                    .buffer
+                    .trim_start()
+                    .starts_with(|c: char| c == '-' || c.is_ascii_digit());
+                if !is_number || token.trim().is_empty() {
+                    if is_number {
+                        self.buffer.push_str(token);
+                    }
+                    return ValidationState::Complete;
+                }
+                self.completed = false;
             }
             if self.errored {
                 return ValidationState::Invalid {
@@ -2810,6 +2823,20 @@ mod inner {
                 matches!(state, ValidationState::Invalid { .. }),
                 "decimals should be invalid for integer type, got {:?}",
                 state
+            );
+        }
+
+        #[test]
+        fn a_number_that_arrives_in_pieces_is_looked_at_to_the_end() {
+            let schema = serde_json::json!({ "type": "integer" });
+            let mut validator = StreamingValidator::new(schema);
+            for piece in ["4", "2", " "] {
+                assert_eq!(validator.feed_token(piece), ValidationState::Complete);
+            }
+            let wrong = validator.feed_token("x");
+            assert!(
+                matches!(wrong, ValidationState::Invalid { .. }),
+                "{wrong:?}"
             );
         }
     }

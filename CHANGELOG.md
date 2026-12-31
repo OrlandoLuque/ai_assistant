@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v603 (2026-12-31) - V719: quitar los modelos privados de un automata dejaba las flechas apuntando a otro sitio (0.2.686)
+
+Los estados se identifican por su posicion, y al quitar uno los demas se movian.
+
+### Que cambia
+
+- Se renumeran, y las transiciones con ellos.
+- Un numero que llega a trozos se valida hasta el final: tras el primer digito se daba por bueno lo que viniera.
+
+**Verificacion:** 1 mutaciones (`numbers_in_pieces`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v602 (2026-12-31) - V718: las herramientas de git recibian todas las claves del entorno (0.2.685)
 
 Un repositorio puede hacer que git ejecute un programa, que las heredaba.

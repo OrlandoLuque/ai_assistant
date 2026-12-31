@@ -1101,7 +1101,9 @@ pub struct NfaStateMerger;
 
 #[cfg(feature = "distributed")]
 impl NfaStateMerger {
-    /// Extract the current NFA state for distribution.
+    /// Extract the current NFA state for distribution, with the name of every
+    /// model in it. To keep some to this node, use
+    /// [`extract_state_filtered`](Self::extract_state_filtered).
     pub fn extract_state(nfa: &NfaRouter, node_id: &str) -> DistributedNfaState {
         DistributedNfaState {
             node_id: node_id.to_string(),
@@ -1133,15 +1135,34 @@ impl NfaStateMerger {
             .map(|s| s.id)
             .collect();
 
-        // Remove transitions that lead to private accepting states
-        snapshot
+        // The identifier of a state is its place in the list, so those that stay
+        // move up, and what points to them with them
+        let mut moved = HashMap::new();
+        snapshot.states.retain_mut(|state| {
+            let stays = !private_state_ids.contains(&state.id);
+            if stays {
+                let place = moved.len();
+                moved.insert(state.id, place);
+                state.id = place;
+            }
+            stays
+        });
+        snapshot.transitions = snapshot
             .transitions
-            .retain(|t| !private_state_ids.contains(&t.to));
-
-        // Remove private accepting states themselves
-        snapshot
-            .states
-            .retain(|s| !private_state_ids.contains(&s.id));
+            .into_iter()
+            .filter_map(|t| {
+                Some(NfaTransition {
+                    from: *moved.get(&t.from)?,
+                    to: *moved.get(&t.to)?,
+                    symbol: t.symbol,
+                })
+            })
+            .collect();
+        snapshot.start_states = snapshot
+            .start_states
+            .iter()
+            .filter_map(|id| moved.get(id).copied())
+            .collect();
 
         DistributedNfaState {
             node_id: node_id.to_string(),
@@ -2641,6 +2662,30 @@ mod tests {
                     .as_ref()
                     .map_or(true, |a| a != "private-arm")
             }));
+        }
+
+        #[test]
+        fn what_is_left_without_the_private_models_still_routes() {
+            let domain = |d: &str| NfaSymbol::Domain(d.to_string());
+            let mut nfa = NfaRouter::new();
+            let start = nfa.add_state("start", None, 0);
+            let secret = nfa.add_state("private", Some("secret"), 10);
+            let open = nfa.add_state("public", Some("open"), 10);
+            nfa.add_transition(start, domain("math"), secret);
+            nfa.add_transition(start, domain("coding"), open);
+            let private = HashSet::from(["secret".to_string()]);
+            let state = NfaStateMerger::extract_state_filtered(&nfa, "n", &private);
+            for (place, kept) in state.nfa.states.iter().enumerate() {
+                assert_eq!(kept.id, place);
+            }
+            let to: Vec<_> = state.nfa.transitions.iter().map(|t| t.to).collect();
+            assert_eq!(to, [1]);
+            assert_eq!(state.nfa.states[1].accepting_arm.as_deref(), Some("open"));
+            // Another node can join it to its own without a state that is not there
+            let mut other = NfaRouter::new();
+            other.add_state("start", None, 0);
+            NfaStateMerger::merge_into_router(&mut other, &state).unwrap();
+            assert!(other.transitions.iter().all(|t| t.to < other.states.len()));
         }
 
         #[test]
