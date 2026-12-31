@@ -3596,7 +3596,7 @@ for event in node.poll_events() {
 
 ### Distributed Vector Search
 
-`distributed_search` asks every peer and merges the answers. A `NetworkNode` has no vector database behind it, so today every peer answers with an empty list unless your application handles the `VectorSearch` message.
+`distributed_search` asks every peer and merges the answers. The vectors belong to your program, not to the node, so each node says with `set_answers` what it answers. One that has not said it is left out of the search, with a line in the log; `distributed_search_reporting` tells you which.
 
 ```rust
 use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
@@ -3612,13 +3612,17 @@ let local_db = InMemoryVectorDb::new(VectorDbConfig::default()); // 384 dimensio
 let mut distributed_db = DistributedVectorDb::new(local_db, network_node.clone());
 distributed_db.insert("doc1", vec![0.1_f32; 384], serde_json::json!({ "source": "doc1.md" }))?;
 
-// Searches the local database, asks every connected peer and merges by score. A
-// `NetworkNode` has no vector database to look in and answers with an empty list,
-// so what comes back is what this node holds
+// Searches the local database, asks every connected peer and merges by score.
+// This node has no peers here, so what comes back is what it holds
 let query_vector = vec![0.1_f32; 384];
 let results = distributed_db.distributed_search(&query_vector, 10)?;
 assert_eq!(results.len(), 1);
 assert_eq!(results[0].id, "doc1");
+
+// And this is how it answers when a peer is the one that searches
+let distributed_db = Arc::new(distributed_db);
+let db = Arc::downgrade(&distributed_db); // it has the node inside: an `Arc` would keep both for ever
+network_node.set_answers(move |_peer, question| db.upgrade()?.answer(question));
 ```
 
 ---
@@ -12039,7 +12043,9 @@ Each log entry contains:
 ### LogCollector
 The `LogCollector` buffers log entries from all nodes and provides:
 - `add_entry()` — add a local log entry
-- `merge_remote_logs()` — incorporate logs returned by remote nodes
+- `ask_peers(&network, trace_id)` — ask every connected node for its part of a trace and merge it; gives the ones that did not answer
+- `answer()` — what a node replies when it is asked; put it in `NetworkNode::set_answers`
+- `merge_remote_logs()` — incorporate logs that came some other way
 - `get_unified_log()` — returns all entries for a trace, sorted by timestamp
 - `export_trace(trace_id, ExportFormat::Json | Text | Csv)` — export in multiple formats
 - Eviction by count when the configured limits are reached. Retention by time is not automatic: call `cleanup_expired()` yourself

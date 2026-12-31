@@ -1433,49 +1433,61 @@ impl<V: VectorDb> DistributedVectorDb<V> {
 
     /// Search across all cluster nodes, merging results by score.
     ///
-    /// Sends `VectorSearch` messages to all connected peers, collects their
-    /// responses, and merges them with local results. Returns the top `limit`
-    /// results sorted by descending score.
+    /// A peer that does not answer is left out, with a line in the log. With
+    /// [`Self::distributed_search_reporting`] you know which one, and why.
     pub fn distributed_search(
         &self,
         query: &[f32],
         limit: usize,
     ) -> AiResult<Vec<VectorSearchResult>> {
-        // Local search first
-        let mut all_results = self.local.search(query, limit, None)?;
+        let (found, silent) = self.distributed_search_reporting(query, limit)?;
+        for (peer, why) in silent {
+            log::warn!("the vectors of peer {peer} are not in this search: {why}");
+        }
+        Ok(found)
+    }
 
-        // Query peers
-        let peers = self.network.peers();
+    /// Like [`Self::distributed_search`], and also the peers whose vectors are
+    /// not in the result. A peer answers if its program has called
+    /// `NetworkNode::set_answers` with [`Self::answer`].
+    ///
+    /// What several nodes have comes once, with its best score.
+    pub fn distributed_search_reporting(
+        &self,
+        query: &[f32],
+        limit: usize,
+    ) -> AiResult<(
+        Vec<VectorSearchResult>,
+        Vec<(crate::distributed::NodeId, String)>,
+    )> {
+        use crate::distributed::NodeMessage;
+        let mut all_results = self.local.search(query, limit, None)?;
+        let mut silent = Vec::new();
         let request_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_micros() as u64;
 
-        for (peer_id, _, _) in &peers {
-            let msg = crate::distributed::NodeMessage::VectorSearch {
+        for (peer_id, _, _) in self.network.peers() {
+            let msg = NodeMessage::VectorSearch {
                 query: query.to_vec(),
                 limit,
                 request_id,
             };
-
-            match self.network.request(peer_id, msg) {
-                Ok(crate::distributed::NodeMessage::VectorSearchResponse { results, .. }) => {
-                    for (id, score, metadata) in results {
-                        let meta: serde_json::Value = metadata
-                            .into_iter()
-                            .map(|(k, v)| (k, serde_json::Value::String(v)))
-                            .collect::<serde_json::Map<String, serde_json::Value>>()
-                            .into();
-
-                        all_results.push(VectorSearchResult {
+            match self.network.request(&peer_id, msg) {
+                Ok(NodeMessage::VectorSearchResponse { results, .. }) => {
+                    all_results.extend(results.into_iter().map(|(id, score, metadata)| {
+                        VectorSearchResult {
                             id,
                             score,
-                            metadata: meta,
+                            metadata: serde_json::json!(metadata),
                             vector: None,
-                        });
-                    }
+                        }
+                    }));
                 }
-                _ => {} // Skip failed peers
+                Ok(NodeMessage::NotServed { reason, .. }) => silent.push((peer_id, reason)),
+                Ok(_) => silent.push((peer_id, "it answered something else".to_string())),
+                Err(e) => silent.push((peer_id, e)),
             }
         }
 
@@ -1485,12 +1497,57 @@ impl<V: VectorDb> DistributedVectorDb<V> {
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let mut seen = std::collections::HashSet::new();
+        all_results.retain(|r| seen.insert(r.id.clone()));
         all_results.truncate(limit);
 
-        Ok(all_results)
+        Ok((all_results, silent))
+    }
+
+    /// The answer to a [`VectorSearch`](crate::distributed::NodeMessage::VectorSearch)
+    /// of a peer, from the vectors of this node, for `NetworkNode::set_answers`.
+    /// `None` if it asks for something else or the search fails.
+    ///
+    /// The metadata travels as text: `{"page": 7}` arrives as `{"page": "7"}`.
+    pub fn answer(
+        &self,
+        question: &crate::distributed::NodeMessage,
+    ) -> Option<crate::distributed::NodeMessage> {
+        use crate::distributed::NodeMessage;
+        let NodeMessage::VectorSearch {
+            query,
+            limit,
+            request_id,
+        } = question
+        else {
+            return None;
+        };
+        let found = match self.local.search(query, *limit, None) {
+            Ok(found) => found,
+            Err(e) => {
+                log::warn!("the search a peer asked for has failed: {e}");
+                return None;
+            }
+        };
+        let as_text = |value: &serde_json::Value| match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        let results = found.into_iter().map(|r| {
+            let about = r.metadata.as_object().into_iter().flatten();
+            let about = about.map(|(k, v)| (k.clone(), as_text(v))).collect();
+            (r.id, r.score, about)
+        });
+        Some(NodeMessage::VectorSearchResponse {
+            results: results.collect(),
+            request_id: *request_id,
+        })
     }
 
     /// Replicate a specific vector to the nodes responsible for its key.
+    ///
+    /// It is a copy to keep: it goes to their store, under `vector:<id>`, and not
+    /// to their vector database, so a search does not find it there.
     ///
     /// Returns the number of nodes the vector was sent to.
     pub fn replicate_vector(&self, id: &str) -> AiResult<usize> {

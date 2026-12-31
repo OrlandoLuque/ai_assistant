@@ -1,0 +1,75 @@
+# Un nodo contesta lo que sabe, dice lo que no contesta, y una tarea cancelada no da resultado.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/network_answers.toml
+
+features = "full,distributed-network"
+filter = "distributed_network"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_network.rs"
+invariant = "se pregunta al programa"
+before = '''let answer = answers.and_then(|answer| answer(&peer_id, &question));'''
+after = '''let answer: Option<NodeMessage> = answers.and(None);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_network.rs"
+invariant = "una tarea cancelada no da resultado"
+before = '''                        done.filter(|_| !cancelled())'''
+after = '''                        done'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/distributed_network.rs"
+invariant = "se cancela el trabajo que se dice y no otro"
+before = '''doing.iter().filter(|(job, _)| job == job_id)'''
+after = '''doing.iter().filter(|(job, _)| job != job_id)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_network.rs"
+invariant = "una peticion no para el nodo"
+before = '''                tokio::spawn(async move {
+                    let _ = reply.send(asked.await);
+                });'''
+after = '''                let _ = reply.send(asked.await);'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/distributed_log.rs"
+invariant = "sin permiso no se comparten"
+before = '''        if !self.config.share_logs {
+            return None;
+        }
+        let mut entries'''
+after = '''        let mut entries'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/distributed_log.rs"
+invariant = "lo que ya esta no se repite"
+before = '''            if !entries.iter().any(same) {'''
+after = '''            if true || !entries.iter().any(same) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/vector_db.rs"
+invariant = "quien no contesta se dice"
+before = '''Ok(NodeMessage::NotServed { reason, .. }) => silent.push((peer_id, reason)),'''
+after = '''Ok(NodeMessage::NotServed { .. }) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/vector_db.rs"
+invariant = "lo que tienen dos sale una vez"
+before = '''all_results.retain(|r| seen.insert(r.id.clone()));'''
+after = '''all_results.retain(|r| seen.insert(r.id.clone()) || true);'''
+occurrences = 1

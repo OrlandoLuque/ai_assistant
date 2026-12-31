@@ -415,14 +415,87 @@ impl LogCollector {
         Some(filtered)
     }
 
-    /// Merge log entries received from a remote node.
+    /// The answer to a [`LogRequest`](crate::distributed::NodeMessage::LogRequest)
+    /// of a peer, for `NetworkNode::set_answers`. `None` if it asks for something
+    /// else, or if `share_logs` is off.
+    pub fn answer(
+        &self,
+        question: &crate::distributed::NodeMessage,
+    ) -> Option<crate::distributed::NodeMessage> {
+        let crate::distributed::NodeMessage::LogRequest {
+            trace_id,
+            since_ms,
+            max_entries,
+            min_level,
+        } = question
+        else {
+            return None;
+        };
+        if !self.config.share_logs {
+            return None;
+        }
+        let mut entries: Vec<DistributedLogEntry> = self
+            .get_trace_logs(trace_id)
+            .into_iter()
+            .filter(|e| e.level as u8 >= *min_level)
+            .filter(|e| since_ms.is_none_or(|since| e.timestamp_ms >= since))
+            .cloned()
+            .collect();
+        // The last ones, if they do not all fit.
+        if *max_entries > 0 && entries.len() > *max_entries {
+            entries.drain(..entries.len() - max_entries);
+        }
+        Some(crate::distributed::NodeMessage::LogResponse {
+            trace_id: trace_id.clone(),
+            entries,
+        })
+    }
+
+    /// Ask every connected peer for its part of a trace and merge it here. Gives
+    /// the peers that did not answer, and why: without them it is not whole.
+    pub fn ask_peers(
+        &mut self,
+        network: &crate::distributed_network::NetworkNode,
+        trace_id: &str,
+    ) -> Vec<(crate::distributed::NodeId, String)> {
+        use crate::distributed::NodeMessage;
+        let mut silent = Vec::new();
+        for (peer, _, _) in network.peers() {
+            let question = NodeMessage::LogRequest {
+                trace_id: trace_id.to_string(),
+                since_ms: None,
+                max_entries: self.config.max_entries_per_trace,
+                min_level: self.config.min_level as u8,
+            };
+            match network.request(&peer, question) {
+                Ok(NodeMessage::LogResponse { entries, .. }) => {
+                    self.merge_remote_logs(trace_id, entries);
+                }
+                Ok(NodeMessage::NotServed { reason, .. }) => silent.push((peer, reason)),
+                Ok(_) => silent.push((peer, "it answered something else".to_string())),
+                Err(e) => silent.push((peer, e)),
+            }
+        }
+        silent
+    }
+
+    /// Merge log entries received from a remote node. One that is already here
+    /// is not repeated.
     pub fn merge_remote_logs(&mut self, trace_id: &str, remote_logs: Vec<DistributedLogEntry>) {
         if !self.config.enabled || remote_logs.is_empty() {
             return;
         }
 
         let entries = self.entries.entry(trace_id.to_string()).or_default();
-        entries.extend(remote_logs);
+        for new in remote_logs {
+            let same = |old: &DistributedLogEntry| {
+                (&old.node_id, &old.span_id, old.timestamp_ms, &old.message)
+                    == (&new.node_id, &new.span_id, new.timestamp_ms, &new.message)
+            };
+            if !entries.iter().any(same) {
+                entries.push(new);
+            }
+        }
 
         // Sort by timestamp after merge
         entries.sort_by_key(|e| e.timestamp_ms);

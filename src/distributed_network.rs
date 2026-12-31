@@ -19,7 +19,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -333,6 +334,10 @@ impl EventSender {
 /// started, so registering more never waits for it.
 type SharedWorkers = Arc<RwLock<Arc<MapWorkerRegistry>>>;
 
+/// What the program answers for its node: it is told who asks, and what.
+type Answers = dyn Fn(&NodeId, &NodeMessage) -> Option<NodeMessage> + Send + Sync;
+type SharedAnswers = Arc<RwLock<Option<Arc<Answers>>>>;
+
 /// Internal commands sent to the async event loop.
 enum NetworkCommand {
     /// Connect to a peer at the given address.
@@ -448,6 +453,8 @@ pub struct NetworkNode {
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
     /// The jobs this node maps and reduces for its peers.
     map_workers: SharedWorkers,
+    /// What it answers about vectors and logs.
+    answers: SharedAnswers,
     /// When the node was started.
     started_at: Instant,
     /// Total messages sent counter.
@@ -720,6 +727,7 @@ impl NetworkNode {
         };
 
         let map_workers = SharedWorkers::default();
+        let answers = SharedAnswers::default();
 
         // Start event loop
         let event_loop = EventLoop {
@@ -733,6 +741,7 @@ impl NetworkNode {
             merkle: merkle.clone(),
             join_tokens: join_tokens.clone(),
             map_workers: map_workers.clone(),
+            answers: answers.clone(),
             connections: HashMap::new(),
             config: config.clone(),
             messages_sent: messages_sent.clone(),
@@ -772,6 +781,7 @@ impl NetworkNode {
             merkle,
             join_tokens,
             map_workers,
+            answers,
             started_at: Instant::now(),
             messages_sent,
             messages_received,
@@ -794,6 +804,22 @@ impl NetworkNode {
     /// called every task is answered with [`NodeMessage::TaskRefused`].
     pub fn set_map_workers(&self, workers: MapWorkerRegistry) {
         *self.map_workers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(workers);
+    }
+
+    /// What this node answers to a [`NodeMessage::VectorSearch`] or a
+    /// [`NodeMessage::LogRequest`] of a peer: the vectors and the logs are of
+    /// your program, not of the node. `DistributedVectorDb::answer` and
+    /// `LogCollector::answer` make the reply.
+    ///
+    /// Until it is called, and to what `answer` gives `None`, the reply is
+    /// [`NodeMessage::NotServed`]. If what it holds has this node inside, as a
+    /// `DistributedVectorDb` does, give it a [`Weak`]: with an `Arc` neither would
+    /// ever be dropped.
+    pub fn set_answers<F>(&self, answer: F)
+    where
+        F: Fn(&NodeId, &NodeMessage) -> Option<NodeMessage> + Send + Sync + 'static,
+    {
+        *self.answers.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(answer));
     }
 
     /// Run a job on this node and the peers it is connected to.
@@ -1143,6 +1169,7 @@ struct Link {
     storage: Arc<RwLock<MeshStore>>,
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
     map_workers: SharedWorkers,
+    answers: SharedAnswers,
     config_join_token: Option<String>,
     messages_received: Arc<std::sync::atomic::AtomicU64>,
     message_timeout: Duration,
@@ -1187,6 +1214,18 @@ fn run_task(workers: &MapWorkerRegistry, task: &NodeMessage) -> NodeMessage {
     })
 }
 
+fn not_served(question: &NodeMessage, reason: &str) -> NodeMessage {
+    let what = match question {
+        NodeMessage::VectorSearch { .. } => "vector search",
+        NodeMessage::LogRequest { .. } => "logs",
+        _ => "this message",
+    };
+    NodeMessage::NotServed {
+        what: what.to_string(),
+        reason: reason.to_string(),
+    }
+}
+
 /// The async event loop that runs in the background tokio runtime.
 struct EventLoop {
     node_id: NodeId,
@@ -1199,6 +1238,7 @@ struct EventLoop {
     merkle: Arc<RwLock<AntiEntropySync>>,
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
     map_workers: SharedWorkers,
+    answers: SharedAnswers,
     connections: HashMap<NodeId, quinn::Connection>,
     config: NetworkConfig,
     messages_sent: Arc<std::sync::atomic::AtomicU64>,
@@ -1220,6 +1260,7 @@ impl EventLoop {
             storage: self.storage.clone(),
             join_tokens: self.join_tokens.clone(),
             map_workers: self.map_workers.clone(),
+            answers: self.answers.clone(),
             config_join_token: self.config.join_token.clone(),
             messages_received: self.messages_received.clone(),
             message_timeout: self.config.message_timeout,
@@ -1323,8 +1364,13 @@ impl EventLoop {
                 let _ = self.send_to_peer(&peer_id, &msg).await;
             }
             NetworkCommand::Request(peer_id, msg, reply) => {
-                let result = self.request_from_peer(&peer_id, msg).await;
-                let _ = reply.send(result);
+                // In a task of its own: the peer may take as long as
+                // `message_timeout`, and meanwhile this node answers, beats and
+                // asks others.
+                let asked = self.ask(&peer_id, msg);
+                tokio::spawn(async move {
+                    let _ = reply.send(asked.await);
+                });
             }
             NetworkCommand::Store(key, value, ttl, reply) => {
                 let result = self.handle_store(&key, value, ttl, &link.event_tx).await;
@@ -1498,7 +1544,7 @@ impl EventLoop {
     /// - Sync messages trigger anti-entropy data exchange
     /// - Peer exchange returns the known peer list
     /// - Join requests validate tokens
-    /// - Vector search returns empty results (VectorDb lives at a higher layer)
+    /// - Vectors and logs are for `Link::listen`, with what the program answers
     fn process_message(
         msg: &NodeMessage,
         self_node_id: NodeId,
@@ -1736,8 +1782,7 @@ impl EventLoop {
 
             // --- Task Cancellation ---
             NodeMessage::CancelTask { job_id, .. } => {
-                // Acknowledge cancellation. The application layer should check
-                // MapReduceJob::is_cancelled() and stop processing.
+                // `Link::listen` has already told the tasks.
                 Some(NodeMessage::CancelAck {
                     job_id: job_id.clone(),
                     node_id: self_node_id.0.to_vec(),
@@ -1746,15 +1791,10 @@ impl EventLoop {
             NodeMessage::CancelAck { .. } => None, // Informational only
 
             // --- Vector DB ---
-            NodeMessage::VectorSearch { request_id, .. } => {
-                // VectorDb lives at a higher layer. Return empty results here;
-                // the MessageReceived event allows the application to handle
-                // vector queries with access to the actual VectorDb instance.
-                Some(NodeMessage::VectorSearchResponse {
-                    results: Vec::new(),
-                    request_id: *request_id,
-                })
+            NodeMessage::VectorSearch { .. } | NodeMessage::LogRequest { .. } => {
+                Some(not_served(msg, "nobody answers it here"))
             }
+            NodeMessage::NotServed { .. } => None,
             NodeMessage::VectorSearchResponse { .. } => None,
 
             // Cache invalidation
@@ -1769,16 +1809,6 @@ impl EventLoop {
             }
             NodeMessage::InvalidateAck { .. } => None,
 
-            // Log correlation: handled at application layer via MessageReceived event.
-            // The LogCollector lives outside the event loop; the application matches
-            // LogRequest and returns logs from its collector.
-            NodeMessage::LogRequest { trace_id, .. } => {
-                // Return empty response; application layer fills from LogCollector
-                Some(NodeMessage::LogResponse {
-                    trace_id: trace_id.clone(),
-                    entries: Vec::new(),
-                })
-            }
             NodeMessage::LogResponse { .. } => None,
         }
     }
@@ -1862,29 +1892,37 @@ impl EventLoop {
         peer_id: &NodeId,
         msg: NodeMessage,
     ) -> Result<NodeMessage, String> {
-        let connection = self
-            .connections
-            .get(peer_id)
-            .ok_or_else(|| format!("Not connected to peer {}", peer_id))?
-            .clone();
+        self.ask(peer_id, msg).await
+    }
 
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|e| format!("Failed to open stream to {}: {}", peer_id, e))?;
-
-        Self::write_message(&mut send, &msg).await?;
-        self.messages_sent
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
+    /// The same, for whoever does not want to keep the node waiting.
+    fn ask(
+        &self,
+        peer_id: &NodeId,
+        msg: NodeMessage,
+    ) -> impl std::future::Future<Output = Result<NodeMessage, String>> + Send + 'static {
+        let peer_id = *peer_id;
+        let connection = self.connections.get(&peer_id).cloned();
         let timeout = self.config.message_timeout;
-        let response = tokio::time::timeout(timeout, Self::read_message(&mut recv))
-            .await
-            .map_err(|_| format!("Request to {} timed out", peer_id))?;
+        let sent = self.messages_sent.clone();
+        let received = self.messages_received.clone();
+        async move {
+            let connection =
+                connection.ok_or_else(|| format!("Not connected to peer {}", peer_id))?;
+            let (mut send, mut recv) = connection
+                .open_bi()
+                .await
+                .map_err(|e| format!("Failed to open stream to {}: {}", peer_id, e))?;
 
-        self.messages_received
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        response
+            Self::write_message(&mut send, &msg).await?;
+            sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            let response = tokio::time::timeout(timeout, Self::read_message(&mut recv))
+                .await
+                .map_err(|_| format!("Request to {} timed out", peer_id))?;
+            received.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            response
+        }
     }
 
     /// Handle a Store command: store locally and replicate.
@@ -2647,6 +2685,9 @@ impl Link {
 
     /// Read and answer what the peer sends until the connection closes.
     async fn listen(&self, connection: quinn::Connection, peer_id: NodeId) {
+        // The tasks being done for this peer, with what tells each to stop. One
+        // that has ended has dropped its half.
+        let mut doing: Vec<(String, Weak<AtomicBool>)> = Vec::new();
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let msg = match EventLoop::read_message(&mut recv).await {
                 Ok(msg) => msg,
@@ -2675,6 +2716,37 @@ impl Link {
                 }
             }
 
+            if let NodeMessage::VectorSearch { .. } | NodeMessage::LogRequest { .. } = &msg {
+                let answers = self
+                    .answers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let question = msg.clone();
+                tokio::spawn(async move {
+                    let said = tokio::task::spawn_blocking(move || {
+                        let answer = answers.and_then(|answer| answer(&peer_id, &question));
+                        answer.unwrap_or_else(|| not_served(&question, "nobody answers it here"))
+                    });
+                    let reply = said.await.unwrap_or_else(|_| NodeMessage::NotServed {
+                        what: "this message".to_string(),
+                        reason: "the function that answers failed".to_string(),
+                    });
+                    let _ = EventLoop::write_message(&mut send, &reply).await;
+                });
+                self.event_tx
+                    .emit(NetworkEvent::MessageReceived(peer_id, msg));
+                continue;
+            }
+
+            if let NodeMessage::CancelTask { job_id, .. } = &msg {
+                for (_, stop) in doing.iter().filter(|(job, _)| job == job_id) {
+                    if let Some(stop) = stop.upgrade() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+
             if let NodeMessage::MapTask { job_id, .. } | NodeMessage::ReduceTask { job_id, .. } =
                 &msg
             {
@@ -2682,9 +2754,24 @@ impl Link {
                 let workers =
                     Arc::clone(&self.map_workers.read().unwrap_or_else(|e| e.into_inner()));
                 let (task, job_id) = (msg.clone(), job_id.clone());
+                let stop = Arc::new(AtomicBool::new(false));
+                doing.retain(|(_, stop)| stop.strong_count() > 0);
+                doing.push((job_id.clone(), Arc::downgrade(&stop)));
                 tokio::spawn(async move {
-                    let done = tokio::task::spawn_blocking(move || run_task(&workers, &task));
-                    let reply = done.await.unwrap_or_else(|_| NodeMessage::TaskRefused {
+                    let done = tokio::task::spawn_blocking(move || {
+                        // Before starting, if it was waiting for its turn, and
+                        // after: the function itself cannot be interrupted.
+                        let cancelled = || stop.load(Ordering::Relaxed);
+                        let done = (!cancelled()).then(|| run_task(&workers, &task));
+                        done.filter(|_| !cancelled())
+                    });
+                    let done = done.await.map(|done| {
+                        done.unwrap_or_else(|| NodeMessage::TaskRefused {
+                            job_id: job_id.clone(),
+                            reason: "cancelled".to_string(),
+                        })
+                    });
+                    let reply = done.unwrap_or_else(|_| NodeMessage::TaskRefused {
                         job_id,
                         reason: "the function of the job failed".to_string(),
                     });
@@ -3506,6 +3593,112 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_task_gives_no_result_and_a_later_one_does() {
+        let ([a, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (at_the_gate, started) = (gate.clone(), Arc::new(AtomicBool::new(false)));
+        let begun = started.clone();
+        let mut workers = MapWorkerRegistry::new();
+        workers.register_map(
+            "slow",
+            Arc::new(move |_: &DataChunk| {
+                begun.store(true, Ordering::SeqCst);
+                let open = at_the_gate.0.lock().unwrap();
+                drop(at_the_gate.1.wait_while(open, |open| !*open).unwrap());
+                vec![]
+            }),
+        );
+        b.set_map_workers(workers);
+        a.connect(b.local_addr()).unwrap();
+        let task = || NodeMessage::MapTask {
+            job_id: "slow".to_string(),
+            chunk_id: "c".to_string(),
+            data: vec![],
+        };
+        std::thread::scope(|scope| {
+            let asked = scope.spawn(|| a.request(&b.node_id(), task()));
+            eventually("it has started", || started.load(Ordering::SeqCst));
+            // It is answered while the other request waits.
+            let cancel = NodeMessage::CancelTask {
+                job_id: "slow".to_string(),
+                reason: "no longer needed".to_string(),
+            };
+            let said = a.request(&b.node_id(), cancel).unwrap();
+            assert!(matches!(said, NodeMessage::CancelAck { .. }), "{said:?}");
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+            let said = asked.join().unwrap().unwrap();
+            let NodeMessage::TaskRefused { reason, .. } = said else {
+                panic!("{said:?}");
+            };
+            assert_eq!(reason, "cancelled");
+        });
+        let said = a.request(&b.node_id(), task()).unwrap();
+        assert!(matches!(said, NodeMessage::MapResult { .. }), "{said:?}");
+    }
+
+    #[test]
+    fn a_trace_is_put_together_with_the_logs_of_the_peers() {
+        use crate::distributed_log::{LogCollector, LogCollectorConfig, LogLevel};
+        let ([a, b, private], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        for (node, config) in [
+            (&b, LogCollectorConfig::default()),
+            (
+                &private,
+                LogCollectorConfig::default().with_share_logs(false),
+            ),
+        ] {
+            let mut logs = LogCollector::new(&node.node_id().to_string(), config);
+            logs.log("t", LogLevel::Info, "there", "done there");
+            node.set_answers(move |_, question| logs.answer(question));
+            a.connect(node.local_addr()).unwrap();
+        }
+        let mut logs = LogCollector::new("a", LogCollectorConfig::default());
+        logs.log("t", LogLevel::Info, "here", "done here");
+        let silent = logs.ask_peers(&a, "t");
+        assert_eq!(silent.len(), 1, "{silent:?}");
+        assert_eq!(silent[0].0, private.node_id());
+        assert_eq!(logs.get_unified_log("t").len(), 2);
+        // Asking again does not write the same lines twice.
+        logs.ask_peers(&a, "t");
+        assert_eq!(logs.get_unified_log("t").len(), 2);
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn a_search_reaches_the_vectors_of_the_peers() {
+        use crate::vector_db::{DistributedVectorDb, InMemoryVectorDb, VectorDb, VectorDbConfig};
+        let ([a, b, none], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        let [a, b] = [a, b].map(Arc::new);
+        let db = |node: &Arc<NetworkNode>, items: &[(&str, [f32; 2])]| {
+            let config = VectorDbConfig {
+                dimensions: 2,
+                ..Default::default()
+            };
+            let mut db = DistributedVectorDb::new(InMemoryVectorDb::new(config), node.clone());
+            for (id, vector) in items {
+                let about = serde_json::json!({"name": id, "page": 7});
+                db.insert(id, vector.to_vec(), about).unwrap();
+            }
+            db
+        };
+        let here = db(&a, &[("both", [1.0, 0.0]), ("far", [0.0, 1.0])]);
+        let there = db(&b, &[("both", [1.0, 0.0]), ("theirs", [1.0, 0.1])]);
+        let there = Arc::new(there);
+        let theirs = Arc::downgrade(&there);
+        b.set_answers(move |_, question| theirs.upgrade()?.answer(question));
+        a.connect(b.local_addr()).unwrap();
+        a.connect(none.local_addr()).unwrap();
+
+        let (found, silent) = here.distributed_search_reporting(&[1.0, 0.0], 3).unwrap();
+        let ids: Vec<&str> = found.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["both", "theirs", "far"], "what two nodes have, once");
+        assert_eq!(found[1].metadata["name"], "theirs");
+        assert_eq!(silent.len(), 1);
+        assert_eq!(silent[0].0, none.node_id());
+    }
+
+    #[test]
     fn what_a_peer_does_not_map_is_mapped_here() {
         // One peer has nothing registered and the function of the other fails.
         let ([a, idle, broken], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
@@ -4232,14 +4425,9 @@ mod tests {
         let resp =
             EventLoop::process_message(&msg, node_id, node_id, &storage, &peers, &tokens, &None);
         match resp {
-            Some(NodeMessage::VectorSearchResponse {
-                results,
-                request_id,
-            }) => {
-                assert!(results.is_empty()); // No VectorDb at this layer
-                assert_eq!(request_id, 42);
-            }
-            _ => panic!("Expected VectorSearchResponse"),
+            // Not an empty list: nobody has looked.
+            Some(NodeMessage::NotServed { what, .. }) => assert_eq!(what, "vector search"),
+            _ => panic!("Expected NotServed"),
         }
     }
 

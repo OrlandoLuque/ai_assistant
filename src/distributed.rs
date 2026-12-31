@@ -2097,6 +2097,10 @@ pub enum NodeMessage {
         trace_id: String,
         entries: Vec<crate::distributed_log::DistributedLogEntry>,
     },
+
+    /// This node does not answer what it was asked. An empty answer would say
+    /// that it looked and found nothing.
+    NotServed { what: String, reason: String },
 }
 
 // =============================================================================
