@@ -3092,7 +3092,11 @@ fn handle_recommend_model(request: &IncomingRequest) -> (String, String) {
         #[serde(default)]
         request: RecommendationRequest,
         #[serde(default)]
-        registry_path: Option<String>,
+        registry: Option<serde_json::Value>,
+        // Accepted until V673, and refused by name so that nobody believes it works:
+        // a path in a request let any client ask which files this machine has.
+        #[serde(default)]
+        registry_path: Option<serde_json::Value>,
     }
 
     let body: Body = match serde_json::from_str(&request.body) {
@@ -3108,29 +3112,21 @@ fn handle_recommend_model(request: &IncomingRequest) -> (String, String) {
         }
     };
 
-    let registry = match body.registry_path {
-        Some(p) => match std::fs::read_to_string(&p) {
-            Ok(text) => match ModelRegistry::from_json(&text) {
-                Ok(r) => r,
-                Err(e) => {
-                    return (
-                        "400 Bad Request".to_string(),
-                        serde_json::to_string(&ErrorResponse {
-                            error: format!("registry parse failed: {}", e),
-                        })
-                        .unwrap_or_default(),
-                    );
-                }
-            },
-            Err(e) => {
-                return (
-                    "400 Bad Request".to_string(),
-                    serde_json::to_string(&ErrorResponse {
-                        error: format!("failed to read registry at {}: {}", p, e),
-                    })
-                    .unwrap_or_default(),
-                );
-            }
+    let refused = |error: String| {
+        (
+            "400 Bad Request".to_string(),
+            serde_json::to_string(&ErrorResponse { error }).unwrap_or_default(),
+        )
+    };
+    if body.registry_path.is_some() {
+        return refused(
+            "`registry_path` is not accepted: send the registry itself in `registry`".to_string(),
+        );
+    }
+    let registry = match body.registry {
+        Some(sent) => match ModelRegistry::from_json(&sent.to_string()) {
+            Ok(r) => r,
+            Err(e) => return refused(format!("registry parse failed: {e}")),
         },
         None => ModelRegistry::default(),
     };
@@ -8368,6 +8364,31 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             body.contains("no families") || body.contains("empty"),
             "expected EmptyCatalog message, got: {body}"
         );
+    }
+
+    /// The answer to a path was one when the file exists and another when it does not.
+    #[cfg(feature = "model-recommender")]
+    #[test]
+    fn recommend_model_reads_no_file_named_by_a_client() {
+        let assistant = Arc::new(Mutex::new(AiAssistant::new()));
+        let metrics = Arc::new(ServerMetrics::new());
+        let ask = |body: serde_json::Value| {
+            let req = IncomingRequest {
+                method: "POST".to_string(),
+                path: "/recommend-model".to_string(),
+                headers: vec![],
+                body: body.to_string(),
+            };
+            route_request(&req, &assistant, &metrics)
+        };
+        let there = ask(serde_json::json!({ "registry_path": "Cargo.toml" }));
+        let missing = ask(serde_json::json!({ "registry_path": "no-such-file" }));
+        assert_eq!(there.0, "400 Bad Request");
+        assert_eq!(there, missing);
+
+        let (status, body) = ask(serde_json::json!({ "registry": { "models": 3 } }));
+        assert_eq!(status, "400 Bad Request");
+        assert!(body.contains("registry parse failed"), "got: {body}");
     }
 
     #[cfg(feature = "model-recommender")]

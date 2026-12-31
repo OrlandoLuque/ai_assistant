@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v557 (2026-12-31) - V673: un cliente podia preguntar que ficheros hay en la maquina del servidor (0.2.640)
+
+`POST /recommend-model` leia la ruta que venia en la peticion, y contestaba una cosa si el fichero estaba y otra si no.
+
+### Que cambia
+
+- El registro de modelos va entero en `registry`. Una ruta es un error que lo dice.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v556 (2026-12-31) - V672: una prueba de mutacion acababa a medias por un caracter (0.2.639)
 
 `mutate.py` leia la salida de `cargo` con la codificacion de la maquina. En Windows es cp1252, y un byte sin caracter en ella cerraba el hilo que lee: la salida llegaba vacia y el programa terminaba con un `TypeError`, sin veredicto.

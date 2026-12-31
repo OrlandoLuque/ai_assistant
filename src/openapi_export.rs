@@ -1139,7 +1139,7 @@ pub fn generate_server_api_spec() -> serde_json::Value {
                     "type": "object",
                     "properties": {
                         "request": { "type": "object", "description": "RecommendationRequest — constraints such as task and VRAM budget" },
-                        "registry_path": { "type": "string", "description": "Optional path to a local models.dev registry" }
+                        "registry": { "type": "object", "description": "Optional models.dev registry, sent whole. A path is refused" }
                     }
                 } } }
             },

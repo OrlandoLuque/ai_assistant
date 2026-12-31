@@ -372,8 +372,11 @@ around it.
 **Request**: both fields optional.
 
 ```json
-{ "request": { "task": "coding", "max_vram_gb": 16 }, "registry_path": "./models.dev.json" }
+{ "request": { "task": "coding", "max_vram_gb": 16 }, "registry": { "models": [], "families": [] } }
 ```
+
+`registry` is a models.dev registry, sent whole. `registry_path` was accepted before
+0.2.640 and is now an error: a client could use it to ask which files the server has.
 
 **Response**: `200 OK` with the ranked recommendations, or `404` if the feature is absent.
 
