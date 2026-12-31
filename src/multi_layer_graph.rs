@@ -930,6 +930,8 @@ impl MultiLayerGraph {
         };
 
         self.internet_graph.add_entry(entry);
+        // Before looking for a contradiction: the data is kept either way.
+        self.save_internet_graph();
 
         // Create contradiction if detected
         if contradicts {
@@ -958,7 +960,6 @@ impl MultiLayerGraph {
             }
         }
 
-        self.save_internet_graph();
         None
     }
 
@@ -2226,6 +2227,19 @@ mod tests {
         assert!(contradiction.is_some());
         assert_eq!(mlg.contradictions.len(), 1);
         assert_eq!(mlg.get_unresolved_contradictions().len(), 1);
+    }
+
+    #[test]
+    fn data_that_contradicts_what_is_known_is_saved_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("internet.json");
+        let mut mlg = MultiLayerGraph::new();
+        mlg.internet_graph_path = Some(path.clone());
+        let conflict = mlg.add_internet_data("Sabre", "shields", "3", "https://a.test", Some("2"));
+        assert!(conflict.is_some());
+        let saved = InternetGraph::load(&path).unwrap();
+        assert_eq!(saved.entries.len(), mlg.internet_graph.entries.len());
+        assert_eq!(saved.entries.len(), 1);
     }
 
     #[test]

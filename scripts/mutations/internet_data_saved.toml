@@ -1,0 +1,18 @@
+# El dato que contradice tambien se guarda.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/internet_data_saved.toml
+
+features = "full"
+filter = "multi_layer_graph"
+
+[[mutation]]
+id = "M1"
+file = "src/multi_layer_graph.rs"
+filter = "multi_layer_graph"
+invariant = "se guarda antes de mirar la contradiccion"
+before = '''        // Before looking for a contradiction: the data is kept either way.
+        self.save_internet_graph();
+'''
+after = '''        // Before looking for a contradiction: the data is kept either way.
+'''
+occurrences = 1
