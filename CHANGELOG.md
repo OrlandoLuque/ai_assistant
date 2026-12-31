@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v556 (2026-12-31) - V672: una prueba de mutacion acababa a medias por un caracter (0.2.639)
+
+`mutate.py` leia la salida de `cargo` con la codificacion de la maquina. En Windows es cp1252, y un byte sin caracter en ella cerraba el hilo que lee: la salida llegaba vacia y el programa terminaba con un `TypeError`, sin veredicto.
+
+### Que cambia
+
+- La codificacion se dice: UTF-8, y lo que no se entienda se sustituye.
+
+### Lo que NO es
+
+No daba un resultado falso: se paraba, y dejaba el fichero como estaba.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v555 (2026-12-31) - V671: los tokens de GPT, Claude y Gemini se contaban por el triple (0.2.638)
 
 El contador que se llamaba preciso era una tabla de 200 fusiones. Medido contra el tokenizador de verdad de `gpt-4` y `gpt-4o`, cuenta entre un 78 % y un 213 % de mas, y con eso se calculaban costes y contexto.

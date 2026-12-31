@@ -266,7 +266,11 @@ def run_tests(mutation: Mutation) -> tuple[bool, list[str], str]:
     cmd = ["cargo", "test", "--features", mutation.features, "--lib"]
     if mutation.filter:
         cmd.append(mutation.filter)
-    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO)
+    # Said, not left to the machine: on Windows the default is cp1252, one byte
+    # it has no character for ends the reader thread, and `stdout` is then None.
+    proc = subprocess.run(
+        cmd, capture_output=True, encoding="utf-8", errors="replace", cwd=REPO
+    )
     out = proc.stdout + proc.stderr
     # Match the specific shapes. `'error: ' in out` also matches cargo's own
     # "error: test failed, to rerun pass `--lib`", which is what a KILLED
