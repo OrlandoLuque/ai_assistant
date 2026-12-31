@@ -3264,7 +3264,7 @@ A record of who tried to enter, what changed and what was deleted helps to find 
 
 ## 139. Compressed Memory Snapshots
 
-`save_compressed` and `load_compressed` keep data compressed with gzip. `save_with_checksum` and `load_with_checksum` keep it with a sum that is checked on reading; if the file of the sum is missing, it is read without checking. They are two separate ways, and both work with bytes.
+`save_compressed` and `load_compressed` keep data compressed with gzip. `save_with_checksum` and `load_with_checksum` keep it with a sum that is checked on reading; if the file of the sum is missing, that is an error. They are two separate ways, and both work with bytes.
 
 **Feature flag**: `advanced-memory`
 

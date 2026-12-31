@@ -1427,66 +1427,37 @@ impl MultiLayerGraph {
         let mut entity_map: HashMap<String, UnifiedEntity> = HashMap::new();
         let mut relations = Vec::new();
 
-        // Collect session entities
-        if let Some(sid) = session_id {
-            if let Some(session) = self.session_graphs.get(sid) {
-                for entity in &session.entities {
-                    let entry =
-                        entity_map
-                            .entry(entity.name.clone())
-                            .or_insert_with(|| UnifiedEntity {
-                                name: entity.name.clone(),
-                                entity_type: entity.entity_type.clone(),
-                                layers: Vec::new(),
-                                merged_attributes: HashMap::new(),
-                                confidence: 0.0,
-                            });
-                    if !entry.layers.contains(&GraphLayer::Session) {
-                        entry.layers.push(GraphLayer::Session);
-                    }
-                    let priority = self.effective_priority(&GraphLayer::Session) as f32;
-                    if priority > entry.confidence {
-                        entry.confidence = entity.confidence.score() * (priority / 100.0);
-                    }
+        // Collect the entities of that session, or of all if none is given
+        let of_a_session = self.session_graphs.iter();
+        let sessions =
+            of_a_session.filter(|(id, _)| session_id.map_or(true, |wanted| wanted == *id));
+        for (_, session) in sessions {
+            for entity in &session.entities {
+                let entry =
+                    entity_map
+                        .entry(entity.name.clone())
+                        .or_insert_with(|| UnifiedEntity {
+                            name: entity.name.clone(),
+                            entity_type: entity.entity_type.clone(),
+                            layers: Vec::new(),
+                            merged_attributes: HashMap::new(),
+                            confidence: 0.0,
+                        });
+                if !entry.layers.contains(&GraphLayer::Session) {
+                    entry.layers.push(GraphLayer::Session);
                 }
-                // Session relations
-                for (from, rel_type, to) in &session.relations {
-                    relations.push(UnifiedRelation {
-                        source: from.clone(),
-                        target: to.clone(),
-                        relation_type: rel_type.clone(),
-                        layer: GraphLayer::Session,
-                        confidence: 0.3,
-                    });
-                }
+                let priority = self.effective_priority(&GraphLayer::Session) as f32;
+                let score = entity.confidence.score() * (priority / 100.0);
+                entry.confidence = entry.confidence.max(score);
             }
-        } else {
-            // If no session specified, include all sessions
-            for session in self.session_graphs.values() {
-                for entity in &session.entities {
-                    let entry =
-                        entity_map
-                            .entry(entity.name.clone())
-                            .or_insert_with(|| UnifiedEntity {
-                                name: entity.name.clone(),
-                                entity_type: entity.entity_type.clone(),
-                                layers: Vec::new(),
-                                merged_attributes: HashMap::new(),
-                                confidence: 0.0,
-                            });
-                    if !entry.layers.contains(&GraphLayer::Session) {
-                        entry.layers.push(GraphLayer::Session);
-                    }
-                }
-                for (from, rel_type, to) in &session.relations {
-                    relations.push(UnifiedRelation {
-                        source: from.clone(),
-                        target: to.clone(),
-                        relation_type: rel_type.clone(),
-                        layer: GraphLayer::Session,
-                        confidence: 0.3,
-                    });
-                }
+            for (from, rel_type, to) in &session.relations {
+                relations.push(UnifiedRelation {
+                    source: from.clone(),
+                    target: to.clone(),
+                    relation_type: rel_type.clone(),
+                    layer: GraphLayer::Session,
+                    confidence: 0.3,
+                });
             }
         }
 

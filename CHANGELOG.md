@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v572 (2026-12-31) - V688: el filtro de una respuesta en streaming miraba lo que ya habia salido (0.2.655)
+
+Se comprobaba cada trozo despues de mandarlo.
+
+### Que cambia
+
+- Se guarda lo que hace falta para mirar antes de soltar: con filtros, la respuesta sale en grupos.
+- Una lectura con quorum compara las replicas, y puede fallar.
+- `load_with_checksum` sin su suma es un error, y dos opciones de `ai_cli` sin efecto se rechazan.
+
+### Lo que NO es
+
+Un cluster con versiones mezcladas no entiende el mensaje nuevo.
+
+**Verificacion:** 11 mutaciones (`servers_and_guards`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v571 (2026-12-31) - V687: el automata compilado elegia una expresion distinta que el lento (0.2.654)
 
 Y varios fallos sueltos del mismo tamano.

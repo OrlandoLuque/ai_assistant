@@ -3434,9 +3434,9 @@ fn test_load_without_checksum_file() {
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("no_checksum.json");
     std::fs::write(&path, b"some data").unwrap();
-    // No .checksum file — should still load fine
-    let loaded = AutoPersistenceConfig::load_with_checksum(&path).unwrap();
-    assert_eq!(loaded, b"some data");
+    // Until V688 it came back as if it had been verified.
+    let error = AutoPersistenceConfig::load_with_checksum(&path).unwrap_err();
+    assert!(error.contains("no_checksum.checksum"), "{error}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

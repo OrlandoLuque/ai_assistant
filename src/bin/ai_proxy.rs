@@ -242,8 +242,9 @@ impl DedupeCache {
     }
 }
 
-/// Compute the dedupe-cache key by hashing the api-key (if any) and
-/// the request-id together. Using SipHash via `DefaultHasher` keeps
+/// Compute the dedupe-cache key by hashing the credential the client sends (if
+/// any) and the request-id together: with one of their own, two clients that
+/// number their requests from 1 do not get in each other's way. Using SipHash via `DefaultHasher` keeps
 /// us off the `sha2` feature flag while still being uniform.
 fn compute_dedupe_key(api_key: Option<&str>, request_id: &str) -> u64 {
     let mut h = DefaultHasher::new();
@@ -287,7 +288,9 @@ fn check_request_id_dedupe(
         inject_self_served_by(&mut r, state);
         return Err(r);
     }
-    let key = compute_dedupe_key(state.api_key.as_deref(), req_id);
+    let credential = headers.get(axum::http::header::AUTHORIZATION);
+    let credential = credential.and_then(|v| v.to_str().ok());
+    let key = compute_dedupe_key(credential, req_id);
     if state.dedupe.check_and_record(key) {
         state
             .metrics
@@ -6557,6 +6560,30 @@ mod tests {
                     Some("request_id_replay"),
                     "envelope must use the documented code"
                 );
+            });
+        }
+
+        #[test]
+        fn a_request_id_is_of_whoever_sends_it() {
+            rt().block_on(async {
+                let (addr, _shutdown) = spawn_mock_backend(chat_ok_response).await;
+                let ctx = build_gateway_context(
+                    make_state(&addr, None),
+                    &MiddlewareSection::default(),
+                    &AuditSection::default(),
+                )
+                .unwrap();
+                let router = build_gateway_router(ctx);
+                // Until V688 the second one was a 409: the key was the proxy's.
+                for (who, status) in [("a", 200), ("b", 200), ("a", 409)] {
+                    let headers = vec![
+                        ("x-request-id", "1".to_string()),
+                        ("authorization", format!("Bearer {who}")),
+                    ];
+                    let request = chat_req_with_headers(chat_body("hi"), headers);
+                    let answer = router.clone().oneshot(request).await.unwrap();
+                    assert_eq!(answer.status(), status, "{who}");
+                }
             });
         }
 

@@ -2101,6 +2101,16 @@ pub enum NodeMessage {
     /// This node does not answer what it was asked. An empty answer would say
     /// that it looked and found nothing.
     NotServed { what: String, reason: String },
+
+    /// Get the value of a key and its version, for the reads that compare what
+    /// several nodes have.
+    GetStored { key: String, request_id: u64 },
+    /// The value with its version, or `None` if this node does not have it.
+    Stored {
+        key: String,
+        value: Option<(Vec<u8>, u64)>,
+        request_id: u64,
+    },
 }
 
 // =============================================================================

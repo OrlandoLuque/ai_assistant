@@ -1440,7 +1440,7 @@ impl AiAssistant {
     #[cfg(all(feature = "rag", feature = "multi-agent"))]
     pub fn load_kpkg_to_graph(&mut self, kpkg_path: &str) -> Result<usize, crate::error::AiError> {
         use crate::encrypted_knowledge::{AppKeyProvider, KpkgReader};
-        use crate::multi_layer_graph::{ConfidenceLevel, GraphLayer, LayeredEntity};
+        use crate::multi_layer_graph::{ConfidenceLevel, GraphLayer, LayerConfig, LayeredEntity};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         // 1. Read the kpkg file from disk
@@ -1487,7 +1487,16 @@ impl AiAssistant {
 
             // Ensure the knowledge custom layer exists
             let layer_name = "kpkg_knowledge";
-            graph.add_custom_layer(layer_name);
+            let layer = graph.add_custom_layer(layer_name);
+            // A layer of one's own is worth 0 unless told otherwise, and with it
+            // what was read here reached the model with a confidence of 0 %.
+            if graph.get_layer_config(&layer).is_none() {
+                let config = LayerConfig {
+                    priority: GraphLayer::Knowledge.priority(),
+                    ..LayerConfig::default()
+                };
+                graph.configure_layer(layer, config);
+            }
 
             for name in &entity_names {
                 let entity = LayeredEntity {

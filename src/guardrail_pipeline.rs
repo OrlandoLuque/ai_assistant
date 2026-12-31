@@ -673,7 +673,8 @@ pub struct StreamingGuardrailConfig {
     pub min_buffer_size: usize,
     /// Number of new chunks between consecutive evaluations.
     pub eval_interval: usize,
-    /// Maximum accumulated buffer size (in characters) before forcing a trim.
+    /// How much text is kept after an evaluation, in bytes: the guards see this
+    /// much of what came before. Half of it without a look forces one.
     pub max_buffer_size: usize,
 }
 
@@ -727,6 +728,7 @@ pub struct StreamingGuardrailPipeline {
     config: StreamingGuardrailConfig,
     accumulated: String,
     tokens_since_eval: usize,
+    bytes_since_eval: usize,
     metrics: StreamingGuardrailMetrics,
 }
 
@@ -738,6 +740,7 @@ impl StreamingGuardrailPipeline {
             config: StreamingGuardrailConfig::default(),
             accumulated: String::new(),
             tokens_since_eval: 0,
+            bytes_since_eval: 0,
             metrics: StreamingGuardrailMetrics::default(),
         }
     }
@@ -749,6 +752,7 @@ impl StreamingGuardrailPipeline {
             config,
             accumulated: String::new(),
             tokens_since_eval: 0,
+            bytes_since_eval: 0,
             metrics: StreamingGuardrailMetrics::default(),
         }
     }
@@ -763,28 +767,22 @@ impl StreamingGuardrailPipeline {
     ///
     /// The chunk is appended to the internal buffer. If the buffer has reached
     /// the minimum token count **and** enough chunks have arrived since the last
-    /// evaluation, all registered guards are run against the accumulated text.
+    /// evaluation, or what has arrived since then is half of `max_buffer_size`,
+    /// all registered guards are run against the accumulated text. Only text that
+    /// has been looked at is dropped from it.
     pub fn process_chunk(&mut self, chunk: &str) -> StreamChunkResult {
         self.accumulated.push_str(chunk);
         self.metrics.chunks_received += 1;
         self.tokens_since_eval += 1;
-
-        // Trim to max_buffer_size (keep the tail). Floor the cut to a char
-        // boundary so a multibyte char straddling `start` doesn't panic.
-        if self.accumulated.len() > self.config.max_buffer_size {
-            let start = crate::text_util::floor_char_boundary(
-                &self.accumulated,
-                self.accumulated.len() - self.config.max_buffer_size,
-            );
-            self.accumulated = self.accumulated[start..].to_string();
-        }
+        self.bytes_since_eval += chunk.len();
 
         // Count whitespace-delimited tokens in accumulated buffer.
         let token_count = self.accumulated.split_whitespace().count();
 
         // Decide whether to evaluate.
-        let should_eval = token_count >= self.config.min_buffer_size
-            && self.tokens_since_eval >= self.config.eval_interval;
+        let should_eval = (token_count >= self.config.min_buffer_size
+            && self.tokens_since_eval >= self.config.eval_interval)
+            || self.bytes_since_eval > self.config.max_buffer_size / 2;
 
         if !should_eval {
             return StreamChunkResult {
@@ -815,6 +813,7 @@ impl StreamingGuardrailPipeline {
     /// Run all guards and collect results.
     fn evaluate(&mut self, chunk: &str) -> StreamChunkResult {
         self.tokens_since_eval = 0;
+        self.bytes_since_eval = 0;
         self.metrics.chunks_evaluated += 1;
 
         let start_time = Instant::now();
@@ -829,6 +828,17 @@ impl StreamingGuardrailPipeline {
 
         let elapsed_ms = start_time.elapsed().as_millis() as u64;
         self.metrics.total_eval_time_ms += elapsed_ms;
+
+        // Keep the tail, from a char boundary: a multibyte one could straddle it.
+        let too_much = self
+            .accumulated
+            .len()
+            .saturating_sub(self.config.max_buffer_size);
+        let mut start = too_much;
+        while !self.accumulated.is_char_boundary(start) {
+            start += 1;
+        }
+        self.accumulated.drain(..start);
 
         // Update metric counters based on worst action.
         match &worst {
@@ -849,6 +859,7 @@ impl StreamingGuardrailPipeline {
     pub fn reset(&mut self) {
         self.accumulated.clear();
         self.tokens_since_eval = 0;
+        self.bytes_since_eval = 0;
         self.metrics = StreamingGuardrailMetrics::default();
     }
 
@@ -873,13 +884,14 @@ impl StreamingGuardrailPipeline {
 
     /// Return the more severe of two [`StreamGuardAction`]s.
     ///
-    /// Severity ordering: Pass < Pause < Flag < Block.
+    /// Severity ordering: Pass < Flag < Pause < Block. A guard that asks to wait
+    /// is not overruled by another that only wants the text noted.
     fn worse_action(a: &StreamGuardAction, b: &StreamGuardAction) -> StreamGuardAction {
         fn severity(action: &StreamGuardAction) -> u8 {
             match action {
                 StreamGuardAction::Pass => 0,
-                StreamGuardAction::Pause => 1,
-                StreamGuardAction::Flag(_) => 2,
+                StreamGuardAction::Flag(_) => 1,
+                StreamGuardAction::Pause => 2,
                 StreamGuardAction::Block(_) => 3,
             }
         }
@@ -3378,7 +3390,7 @@ mod tests {
 
     #[test]
     fn test_worse_action_ordering() {
-        // Pass < Pause < Flag < Block
+        // Pass < Flag < Pause < Block
         let pass = StreamGuardAction::Pass;
         let pause = StreamGuardAction::Pause;
         let flag = StreamGuardAction::Flag("f".into());
@@ -3388,9 +3400,11 @@ mod tests {
         let r = StreamingGuardrailPipeline::worse_action_pub(&pass, &pause);
         assert!(matches!(r, StreamGuardAction::Pause));
 
-        // Pause vs Flag -> Flag
+        // Pause vs Flag -> Pause: until V688 the text went out
         let r = StreamingGuardrailPipeline::worse_action_pub(&pause, &flag);
-        assert!(matches!(r, StreamGuardAction::Flag(_)));
+        assert!(matches!(r, StreamGuardAction::Pause));
+        let r = StreamingGuardrailPipeline::worse_action_pub(&flag, &pause);
+        assert!(matches!(r, StreamGuardAction::Pause));
 
         // Flag vs Block -> Block
         let r = StreamingGuardrailPipeline::worse_action_pub(&flag, &block);
@@ -3428,6 +3442,36 @@ mod tests {
         // Feed a chunk that exceeds max_buffer_size.
         pipeline.process_chunk("this is a long chunk that exceeds the buffer limit");
         assert!(pipeline.get_accumulated().len() <= 20);
+        pipeline.process_chunk(&"ñ€".repeat(9));
+        assert!(pipeline.get_accumulated().len() <= 20);
+    }
+
+    #[test]
+    fn no_text_leaves_the_buffer_before_the_guards_look_at_it() {
+        // Until V688 the text over the limit was dropped first, seen or not.
+        let guarded = || {
+            StreamingGuardrailPipeline::new()
+                .add_guard(Box::new(StreamingPatternGuard::new(vec!["hunter2".into()])))
+        };
+        let filler = "x".repeat(600);
+        let one_chunk = guarded().process_chunk(&format!("hunter2 {filler}"));
+        assert!(matches!(one_chunk.action, StreamGuardAction::Block(_)));
+
+        // Without spaces there are never ten words, and it is looked at anyway.
+        let mut pipeline = guarded();
+        let cut = [
+            "x".repeat(247),
+            "hun".into(),
+            "ter2".into(),
+            "x".repeat(300),
+        ];
+        let blocked = cut.iter().any(|chunk| {
+            matches!(
+                pipeline.process_chunk(chunk).action,
+                StreamGuardAction::Block(_)
+            )
+        });
+        assert!(blocked);
     }
 
     #[test]

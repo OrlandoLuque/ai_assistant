@@ -874,18 +874,17 @@ pub(crate) enum StreamTokenVerdict {
 ///
 /// # What this does and does not promise
 ///
-/// Guarding a stream is **detection within a bounded number of tokens, not
-/// before the first bad one**, and saying otherwise would be the kind of
-/// overstatement this codebase keeps finding. `StreamingGuardrailPipeline`
-/// evaluates only once its buffer holds at least `min_buffer_size` whitespace
-/// tokens *and* `eval_interval` chunks have arrived since the last evaluation —
-/// 10 and 5 by default. Everything before that is forwarded unevaluated.
+/// The guards look every few tokens (`min_buffer_size` words before the first
+/// time, `eval_interval` chunks between one and the next: 10 and 5 by default),
+/// and a token waits until they have looked at it: what they stop within one
+/// look does not reach the client. So the answer comes in groups of tokens, not
+/// one by one. Until V688 what had not been looked at yet went out.
 ///
-/// So a client streaming a response can receive the opening of something the
-/// guards later stop. That is inherent to guarding a stream rather than a
-/// finished text, and it is why the non-streaming path keeps its full pipeline
-/// over the complete answer instead of reusing this. A caller who cannot accept
-/// a partial leak should not offer streaming for that route.
+/// What can still leave is the beginning of something the guards only recognise
+/// by its end, when a look falls in the middle. That is why the non-streaming
+/// path keeps its full pipeline over the complete answer instead of reusing
+/// this: a caller who cannot accept a partial leak should not offer streaming
+/// for that route.
 pub(crate) struct OutputStreamGuards {
     #[cfg(feature = "security")]
     inner: Option<crate::guardrail_pipeline::StreamingGuardrailPipeline>,
@@ -960,7 +959,12 @@ impl OutputStreamGuards {
             return StreamTokenVerdict::Forward;
         }
 
-        match pipeline.process_chunk(token).action {
+        let looked = pipeline.process_chunk(token);
+        if !looked.was_evaluated {
+            // Bounded by the pipeline, which looks after so many bytes.
+            return StreamTokenVerdict::Hold;
+        }
+        match looked.action {
             StreamGuardAction::Block(reason) => {
                 log::warn!("[guardrails] stream stopped: {}", reason);
                 StreamTokenVerdict::Stop
@@ -2202,77 +2206,85 @@ impl AiServer {
         self.refuse_what_is_missing()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
-        // Non-blocking accept so we can poll the shutdown flag
-        listener.set_nonblocking(true)?;
-        let server_config = Arc::new(self.config.clone());
-        let metrics = self.metrics.clone();
-        #[cfg(feature = "server-tls")]
-        let tls_cfg = self.tls_server_config.clone();
-        let scheme = self.scheme();
-        log::info!("AI Assistant server listening on {}://{}", scheme, addr);
         // Security warning: auth disabled (M2)
         if !self.config.auth.enabled {
             log::warn!(
                 "SECURITY: Authentication is DISABLED. Enable auth before exposing to a network."
             );
         }
+        self.serve(listener)
+    }
 
-        let active_connections = Arc::new(AtomicUsize::new(0));
-
-        loop {
-            if self.shutdown_flag.load(Ordering::Relaxed) {
-                log::info!("Server shutdown requested, draining...");
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    // Reject if too many concurrent connections
-                    if active_connections.fetch_add(1, Ordering::Relaxed) >= 256 {
-                        active_connections.fetch_sub(1, Ordering::Relaxed);
-                        log::warn!("Max connections (256) exceeded, dropping connection");
-                        drop(stream);
-                        continue;
-                    }
-                    // Connection accepted — set it back to blocking for I/O
-                    let _ = stream.set_nonblocking(false);
-                    let assistant = self.assistant.clone();
-                    let cfg = server_config.clone();
-                    let m = metrics.clone();
-                    let conn_count = active_connections.clone();
-                    #[cfg(feature = "server-tls")]
-                    let tls = tls_cfg.clone();
-                    std::thread::spawn(move || {
-                        #[cfg(feature = "server-tls")]
-                        {
-                            if let Some(ref tls_config) = tls {
-                                if let Err(e) =
-                                    handle_tls_connection(stream, tls_config, &assistant, &cfg, &m)
-                                {
-                                    log::debug!("TLS connection error: {}", e);
-                                }
-                                conn_count.fetch_sub(1, Ordering::Relaxed);
-                                return;
-                            }
-                        }
-                        if let Err(e) = handle_tcp_connection(stream, &assistant, &cfg, &m) {
-                            log::debug!("Connection error: {}", e);
-                        }
-                        conn_count.fetch_sub(1, Ordering::Relaxed);
-                    });
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // No pending connection — sleep briefly and retry
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+    /// Accept connections until the shutdown flag is set, and then wait for the
+    /// ones being served, for as long as [`SHUTDOWN_GRACE`].
+    fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
+        // Non-blocking accept so we can poll the shutdown flag
+        listener.set_nonblocking(true)?;
+        let config = Arc::new(self.config.clone());
+        log::info!(
+            "AI Assistant server listening on {}://{}",
+            self.scheme(),
+            listener.local_addr()?
+        );
+        let pause = std::time::Duration::from_millis(10);
+        let active = Arc::new(AtomicUsize::new(0));
+        while !self.shutdown_flag.load(Ordering::Relaxed) {
+            let stream = match listener.accept() {
+                Ok((stream, _peer)) => stream,
                 Err(e) => {
-                    log::error!("Accept error: {}", e);
+                    // No pending connection is one of these. Retry after a while.
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        log::error!("Accept error: {}", e);
+                    }
+                    std::thread::sleep(pause);
+                    continue;
                 }
+            };
+            // Reject if too many concurrent connections
+            if active.load(Ordering::Relaxed) >= 256 {
+                log::warn!("Max connections (256) exceeded, dropping connection");
+                continue;
             }
+            let being_served = BeingServed::new(&active);
+            // Connection accepted: set it back to blocking for I/O
+            let _ = stream.set_nonblocking(false);
+            let assistant = self.assistant.clone();
+            let config = config.clone();
+            let metrics = self.metrics.clone();
+            #[cfg(feature = "server-tls")]
+            let tls = self.tls_server_config.clone();
+            std::thread::spawn(move || {
+                let _being_served = being_served;
+                #[cfg(feature = "server-tls")]
+                if let Some(ref tls) = tls {
+                    if let Err(e) =
+                        handle_tls_connection(stream, tls, &assistant, &config, &metrics)
+                    {
+                        log::debug!("TLS connection error: {}", e);
+                    }
+                    return;
+                }
+                if let Err(e) = handle_tcp_connection(stream, &assistant, &config, &metrics) {
+                    log::debug!("Connection error: {}", e);
+                }
+            });
+        }
+        drop(listener);
+
+        log::info!("Server shutdown requested, draining...");
+        let since = std::time::Instant::now();
+        while active.load(Ordering::Relaxed) > 0 && since.elapsed() < SHUTDOWN_GRACE {
+            std::thread::sleep(pause);
+        }
+        match active.load(Ordering::Relaxed) {
+            0 => {}
+            left => log::warn!("Stopping with {} connections still being served", left),
         }
         Ok(())
     }
 
-    /// Request a graceful shutdown.
+    /// Request a graceful shutdown: no more connections, and up to 30 s for the
+    /// requests that are being answered.
     pub fn shutdown(&self) {
         self.shutdown_flag.store(true, Ordering::Relaxed);
     }
@@ -2285,71 +2297,12 @@ impl AiServer {
         self.refuse_what_is_missing()?;
         let addr = self.config.bind_address();
         let listener = TcpListener::bind(&addr)?;
-        listener.set_nonblocking(true)?;
         let local_addr = listener.local_addr()?;
-        let assistant = self.assistant.clone();
-        let server_config = Arc::new(self.config.clone());
-        let shutdown_flag = self.shutdown_flag.clone();
-        let metrics = self.metrics.clone();
-        #[cfg(feature = "server-tls")]
-        let tls_cfg = self.tls_server_config.clone();
         let scheme = self.scheme();
-
+        let shutdown_flag = self.shutdown_flag.clone();
         let handle = std::thread::spawn(move || {
-            log::info!(
-                "AI Assistant server listening on {}://{}",
-                scheme,
-                local_addr
-            );
-            let active_connections = Arc::new(AtomicUsize::new(0));
-            loop {
-                if shutdown_flag.load(Ordering::Relaxed) {
-                    log::info!("Background server shutdown requested, draining...");
-                    break;
-                }
-                match listener.accept() {
-                    Ok((stream, _peer)) => {
-                        // Reject if too many concurrent connections
-                        if active_connections.fetch_add(1, Ordering::Relaxed) >= 256 {
-                            active_connections.fetch_sub(1, Ordering::Relaxed);
-                            log::warn!("Max connections (256) exceeded, dropping connection");
-                            drop(stream);
-                            continue;
-                        }
-                        let _ = stream.set_nonblocking(false);
-                        let assistant = assistant.clone();
-                        let cfg = server_config.clone();
-                        let m = metrics.clone();
-                        let conn_count = active_connections.clone();
-                        #[cfg(feature = "server-tls")]
-                        let tls = tls_cfg.clone();
-                        std::thread::spawn(move || {
-                            #[cfg(feature = "server-tls")]
-                            {
-                                if let Some(ref tls_config) = tls {
-                                    if let Err(e) = handle_tls_connection(
-                                        stream, tls_config, &assistant, &cfg, &m,
-                                    ) {
-                                        log::debug!("TLS connection error: {}", e);
-                                    }
-                                    conn_count.fetch_sub(1, Ordering::Relaxed);
-                                    return;
-                                }
-                            }
-                            if let Err(e) = handle_tcp_connection(stream, &assistant, &cfg, &m) {
-                                log::debug!("Connection error: {}", e);
-                            }
-                            conn_count.fetch_sub(1, Ordering::Relaxed);
-                        });
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    Err(e) => {
-                        log::error!("Accept error: {}", e);
-                        break;
-                    }
-                }
+            if let Err(e) = self.serve(listener) {
+                log::error!("The background server stopped: {}", e);
             }
         });
 
@@ -2357,8 +2310,27 @@ impl AiServer {
             address: local_addr,
             scheme,
             _thread: handle,
-            shutdown_flag: self.shutdown_flag.clone(),
+            shutdown_flag,
         })
+    }
+}
+
+/// How long a server that is stopping waits for the requests it is answering.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One more connection being served, until it is dropped: also if its thread panics.
+struct BeingServed(Arc<AtomicUsize>);
+
+impl BeingServed {
+    fn new(active: &Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active.clone())
+    }
+}
+
+impl Drop for BeingServed {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -2833,9 +2805,18 @@ fn handle_connection(
         ""
     };
 
+    // Prometheus 3 refuses to read metrics that are not of a type it knows.
+    let is_metrics = matches!(request.path.as_str(), "/metrics" | "/api/v1/metrics");
+    let content_type = if is_metrics && status.starts_with("200") {
+        "text/plain; version=0.0.4; charset=utf-8"
+    } else {
+        "application/json"
+    };
+
     let response_header = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}Connection: close\r\n\r\n",
         status,
+        content_type,
         body_bytes.len(),
         encoding_header,
         extra_headers,
@@ -5097,11 +5078,22 @@ mod tests {
         let handle = server.start_background().unwrap();
         assert!(handle.address.port() > 0);
 
-        // Request shutdown
+        // Until V688 it stopped without waiting for whoever it was answering.
+        use std::io::{Read, Write};
+        let mut client = std::net::TcpStream::connect(handle.address).unwrap();
+        write!(client, "GET /metrics HTTP/1.1\r\nHost: x\r\n").unwrap();
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(300));
+        wait();
         handle.shutdown();
-        // Give the server loop time to notice
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        // If we get here, the test passes — shutdown didn't panic
+        wait();
+        assert!(!handle._thread.is_finished(), "a request is half read");
+        write!(client, "\r\n").unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        assert!(answer.contains("Content-Type: text/plain; version=0.0.4"));
+        handle._thread.join().unwrap();
+        assert!(std::net::TcpStream::connect(handle.address).is_err());
     }
 
     // ========================================================================
@@ -8477,12 +8469,19 @@ mod output_stream_guard_tests {
             "last ",
         ];
         let mut stopped_at = None;
+        let mut sent = 0;
         for (i, token) in stream.iter().enumerate() {
-            if g.check(token) == StreamTokenVerdict::Stop {
-                stopped_at = Some(i);
-                break;
+            match g.check(token) {
+                StreamTokenVerdict::Stop => {
+                    stopped_at = Some(i);
+                    break;
+                }
+                StreamTokenVerdict::Forward => sent = i + 1,
+                StreamTokenVerdict::Hold => {}
             }
         }
+        // Until V688 the ones after the last look had been sent too.
+        assert_eq!(sent, 10, "all before the last look, and none after it");
 
         let at = stopped_at.expect("a blocked pattern must stop the stream eventually");
         assert!(

@@ -1,0 +1,108 @@
+# El servidor espera a quien atiende, el filtro mira antes de soltar, y una lectura con quorum compara.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/servers_and_guards.toml
+
+features = "full,distributed-network,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "al parar se espera a lo que se esta contestando"
+before = '''while active.load(Ordering::Relaxed) > 0 && since.elapsed() < SHUTDOWN_GRACE {'''
+after = '''while false && since.elapsed() < SHUTDOWN_GRACE {'''
+occurrences = 1
+filter = "test_server_handle_shutdown"
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "las metricas van con su tipo"
+before = '''if is_metrics && status.starts_with("200") {'''
+after = '''if false && is_metrics && status.starts_with("200") {'''
+occurrences = 1
+filter = "test_server_handle_shutdown"
+
+[[mutation]]
+id = "M3"
+file = "src/server.rs"
+invariant = "lo que no se ha mirado no sale"
+before = '''        if !looked.was_evaluated {'''
+after = '''        if false && !looked.was_evaluated {'''
+occurrences = 1
+filter = "output_stream_guard_tests"
+
+[[mutation]]
+id = "M4"
+file = "src/guardrail_pipeline.rs"
+invariant = "mucho texto sin mirar obliga a mirar"
+before = '''            || self.bytes_since_eval > self.config.max_buffer_size / 2;'''
+after = '''            || false;'''
+occurrences = 1
+filter = "no_text_leaves"
+
+[[mutation]]
+id = "M5"
+file = "src/guardrail_pipeline.rs"
+invariant = "quien pide esperar manda sobre quien solo avisa"
+before = '''                StreamGuardAction::Pause => 2,'''
+after = '''                StreamGuardAction::Pause => 1,'''
+occurrences = 1
+filter = "test_worse_action"
+
+[[mutation]]
+id = "M6"
+file = "src/plugins.rs"
+invariant = "de X-Forwarded-For, la ultima"
+before = '''value.rsplit(',').next()'''
+after = '''value.split(',').next()'''
+occurrences = 1
+filter = "what_a_client_writes"
+
+[[mutation]]
+id = "M7"
+file = "src/plugins.rs"
+invariant = "de dos cabeceras iguales, la ultima"
+before = '''                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case(header));'''
+after = '''                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(header));'''
+occurrences = 1
+filter = "what_a_client_writes"
+
+[[mutation]]
+id = "M8"
+file = "src/distributed_network.rs"
+invariant = "la lectura da lo mas nuevo"
+before = '''newest = newest.max(value.map(|(data, version)| (version, data)));'''
+after = '''newest = newest.or(value.map(|(data, version)| (version, data)));'''
+occurrences = 1
+filter = "a_read_of_two_nodes"
+
+[[mutation]]
+id = "M9"
+file = "src/distributed_network.rs"
+invariant = "sin quorum es un error"
+before = '''        if answered < quorum {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "a_read_of_two_nodes"
+
+[[mutation]]
+id = "M10"
+file = "src/assistant/rag.rs"
+invariant = "lo de un paquete vale lo que el conocimiento"
+before = '''                    priority: GraphLayer::Knowledge.priority(),'''
+after = '''                    priority: 0,'''
+occurrences = 1
+filter = "what_comes_from_a_package"
+
+[[mutation]]
+id = "M11"
+file = "src/advanced_memory/persistence.rs"
+invariant = "una suma distinta es un error"
+before = '''        if stored_checksum != computed {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "checksum"

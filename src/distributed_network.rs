@@ -1586,6 +1586,16 @@ impl EventLoop {
                 })
             }
             NodeMessage::GetResponse { .. } => None, // Response type, no reply needed
+            NodeMessage::GetStored { key, request_id } => {
+                let storage = storage.read().unwrap_or_else(|e| e.into_inner());
+                let stored = storage.get(key).filter(|v| !v.is_expired());
+                Some(NodeMessage::Stored {
+                    key: key.clone(),
+                    value: stored.map(|v| (v.data.clone(), v.version)),
+                    request_id: *request_id,
+                })
+            }
+            NodeMessage::Stored { .. } => None,
             NodeMessage::Put {
                 key,
                 value,
@@ -1995,70 +2005,53 @@ impl EventLoop {
         Ok(())
     }
 
-    /// Handle a Get command: read from local store, optionally query peers for quorum.
+    /// Handle a Get command: read from local store and, if the quorum is of more
+    /// than one, ask the replicas until that many nodes have said what they have.
+    /// The answer is the newest of it, and an error if too few have answered.
     async fn handle_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
         // Check local storage first
-        let local_value = {
+        let mut newest = {
             let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
-            storage.get(key).and_then(|v| {
-                if v.is_expired() {
-                    None
-                } else {
-                    Some(v.data.clone())
-                }
-            })
+            let stored = storage.get(key).filter(|v| !v.is_expired());
+            stored.map(|v| (v.version, v.data.clone()))
         };
+        let quorum = self.config.replication.read_quorum;
+        let mut answered = 1; // This one
 
-        if self.config.replication.read_quorum <= 1 {
-            return Ok(local_value);
-        }
-
-        // For quorum reads, also query replica nodes
-        let replica_nodes = {
+        let replica_nodes = if quorum > 1 {
             let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
             ring.get_nodes(key, self.config.replication.max_copies)
+        } else {
+            Vec::new()
         };
-
-        let mut values = Vec::new();
-        if let Some(ref v) = local_value {
-            values.push(v.clone());
-        }
-
-        let request_id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
-        for &replica_node in &replica_nodes {
+        for replica_node in replica_nodes {
+            if answered >= quorum {
+                break;
+            }
             if replica_node == self.node_id {
                 continue;
             }
-            if values.len() >= self.config.replication.read_quorum {
-                break;
-            }
-
-            let msg = NodeMessage::Get {
+            let question = NodeMessage::GetStored {
                 key: key.to_string(),
-                request_id,
+                request_id: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros() as u64,
             };
-
-            match self.request_from_peer(&replica_node, msg).await {
-                Ok(NodeMessage::GetResponse { value: Some(v), .. }) => {
-                    values.push(v);
-                }
-                _ => {} // Skip failed or empty responses
+            // «I do not have it» is an answer too. Not answering is not.
+            if let Ok(NodeMessage::Stored { value, .. }) =
+                self.request_from_peer(&replica_node, question).await
+            {
+                answered += 1;
+                newest = newest.max(value.map(|(data, version)| (version, data)));
             }
         }
-
-        // Return the first value if quorum is met
-        if values.len() >= self.config.replication.read_quorum {
-            Ok(values.into_iter().next())
-        } else if values.is_empty() {
-            Ok(None)
-        } else {
-            // Partial results — return what we have
-            Ok(values.into_iter().next())
+        if answered < quorum {
+            return Err(format!(
+                "Read quorum not met: {answered} < {quorum} for key {key}"
+            ));
         }
+        Ok(newest.map(|(_, data)| data))
     }
 
     /// Handle a Delete command: delete locally and from replicas.
@@ -3502,6 +3495,31 @@ mod tests {
         eventually("connected", || accepts.peer_count() == 1);
         assert_eq!(accepts.store("k", b"v".to_vec()), Ok(()));
         assert_eq!(connects.local_get("k"), Some(b"v".to_vec()));
+    }
+
+    #[test]
+    fn a_read_of_two_nodes_gives_the_newest_and_says_when_one_is_missing() {
+        let both = |mut c: NetworkConfig| {
+            c.replication.read_quorum = 2;
+            c
+        };
+        let ([a, b], _dirs) = a_cluster([both, both]);
+        let error = a.get("k").unwrap_err();
+        assert!(error.contains("Read quorum not met: 1 < 2"), "{error}");
+        b.connect(a.local_addr()).unwrap();
+        eventually("connected", || a.peer_count() == 1 && b.peer_count() == 1);
+
+        // Until V688 it was the first one found, which is the reader's own.
+        let stored = |node: &NetworkNode, data: &[u8], version| {
+            let mut value = StoredValue::new(data.to_vec(), None);
+            value.version = version;
+            node.storage.write().unwrap().put("k".to_string(), value);
+        };
+        stored(&a, b"old", 1);
+        stored(&b, b"new", 2);
+        assert_eq!(a.get("k"), Ok(Some(b"new".to_vec())));
+        assert_eq!(b.get("k"), Ok(Some(b"new".to_vec())));
+        assert_eq!(a.get("neither has it"), Ok(None));
     }
 
     #[test]

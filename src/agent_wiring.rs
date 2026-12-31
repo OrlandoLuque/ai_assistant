@@ -659,11 +659,10 @@ pub fn create_agent_from_definition_with_options(
     if let Some(mailbox) = options.mailbox {
         builder = builder.mailbox(mailbox);
     }
-    // V123: env-var fallbacks. The CLI binary sets `AI_NO_EGRESS=1` /
-    // `AI_ADVERSARY_INSPECTOR=1` when the user passes the matching
-    // global flag; that way every code path that builds an agent
-    // through this function honours them without needing per-call
-    // plumbing. Explicit `AgentCreateOptions` fields take precedence;
+    // V123: env-var fallbacks. Whoever starts the program can set
+    // `AI_NO_EGRESS=1` / `AI_ADVERSARY_INSPECTOR=1`, and every code path
+    // that builds an agent through this function honours them without
+    // needing per-call plumbing. Explicit `AgentCreateOptions` fields take precedence;
     // env vars only kick in when the caller left the option false.
     let env_no_egress = std::env::var("AI_NO_EGRESS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

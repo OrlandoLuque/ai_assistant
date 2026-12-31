@@ -3948,7 +3948,7 @@ use ai_assistant::guardrail_pipeline::{
 let config = StreamingGuardrailConfig::default()
     .with_min_buffer_size(1) // words accumulated before the first evaluation
     .with_eval_interval(1) // chunks between evaluations
-    .with_max_buffer_size(10_000); // characters of context kept (the tail)
+    .with_max_buffer_size(10_000); // bytes of context kept (the tail)
 
 let mut pipeline = StreamingGuardrailPipeline::with_config(config)
     .add_guard(Box::new(StreamingPiiGuard))
@@ -4707,9 +4707,9 @@ assert_eq!(verified, json.as_bytes());
 // A file that no longer matches its checksum is refused...
 std::fs::write(&path, b"corrupted")?;
 assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
-// ...but a MISSING .checksum file is not an error: the data loads unverified.
+// ...and so is one without its .checksum file: nothing would have been verified.
 std::fs::remove_file(dir.join("assistant_backup.checksum"))?;
-assert!(AutoPersistenceConfig::load_with_checksum(&path).is_ok());
+assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
 
 std::fs::remove_dir_all(&dir)?;
     #[allow(unreachable_code)]

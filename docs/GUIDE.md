@@ -8217,7 +8217,7 @@ let history = store.history("proc-1"); // outcomes, archives, restores
 
 ## 112. Streaming Guardrails
 
-**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` accumulates the stream and runs its `StreamingGuard` implementations over it -- not on every chunk: the first evaluation waits for `min_buffer_size` words (10 by default) and after that the guards run every `eval_interval` chunks (5 by default). A short stream with the default settings is never evaluated, so set both to 1 to check every chunk. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). Built-in guards include `StreamingPiiGuard` (detects email addresses, phone numbers, SSNs), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (blocked substrings, matched without regard to case; it is not a regex). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
+**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` accumulates the stream and runs its `StreamingGuard` implementations over it -- not on every chunk: the first evaluation waits for `min_buffer_size` words (10 by default) and after that the guards run every `eval_interval` chunks (5 by default). Half of `max_buffer_size` arriving without a look forces one, and `finish()` looks at what is left when the stream ends: call it, or a short stream is never evaluated. `was_evaluated` in the result says whether the guards have looked: a program that must not show anything unseen keeps the chunk until they have, as the servers of this crate do. Set both to 1 to check every chunk. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). Built-in guards include `StreamingPiiGuard` (detects email addresses, phone numbers, SSNs), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (blocked substrings, matched without regard to case; it is not a regex). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
 
 **Why**: Traditional guardrails run on complete responses, but streaming responses are delivered token-by-token. By the time you see the complete response, the user has already seen potentially harmful content. Streaming guardrails catch issues in real time, allowing immediate intervention.
 
@@ -8232,7 +8232,7 @@ use ai_assistant::guardrail_pipeline::{
 let config = StreamingGuardrailConfig::default()
     .with_min_buffer_size(1) // words accumulated before the first evaluation
     .with_eval_interval(1) // chunks between evaluations
-    .with_max_buffer_size(10_000); // characters of context kept (the tail)
+    .with_max_buffer_size(10_000); // bytes of context kept (the tail)
 
 let mut pipeline = StreamingGuardrailPipeline::with_config(config)
     .add_guard(Box::new(StreamingPiiGuard))
@@ -9685,7 +9685,7 @@ assert_eq!(serde_json::to_value(&rate_error)?["retry_after_secs"], 30);
 
 ## 130. Compressed Memory Snapshots
 
-**What**: Two pairs of helpers of `AutoPersistenceConfig` that write and read the bytes you hand them. `save_compressed(store, bytes)` gzips them into a file it names itself, with the time in the name, and `load_compressed(path)` reads one back. `save_with_checksum(path, bytes)` writes them as they are next to a file with an FNV-1a hash (`a.json` gets `a.checksum`), and `load_with_checksum(path)` compares. They detect accidental corruption, not tampering: whoever can change the data can change the hash, and a missing `.checksum` file loads without checking.
+**What**: Two pairs of helpers of `AutoPersistenceConfig` that write and read the bytes you hand them. `save_compressed(store, bytes)` gzips them into a file it names itself, with the time in the name, and `load_compressed(path)` reads one back. `save_with_checksum(path, bytes)` writes them as they are next to a file with an FNV-1a hash (`a.json` gets `a.checksum`), and `load_with_checksum(path)` compares. They detect accidental corruption, not tampering: whoever can change the data can change the hash. A missing `.checksum` file is an error: read a file saved without one with `std::fs::read`.
 
 **Why**: Assistant memory (conversation history, user preferences, session state) can grow large. Compression saves disk space and transfer time. With its checksum file beside it, a snapshot damaged on disk is an error on load instead of bad data.
 
@@ -9733,9 +9733,9 @@ assert_eq!(verified, json.as_bytes());
 // A file that no longer matches its checksum is refused...
 std::fs::write(&path, b"corrupted")?;
 assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
-// ...but a MISSING .checksum file is not an error: the data loads unverified.
+// ...and so is one without its .checksum file: nothing would have been verified.
 std::fs::remove_file(dir.join("assistant_backup.checksum"))?;
-assert!(AutoPersistenceConfig::load_with_checksum(&path).is_ok());
+assert!(AutoPersistenceConfig::load_with_checksum(&path).is_err());
 
 std::fs::remove_dir_all(&dir)?;
 ```

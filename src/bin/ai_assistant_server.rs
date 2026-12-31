@@ -84,15 +84,19 @@ fn main() -> ExitCode {
     }
 
     // Start server with graceful shutdown on Ctrl-C.
-    let server = AiServer::new(config);
+    let server = Arc::new(AiServer::new(config));
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let shutdown_flag = Arc::clone(&shutdown);
-
-    // Register Ctrl-C handler.
-    if let Err(e) = ctrlc_register(shutdown_flag, &server) {
-        eprintln!("Warning: failed to register Ctrl-C handler: {}", e);
-    }
+    listen_for_the_signals();
+    let to_stop = Arc::clone(&server);
+    std::thread::spawn(move || {
+        while !STOP.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        eprintln!(
+            "\nStopping once the requests in course are answered (Ctrl-C again to stop now)..."
+        );
+        to_stop.shutdown();
+    });
 
     if let Ok(info) = update_rx.try_recv() {
         eprintln!(
@@ -105,11 +109,6 @@ fn main() -> ExitCode {
 
     eprintln!("Starting AI Assistant server...");
     if let Err(e) = server.run_blocking() {
-        // If shutdown was requested, exit cleanly.
-        if shutdown.load(Ordering::Relaxed) {
-            eprintln!("Server stopped.");
-            return ExitCode::SUCCESS;
-        }
         eprintln!("Server error: {}", e);
         return ExitCode::FAILURE;
     }
@@ -119,76 +118,52 @@ fn main() -> ExitCode {
 }
 
 // ============================================================================
-// Ctrl-C registration
+// Ctrl-C and SIGTERM
 // ============================================================================
 
-/// Register a Ctrl-C handler that sets the shutdown flag and calls server.shutdown().
-///
-/// Uses a simple `std::thread` + platform signal approach via a spawned thread
-/// that waits on `std::io::stdin` close, but more practically we rely on the
-/// server's own shutdown mechanism.  The simplest cross-platform approach without
-/// extra deps is to spawn a thread that polls the shutdown flag.
-///
-/// Since AiServer already has a `shutdown()` method that sets its internal
-/// AtomicBool, we hook Ctrl-C by spawning a thread that detects the signal.
-fn ctrlc_register(shutdown_flag: Arc<AtomicBool>, server: &AiServer) -> Result<(), String> {
-    // We need a 'static reference to call server.shutdown(), so we use a
-    // one-shot approach: clone what we need into the closure.
-    // AiServer doesn't implement Clone, but we can get a handle to its
-    // shutdown mechanism by calling shutdown() from outside.
-    // Instead, we'll rely on a background thread + platform-specific signal.
+/// The first signal to stop has arrived. The second one ends the process.
+static STOP: AtomicBool = AtomicBool::new(false);
 
-    // Cross-platform: use std's ctrl-c on Windows/Unix via a polling thread.
-    let _ = server; // We'll use the shutdown_flag to signal the main loop.
-
-    // Spawn a thread that waits for Ctrl-C.
-    std::thread::spawn(move || {
-        // Block until Ctrl-C.  On Windows, SetConsoleCtrlHandler; on Unix, sigaction.
-        // Since we have no deps, we use a simple busy-wait on the flag, but the
-        // actual Ctrl-C will cause the TcpListener::accept to return an error,
-        // which the server handles.  So we just set the flag for clean messaging.
-        wait_for_ctrlc();
-        eprintln!("\nCtrl-C received, shutting down...");
-        shutdown_flag.store(true, Ordering::Relaxed);
-    });
-
-    Ok(())
-}
-
-/// Platform-specific Ctrl-C wait.
 #[cfg(windows)]
-fn wait_for_ctrlc() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    static CTRLC_RECEIVED: AtomicBool = AtomicBool::new(false);
-
+fn listen_for_the_signals() {
     unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
-        CTRLC_RECEIVED.store(true, Ordering::Relaxed);
-        1 // TRUE — handled
+        // 0 is «not handled»: the next handler is the system's, which ends it.
+        i32::from(!STOP.swap(true, Ordering::Relaxed))
     }
 
     extern "system" {
         fn SetConsoleCtrlHandler(handler: unsafe extern "system" fn(u32) -> i32, add: i32) -> i32;
     }
 
-    unsafe {
-        SetConsoleCtrlHandler(handler, 1);
-    }
-
-    while !CTRLC_RECEIVED.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    // SAFETY: the handler only touches an atomic, and it is there until the end.
+    if unsafe { SetConsoleCtrlHandler(handler, 1) } == 0 {
+        eprintln!("Warning: Ctrl-C will not wait for the requests in course");
     }
 }
 
 #[cfg(not(windows))]
-fn wait_for_ctrlc() {
-    // On Unix, use sigwait on SIGINT.
-    // Simplified: sleep-poll approach.  The OS will deliver SIGINT to the process
-    // which will terminate it if unhandled; the default Rust handler will cause
-    // the TcpListener to return an error, breaking the server loop.
-    // We just keep this thread alive.
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(3600));
+fn listen_for_the_signals() {
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_ERR: usize = usize::MAX;
+
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        fn _exit(status: i32) -> !;
+    }
+
+    extern "C" fn handler(signum: i32) {
+        if STOP.swap(true, Ordering::Relaxed) {
+            // SAFETY: `_exit` can be called from a signal handler.
+            unsafe { _exit(128 + signum) }
+        }
+    }
+
+    for signum in [SIGINT, SIGTERM] {
+        // SAFETY: the handler only touches an atomic and calls `_exit`.
+        if unsafe { signal(signum, handler) } == SIG_ERR {
+            eprintln!("Warning: signal {signum} will not wait for the requests in course");
+        }
     }
 }
 

@@ -43,8 +43,6 @@ fn main() -> ExitCode {
     let mut log_file: Option<String> = None;
     let mut command_args: Vec<String> = Vec::new();
     let mut found_command = false;
-    let mut no_egress = false;
-    let mut adversary_inspector = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -59,15 +57,15 @@ fn main() -> ExitCode {
                     log_file = Some(args[i].clone());
                 }
             }
-            // V123: closed-network mode. The flag is parsed here at the
-            // global level so any subcommand that builds an autonomous
-            // agent (now or later) can read it via the AI_NO_EGRESS env
-            // var without each command having to re-implement parsing.
-            "--no-egress" if !found_command => {
-                no_egress = true;
-            }
-            "--adversary-inspector" if !found_command => {
-                adversary_inspector = true;
+            // They are for autonomous agents and no command here creates one. Until
+            // V688 they were accepted, and nothing was closed to the network.
+            flag @ ("--no-egress" | "--adversary-inspector") if !found_command => {
+                eprintln!(
+                    "Error: {flag} has nothing to act on: no command of ai_cli runs an autonomous agent.\n\
+                     A program that creates agents from a definition reads AI_NO_EGRESS=1 and\n\
+                     AI_ADVERSARY_INSPECTOR=1 from its environment."
+                );
+                return ExitCode::from(2);
             }
             _ => {
                 found_command = true;
@@ -75,17 +73,6 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
-    }
-
-    // V123: surface global inspector flags via env vars so library code
-    // in `agent_wiring::create_agent_from_definition_with_options` can
-    // honour them as a default when its caller doesn't set the matching
-    // `AgentCreateOptions` field explicitly.
-    if no_egress {
-        std::env::set_var("AI_NO_EGRESS", "1");
-    }
-    if adversary_inspector {
-        std::env::set_var("AI_ADVERSARY_INSPECTOR", "1");
     }
 
     // Initialize log backend (requires diagnostic-logging feature for env_logger)

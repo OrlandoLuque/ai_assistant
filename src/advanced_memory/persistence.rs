@@ -159,24 +159,24 @@ impl AutoPersistenceConfig {
         Ok(())
     }
 
-    /// Load data and verify its checksum.
+    /// Load data and verify its checksum. Without the file of the checksum there
+    /// is nothing to verify it with, and that is an error: a file that was never
+    /// saved with one is read with `std::fs::read`.
     pub fn load_with_checksum(path: &std::path::Path) -> Result<Vec<u8>, String> {
         let data = std::fs::read(path).map_err(|e| format!("Read error: {}", e))?;
         let checksum_path = path.with_extension("checksum");
-        if checksum_path.exists() {
-            let stored = std::fs::read_to_string(&checksum_path)
-                .map_err(|e| format!("Checksum read error: {}", e))?;
-            let stored_checksum: u64 = stored
-                .trim()
-                .parse()
-                .map_err(|e| format!("Checksum parse error: {}", e))?;
-            let computed = Self::compute_checksum(&data);
-            if stored_checksum != computed {
-                return Err(format!(
-                    "Checksum mismatch: stored={}, computed={}",
-                    stored_checksum, computed
-                ));
-            }
+        let stored = std::fs::read_to_string(&checksum_path)
+            .map_err(|e| format!("Checksum read error: {}: {}", checksum_path.display(), e))?;
+        let stored_checksum: u64 = stored
+            .trim()
+            .parse()
+            .map_err(|e| format!("Checksum parse error: {}", e))?;
+        let computed = Self::compute_checksum(&data);
+        if stored_checksum != computed {
+            return Err(format!(
+                "Checksum mismatch: stored={}, computed={}",
+                stored_checksum, computed
+            ));
         }
         Ok(data)
     }

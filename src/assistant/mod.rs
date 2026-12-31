@@ -1521,6 +1521,29 @@ mod tests {
 
     #[cfg(all(feature = "rag", feature = "multi-agent"))]
     #[test]
+    fn what_comes_from_a_package_is_worth_what_the_knowledge_is() {
+        use crate::encrypted_knowledge::{AppKeyProvider, KpkgBuilder};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.kpkg");
+        let package = KpkgBuilder::<AppKeyProvider>::with_app_key()
+            .name("Ships")
+            .add_document("a.md", "The Aurora Station orbits Crusader.", None)
+            .build()
+            .unwrap();
+        std::fs::write(&path, package).unwrap();
+        let mut ai = AiAssistant::new();
+        ai.graph = Some(crate::multi_layer_graph::MultiLayerGraph::new());
+        let loaded = ai.load_kpkg_to_graph(&path.to_string_lossy()).unwrap();
+        assert!(loaded > 0);
+        let view = ai.graph.as_ref().unwrap().query_unified(None);
+        assert_eq!(view.entities.len(), loaded);
+        for entity in &view.entities {
+            assert!(entity.confidence > 0.9, "{entity:?}");
+        }
+    }
+
+    #[cfg(all(feature = "rag", feature = "multi-agent"))]
+    #[test]
     fn test_kpkg_manifest_injection() {
         // Test that system_prompt injection modifies the assistant's prompt
         let mut ai = AiAssistant::new();

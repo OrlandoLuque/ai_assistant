@@ -698,7 +698,13 @@ impl Plugin for RequestLoggingPlugin {
     }
 }
 
-/// A plugin that blocks requests from IPs not in the allowlist
+/// A plugin that blocks requests from IPs not in the allowlist.
+///
+/// A plugin only sees the headers, so this is for a server **behind a proxy**
+/// that writes `X-Forwarded-For` or `X-Real-IP`: with nothing in front, whoever
+/// connects writes in them what they like. Of `X-Forwarded-For` it reads the last
+/// address, which is the one the proxy adds, and if both headers are there both
+/// have to be allowed.
 #[derive(Debug)]
 pub struct IpAllowlistPlugin {
     allowed_ips: Vec<String>,
@@ -744,28 +750,30 @@ impl Plugin for IpAllowlistPlugin {
             return None;
         }
 
-        // Check x-forwarded-for and x-real-ip headers
-        let client_ip = headers.iter().find_map(|(k, v)| {
-            let lower = k.to_lowercase();
-            if lower == "x-forwarded-for" || lower == "x-real-ip" {
-                Some(v.as_str())
-            } else {
-                None
-            }
-        });
-
-        match client_ip {
-            Some(ip) if self.allowed_ips.iter().any(|allowed| allowed == ip) => None,
-            Some(_) => Some((
-                "403 Forbidden".to_string(),
-                "{\"error\":\"IP address not allowed\"}".to_string(),
-            )),
-            // No IP header present and allowlist is non-empty: block
-            None => Some((
-                "403 Forbidden".to_string(),
-                "{\"error\":\"IP address not allowed\"}".to_string(),
-            )),
+        let parsed = |ip: &str| ip.trim().parse::<std::net::IpAddr>().ok();
+        let is_allowed = |ip: &str| {
+            let same = |allowed: &String| match (parsed(allowed), parsed(ip)) {
+                (Some(allowed), Some(ip)) => allowed.to_canonical() == ip.to_canonical(),
+                _ => false,
+            };
+            self.allowed_ips.iter().any(same)
+        };
+        let last_of = |header: &str| {
+            let of_it = headers
+                .iter()
+                .rev()
+                .find(|(name, _)| name.eq_ignore_ascii_case(header));
+            of_it.and_then(|(_, value)| value.rsplit(',').next())
+        };
+        let said = [last_of("x-forwarded-for"), last_of("x-real-ip")];
+        // No header at all is not an address of the list either.
+        if said.iter().any(Option::is_some) && said.into_iter().flatten().all(is_allowed) {
+            return None;
         }
+        Some((
+            "403 Forbidden".to_string(),
+            "{\"error\":\"IP address not allowed\"}".to_string(),
+        ))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1001,6 +1009,24 @@ mod tests {
         let plugin = IpAllowlistPlugin::new(vec!["10.0.0.1".to_string()]);
         let headers = vec![("x-forwarded-for".to_string(), "10.0.0.1".to_string())];
         assert!(plugin.on_request("GET", "/", &headers).is_none());
+    }
+
+    #[test]
+    fn what_a_client_writes_does_not_get_it_past_the_ip_list() {
+        let plugin = IpAllowlistPlugin::new(vec!["10.0.0.1".to_string()]);
+        let passes = |headers: &[(&str, &str)]| {
+            let own = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+            let headers: Vec<_> = headers.iter().map(own).collect();
+            plugin.on_request("GET", "/", &headers).is_none()
+        };
+        let (forwarded, real) = ("X-Forwarded-For", "X-Real-IP");
+        assert!(passes(&[(forwarded, "6.6.6.6, 10.0.0.1")]));
+        assert!(passes(&[(real, "::ffff:10.0.0.1")]));
+        assert!(!passes(&[(forwarded, "10.0.0.1, 6.6.6.6")]));
+        // Until V688 the first header was believed, and it is the client's.
+        assert!(!passes(&[(forwarded, "10.0.0.1"), (forwarded, "6.6.6.6")]));
+        assert!(!passes(&[(forwarded, "10.0.0.1"), (real, "6.6.6.6")]));
+        assert!(!passes(&[]));
     }
 
     #[test]
