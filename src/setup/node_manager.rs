@@ -132,6 +132,7 @@ pub fn start_node(config_path: &Path, foreground: bool) -> Result<String, String
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
+            keep_our_output();
         }
         let mut child = command
             .spawn()
@@ -163,6 +164,27 @@ pub fn start_node(config_path: &Path, foreground: bool) -> Result<String, String
                 START_PATIENCE.as_secs(),
                 log_path.display()
             )),
+        }
+    }
+}
+
+/// Keep the input and the outputs of this program out of the ones it launches from
+/// here on. Windows gives a child every handle that can be inherited, not only the
+/// three it is launched with: the server kept the output of `ai_setup start`, and
+/// who read it through a pipe waited until the server ended.
+#[cfg(windows)]
+fn keep_our_output() {
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    // STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE
+    for which in [-10i32, -11, -12] {
+        // SAFETY: both take plain values and keep nothing. A handle that is missing or
+        // not valid makes the second one fail, and then there is nothing to keep.
+        unsafe {
+            SetHandleInformation(GetStdHandle(which as u32), HANDLE_FLAG_INHERIT, 0);
         }
     }
 }

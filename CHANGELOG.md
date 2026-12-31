@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v662 (2026-12-31) - V778: `ai_setup check` decia que Ollama estaba en marcha con Ollama parado (0.2.745)
+
+Leia la respuesta de `ollama list` sin mirar si habia fallado, y la version de llama.cpp salia vacia. Y `ai_setup start` detras de una tuberia no volvia hasta que se paraba el servidor.
+
+### Que cambia
+
+- Dice lo que hay, con su version, y que hacer si el servidor no contesta.
+- `ai_setup start | ...` vuelve en segundos: el servidor ya no hereda la salida del programa.
+
+### Lo que NO es
+
+Lo de la tuberia se ha comprobado a mano en Windows y no tiene prueba automatica.
+
+**Verificacion:** El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v661 (2026-12-31) - V777: nadie sabia que parte del codigo ejecutan las pruebas (0.2.744)
 
 Se ejecuta el 87,7 % de 290.446 lineas; sin contar el codigo de las propias pruebas, el 79,6 % de 166.100.

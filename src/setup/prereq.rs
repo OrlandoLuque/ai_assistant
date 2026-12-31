@@ -109,83 +109,75 @@ pub fn install_command(target: &str) -> Result<InstallInstructions, String> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn check_ollama() -> PrereqStatus {
-    // Try `ollama --version` or check if the API is reachable
-    let version = Command::new("ollama")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        });
+/// The version in what a program prints when asked for it: the line that says
+/// «version», without what goes before it that is not the version, or the first
+/// line if none does. What it prints may be more than that: `ollama` warns there
+/// that its server is not running, and `llama-server` adds with what it was built.
+fn version_in(printed: &str) -> Option<String> {
+    let mut lines = printed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next()?;
+    let line = lines.find(|l| l.to_lowercase().contains("version"));
+    let line = line.unwrap_or(first);
+    let line = line.strip_prefix("Warning: ").unwrap_or(line);
+    Some(line.strip_prefix("version: ").unwrap_or(line).to_string())
+}
 
-    let installed = version.is_some();
+/// Ask a program for its version. `None` if it is not there or fails; the version
+/// can be missing in one that works. Some print it in one output and some in the
+/// other.
+fn ask_version(program: &str, args: &[&str]) -> Option<Option<String>> {
+    let output = Command::new(program).args(args).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let printed = |bytes: &[u8]| version_in(&String::from_utf8_lossy(bytes));
+    Some(printed(&output.stdout).or_else(|| printed(&output.stderr)))
+}
 
-    let details = if installed {
-        // Try to list models
-        let models = Command::new("ollama")
-            .arg("list")
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    String::from_utf8(o.stdout).ok()
-                } else {
-                    None
-                }
-            });
-        match models {
-            Some(m) => {
-                let count = m.lines().count().saturating_sub(1); // header line
-                format!("{} model(s) installed", count)
-            }
-            None => "Running but could not list models".to_string(),
+/// What `ollama list` says: `None` when it fails, which is what it does when its
+/// server is not running.
+fn ollama_details(list: Option<&str>) -> String {
+    match list {
+        Some(list) => {
+            let count = list.lines().count().saturating_sub(1); // header line
+            format!("{count} model(s) installed")
         }
+        None => "Installed, but its server does not answer (start it with `ollama serve`)".into(),
+    }
+}
+
+fn check_ollama() -> PrereqStatus {
+    let asked = ask_version("ollama", &["--version"]);
+    let details = if asked.is_some() {
+        let list = Command::new("ollama").arg("list").output().ok();
+        let list = list.filter(|o| o.status.success());
+        let list = list.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        ollama_details(list.as_deref())
     } else {
         "Not installed".to_string()
     };
 
     PrereqStatus {
         name: "Ollama".to_string(),
-        installed,
-        version,
+        installed: asked.is_some(),
+        version: asked.flatten(),
         details,
     }
 }
 
 fn check_docker() -> PrereqStatus {
-    let version = Command::new("docker")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        });
-
-    let installed = version.is_some();
-    let details = if installed {
-        "Docker CLI available".to_string()
+    let asked = ask_version("docker", &["--version"]);
+    let details = if asked.is_some() {
+        "Docker CLI available"
     } else {
-        "Not installed".to_string()
+        "Not installed"
     };
 
     PrereqStatus {
         name: "Docker".to_string(),
-        installed,
-        version,
-        details,
+        installed: asked.is_some(),
+        version: asked.flatten(),
+        details: details.to_string(),
     }
 }
 
@@ -255,47 +247,16 @@ fn check_gpu() -> PrereqStatus {
 }
 
 fn check_llamacpp() -> PrereqStatus {
-    // `llama-server --version` prints the build info.
-    let version = Command::new("llama-server")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() || o.status.code() == Some(1) {
-                // `--version` sometimes exits 1 after printing on older builds.
-                let s = String::from_utf8(o.stdout).ok()?;
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            // Fallback: try the `llama-cli` binary (some packagings ship both).
-            Command::new("llama-cli")
-                .arg("--version")
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        let s = String::from_utf8(o.stdout).ok()?;
-                        Some(s.trim().to_string())
-                    } else {
-                        None
-                    }
-                })
-        });
-
-    let installed = version.is_some();
-    let details = if installed {
-        "llama-server available on PATH".to_string()
-    } else {
-        "Not installed (llama-server / llama-cli not on PATH)".to_string()
+    // Some packagings have only one of the two.
+    let found = ["llama-server", "llama-cli"]
+        .into_iter()
+        .find_map(|program| Some((program, ask_version(program, &["--version"])?)));
+    let details = match &found {
+        Some((program, _)) => format!("{program} available on PATH"),
+        None => "Not installed (llama-server / llama-cli not on PATH)".to_string(),
     };
+    let installed = found.is_some();
+    let version = found.and_then(|(_, version)| version);
 
     PrereqStatus {
         name: "llama.cpp".to_string(),
@@ -306,39 +267,10 @@ fn check_llamacpp() -> PrereqStatus {
 }
 
 fn check_vllm() -> PrereqStatus {
-    // Detect via `vllm --version` first; fall back to `python -m vllm --version`.
-    let version = Command::new("vllm")
-        .arg("--version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            Command::new("python")
-                .args(["-m", "vllm.entrypoints.openai.api_server", "--version"])
-                .output()
-                .ok()
-                .and_then(|o| {
-                    if o.status.success() {
-                        String::from_utf8(o.stdout)
-                            .ok()
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                    } else {
-                        None
-                    }
-                })
-        });
-
-    let installed = version.is_some();
+    let module = ["-m", "vllm.entrypoints.openai.api_server", "--version"];
+    let asked = ask_version("vllm", &["--version"]).or_else(|| ask_version("python", &module));
+    let installed = asked.is_some();
+    let version = asked.flatten();
     let details = if installed {
         "vLLM available (GPU required at runtime)".to_string()
     } else {
@@ -514,6 +446,38 @@ fn install_vllm() -> InstallInstructions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_is_the_line_that_says_it() {
+        let stopped = "Warning: could not connect to a running Ollama instance\n\
+                       Warning: client version is 0.21.2\n";
+        assert_eq!(
+            version_in(stopped).as_deref(),
+            Some("client version is 0.21.2")
+        );
+        let llama = "version: 0.8.0 (build 12065)\nbuilt with Clang 20.1.8\n";
+        assert_eq!(version_in(llama).as_deref(), Some("0.8.0 (build 12065)"));
+        assert_eq!(version_in("0.6.1\n").as_deref(), Some("0.6.1"));
+        assert_eq!(version_in(" \n"), None);
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_or_fails_has_no_version() {
+        let rustc = ask_version("rustc", &["--version"]);
+        assert!(rustc.flatten().is_some_and(|v| v.contains("rustc")));
+        assert_eq!(ask_version("rustc", &["--no-such-flag"]), None);
+        assert_eq!(ask_version("no-such-program-here", &[]), None);
+    }
+
+    #[test]
+    fn an_ollama_that_does_not_answer_is_not_said_to_be_running() {
+        let stopped = ollama_details(None);
+        assert!(stopped.contains("does not answer"), "{stopped}");
+        assert_eq!(
+            ollama_details(Some("NAME ID\na 1\nb 2\n")),
+            "2 model(s) installed"
+        );
+    }
 
     #[test]
     fn test_check_prerequisites_returns_all_items() {

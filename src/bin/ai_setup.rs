@@ -386,11 +386,10 @@ fn cmd_check(_args: &[String]) -> ExitCode {
 
     for s in &statuses {
         if s.installed {
-            ok(&format!(
-                "{:<20} {}",
-                s.name,
-                s.version.as_deref().unwrap_or(&s.details)
-            ));
+            // Both: that a program is there does not say that its server runs.
+            let version = s.version.iter().map(|version| format!(" ({version})"));
+            let version: String = version.collect();
+            ok(&format!("{:<20} {}{version}", s.name, s.details));
         } else {
             fail(&format!("{:<20} {}", s.name, s.details));
             all_ok = false;
