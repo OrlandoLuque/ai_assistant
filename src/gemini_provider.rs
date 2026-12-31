@@ -4,12 +4,14 @@ use std::collections::HashMap;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::{AiConfig, AiProvider};
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use crate::messages::{AiResponse, ChatMessage};
 use crate::models::ModelInfo;
 use crate::tools::{ProviderCapabilities, ProviderPlugin, ToolCall, ToolDefinition};
@@ -24,6 +26,7 @@ pub struct GeminiProvider {
     /// Request timeout (default 120s).
     pub timeout: Duration,
     available: AtomicBool,
+    client: Arc<dyn HttpClient>,
 }
 
 impl std::fmt::Debug for GeminiProvider {
@@ -44,7 +47,14 @@ impl GeminiProvider {
             base_url: "https://generativelanguage.googleapis.com".to_string(),
             timeout: Duration::from_secs(120),
             available: AtomicBool::new(false),
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same provider over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Create a GeminiProvider from environment variables.
@@ -66,27 +76,37 @@ impl GeminiProvider {
 
     /// Check if the Gemini API is reachable.
     pub fn check_health(&self) -> bool {
-        let url = format!("{}/v1beta/models?pageSize=1", self.base_url);
-        match ureq::get(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .config()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .call()
-        {
-            Ok(resp) => {
-                let is_ok = resp.status() == 200;
-                self.available.store(is_ok, Ordering::SeqCst);
-                is_ok
-            }
-            Err(_) => {
-                self.available.store(false, Ordering::SeqCst);
-                false
-            }
-        }
+        let request = self.request("models?pageSize=1", None);
+        let answer = request.and_then(|r| self.client.send(&r.timeout(Duration::from_secs(5))));
+        let is_ok = answer.is_ok_and(|response| response.status == 200);
+        self.available.store(is_ok, Ordering::SeqCst);
+        is_ok
     }
 
     // ---- internal helpers ----
+
+    /// A request to `path`, a `POST` if there is a body. The key goes in a
+    /// header and never in the URL, which errors and logs repeat.
+    fn request(&self, path: &str, body: Option<&Value>) -> Result<HttpRequest> {
+        let url = format!("{}/v1beta/{path}", self.base_url);
+        let request = match body {
+            Some(body) => HttpRequest::post_json(url, body)?,
+            None => HttpRequest::get(url),
+        };
+        let request = request.header("x-goog-api-key", &self.api_key);
+        Ok(request.timeout(self.timeout))
+    }
+
+    /// The JSON that `path` answers. What is not a 2xx is an error with what
+    /// Gemini says about it.
+    fn ask(&self, path: &str, body: Option<&Value>, what: &str) -> Result<Value> {
+        let answer = self.client.send(&self.request(path, body)?);
+        let response = answer.with_context(|| format!("Failed to send {what} to Gemini"))?;
+        let refused = || format!("Gemini refused the {what}");
+        response.error_for_status().with_context(refused)?;
+        let unreadable = || format!("Failed to parse Gemini's answer to the {what}");
+        response.json().with_context(unreadable)
+    }
 
     /// Normalise the model name so it always has the `models/` prefix that the
     /// Gemini REST API expects.
@@ -267,17 +287,6 @@ impl GeminiProvider {
                     .collect()
             })
     }
-
-    /// Return a hardcoded fallback model list when the API is unreachable.
-    fn fallback_models() -> Vec<ModelInfo> {
-        vec![
-            ModelInfo::new("gemini-2.0-flash", AiProvider::Gemini),
-            ModelInfo::new("gemini-2.0-flash-lite", AiProvider::Gemini),
-            ModelInfo::new("gemini-1.5-pro", AiProvider::Gemini),
-            ModelInfo::new("gemini-1.5-flash", AiProvider::Gemini),
-            ModelInfo::new("gemini-1.5-flash-8b", AiProvider::Gemini),
-        ]
-    }
 }
 
 impl ProviderPlugin for GeminiProvider {
@@ -304,28 +313,11 @@ impl ProviderPlugin for GeminiProvider {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        let url = format!("{}/v1beta/models", self.base_url);
-        match ureq::get(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .build()
-            .call()
-        {
-            Ok(mut resp) => {
-                let body: Value = resp
-                    .body_mut()
-                    .read_json()
-                    .context("Failed to parse Gemini models response")?;
-                let models = Self::parse_model_list(&body);
-                if models.is_empty() {
-                    Ok(Self::fallback_models())
-                } else {
-                    Ok(models)
-                }
-            }
-            Err(_) => Ok(Self::fallback_models()),
-        }
+        Ok(Self::parse_model_list(&self.ask(
+            "models",
+            None,
+            "list of models",
+        )?))
     }
 
     fn generate(
@@ -335,21 +327,8 @@ impl ProviderPlugin for GeminiProvider {
         system_prompt: &str,
     ) -> Result<String> {
         let model = Self::full_model_name(&config.selected_model);
-        let url = format!("{}/v1beta/{}:generateContent", self.base_url, model);
         let body = Self::build_request_body(config, messages, system_prompt, None);
-
-        let mut resp = ureq::post(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .build()
-            .send_json(&body)
-            .context("Failed to send request to Gemini API")?;
-
-        let resp_body: Value = resp
-            .body_mut()
-            .read_json()
-            .context("Failed to parse Gemini response")?;
+        let resp_body = self.ask(&format!("{model}:generateContent"), Some(&body), "request")?;
 
         let (text, _) = Self::parse_generate_response(&resp_body);
         Ok(text)
@@ -363,20 +342,16 @@ impl ProviderPlugin for GeminiProvider {
         tx: &Sender<AiResponse>,
     ) -> Result<()> {
         let model = Self::full_model_name(&config.selected_model);
-        let url = format!(
-            "{}/v1beta/{}:streamGenerateContent?alt=sse&key={}",
-            self.base_url, model, self.api_key
-        );
         let body = Self::build_request_body(config, messages, system_prompt, None);
+        let path = format!("{model}:streamGenerateContent?alt=sse");
+        let answer = self
+            .client
+            .send_streaming(&self.request(&path, Some(&body))?);
+        let mut stream = answer.context("Failed to send streaming request to Gemini API")?;
+        let checked = stream.error_for_status();
+        checked.context("Gemini refused the streaming request")?;
 
-        let resp = ureq::post(&url)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .build()
-            .send_json(&body)
-            .context("Failed to send streaming request to Gemini API")?;
-
-        let reader = std::io::BufReader::new(resp.into_body().into_reader());
+        let reader = std::io::BufReader::new(stream.body);
         let mut full_response = String::new();
 
         for line in reader.lines() {
@@ -410,21 +385,9 @@ impl ProviderPlugin for GeminiProvider {
         tools: &[ToolDefinition],
     ) -> Result<(String, Vec<ToolCall>)> {
         let model = Self::full_model_name(&config.selected_model);
-        let url = format!("{}/v1beta/{}:generateContent", self.base_url, model);
         let body = Self::build_request_body(config, messages, system_prompt, Some(tools));
-
-        let mut resp = ureq::post(&url)
-            .header("x-goog-api-key", &self.api_key)
-            .config()
-            .timeout_global(Some(self.timeout))
-            .build()
-            .send_json(&body)
-            .context("Failed to send tool request to Gemini API")?;
-
-        let resp_body: Value = resp
-            .body_mut()
-            .read_json()
-            .context("Failed to parse Gemini tool response")?;
+        let path = format!("{model}:generateContent");
+        let resp_body = self.ask(&path, Some(&body), "request with tools")?;
 
         Ok(Self::parse_generate_response(&resp_body))
     }
@@ -433,28 +396,13 @@ impl ProviderPlugin for GeminiProvider {
         let mut embeddings = Vec::new();
 
         for text in texts {
-            let url = format!(
-                "{}/v1beta/models/text-embedding-004:embedContent",
-                self.base_url
-            );
             let payload = serde_json::json!({
                 "content": {
                     "parts": [{"text": text}]
                 }
             });
-
-            let mut resp = ureq::post(&url)
-                .header("x-goog-api-key", &self.api_key)
-                .config()
-                .timeout_global(Some(self.timeout))
-                .build()
-                .send_json(&payload)
-                .context("Failed to send embedding request to Gemini API")?;
-
-            let body: Value = resp
-                .body_mut()
-                .read_json()
-                .context("Failed to parse Gemini embedding response")?;
+            let path = "models/text-embedding-004:embedContent";
+            let body = self.ask(path, Some(&payload), "embedding request")?;
 
             match Self::parse_embedding_response(&body) {
                 Some(vec) => embeddings.push(vec),
@@ -473,6 +421,65 @@ impl ProviderPlugin for GeminiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::{CannedHttpClient, FailingHttpClient, MockHttpServer};
+
+    #[test]
+    fn a_list_that_did_not_come_is_an_error_and_not_a_list() {
+        let provider =
+            |client: Arc<dyn HttpClient>| GeminiProvider::new("k").with_http_client(client);
+        assert!(provider(Arc::new(FailingHttpClient)).list_models().is_err());
+        let refused = r#"{"error":{"message":"API key not valid"}}"#;
+        let refusing = provider(Arc::new(CannedHttpClient::new(400, refused)));
+        let error = refusing.list_models().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("API key not valid"),
+            "{error:#}"
+        );
+        let none = provider(Arc::new(CannedHttpClient::new(200, "{}")));
+        assert!(none.list_models().unwrap().is_empty());
+        assert!(!refusing.check_health());
+    }
+
+    #[test]
+    fn the_key_is_in_a_header_and_never_in_the_url() {
+        let server = MockHttpServer::start();
+        let mut provider = GeminiProvider::new("s3cret");
+        provider.base_url = server.url();
+        let config = AiConfig {
+            selected_model: "gemini-x".to_string(),
+            ..AiConfig::default()
+        };
+        let asked = [ChatMessage::user("hi")];
+        let said = r#"{"candidates":[{"content":{"parts":[{"text":"hey"}]}}]}"#;
+
+        server.enqueue_text(200, &format!("data: {said}\n\n"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        provider
+            .generate_streaming(&config, &asked, "", &tx)
+            .unwrap();
+        let head = server.last_request_head().unwrap();
+        assert!(head.starts_with("POST /v1beta/models/gemini-x:streamGenerateContent?alt=sse "));
+        assert!(head.to_ascii_lowercase().contains("x-goog-api-key: s3cret"));
+        assert_eq!(head.matches("s3cret").count(), 1, "{head}");
+        assert!(matches!(rx.recv(), Ok(AiResponse::Chunk(text)) if text == "hey"));
+
+        server.enqueue_text(200, said);
+        assert_eq!(provider.generate(&config, &asked, "").unwrap(), "hey");
+        assert_eq!(
+            server
+                .last_request_head()
+                .unwrap()
+                .matches("s3cret")
+                .count(),
+            1
+        );
+
+        server.enqueue_text(429, "slow down");
+        let error = provider
+            .generate_streaming(&config, &asked, "", &tx)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("slow down"), "{error:#}");
+    }
 
     #[test]
     fn test_gemini_provider_new() {

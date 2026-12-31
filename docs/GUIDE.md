@@ -5679,8 +5679,7 @@ use ai_assistant::gemini_provider::GeminiProvider;
 use ai_assistant::ProviderPlugin;
 
 let provider = GeminiProvider::new("your-api-key");
-// Asks the Gemini API. If it cannot be reached, or refuses the key, the answer is
-// a built-in list of models and not an error.
+// Asks the Gemini API. If it cannot be reached, or refuses the key, it is an error.
 let models = provider.list_models()?;
 for model in &models {
     println!("{}", model.name);

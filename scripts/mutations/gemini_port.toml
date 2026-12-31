@@ -1,0 +1,42 @@
+# Gemini detras del puerto, con la clave en la cabecera y sin lista inventada.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/gemini_port.toml
+
+features = "full"
+filter = "gemini_provider"
+
+[[mutation]]
+id = "M1"
+file = "src/gemini_provider.rs"
+invariant = "la clave va en su cabecera"
+before = '''request.header("x-goog-api-key", &self.api_key)'''
+after = '''request.header("x-key", &self.api_key)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/gemini_provider.rs"
+invariant = "una negativa es un error"
+before = '''        response.error_for_status().with_context(refused)?;
+'''
+after = '''        let _ = refused;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/gemini_provider.rs"
+invariant = "un flujo rechazado es un error"
+before = '''        checked.context("Gemini refused the streaming request")?;
+'''
+after = '''        let _ = checked;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/gemini_provider.rs"
+invariant = "solo un 200 es estar bien"
+before = '''answer.is_ok_and(|response| response.status == 200)'''
+after = '''answer.is_ok()'''
+occurrences = 1
