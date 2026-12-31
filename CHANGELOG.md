@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v526 (2026-12-31) - V642: una pagina de error se leia como un vLLM sin trabajo (0.2.609)
+
+Las metricas de un servidor que contesta 500 salian a cero.
+
+### Que cambia
+
+- Una negativa es un error en las metricas, en los adaptadores, en la sonda de llama.cpp y en la ficha de Hugging Face.
+
+**Verificacion:** 5 mutaciones (`engine_probes_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v525 (2026-12-31) - V641: el reordenador se callaba por que lo habia rechazado el servicio (0.2.608)
 
 Solo quedaba el codigo.

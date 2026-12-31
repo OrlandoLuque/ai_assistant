@@ -16,6 +16,7 @@
 //! --list-devices` answers it, and `ai_portable_kit` is where that call
 //! currently lives.
 
+use crate::http_client::{HttpClient, UreqClient};
 use crate::retry::{retry_with_config, RetryConfig};
 use serde::{Deserialize, Serialize};
 
@@ -68,17 +69,17 @@ impl LlamaCppCapability {
 /// `Err(String)` with a human-readable message. Uses `RetryConfig::fast`
 /// (2 retries) so a single transient TCP hiccup doesn't fail the probe.
 pub fn probe_llamacpp(base_url: &str) -> Result<LlamaCppCapability, String> {
+    probe_llamacpp_with(&UreqClient, base_url)
+}
+
+/// [`probe_llamacpp`] over another transport.
+pub fn probe_llamacpp_with(
+    client: &dyn HttpClient,
+    base_url: &str,
+) -> Result<LlamaCppCapability, String> {
     let url = format!("{}/props", base_url.trim_end_matches('/'));
-    let body: serde_json::Value = retry_with_config(RetryConfig::fast(), || {
-        let mut resp = ureq::get(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .call()?;
-        let v: serde_json::Value = resp.body_mut().read_json()?;
-        Ok(v)
-    })
-    .map_err(|e| format!("GET {}: {}", url, e))?;
+    let body = retry_with_config(RetryConfig::fast(), || client.get_json(&url, 5))
+        .map_err(|e| format!("GET {url}: {e:#}"))?;
 
     Ok(parse_props(&body))
 }
@@ -169,6 +170,23 @@ fn detect_multimodal(body: &serde_json::Value) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn what_does_not_answer_properly_is_an_error() {
+        let refusing = CannedHttpClient::new(404, "not a llama-server");
+        let error = probe_llamacpp_with(&refusing, "http://l").unwrap_err();
+        assert!(error.contains("not a llama-server"), "{error}");
+        assert_eq!(
+            refusing.calls(),
+            1,
+            "a 404 does not get better by asking again"
+        );
+        let props = r#"{"default_generation_settings":{"n_ctx":4096}}"#;
+        let fine = CannedHttpClient::new(200, props);
+        probe_llamacpp_with(&fine, "http://l/").unwrap();
+        assert_eq!(fine.seen().url, "http://l/props");
+    }
     use serde_json::json;
 
     #[test]

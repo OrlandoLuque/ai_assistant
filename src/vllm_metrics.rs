@@ -9,6 +9,7 @@
 //! line like `vllm:num_requests_running{model_name="..."} 3.0` becomes the
 //! `running_requests` field. Labels are ignored (we aggregate across models).
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use serde::{Deserialize, Serialize};
 
 /// Runtime metrics extracted from vLLM's `/metrics` endpoint.
@@ -40,16 +41,22 @@ impl VLlmMetrics {
 /// Fetch `/metrics` from a running vLLM server and parse the subset we
 /// care about. Non-2xx / connection errors surface as `Err`.
 pub fn scrape_vllm_metrics(base_url: &str) -> Result<VLlmMetrics, String> {
+    scrape_vllm_metrics_with(&UreqClient, base_url)
+}
+
+/// [`scrape_vllm_metrics`] over another transport.
+pub fn scrape_vllm_metrics_with(
+    client: &dyn HttpClient,
+    base_url: &str,
+) -> Result<VLlmMetrics, String> {
     let url = format!("{}/metrics", base_url.trim_end_matches('/'));
-    let body = ureq::get(&url)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(3)))
-        .build()
-        .call()
-        .map_err(|e| format!("GET {}: {}", url, e))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("read body from {}: {}", url, e))?;
+    let request = HttpRequest::get(&url).timeout(std::time::Duration::from_secs(3));
+    let read = || {
+        let response = client.send(&request)?;
+        response.error_for_status()?;
+        response.text()
+    };
+    let body = read().map_err(|e: anyhow::Error| format!("GET {url}: {e:#}"))?;
     Ok(parse_vllm_metrics(&body))
 }
 
@@ -114,6 +121,17 @@ fn accumulate_max(slot: &mut Option<f64>, v: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn an_error_page_is_not_a_server_with_nothing_to_do() {
+        let refusing = CannedHttpClient::new(404, "vllm:num_requests_running 3");
+        assert!(scrape_vllm_metrics_with(&refusing, "http://v").is_err());
+        let fine = CannedHttpClient::new(200, "vllm:num_requests_running 3");
+        let read = scrape_vllm_metrics_with(&fine, "http://v/").unwrap();
+        assert_eq!(read.running_requests, Some(3.0));
+        assert_eq!(fine.seen().url, "http://v/metrics");
+    }
 
     #[test]
     fn parses_empty_body() {

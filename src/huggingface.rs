@@ -12,6 +12,7 @@
 //! This module only hits the public `https://huggingface.co/api/models/{repo}`
 //! endpoint. No auth is required for metadata of public repos.
 
+use crate::http_client::{HttpClient, UreqClient};
 use crate::retry::{retry_with_config, RetryConfig};
 use serde::{Deserialize, Serialize};
 
@@ -80,17 +81,17 @@ impl HfModelInfo {
 /// 401/403 for gated repos when no token is set — this is intentional so
 /// the caller can surface the auth requirement to the user).
 pub fn huggingface_model_info(repo_id: &str) -> Result<HfModelInfo, String> {
+    huggingface_model_info_with(&UreqClient, repo_id)
+}
+
+/// [`huggingface_model_info`] over another transport.
+pub fn huggingface_model_info_with(
+    client: &dyn HttpClient,
+    repo_id: &str,
+) -> Result<HfModelInfo, String> {
     let url = format!("https://huggingface.co/api/models/{}", repo_id);
-    let body: serde_json::Value = retry_with_config(RetryConfig::fast(), || {
-        let mut resp = ureq::get(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(10)))
-            .build()
-            .call()?;
-        let v: serde_json::Value = resp.body_mut().read_json()?;
-        Ok(v)
-    })
-    .map_err(|e| format!("GET {}: {}", url, e))?;
+    let body = retry_with_config(RetryConfig::fast(), || client.get_json(&url, 10))
+        .map_err(|e| format!("GET {url}: {e:#}"))?;
 
     Ok(parse_hf_response(repo_id, &body))
 }
@@ -166,6 +167,16 @@ pub fn parse_hf_response(repo_id: &str, body: &serde_json::Value) -> HfModelInfo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn a_gated_repo_says_so() {
+        let refusing = CannedHttpClient::new(401, "Access to model x/y is restricted");
+        let error = huggingface_model_info_with(&refusing, "x/y").unwrap_err();
+        assert!(error.contains("is restricted"), "{error}");
+        assert_eq!(refusing.seen().url, "https://huggingface.co/api/models/x/y");
+        assert_eq!(refusing.calls(), 1);
+    }
     use serde_json::json;
 
     #[test]

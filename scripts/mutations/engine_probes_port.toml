@@ -1,0 +1,51 @@
+# Las sondas de los motores y la ficha de Hugging Face detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/engine_probes_port.toml
+
+features = "full"
+filter = "vllm"
+
+[[mutation]]
+id = "M1"
+file = "src/vllm_metrics.rs"
+invariant = "una pagina de error no son metricas"
+before = '''        response.error_for_status()?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/vllm_lora.rs"
+invariant = "una negativa al cargar un adaptador es un error"
+before = '''        client.send(&request)?.error_for_status()
+'''
+after = '''        client.send(&request).map(|_| ())
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/vllm_lora.rs"
+invariant = "descargar un adaptador va a su sitio"
+before = '''order(client, base_url, "unload_lora_adapter", &body, 30)'''
+after = '''order(client, base_url, "load_lora_adapter", &body, 30)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/huggingface.rs"
+invariant = "la ficha se pide del repositorio que se nombra"
+before = '''format!("https://huggingface.co/api/models/{}", repo_id)'''
+after = '''format!("https://huggingface.co/api/models/{}", "x")'''
+occurrences = 1
+filter = "huggingface"
+
+[[mutation]]
+id = "M5"
+file = "src/llamacpp_capability.rs"
+invariant = "la causa llega entera"
+before = '''.map_err(|e| format!("GET {url}: {e:#}"))?'''
+after = '''.map_err(|_| format!("GET {url}"))?'''
+occurrences = 1
+filter = "llamacpp_capability"
