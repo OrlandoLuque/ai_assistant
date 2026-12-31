@@ -18,7 +18,8 @@
 10. [Memory Persistence](#memory-persistence)
 11. [Health Checks](#health-checks)
 12. [Rate Limiting](#rate-limiting)
-13. [Production Checklist](#production-checklist)
+13. [What It Asks Outside](#what-it-asks-outside)
+14. [Production Checklist](#production-checklist)
 
 ---
 
@@ -475,6 +476,12 @@ let limiter = ServerRateLimiter::new(60); // 60 requests per minute
 ```
 
 When the limit is exceeded, the server returns `429 Too Many Requests` with a `Retry-After` header.
+
+---
+
+## What It Asks Outside
+
+Nine programs ask GitHub at start whether there is a newer release: `ai_assistant_cli`, `ai_assistant_server`, `ai_assistant_standalone`, `ai_cli`, `ai_cluster_node`, `ai_gui`, `ai_gui-pro`, `ai_proxy` and `kpkg_tool`. It is one `GET` to `api.github.com` that sends nothing about you or your configuration; GitHub sees the address it comes from, as with any request. With `AI_NO_EGRESS=1` in the environment they do not ask. The library alone never does.
 
 ---
 

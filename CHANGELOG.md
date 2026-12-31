@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v583 (2026-12-31) - V699: nueve programas preguntaban a GitHub al arrancar y no lo decia ningun documento (0.2.666)
+
+Miran si hay una version nueva. `AI_NO_EGRESS=1` no los paraba.
+
+### Que cambia
+
+- Con `AI_NO_EGRESS=1` no preguntan.
+- `DEPLOYMENT.md` dice cuales son y que mandan.
+
+### Lo que NO es
+
+Por defecto siguen preguntando, como hasta ahora.
+
+**Verificacion:** 1 mutaciones (`nobody_is_asked`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v582 (2026-12-31) - V698: lo que el filtro del servidor rechazaba pasaba en un mensaje anterior (0.2.665)
 
 Solo miraba la ultima pregunta.

@@ -1,0 +1,14 @@
+# Con AI_NO_EGRESS puesto se cumple, y con otra cosa no.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/nobody_is_asked.toml
+
+features = "full"
+filter = "the_variable_is_on"
+
+[[mutation]]
+id = "M1"
+file = "src/update_checker.rs"
+invariant = "un cero no es un si"
+before = '''v == "1" || v.eq'''
+after = '''v == "0" || v.eq'''
+occurrences = 1

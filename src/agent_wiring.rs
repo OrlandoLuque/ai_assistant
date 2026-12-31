@@ -664,12 +664,9 @@ pub fn create_agent_from_definition_with_options(
     // that builds an agent through this function honours them without
     // needing per-call plumbing. Explicit `AgentCreateOptions` fields take precedence;
     // env vars only kick in when the caller left the option false.
-    let env_no_egress = std::env::var("AI_NO_EGRESS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let env_adversary = std::env::var("AI_ADVERSARY_INSPECTOR")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
+    let env_no_egress = crate::update_checker::is_on(std::env::var("AI_NO_EGRESS").ok().as_deref());
+    let env_adversary =
+        crate::update_checker::is_on(std::env::var("AI_ADVERSARY_INSPECTOR").ok().as_deref());
 
     if options.adversary_inspector || env_adversary {
         builder = builder.inspector(Arc::new(crate::inspector::AdversaryInspector::new()));

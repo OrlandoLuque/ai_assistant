@@ -59,12 +59,22 @@ pub fn check_for_update_with(client: &dyn HttpClient, current_version: &str) -> 
     }
 }
 
+/// Whether a variable such as `AI_NO_EGRESS` is on: `1` or `true`.
+pub(crate) fn is_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
 /// Spawn a background thread that checks for updates.
 ///
 /// Returns a receiver that will contain an [`UpdateInfo`] if a newer
 /// version is found. The receiver can be polled with `try_recv()`.
+///
+/// With `AI_NO_EGRESS=1` it asks nobody, and the receiver never has anything.
 pub fn check_for_update_bg(current_version: &str) -> mpsc::Receiver<UpdateInfo> {
     let (tx, rx) = mpsc::channel();
+    if is_on(std::env::var("AI_NO_EGRESS").ok().as_deref()) {
+        return rx;
+    }
     let version = current_version.to_string();
     std::thread::spawn(move || {
         if let Some(info) = check_for_update(&version) {
@@ -104,6 +114,12 @@ mod tests {
         assert!(check_for_update_with(&fine, "0.3.0").is_none());
         let refusing = CannedHttpClient::new(403, release);
         assert!(check_for_update_with(&refusing, "0.2.9").is_none());
+    }
+
+    #[test]
+    fn the_variable_is_on_with_one_or_true() {
+        assert!(is_on(Some("1")) && is_on(Some("TRUE")));
+        assert!(!is_on(Some("0")) && !is_on(Some("")) && !is_on(None));
     }
 
     #[test]
