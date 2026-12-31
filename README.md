@@ -4,7 +4,7 @@
 
 # ai_assistant
 
-A comprehensive Rust library for LLM integration — local and cloud. 19 providers, 5-tier RAG, multi-agent orchestration, autonomous agents, distributed computing, anti-hallucination pipeline, academic research APIs, and 49+ MCP tools. Single crate, zero-runtime, 597K lines across 583 source files.
+A Rust library for LLM integration — local and cloud. 19 named providers and any OpenAI-compatible one, retrieval over your documents, agents and tools, guardrails, checks against sources, academic search, and an MCP server and client. Single crate, no Python or Node needed, 597K lines across 583 source files.
 
 ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
@@ -89,22 +89,22 @@ The table below is a selection, not the inventory.
 |--------|-------------|
 | `ai_cli` | Power-user CLI with scan, query, config, diagnostics (-v/-vv/-vvv) |
 | `ai_assistant_cli` | Interactive REPL with auto-detection of local LLMs |
-| `ai_assistant_server` | HTTP API server — OpenAI-compatible drop-in replacement |
-| `ai_assistant_standalone` | All-in-one launcher with server + bundled GUI |
+| `ai_assistant_server` | HTTP API server, with the basic chat format of OpenAI |
+| `ai_assistant_standalone` | The axum HTTP server, with a REPL if you ask, and the `/mcp` route |
 | `ai_gui` | Desktop GUI with chat, knowledge management, and FreshContext mode |
 | `ai_gui-pro` | Full-feature desktop app with 18 panels across 6 categories |
-| `ai_cluster_node` | Distributed cluster node with QUIC mesh and CRDTs |
-| `ai_proxy` | OpenAI-compatible reverse proxy with failover + quality gates |
-| `ai_optimize` | Context / prompt / RAG optimizer and tuner |
-| `ai_jobs` | Background job runner for scheduled and autonomous tasks |
-| `ai_logs` | CLI log viewer with redaction and filtering |
+| `ai_cluster_node` | A server that joins others over QUIC. Their shared counters are not merged yet |
+| `ai_proxy` | Gateway in front of servers that speak the format of OpenAI, with optional filters, budget and audit log |
+| `ai_optimize` | Demo of the configuration optimizer, over a built-in score |
+| `ai_jobs` | Runs shell commands and questions to a model on a schedule |
+| `ai_logs` | Reads JSONL trace logs from a local folder |
 | `ai_logs_gui` | Desktop log viewer with live tail and search |
 | `ai_setup` | Interactive setup + provider detection CLI |
 | `ai_setup_gui` | Graphical onboarding wizard |
 | `ai_test_harness` | End-to-end test and evaluation harness |
-| `ai_gpu_share` | GPU sharing daemon for multi-process LLM inference |
-| `ai_virtual_cam` | Virtual camera source driven by LLM output |
-| `ai_virtual_mic` | Virtual microphone source driven by TTS |
+| `ai_gpu_share` | Local state of the GPU sharing design; joins no network yet |
+| `ai_virtual_cam` | Webcam preview with video effects |
+| `ai_virtual_mic` | Changes your voice and sends it to an audio device |
 | `ai_virtual_mic_host` | Audio routing host for ai_virtual_mic |
 | `kpkg_tool` | Create, inspect, and extract encrypted knowledge packages |
 | `ai_skills` | Skill Forge auditor CLI (list, inspect, verify ledger) — requires `skill-forge` |
@@ -119,89 +119,81 @@ The table below is a selection, not the inventory.
 
 ## Features
 
+Some of these run in the binaries as soon as you turn them on; others are pieces that your
+program has to connect. [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) says which is which,
+surface by surface, and names the test behind each one.
+
 ### Core Features
-- **Multi-provider support**: 20 LLM providers — Ollama, LM Studio, OpenAI, Anthropic, Google Gemini, Azure OpenAI, AWS Bedrock, Mistral, DeepSeek, Groq, Together AI, Fireworks, Perplexity, OpenRouter, HuggingFace, LocalAI, Kobold.cpp, text-generation-webui, llama.cpp (incl. PrismML fork for 1-bit Bonsai), **vLLM (GPU-optimised: PagedAttention + continuous batching, 2-10x throughput under concurrent load)**, and any OpenAI-compatible API
-- **Provider failover**: Automatic fallback with configurable retry and API key rotation
-- **Streaming responses**: Real-time SSE and WebSocket (RFC 6455) streaming with cancellation support
-- **Resumable streaming**: Checkpoint/replay for long-running generations with `Last-Event-ID`
-- **Session management**: Save/load sessions (JSON, binary, JSONL journal, AES-256-GCM encrypted)
-- **Context management**: Auto-truncation, compaction, summarization, context size cache
-- **Adaptive thinking**: Automatic reasoning depth adjustment (5 levels: Trivial to Expert)
+- **Providers**: Ollama, LM Studio, text-generation-webui, Kobold.cpp, LocalAI, llama.cpp, vLLM, OpenAI, Anthropic, Google Gemini, AWS Bedrock (`aws-bedrock`), Groq, Together AI, Fireworks, DeepSeek, Mistral, Perplexity, OpenRouter and Azure OpenAI, and any other server that speaks the OpenAI format
+- **Provider fallback**: a list you configure, tried in order when a call fails
+- **Streaming responses**: SSE and WebSocket (RFC 6455), with cancellation
+- **Sessions**: JSON, binary or a JSONL journal, and encrypted with AES-256-GCM through `save_encrypted`
+- **Context management**: fits notes, memory, RAG and graph text into the tokens the conversation leaves, and compacts the history
+- **Adaptive thinking**: reasoning depth in 5 levels, from Trivial to Expert
 
 ### RAG & Knowledge (`rag` feature)
-- **5-tier RAG**: Self-RAG, CRAG, Graph RAG, RAPTOR, auto-selection, 28 configurable features
-- **FreshContext mode**: Alternative context composition — maximizes token budget for knowledge retrieval (~54% more tokens)
-- **MCP knowledge tools**: 4 MCP tools for knowledge access (search_knowledge, query_graph, list_sources, get_entity)
-- **7 vector DB backends**: InMemory, Qdrant, LanceDB, Pinecone, Chroma, Milvus, pgvector
+- **Knowledge base**: SQLite full-text search (BM25), with semantic re-scoring when an embedding provider is set
+- **RAG pipeline**: Self-RAG, CRAG, Graph RAG and RAPTOR as pieces for your program to run
+- **FreshContext mode**: sends retrieved knowledge and memory instead of the whole history
+- **Vector stores**: clients for Qdrant, LanceDB, Pinecone, Chroma, Milvus, Weaviate, Redis and Elasticsearch, two in memory, and the SQL for pgvector
 - **Document parsing**: PDF, EPUB, DOCX, ODT, HTML, TXT, CSV, EML, PPTX, XLSX
-- **Knowledge graphs**: Entity/relation extraction, multi-layer graphs, graph traversal
-- **Encrypted packages**: AES-256-GCM knowledge packages (.kpkg)
-- **Hybrid search**: BM25 + semantic similarity, query expansion, reranking (MMR, RRF, cascade)
+- **Knowledge graphs**: entity and relation extraction, multi-layer graphs, traversal
+- **Knowledge packages**: `.kpkg`, encrypted with AES-256-GCM. Without a passphrase, the key is one built into the app
 
 ### OpenAI-Compatible API Server
-- **Drop-in replacement**: Serve `/v1/chat/completions` and `/v1/models` — works with Open WebUI, LangChain, LiteLLM, Cursor, etc.
-- **Enrichment pipeline**: 52 configurable fields across 7 sub-configs (guardrails, RAG, context, compaction, model selection, cost, thinking)
-- **Selective guards**: Toggle individual input/output guardrails (attack, PII, toxicity, rate limit, patterns)
-- **Budget manager**: Daily/monthly/per-request cost limits with automatic HTTP 429
+- **`/v1/chat/completions` and `/v1/models`**, for clients that let you change the base URL. With `stream: true` that route sends the answer in one piece; `/chat/stream` sends it as it arrives
+- **Guards, RAG, compaction and thinking**: off until you turn them on in the configuration
+- **API gateway**: `ai_proxy` shares requests between servers, with optional filters, rate limit, cache, monthly budget and audit log
 
-### Multi-Agent & Autonomous
-- **5-role orchestration**: Coordinator, Researcher, Analyst, Writer, Reviewer
-- **Autonomous agent**: 5 autonomy levels, policy-based sandbox, cron scheduler
-- **Browser automation**: Chrome DevTools Protocol (CDP) via WebSocket
-- **Butler Advisor**: 37 optimization recommendations across 6 categories
-- **FreshContext Advisor API**: Library-level diagnostic reporting (effectiveness, warnings) — usable from code and GUI
-- **Memory integration**: Optional MemoryManager with auto-injection in FreshContext mode
+### Agents
+- **Autonomous agent**: runs tools in a loop within a policy, with 5 autonomy levels
+- **Several agents**: roles, a task board and conversation patterns. `AgentOrchestrator` records who has each task; running it is up to your program
+- **Scheduler**: `ai_jobs`, with cron expressions
+- **Browser automation** (`browser`): Chrome DevTools Protocol
+- **Butler**: looks at your machine and suggests a configuration
 - **Distributed agents**: an in-process ledger of nodes, tasks, heartbeats and map-reduce jobs. It sends nothing between nodes and runs no agent: the caller moves tasks and results
 
-### Advanced Model Routing (`full` feature)
-- **Bandit algorithms**: Thompson Sampling, UCB1, epsilon-greedy
-- **NFA/DFA routing**: Automaton-based rule matching with Hopcroft minimization
-- **Composite rewards**: Configurable quality + latency + cost scoring
-- **Per-query preferences**: Arm exclusion/boosting, weight overrides
-- **10 MCP tools**: Runtime routing management
+### Model Routing (`full` feature)
+- **Bandits**: Thompson Sampling, UCB1, epsilon-greedy, with a reward you feed them
+- **Rules**: automata (NFA/DFA) with Hopcroft minimization
+- **Per-query preferences**: exclude or favour a model, override the weights
 
 ### Security & Safety
-- **RBAC**: MFA, CIDR ranges, time windows, usage limits
-- **Guardrail pipeline**: Constitutional AI, bias detection, toxicity (9 categories), injection detection (6 types)
-- **PII detection**: 4 redaction strategies with configurable per-type toggles
-- **Content encryption**: AES-256-GCM for sessions and knowledge
-- **Output guardrails**: PII redaction and toxicity filtering on responses
+- **Guardrails**: attack patterns, toxicity, personal data and your own patterns, on input and on output. Off until you turn them on
+- **PII detection**: 4 redaction strategies, per type
+- **Access control**: a module for your program with roles, CIDR ranges, dates and usage limits. The bundled servers check an API key, not roles
+- **Encryption**: AES-256-GCM for sessions and knowledge packages
 
-### Streaming & Protocols
-- **SSE streaming**: With gzip compression and aggregation
-- **WebSocket**: RFC 6455 with handshake from scratch
-- **MCP protocol**: 2025-03-26 spec with 49+ tools (40 core + 6 research + 3 verification), annotations, pagination, knowledge tools
-- **A2A protocol**: Agent-to-agent communication
+### Protocols
+- **MCP**: server and client, with tools, resources and prompts. `ai_mcp_server` built with `full` offers 22 tools; `--list-tools` shows them, and the rest are published only if you ask
+- **A2A** (`a2a`): agent-to-agent, client and server
+- **ACP**: `ai_acp`, for editors
 
 ### Distributed Computing (`distributed`, `distributed-network` features)
 - **CRDTs**: GCounter, PNCounter, LWWRegister, ORSet, LWWMap
-- **DHT**: Kademlia with consistent hashing
-- **QUIC/TLS 1.3**: Mutual TLS transport with node security
-- **P2P**: STUN/UPnP/NAT-PMP, ICE, knowledge broadcast, consensus
+- **Network**: nodes over QUIC with mutual TLS 1.3, that find each other by a list of peers or by LAN broadcast
+- **`ai_cluster_node`**: a server that joins others. Their shared counters are not merged yet
 
 ### Analytics & Observability
-- **OpenTelemetry**: GenAI semantic conventions for traces, spans, metrics
-- **Prometheus metrics**: Request counts, latency, status codes
-- **Eval suite**: Benchmark runner with 10+ suites (LiveCodeBench, AiderPolyglot, APPS, etc.)
-- **LLM-as-judge**: Multi-criteria evaluation
-- **A/B testing**: Experiment framework with Welch's t-test significance
+- **Prometheus metrics**: request counts, latency, status codes
+- **Traces**: spans with the GenAI names of OpenTelemetry, for the exporter you attach
+- **Benchmarks**: `ai_cli benchmark` over community datasets, `ai_cli qa` over conversations, and suites of coding tasks in `ai_test_harness`
+- **A/B testing**: experiments with Welch's t-test
 
-### Anti-Hallucination & Verification
-- **Anti-hallucination checks**: 7 strategies for claims without support (Omit, Mark, Warn, Footnote, VerifyThenMark, VerifyThenOmit, Ask)
-- **Calibrated abstention**: Refuses to answer when confidence < threshold instead of guessing
-- **Faithfulness scoring**: NLI-based (word overlap + LLM) to verify claims against source context
-- **Grounded generation**: Anchor every sentence to source chunks, mark ungrounded claims
-- **Chain-of-Verification (CoVe)**: Decompose claims, verify each with RAG/web search, correct response
-- **Auto-temperature**: Detect factual vs creative queries, force low temperature for facts
-- **Quality gates**: Configurable metric thresholds (faithfulness, confidence, grounding ratio) with fail/warn/log actions
+### Checks Against Sources
+- **`ai_cli verify`**: looks for support for each claim in the file you give it, and omits, marks, warns or footnotes the ones without it
+- **Faithfulness**: by word overlap, or by asking a model you attach
+- **Chain-of-Verification (CoVe)**: compares each claim with the contexts you pass. It searches nothing by itself
+- **Abstention**: an answer below a confidence threshold is replaced by a message, if you turn it on
+- **Quality gates**: a minimum per metric. The result says which ones failed; `--exit-code-on-fail` makes a CI step fail
 
 ### Academic Research (`research` feature)
-- **Academic search**: arXiv, Semantic Scholar, PubMed APIs with rate limiting and API key management
-- **BibTeX**: Full parser (braces, LaTeX accents, author splitting) and generator with 9 entry types
-- **Literature review pipeline**: Automated search, filter, synthesis in 4 styles (narrative, systematic, annotated, comparative)
-- **Paper metadata extraction**: Title, authors, abstract, sections, DOI, references from plain text
-- **Research agent roles**: ResearchAssistant, PeerReviewer, WritingCoach with specialized system prompts
-- **MCP research tools**: 6 tools (search_papers, get_paper_metadata, import/export_bibtex, literature_review, extract_paper_metadata)
+- **Search**: arXiv, Semantic Scholar, PubMed, OpenAlex and Crossref, deduplicated by DOI
+- **Index and ask**: `ai_cli research --index` and `research ask`, without a model
+- **Literature review**: a document assembled from the metadata and abstracts found, in 4 styles. No model writes it and nothing verifies it
+- **BibTeX**: parser and generator, 9 entry types
+- **Paper metadata**: title, authors, abstract, sections, DOI and references from plain text
+- **MCP**: 6 research tools in `ai_mcp_server`
 
 ### Prompt composition (`prompt-fragments` feature)
 - **Composable conditional prompts**: builder + catalog for system-prompt assembly from small, keyed fragments, each gated on runtime context (platform, tools, mode, region, …)
@@ -218,7 +210,7 @@ The table below is a selection, not the inventory.
 - **Curated-model picker widget** (`egui-widgets`): renders the V101 catalog with a `Requires:` banner for PrismML-fork-gated entries.
 
 ### vLLM + Runtime Recommender (V103)
-- **`AiProvider::VLLM`**: first-class GPU-optimised runtime (PagedAttention + continuous batching). 2-10x aggregate throughput vs. Ollama/llama.cpp under concurrent load.
+- **`AiProvider::VLLM`**: the vLLM server as a provider. It pays off with several requests at once on a GPU.
 - **`probe_vllm`** + **`HfModelInfo`**: introspect the running vLLM server and HuggingFace repo metadata (gated / private / on-disk size / pipeline tag) before launch.
 - **`vllm_launch_command` / `vllm_docker_command`**: generate ready-to-paste native and Docker commands from a `VLlmLaunchConfig` (tensor-parallel, AWQ/GPTQ/FP8, LoRA hot-swap, `--ipc=host`). Never executes.
 - **8 curated vLLM models**: Qwen2.5-7B/32B-AWQ, Llama-3.1-8B/70B (gated), DeepSeek-R1-Distill, Qwen2.5-Coder, FP8 Llama-3-8B, bge-m3.
@@ -228,18 +220,16 @@ The table below is a selection, not the inventory.
 - See [`docs/RUNTIMES_INSTALL.md`](docs/RUNTIMES_INSTALL.md) and [`docs/RUNTIMES_COMPARISON.md`](docs/RUNTIMES_COMPARISON.md) for the full guide.
 
 ### More Features
-- **Voice agent**: STT/TTS with cloud and local providers
+- **Voice**: speech to text and text to speech, with cloud and local providers
 - **Media generation**: image generation through DALL-E, Stable Diffusion and Replicate; provider traits for image editing and video, whose calls are not written yet
-- **Event workflows**: DAG-based event-driven workflows with conditions
-- **Prompt signatures**: DSPy-style optimizable prompt templates
-- **Constrained decoding**: Grammar-guided generation (JSON, regex, CFG)
-- **HITL**: Human-in-the-loop approval gates
-- **Distillation**: Teacher-student model training data collection
+- **Event workflows**: graphs of steps with conditions
+- **Prompt signatures**: prompt templates that can be optimized against examples
+- **HITL**: approval gates; without an answer, they refuse
+- **Distillation**: collects examples to train another model
 - **WASM support**: web-sys, js-sys, wasm-bindgen
 - **egui widgets**: Pre-built chat UI components
 
 ### Code Quality
-- **Zero `.unwrap()` in production**: Proper error handling across all files
 - **9,400 tests** under the feature set CI runs. `--features full` on its own builds 7,575 of
   them and the eight-feature minimum 5,412, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
@@ -253,7 +243,7 @@ The table below is a selection, not the inventory.
 - **One compilation unit**: a single crate, modular by feature flag rather than by
   workspace member. This bullet used to repeat the line count too, with the figure from
   six months earlier, and the gate that checks the badge never read it
-- **Security audited**: 300+ attack vectors catalogued and mitigated (exhaustive multi-pass audit)
+- **Security**: reviewed several times by the project itself, with the findings and the fixes in `docs/SECURITY_*.md`. No external audit
 
 ## Building from Source
 
@@ -649,7 +639,7 @@ assistant.load_config(config);
 | Anthropic (cloud) | Native | `https://api.anthropic.com` | Yes |
 | Google Gemini (cloud) | Native | `https://generativelanguage.googleapis.com` | Yes |
 | Mistral AI (cloud) | OpenAI-compatible | `https://api.mistral.ai` | Yes |
-| HuggingFace (cloud) | Native | `https://api-inference.huggingface.co` | Yes |
+| HuggingFace (cloud) | Provider plugin (`HuggingFaceInferenceProvider`) | `https://api-inference.huggingface.co` | Yes |
 | AWS Bedrock (cloud) | SigV4 | Region-based | Yes |
 | DeepSeek (cloud) | OpenAI-compatible | `https://api.deepseek.com` | Yes |
 | Groq (cloud) | OpenAI-compatible | `https://api.groq.com/openai` | Yes |
@@ -1979,7 +1969,7 @@ The crate supports three deployment tiers:
 |------|--------|----------|----------|
 | Embedded | Library (cargo dep) | `full` | Integrate into your Rust app |
 | Standalone | `ai_assistant_standalone` | `full,server-axum` | Single-binary server + REPL |
-| Cluster | `ai_cluster_node` + `ai_proxy` | `server-cluster` | Horizontal scaling with CRDT sync |
+| Cluster | `ai_cluster_node` + `ai_proxy` | `server-cluster` | Several servers behind a gateway |
 
 ### Quick Start
 
@@ -1994,19 +1984,8 @@ docker compose up
 cargo run --features "server-axum" --bin ai_proxy -- --backends "localhost:8091,localhost:8092"
 ```
 
-### Competitive Advantages
-
-| Metric | ai_assistant | Python (LangChain) |
-|--------|-------------|-------------------|
-| Binary size | ~5 MB | 300+ MB |
-| RAM (idle) | ~10 MB | 200+ MB |
-| Cold start | <100 ms | 5-10 s |
-| GC pauses | None | Unpredictable |
-| Runtime deps | None | Python + pip |
-| Modules | 574 | ~50 |
-| Tests | 9,400 | Varies |
-
-See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for detailed comparisons.
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md) says how to measure the size, the memory and the
+start on your machine.
 
 ## Contributing
 

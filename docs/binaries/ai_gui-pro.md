@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Power-user variant of `ai_gui`. Adds prompt templates, multi-session tabs, RAG inspection panels, token/cost meters, and the extended egui widgets surface.
+Extended variant of `ai_gui`, with workflow templates, a sessions panel, knowledge sources and more settings.
 
 ## Build
 

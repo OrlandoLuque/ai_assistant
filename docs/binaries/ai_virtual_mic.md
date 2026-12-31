@@ -1,4 +1,4 @@
-# `ai_virtual_mic` — Virtual microphone
+# `ai_virtual_mic` — Voice effects for your microphone
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Virtual microphone client with configurable voice effects: anonymiser, distorter, snore detector, pitch shifter, bandpass filter, and more. Sends its output into the virtual-mic host so it can be selected as an input device in meetings or recordings.
+Takes your microphone, applies effects (anonymiser, distorter, snore detector, pitch shifter, …) and plays the result on an audio device you choose. To use it in a meeting you need a virtual cable already installed, such as VB-Cable: the program does not create an audio device. The mode and the effects are chosen in its window; it takes no arguments.
 
 ## Build
 
@@ -19,11 +19,10 @@ cargo build --release --bin ai_virtual_mic --features audio-io
 ## Usage
 
 ```bash
-ai_virtual_mic --effect anonymize
-ai_virtual_mic --effect pitch-shift --semitones -3
+ai_virtual_mic
 ```
 
 ## See also
 
 - [`docs/BINARIES.md`](../BINARIES.md)
-- [`ai_virtual_mic_host`](ai_virtual_mic_host.md) — host driver this client talks to
+- [`ai_virtual_mic_host`](ai_virtual_mic_host.md) — the server that gives the turns

@@ -222,8 +222,8 @@ for details on all seven strategies.
 ### Step 11: Quality Gates
 
 Five metrics are checked against configurable thresholds. Each gate can
-**Fail** (block the response), **Warn** (add a warning), or **Log** (record
-silently). See [Section 8](#8-quality-gates) for details.
+**Fail**, **Warn** or **Log**: the result says which list each one goes to, and
+your program decides what to do. See [Section 8](#8-quality-gates) for details.
 
 ---
 
@@ -236,7 +236,7 @@ handling it. The strategy is configured via the `UngroundedClaimStrategy` enum:
 |----------|-------------|----------|-----------|
 | **Omit** | Remove unverified claims entirely | Medical, legal, compliance | May lose valid info |
 | **Mark** | Tag with `[unverified]` marker | General use **(DEFAULT)** | User sees noise |
-| **Warn** | Emit warning, keep claim intact | Development, debugging | No user-facing protection |
+| **Warn** | Keep the claims and add a warning line to the text | Development, debugging | No user-facing protection |
 | **Footnote** | Add explanatory footnotes | Academic, research | Longer output |
 | **VerifyThenMark** | Says that you verify first. `process` calls no model: it marks | With `ChainOfVerification` before | Extra LLM calls, yours |
 | **VerifyThenOmit** | The same, and `process` removes | High-stakes with verification budget | Extra LLM calls, may lose info |
@@ -337,14 +337,16 @@ Every claim receives one of three verdicts:
 |---------|---------|--------|
 | `Entailed` | Claim is supported by context | Pass through |
 | `Contradicted` | Claim conflicts with context | Flag or remove |
-| `Neutral` | Neither supported nor contradicted | Escalate to fact-check |
+| `Neutral` | Neither supported nor contradicted | Counts as without support |
+
+`WordOverlap` never says `Contradicted`: comparing words cannot tell.
 
 ### NLI Methods
 
 | Method | Cost | Accuracy | Use when |
 |--------|------|----------|----------|
 | `WordOverlap` | Zero LLM calls (Jaccard similarity) | Good for filtering | Latency-sensitive, high volume |
-| `LlmNli` | 1 LLM call per batch | High | Accuracy-critical, low volume |
+| `LlmNli` | 1 LLM call per claim, up to `max_llm_calls` | High | Accuracy-critical, low volume |
 
 ### Decomposition Methods
 
@@ -365,7 +367,7 @@ pub struct FaithfulnessConfig {
 
 A faithfulness score of `0.7` means that at least 70% of the claims in the
 response must be entailed by the source context. Claims that are `Contradicted`
-count against the score; `Neutral` claims are escalated to fact-checking.
+and `Neutral` claims count against the score in the same way.
 
 ### Zero-Cost Path
 
@@ -397,27 +399,29 @@ pub struct CoVeConfig {
 
 ### Verification Sources
 
+It searches nothing. You bring the contexts, and this says which ones count.
+
 | Source | Description |
 |--------|-------------|
-| `RagOnly` | Verify against RAG context only |
-| `WebSearchOnly` | Verify against web search results |
-| `RagThenWeb` | Try RAG first, fall back to web |
-| `Both` | Use both RAG and web search |
+| `RagOnly` | Only the contexts you pass as `RAG` |
+| `WebSearchOnly` | Only the contexts you pass as `Web` |
+| `RagThenWeb` | The `RAG` ones, and the `Web` ones if there are none |
+| `Both` | All of them |
 
 ### Correction Modes
 
 | Mode | Description |
 |------|-------------|
-| `Replace` | Replace incorrect claims with corrected versions |
+| `Replace` | Replace what the evidence contradicts with its text. Only the comparison of words gives one |
 | `Annotate` | Add annotations to claims **(default)** |
-| `Footnote` | Add footnotes with verification details |
+| `Footnote` | Add `[^cove: contradicted by evidence]` after what the evidence contradicts |
 
 ### Claim Verification Statuses
 
 | Status | Meaning |
 |--------|---------|
-| `Supported` | Independent verification confirms the claim |
-| `Contradicted` | Independent verification refutes the claim |
+| `Supported` | The contexts support the claim |
+| `Contradicted` | The contexts contradict the claim |
 | `Unverifiable` | Cannot be verified with available sources |
 | `PartiallySupported` | Some aspects verified, others not |
 
@@ -481,9 +485,9 @@ They are designed to be used in both runtime and CI/CD contexts.
 
 | Action | Behavior |
 |--------|----------|
-| `Fail` | Block the response entirely. Return an error. |
-| `Warn` | Add a warning header/footer but deliver the response. |
-| `Log` | Record the metric silently. No user-visible effect. |
+| `Fail` | The result says `passed = false` and names the gate in `failing_gates`. Blocking is up to your program |
+| `Warn` | It passes, and the gate goes to `warnings` |
+| `Log` | It passes, and the gate goes to `logged` |
 
 ### Production Defaults
 
@@ -629,10 +633,10 @@ The same server registers three MCP tools, also with `eval`:
 | Tool | What it does |
 |------|-------------|
 | `check_faithfulness` | The same comparison of words as the route |
-| `verify_claims` | Counts the sentences and says that verifying them needs a model. **It verifies nothing** |
+| `verify_claims` | Compares each claim of `text` with the texts in `context`, word by word: `supported`, `partially_supported`, `contradicted` or `not_found`. No model takes part |
 | `run_quality_gates` | The default gates on the scores you send |
 
-To verify claims, `ai_cli verify --cove` or the pipeline of section 7 in your program.
+To verify them with a model, `ai_cli verify --cove` or the pipeline of section 7 in your program.
 
 ---
 
@@ -751,9 +755,9 @@ let gates = QualityGateRunner::production_defaults();
 
 ## 15. Dataset Benchmarks (V90)
 
-V90 adds a harness for running the pipeline against standard community
-benchmarks so you can produce numbers that are directly comparable with
-published model cards and prior art.
+A harness that asks a model the questions of standard community datasets and scores
+its answers by words. It does not go through the pipeline above, and a score by words is
+not the one the papers publish: use it to compare your own runs.
 
 ### Registered benchmarks
 
@@ -796,7 +800,7 @@ GET /benchmarks/<name>      → metadata or 404
 GET /api/v1/benchmarks...   → same, versioned prefix
 ```
 
-Both are read-only and return JSON; they only surface the loader registry,
+They are in `ai_assistant_server`; the axum server does not have them. Both are read-only and return JSON; they only surface the loader registry,
 not download or run state, so they are safe to expose to any caller.
 
 ### MCP

@@ -113,14 +113,16 @@ def default_targets():
     website = os.path.join("..", "ai_assistant-website")
     if os.path.isdir(website):
         targets += sorted(glob.glob(os.path.join(website, "*.html")))
+        targets += sorted(glob.glob(os.path.join(website, "binaries", "*.html")))
     return targets
 
 
 # A command, and not a mention: at the start of a line of a fence (after a prompt, or
-# through `cargo run`), or of a code span. `ai_cli <sub>` and `ai_cli ...` name none.
+# through `cargo run`), or of a code span. Of the flags before the command only
+# `--log-file` takes a value, and that value is not the command. `ai_cli <sub>` and `ai_cli ...` name none.
 COMMAND = re.compile(
     r"^\s*(?:[$>]\s+)?(?:cargo run [^\n]*--bin )?(?:\S*/)?ai_cli(?:\.exe)?"
-    r"(?:(?:\s[^\n]*?)?\s--(?=\s))?((?:\s+-{1,2}[a-z-]+)*)\s+([a-z][a-z_-]*)\b"
+    r"(?:(?:\s[^\n]*?)?\s--(?=\s))?((?:\s+(?:--log-file\s+\S+|-{1,2}[a-z-]+))*)\s+([a-z][a-z_-]*)\b"
 )
 
 
@@ -146,13 +148,13 @@ def commands_in(text):
 def self_test():
     text = (
         "Run `ai_cli rag info`, or ai_cli which is a program. `ai_cli <command>`.\n"
-        "```bash\n$ ai_cli scan   # ai_cli nothing\nai_cli -v query hi\n"
+        "```bash\n$ ai_cli scan   # ai_cli nothing\nai_cli -v query hi\nai_cli --log-file a.log bench\n"
         'cargo run --bin ai_cli --features "full" -- models\n./target/ai_cli auth check\n```\n'
         "ai_cli takes a prompt.\n"
     )
     page = "<p>The <code>ai_cli rag</code></p><pre><code>ai_cli <span>butler</span></code></pre>"
     cases = [
-        (commands_in(text), ["rag", "scan", "query", "models", "auth"]),
+        (commands_in(text), ["rag", "scan", "query", "bench", "models", "auth"]),
         (commands_in(page), ["rag", "butler"]),
     ]
     bad = [(got, want) for got, want in cases if got != want]

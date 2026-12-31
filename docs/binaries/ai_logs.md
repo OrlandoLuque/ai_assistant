@@ -1,4 +1,4 @@
-# `ai_logs` — Distributed log aggregator
+# `ai_logs` — Local trace log viewer (list, show, tail, export)
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Collector / aggregator for logs streamed by other binaries in a cluster. Reads from `ai_cluster_node` peers over the shared distributed-network transport and exposes a local tail or JSON stream.
+Reads JSONL trace logs from a local folder (`./logs` by default): lists the traces, shows one, follows new entries and exports them. It collects nothing over the network.
 
 ## Build
 
@@ -19,13 +19,13 @@ cargo build --release --bin ai_logs --features distributed-network
 ## Usage
 
 ```bash
-ai_logs tail
-ai_logs tail --node node2 --level warn
-ai_logs export --since 10m --format json > logs.ndjson
+ai_logs list
+ai_logs show <TRACE_ID> --level warn
+ai_logs tail --source ./logs
+ai_logs export <TRACE_ID> --format csv -o trace.csv
 ```
 
 ## See also
 
 - [`docs/BINARIES.md`](../BINARIES.md)
 - [`ai_logs_gui`](ai_logs_gui.md) — desktop viewer
-- [`ai_cluster_node`](ai_cluster_node.md) — log source

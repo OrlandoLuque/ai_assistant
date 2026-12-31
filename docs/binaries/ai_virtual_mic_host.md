@@ -1,4 +1,4 @@
-# `ai_virtual_mic_host` — Virtual-mic host driver
+# `ai_virtual_mic_host` — Turns and priorities for a group of mics
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Host-side driver for the virtual microphone pipeline. Runs in the background, accepts audio from one or more `ai_virtual_mic` clients, and exposes a single virtual input device to the OS that other apps (Teams, Zoom, OBS) can capture.
+A small TCP server for the Group Queue tab of `ai_virtual_mic`: it gives each connected program a slot and a priority, so that voices do not step on each other. It carries no audio and creates no device.
 
 ## Build
 
@@ -20,10 +20,10 @@ cargo build --release --bin ai_virtual_mic_host --features audio
 
 ```bash
 ai_virtual_mic_host
-ai_virtual_mic_host --device "My Virtual Mic"
+ai_virtual_mic_host --preset squad --callouts 3 --slots 8
 ```
 
 ## See also
 
 - [`docs/BINARIES.md`](../BINARIES.md)
-- [`ai_virtual_mic`](ai_virtual_mic.md) — effect client
+- [`ai_virtual_mic`](ai_virtual_mic.md) — the program that connects to it

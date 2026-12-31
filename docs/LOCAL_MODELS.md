@@ -54,9 +54,11 @@ better at very low bit counts.
 * **Below Q4, degradation accelerates — and it hits reasoning and code harder than
   prose.** Which is exactly the capability this project cares about, so cheap quants
   are a false economy here.
-* **At equal VRAM, a big model heavily quantized usually beats a small model lightly
-  quantized.** **Measured** in this project: `qwen3-coder:30b` (MoE) beat the dense
-  `qwen2.5-coder:14b` at a comparable footprint.
+* **A big model heavily quantized can beat a small one lightly quantized, but measure it
+  with your context.** Here `qwen3-coder:30b` did better than `qwen2.5-coder:14b` in one
+  set of tasks and tied in another, one run each: "at least as good" is all it shows. And
+  it takes 19 GB against 13 and more than twice the time (see
+  [MODEL_BENCHMARKS.md](MODEL_BENCHMARKS.md), 2026-08-04).
 
 ### imatrix
 

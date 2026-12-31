@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Spawns a distributed node that joins a QUIC mesh for cluster-wide RAG, agent federation, and CRDT-based shared memory. Multiple nodes gossip state via Kademlia DHT and stay eventually consistent.
+Starts one node of a cluster. The nodes join over QUIC through a list of peers and a join token, find each other and check who is alive. The shared counters are not merged between nodes yet, and there is no distributed search or agent pool in this binary.
 
 ## Build
 

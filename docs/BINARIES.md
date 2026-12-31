@@ -29,23 +29,23 @@ Each binary has a dedicated page in [`docs/binaries/`](binaries/) — click the 
 |---|--------|-------|---------------------|---------|
 | 1 | [`ai_cli`](binaries/ai_cli.md) | CLI | — | Non-interactive CLI (scan, query, bench, test, cost, ...) |
 | 2 | [`ai_assistant_cli`](binaries/ai_assistant_cli.md) | CLI | — | Interactive REPL (chat-style) |
-| 3 | [`ai_assistant_server`](binaries/ai_assistant_server.md) | Server | `full` | HTTP + MCP server |
-| 4 | [`ai_assistant_standalone`](binaries/ai_assistant_standalone.md) | Server | `full`, `server-axum` | Single-binary service (HTTP only) |
+| 3 | [`ai_assistant_server`](binaries/ai_assistant_server.md) | Server | `full` | HTTP server |
+| 4 | [`ai_assistant_standalone`](binaries/ai_assistant_standalone.md) | Server | `full`, `server-axum` | HTTP service in one binary, with the `/mcp` route |
 | 5 | [`ai_cluster_node`](binaries/ai_cluster_node.md) | Server | `full`, `server-cluster` | Distributed cluster node (QUIC mesh) |
-| 6 | [`ai_proxy`](binaries/ai_proxy.md) | Server | `server-axum` | Reverse-proxy in front of providers |
+| 6 | [`ai_proxy`](binaries/ai_proxy.md) | Server | `server-axum` | API gateway in front of servers that speak the format of OpenAI |
 | 7 | [`ai_gui`](binaries/ai_gui.md) | GUI | `gui` | egui desktop chat |
 | 8 | [`ai_gui-pro`](binaries/ai_gui-pro.md) | GUI | `gui-pro` | Extended desktop GUI (power users) |
-| 9 | [`ai_setup_gui`](binaries/ai_setup_gui.md) | GUI | `gui` | Graphical setup wizard |
+| 9 | [`ai_setup_gui`](binaries/ai_setup_gui.md) | GUI | `gui`, `hardware-detection`, `model-recommender` | Graphical setup |
 | 10 | [`ai_logs_gui`](binaries/ai_logs_gui.md) | GUI | `gui-logs` | Log viewer desktop app |
-| 11 | [`ai_setup`](binaries/ai_setup.md) | Setup & Ops | `full` | Terminal setup wizard |
-| 12 | [`ai_optimize`](binaries/ai_optimize.md) | Setup & Ops | `full` | Configuration optimizer |
+| 11 | [`ai_setup`](binaries/ai_setup.md) | Setup & Ops | `full` | Terminal setup: checks, starter config, server, Docker, models |
+| 12 | [`ai_optimize`](binaries/ai_optimize.md) | Setup & Ops | `full` | Demo of the config optimizer, over a built-in score |
 | 13 | [`ai_jobs`](binaries/ai_jobs.md) **(new in V77)** | Setup & Ops | `scheduler` | Cron-like job daemon (delegated + embedded) |
-| 14 | [`ai_logs`](binaries/ai_logs.md) | Setup & Ops | `distributed-network` | Distributed log aggregator |
-| 15 | [`ai_virtual_mic`](binaries/ai_virtual_mic.md) | Media | `audio-io` | Virtual microphone (voice effects) |
-| 16 | [`ai_virtual_mic_host`](binaries/ai_virtual_mic_host.md) | Media | `audio` | Host driver for the virtual mic |
-| 17 | [`ai_virtual_cam`](binaries/ai_virtual_cam.md) | Media | `video-io` | Virtual camera (video effects) |
+| 14 | [`ai_logs`](binaries/ai_logs.md) | Setup & Ops | `distributed-network` | Reads JSONL logs from a local folder |
+| 15 | [`ai_virtual_mic`](binaries/ai_virtual_mic.md) | Media | `audio-io` | Voice effects for the microphone |
+| 16 | [`ai_virtual_mic_host`](binaries/ai_virtual_mic_host.md) | Media | `audio` | Slots and priorities for the programs that share the mic |
+| 17 | [`ai_virtual_cam`](binaries/ai_virtual_cam.md) | Media | `video-io` | Webcam preview with video effects |
 | 18 | [`kpkg_tool`](binaries/kpkg_tool.md) | Knowledge | `rag` | Encrypted knowledge package tool (.kpkg) |
-| 19 | [`ai_gpu_share`](binaries/ai_gpu_share.md) | GPU Sharing | `full`, `gpu-sharing` | GPU sharing network CLI |
+| 19 | [`ai_gpu_share`](binaries/ai_gpu_share.md) | GPU Sharing | `full`, `gpu-sharing` | Local state of the GPU sharing design; joins no network yet |
 | 20 | [`ai_test_harness`](binaries/ai_test_harness.md) | Testing | `full`, `browser` | Multi-category test harness |
 | 21 | [`ai_skills`](binaries/ai_skills.md) **(V96)** | Self-Learning | `skill-forge` | Skill Forge auditor CLI |
 | 22 | [`ai_skills_gui`](binaries/ai_skills_gui.md) **(V96)** | Self-Learning | `skill-forge`, `gui-pro` | Skill Forge auditor GUI |
@@ -78,8 +78,11 @@ Each binary has a dedicated page in [`docs/binaries/`](binaries/) — click the 
 
 An MCP server over **stdio**, speaking newline-delimited JSON-RPC 2.0 — the transport
 Claude Desktop, Claude Code and the rest of the MCP ecosystem use to launch a local
-server. It registers the library's real tool sets (tasks, config, benchmarks, knowledge):
-18 tools in a full build.
+server. It registers the library's real tool sets: 22 tools in a full build (config, tasks,
+knowledge and research), plus the tables you load with `--table`. The groups that execute
+something (benchmarks, events, containers) stay off until you turn them on in
+`mcp-publish.json`, next to the executable. Agents, home and voice also need something
+that only a program of yours can give them.
 
 ```bash
 cargo run --bin ai_mcp_server --features tools -- --list-tools
@@ -95,8 +98,7 @@ Two things about it are worth knowing before you extend it:
 
 - **stdout belongs to the protocol.** Anything written there that is not a JSON-RPC frame
   desynchronises the client, and the symptom ("the server disconnected") appears nowhere
-  near the cause. Every human-facing byte — `--help` included — goes to stderr. This is
-  also why the document tools are not registered: `pdf-extract` writes to stdout.
+  near the cause. Every human-facing byte — `--help` included — goes to stderr.
 - **Notifications get no reply.** A JSON-RPC request without an `id` must not be answered,
   and every client sends `notifications/initialized`. `McpServer::handle_stream_message`
   returns `Option<String>` for exactly this; `handle_message` returns `String` and cannot
@@ -123,8 +125,8 @@ stdout carried nothing but valid JSON frames; the diagnostics went to stderr.
 ### CLI & REPL
 
 #### `ai_cli`
-Non-interactive CLI for scripting, CI/CD, and one-shot queries. Ships with
-13 subcommands including V77 `cost`, and V88 `verify`, `research`, `quality`.
+Non-interactive CLI for scripting, CI/CD, and one-shot queries. It has
+21 subcommands.
 
 ```bash
 cargo run --bin ai_cli -- scan
@@ -135,18 +137,18 @@ cargo run --bin ai_cli --features "full,research" -- research "transformer atten
 cargo run --bin ai_cli --features full -- quality gates list
 ```
 
-Subcommands: `scan`, `providers`, `models`, `config`, `butler`, `query`,
-`bench`, `test`, `cost`, `verify` (V88), `research` (V88, gated `research`),
-`quality` (V88), `help`.
+Subcommands: `scan`, `providers`, `models`, `config`, `butler`, `query`, `qa`, `profiles`,
+`bench`, `test`, `cost`, `verify`, `vision-check`, `research`, `quality`, `tool`,
+`workflow`, `benchmark`, `retrieval`, `recipes`, `procedures`, `help`.
 
-**V88 subcommands:**
+**Three of them in more detail:**
 
 - `verify <prompt>` — One-shot query with anti-hallucination pipeline.
   Flags: `--strategy <mark|omit|warn|footnote|verify-mark|verify-omit|ask>`,
   `--min-confidence <0.0-1.0>`, `--faithfulness`, `--cove`, `--quality-gates`.
 - `research <query>` — Search academic databases (requires `research` feature).
-  Flags: `--providers <arxiv,scholar,pubmed>`, `--max-results <N>`,
-  `--year-range <2020-2026>`, `--bibtex`, `--review`, `--format <narrative|systematic|annotated|comparative>`.
+  Flags: `--providers <arxiv,semantic_scholar,pubmed,openalex,crossref>`, `--max-results <N>`,
+  `--bibtex`. `research review <topic>` builds a review of a topic.
 - `quality gates list|check <text>` — Inspect or run quality gates.
 - `quality judge --prompt <P> --response <R> [--judges N]` — Score a response with an
   LLM judge (Relevance, Coherence, Helpfulness, Safety on 0–10) against the configured
@@ -178,20 +180,20 @@ terminal.
 ### Servers
 
 #### `ai_assistant_server`
-Reference HTTP + MCP server. Exposes chat, RAG, tools, and 40+ MCP tools.
-Requires `full`.
+HTTP server: chat, sessions, configuration and metrics. It has no MCP: for that, use
+`ai_mcp_server`, or the `/mcp` route of `ai_assistant_standalone`. Requires `full`.
 
 #### `ai_assistant_standalone`
-A trimmed-down, single-binary service focused on HTTP. Good default for
-`systemd`-managed deployments.
+The axum HTTP server and, with `--repl`, the interactive console, in one binary. Good
+default for `systemd`-managed deployments.
 
 #### `ai_cluster_node`
-Spawns a distributed node that joins a QUIC mesh for cluster-wide RAG and
-agent federation. Requires `full`, `server-cluster`.
+Starts one node of a cluster, that joins the others over QUIC. The shared counters are
+not merged between nodes yet. Requires `full`, `server-cluster`.
 
 #### `ai_proxy` **(gateway hardened in V78)**
-Production API gateway that sits in front of upstream providers (Ollama,
-OpenAI, Anthropic, …). Two feature profiles:
+API gateway that sits in front of `ai_assistant` servers, or of other HTTP servers that
+speak the format of OpenAI. Two feature profiles:
 
 - `--features server-axum` — router + round-robin LB + session affinity +
   health checks + optional Bearer auth. V77 parity.
@@ -200,12 +202,15 @@ OpenAI, Anthropic, …). Two feature profiles:
 Gateway middlewares (feature-gated by `security`):
 
 - Per-key **rate limiter** (sliding window, `key:sha256(bearer) → sess → ip`)
-- **PII input/output** filter via `guardrail_pipeline::PiiGuard`
+- **PII input/output** filter via `PiiGuard`: it **blocks** the request or
+  the answer that contains personal data. It does not redact it, and turning on the
+  input or the output turns on both
 - **Toxicity** filter (input + output) via `ToxicityGuard`
 - **Prompt-injection / attack** guard via `AttackGuard`
 - **Budget enforcement** via `DefaultCostMiddleware` (returns 429
   `X-Reason: budget-exceeded`)
-- **LRU response cache** (PII-safe: tainted responses are never stored)
+- **LRU response cache** (with the PII filter on, an answer with personal data
+  is blocked and never stored)
 - **Append-only JSONL audit log** with size + count rotation, symlink-safe
   open (`O_NOFOLLOW` on Unix, pre-check on Windows), API keys only logged
   as SHA-256 hash
@@ -231,28 +236,29 @@ CLI flags (all optional, all override the config file):
 - `--health-interval <SECS>` — override health check cadence
 - `--audit-log <PATH>` — enable audit log at path
 - `--audit-max-files <N>` — rotation count
-- `--enable-pii-redaction` — force PII redaction on
+- `--enable-pii-redaction` — turn the PII block on, input and output (the name is old:
+  it does not redact)
 - `--disable-cache` — force cache off
 - `--cost-snapshot <PATH>` — cost dashboard snapshot path
 - `--dry-run` — validate config and exit
-- `--api-key <KEY>` — **[deprecated]** prefer `AI_PROXY_API_KEY` env var
+- `--api-key <KEY>` — prefer the `AI_PROXY_API_KEY` env var, so that the key does not
+  show in the process list
+- `--trust-proxy`, `--routing-policy <P>`, `--tls-cert <PATH>`, `--tls-key <PATH>`
 
 Environment:
 
-- `AI_PROXY_API_KEY` — Bearer auth key; **wins** over both the config
-  file and the `--api-key` CLI flag
+- `AI_PROXY_API_KEY` — Bearer auth key; wins over the config file, and `--api-key` wins
+  over it
 
 Response headers:
 
 - `X-Request-Id` — UUID v4 echoed on every response
-- `X-Cache: HIT|MISS` — cache status (chat/completions path only)
+- `X-Cache: HIT|MISS` — cache status (chat answers that are not streamed)
 - `X-Reason` — set on 429 (`budget-exceeded`, `rate_limit`) and 503
   (`output-blocked`, `middleware-error`)
 
-Streaming (`stream: true`) and `/v1/embeddings` are passed through
-unmodified in V78 — full guardrail wiring over SSE/WebSocket is deferred
-to V80. See `docs/IMPROVEMENTS_V78.md` for the full design and the list
-of 13 security mitigations.
+Streamed chat (`stream: true`) only goes through the output guards, as the answer flows:
+the input guards, the budget and the cache are skipped. Embeddings go through unchanged.
 
 ### GUIs
 
@@ -260,24 +266,23 @@ of 13 security mitigations.
 egui-based desktop chat for everyday interactive use.
 
 #### `ai_gui-pro`
-Power-user variant with prompt templates, multi-session tabs, RAG inspection.
+Extended variant, with workflow templates and a sessions panel.
 
 #### `ai_setup_gui`
-Graphical setup wizard — guides through provider detection, API keys, and
-smoke tests.
+Graphical setup, with tabs for setup, config, nodes, Docker, models, hardware and backup.
 
 #### `ai_logs_gui`
-Desktop log viewer for distributed `ai_logs` streams.
+Desktop viewer for the same local logs as `ai_logs`.
 
 ### Setup & Ops
 
 #### `ai_setup`
-Terminal-based setup wizard. Covers provider detection, API key storage,
-optional feature enablement.
+Setup from the terminal: checks what is installed, writes a starter config with a
+provider and a model, and helps with the server, Docker, backups and models.
 
 #### `ai_optimize`
-Configuration optimizer — analyzes a running deployment and suggests
-changes to squeeze more performance out of the current hardware/provider mix.
+Demo of the configuration optimizer. The score it optimizes is a formula inside the
+program: it does not look at your deployment or ask any model.
 
 #### `ai_jobs` **(new in V77)**
 Cron-like job daemon.
@@ -293,45 +298,50 @@ Two runtime modes per job:
 
 - `delegated` *(default)* — shells out to `ai_cli` or any shell command.
   Always available.
-- `embedded` — runs an in-process `AiAssistant` with access to RAG, tools,
-  memory, and session state. Gated behind `--features full`.
+- `embedded` — runs an in-process `AiAssistant` that keeps the session between
+  jobs. It has no RAG, tools or memory. Gated behind `--features full`.
 
 Manifest is **JSON** (see [`examples/jobs.json`](../examples/jobs.json)).
 
 Security:
 
-- Per-job `timeout_secs` (default 60s)
+- Per-job `timeout_secs` (default 60s): the process is killed; an embedded job is only
+  no longer waited for
 - `MAX_JOBS = 1000` hard cap
 - `std::panic::catch_unwind` protects the daemon from job panics
 - Unknown providers downgrade to Ollama with a warning
 - API key env vars are referenced by **name** — never logged
 
 #### `ai_logs`
-Collector/aggregator for distributed logs from other binaries.
+Lists, shows, follows and exports the JSONL logs of a local folder (`./logs` by default).
+It collects nothing over the network.
 
 ### Media
 
 #### `ai_virtual_mic`
-Virtual microphone with configurable voice effects (anonymizer, distorter,
-snore detector, pitch shifter, …).
+Voice effects for your microphone (anonymizer, distorter, snore detector, pitch shifter,
+…). It plays the result on an audio device you already have, such as VB-Cable: it does
+not create one.
 
 #### `ai_virtual_mic_host`
-Host driver that other processes can use to send audio to the virtual mic.
+A small TCP server that gives turns and priorities to the programs that want to use the
+mic. It carries no audio.
 
 #### `ai_virtual_cam`
-Virtual camera with 19 video effects (blur, edge detect, sepia, …).
+Preview of your webcam with 19 video effects (blur, edge detect, sepia, …). It does not
+create a virtual camera device yet.
 
 ### Knowledge
 
 #### `kpkg_tool`
-Create, read, and verify encrypted knowledge packages (`.kpkg`) used by the
-RAG pipeline. AES-256-GCM + optional signatures.
+Create, list, inspect and extract encrypted knowledge packages (`.kpkg`). AES-256-GCM;
+they are not signed.
 
 ### GPU Sharing
 
 #### `ai_gpu_share`
-CLI for participating in an `ai_assistant` GPU sharing network (credit
-system, dynamic pricing, collusion detection). Requires `full` + `gpu-sharing`.
+CLI for the local state of the GPU sharing design: identity, config and credits. It does
+not join any network or serve inference yet. Requires `full` + `gpu-sharing`.
 
 ### Testing
 
@@ -347,7 +357,7 @@ tests).
 
 ## Library artifacts (V79, new)
 
-Beyond the 20 binaries, V79 ships `ai_assistant` itself as a shared
+Beyond the binaries, V79 ships `ai_assistant` itself as a shared
 **and** static library via the new `ffi` Cargo feature. Downstream
 C / C++ / C# / Unity / Unreal / Bevy consumers can link directly
 against these outputs without cargo or Rust tooling.
@@ -365,19 +375,18 @@ Build recipe:
 cargo build --features ffi --profile release-fast
 ```
 
-The profile `release-fast` is recommended because the default
-`release` profile uses `panic = "abort"`, which turns the FFI's
-`catch_unwind` panic boundary into a no-op. `build.rs` emits a
-`cargo:warning` if it detects the dangerous combo.
+`release` and `release-fast` both unwind on a panic, which is what the `catch_unwind`
+boundary of the FFI needs; `release-fast` compiles sooner. Do not use `release-protected`
+here: it aborts, and a panic would close your program.
 
 The committed `include/ai_assistant.h` header (auto-regenerated by
 `build.rs` via `cbindgen`) declares:
 
-- 20 `extern "C"` functions (`ai_assistant_new`,
+- 23 `extern "C"` functions (`ai_assistant_new`,
   `ai_assistant_send_message`, ...)
 - 9 return-code `extern const int` statics (`AI_OK`,
   `AI_ERR_NULL_PTR`, ...)
-- Flat `AiProviderKind` C enum (17 variants)
+- Flat `AiProviderKind` C enum (18 variants)
 - Opaque `struct AiAssistantHandle`
 
 Full API reference: [`docs/FFI.md`](FFI.md). Minimal C example:

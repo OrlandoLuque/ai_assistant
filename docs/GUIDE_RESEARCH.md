@@ -8,9 +8,9 @@ cross-reference citations. You format BibTeX by hand, fixing broken entries one
 by one. And when you finally ask an LLM to summarize the literature, you have
 no way to know whether it invented a citation that does not exist.
 
-`ai_assistant` removes most of that. One command searches five academic APIs,
-deduplicates by DOI, generates a structured literature review and exports valid
-BibTeX -- with no model involved at any step. Verifying claims against the source
+`ai_assistant` removes some of that. One command searches up to five academic APIs,
+deduplicates by DOI, assembles a review from the metadata and abstracts it found and
+exports BibTeX -- with no model involved at any step. Verifying claims against the source
 papers is a separate command (`ai_cli verify`) that does use a model; the two are
 not chained automatically today.
 
@@ -31,7 +31,7 @@ not chained automatically today.
 11. [Server and API Integration](#11-server-and-api-integration)
 12. [MCP Tools](#12-mcp-tools)
 13. [Security](#13-security)
-14. [Comparison vs LangChain and LlamaIndex](#14-comparison-vs-langchain-and-llamaindex)
+14. [Compared With LangChain and LlamaIndex](#14-compared-with-langchain-and-llamaindex)
 15. [Cross-References](#15-cross-references)
 
 ---
@@ -90,27 +90,20 @@ In `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai_assistant = { version = "0.2", features = ["research"] }
-# Or include everything:
-ai_assistant = { version = "0.2", features = ["full", "research"] }
+ai_assistant = { git = "https://github.com/OrlandoLuque/ai_assistant", features = ["research"] }
+# Or everything in `full`, which includes it:
+# ai_assistant = { git = "https://github.com/OrlandoLuque/ai_assistant", features = ["full"] }
 ```
 
 All research types are gated with `#[cfg(feature = "research")]`.
 
-### TOML Configuration
+### Configuration file
 
-```toml
-[research]
-default_providers = ["arxiv", "semantic_scholar"]
-default_max_results = 20
-default_bibliography_format = "bibtex"
-# Available: arxiv, semantic_scholar, pubmed, openalex, crossref
-# API keys via env vars (recommended) or config:
-# semantic_scholar_api_key = "..."
-# ncbi_api_key = "..."
-```
+The configuration file has a `[research]` section, but **nothing reads it yet**: its
+providers, limits and keys have no effect. Choose the providers with `--providers` or
+in Rust.
 
-API keys should be set via environment variables for security:
+API keys come from environment variables, or from `with_api_key` in Rust:
 
 ```bash
 export SEMANTIC_SCHOLAR_API_KEY="your-key-here"
@@ -126,7 +119,7 @@ export NCBI_API_KEY="your-key-here"
 
 **Why**: No single database covers all of science. arXiv dominates computer
 science preprints, PubMed covers biomedical literature, and Semantic Scholar
-provides citation graphs that neither of the others offer. OpenAlex is the
+adds the citations between papers. OpenAlex is the
 general one -- ~250M works across every discipline -- and Crossref is the DOI
 registry itself. Querying them from a unified interface eliminates the
 "tab-switching" problem.
@@ -135,7 +128,7 @@ registry itself. Querying them from a unified interface eliminates the
 
 | Provider | API | Auth | Rate Limit | Best For |
 |----------|-----|------|------------|----------|
-| **arXiv** | Atom/XML | None | 3s between requests | CS, Physics, Math preprints |
+| **arXiv** | Atom/XML | None | It asks for 3s between requests | CS, Physics, Math preprints |
 | **Semantic Scholar** | REST/JSON | Optional API key | 100 req/5min (free), 1/s with key | CS papers with citation graph |
 | **PubMed** | E-utilities XML | Optional API key | 3 req/s (10 with key) | Biomedical, life sciences |
 | **OpenAlex** | REST/JSON | Contact address (polite pool) | 100k/day, 10/s | Everything -- ~250M works, all disciplines |
@@ -164,7 +157,7 @@ cargo run --bin ai_cli --features "full" -- research \
 
 ### API Keys
 
-- **arXiv**: No key required. Respects 3-second rate limit automatically.
+- **arXiv**: No key required.
 - **Semantic Scholar**: Works without a key (100 requests per 5 minutes). With
   `SEMANTIC_SCHOLAR_API_KEY`, rate limit improves to 1 request per second with
   higher quotas.
@@ -173,10 +166,14 @@ cargo run --bin ai_cli --features "full" -- research \
 - **OpenAlex / Crossref**: no key, but `OPENALEX_MAILTO` and `CROSSREF_MAILTO`
   put requests in the *polite pool*. That is a much higher quota, not a courtesy.
 
-A 429 or 503 from any of them is retried with exponential backoff honouring the
+The limits in the table are theirs. The library does not space its requests: if you
+search in a loop, put the pauses yourself.
+
+A 429 or 503 from any of them is retried up to three times with exponential backoff honouring the
 server's `Retry-After` header, and if it keeps failing the error says **rate
 limited** rather than "network error" -- the distinction between "you are going
-too fast" and "there is no route to the host".
+too fast" and "there is no route to the host". In a review, a provider that fails is only
+missing from the result: `search_all` does not say which one.
 
 ---
 
@@ -241,8 +238,12 @@ cargo run --bin ai_cli --features "full" -- research \
     --max-results 20
 ```
 
-Up to 20 results per provider, normalised to one paper type and deduplicated by
-DOI. Year filtering is available through the Rust API
+Up to 20 results per provider, printed as one list per provider, so a paper found by
+two of them appears twice. `--index`, the review and `AcademicSearchEngine::search_all`
+do deduplicate by DOI. Without `--providers` it asks arXiv and Semantic Scholar.
+
+With `--bibtex` the headings and the counts go to the same output as the entries. BibTeX
+ignores text outside the entries; if another tool complains, delete those lines. Year filtering is available through the Rust API
 (`AcademicSearchConfig::year_range`, applied server-side by OpenAlex and
 Crossref) but is not exposed as a CLI flag.
 
@@ -298,24 +299,22 @@ does need a model. See
 **What**: An automated pipeline that takes a research query and produces a
 structured literature review with proper citations.
 
-**Why**: Writing a literature review is one of the most time-consuming parts of
-academic work. The typical process -- search, read abstracts, group by theme,
-write prose, format citations -- takes days. This pipeline reduces it to
-minutes while maintaining academic standards.
+**Why**: Finding the papers, reading what they are about and formatting the citations
+takes time. This leaves you a first document with that done. Writing the review is
+still yours.
 
-**How**:
+**How**: no model takes part. The pipeline has four steps:
 
-The pipeline has five stages:
-
-1. **Search** -- Query each configured provider in turn, deduplicating by DOI.
-2. **Filter** -- Remove duplicates (using `external_ids` cross-reference),
-   apply year range, sort by citation count when available.
-3. **Synthesize** -- Use a local or cloud LLM to write a structured review
-   from the collected abstracts.
-4. **Cite** -- Attach inline citations to claims in the review text.
-5. **Export** -- Generate a bibliography in the requested format.
+1. **Search** -- Ask each configured provider in turn, deduplicating by DOI.
+2. **Order** -- Drop the papers without a title, sort by citations and then by year, and
+   keep the first ones.
+3. **Assemble** -- Group them by field or by year and fill a template with their
+   data.
+4. **Export** -- Write the bibliography in the format you asked for, and always in BibTeX.
 
 ### Search Depth
+
+The depth only sets how many results to ask for. No depth follows citations.
 
 | Depth | Papers Retrieved | Use Case |
 |-------|-----------------|----------|
@@ -327,10 +326,10 @@ The pipeline has five stages:
 
 | Style | Description |
 |-------|-------------|
-| `Narrative` | Flowing prose organized by theme, suitable for introduction sections |
-| `Systematic` | Structured with explicit inclusion/exclusion criteria, tables, and methodology |
-| `Annotated` | Per-paper summaries with critical commentary |
-| `Comparative` | Side-by-side comparison of approaches, methods, and results |
+| `Narrative` | One template sentence per paper, grouped by field |
+| `Systematic` | A table of papers and citations per field, and the list of each field |
+| `Annotated` | Paper by paper, by year, with its citation and its abstract |
+| `Comparative` | One table with the year, the citations and the source of up to 30 papers |
 
 ### Bibliography Formats
 
@@ -412,8 +411,8 @@ BibTeX fields are sanitized against known LaTeX injection vectors:
 - `\openout` -- writes to arbitrary files
 - `\csname` -- constructs arbitrary control sequences
 
-All of these are stripped or escaped during parsing. This is not optional --
-it happens automatically whenever a `.bib` file is loaded.
+All of these are stripped whenever a field is set, both when a `.bib` file is parsed
+and when entries are built from search results. It cannot be turned off.
 
 ### Limits
 
@@ -421,22 +420,24 @@ it happens automatically whenever a `.bib` file is loaded.
 |-------|-------|--------|
 | Max file size | 10 MB | Prevent memory exhaustion from malicious files |
 | Max entries | 10,000 | Prevent CPU exhaustion during parsing |
-| Max field length | 10,000 chars | Prevent individual field abuse |
+| Max field length | 10,000 bytes | Prevent individual field abuse |
+
+The first two are checked when parsing and return an error. A longer field is dropped
+without one.
 
 ---
 
 ## 8. Paper Metadata Extraction
 
-**What**: Extract structured metadata from PDF files -- title, authors,
-sections, references.
+**What**: Extract structured metadata from the text of a paper -- title, authors,
+sections, references. For a PDF, get its text first with `document_parsing`.
 
-**Why**: Many papers exist only as PDFs. Extracting metadata programmatically
-enables indexing, citation extraction, and integration with the RAG pipeline
-without manual data entry.
+**Why**: Many papers exist only as documents. Extracting their metadata lets you index
+them without typing it by hand.
 
 **How**:
 
-The extraction system detects the following sections in academic PDFs:
+It recognises these sections by their headings:
 
 | Section | Detection |
 |---------|-----------|
@@ -453,7 +454,7 @@ The extraction system detects the following sections in academic PDFs:
 ### MCP Tool
 
 ```
-extract_paper_metadata -- extract metadata from a PDF file path
+extract_paper_metadata -- extract metadata from the text you pass in `text`
 ```
 
 This is available as an MCP tool so that IDE integrations and external agents
@@ -463,12 +464,13 @@ can extract paper metadata without using the CLI.
 
 ## 9. Anti-Hallucination Integration
 
-This is the most important section of this guide. **Every other research tool
-trusts its own LLM output blindly. `ai_assistant` does not.**
+`research review` needs no model, so it cannot invent a paper: everything in it comes
+from what the providers answered. The risk appears when a model writes about those
+papers. For that text there is `ai_cli verify`, and three types in Rust.
 
 ### The Problem
 
-When an LLM generates a literature review, it can:
+When a model writes about papers, it can:
 
 1. **Invent citations** -- papers that do not exist, with plausible-sounding
    titles and author names.
@@ -478,50 +480,32 @@ When an LLM generates a literature review, it can:
 4. **Hallucinate venues** -- claim a paper appeared at NeurIPS when it was
    actually at a workshop.
 
-In an academic context, any of these is a career-ending mistake. A retracted
-paper due to fabricated citations is not a minor issue.
+### The Solution: Three Checks You Can Run
 
-### The Solution: Three-Layer Verification
-
-`ai_assistant` applies three verification mechanisms to literature review
-output:
+None of them runs by itself over a review: you pass the text and the sources.
 
 #### Layer 1: FaithfulnessScorer
 
-The `FaithfulnessScorer` decomposes the generated review into individual claims
-and checks each claim against the source material (paper abstracts and
-metadata). Each claim receives a faithfulness score between 0.0 and 1.0.
+The `FaithfulnessScorer` splits a text into claims and compares each one with the
+sources you give it. Each claim gets a verdict and a confidence, and the report gives
+the share of claims with support.
 
-- Claims that cannot be traced to any source paper are flagged.
-- Claims that contradict source material are flagged.
-- The overall review receives an aggregate faithfulness score.
+- By default it compares words, and that mode says "supported" or "not supported",
+  never "contradicted".
+- With a model attached (`with_llm_verifier`) it asks it about each claim, up to the
+  limit you set. What it had to do without the model is listed in `degraded`.
 
 #### Layer 2: Quality Gates
 
-Quality gates enforce minimum standards on the review output:
-
-- **Citation accuracy gate**: Every inline citation must correspond to a real
-  paper in the search results. Made-up citations fail this gate.
-- **Claim-source alignment gate**: Claims attributed to specific papers must
-  be supported by those papers' abstracts.
-- **Completeness gate**: The review must cover a minimum percentage of the
-  retrieved papers (prevents the LLM from ignoring most results and writing
-  about only one or two).
-
-If any gate fails, the review is rejected and regenerated with stricter
-constraints.
+A quality gate compares a figure with a minimum: faithfulness, confidence, grounding
+ratio, consistency or citation coverage. It tells you which ones failed. Rejecting the
+text or asking for another is up to your program.
 
 #### Layer 3: CoVe (Chain-of-Verification)
 
-CoVe takes each factual claim from the review and generates verification
-questions:
-
-- "Did paper X report an accuracy of Y%?" -- checked against the abstract.
-- "Was paper X published at venue Z?" -- checked against the metadata.
-- "Did authors A, B, and C collaborate on paper X?" -- checked against the
-  author list.
-
-Claims that fail verification are revised or removed from the final output.
+CoVe takes the claims of the text and looks for support or contradiction in the
+sources you pass, by words or by asking a model. It searches nothing by itself. Claims
+without support are marked, footnoted or replaced, as you configure.
 
 ### CLI Usage
 
@@ -542,7 +526,7 @@ cargo run --bin ai_cli --features "full" -- verify \
   Chain-of-Verification (Layer 3).
 - `--quality-gates` enables the quality gate checks (Layer 2).
 
-Each can be used independently; together they give the strongest verification.
+Each can be used independently.
 
 **The two halves are not wired together yet.** `research review` produces a
 document and `verify` checks claims, but nothing runs the second over the output
@@ -551,18 +535,8 @@ this guide showed a single command doing both. That command never existed.
 
 ### Why This Matters
 
-No other framework does this:
-
-| Framework | Academic Search | Literature Review | BibTeX | Anti-Hallucination Verification |
-|-----------|:-:|:-:|:-:|:-:|
-| LangChain | No | No | No | No |
-| LlamaIndex | No | No | No | No |
-| **ai_assistant** | **Yes** (3 providers) | **Yes** (4 styles) | **Yes** (parse + generate) | **Yes** (3-layer verification) |
-
-When a researcher uses `ai_assistant` to generate a literature review, they
-get a review that has been checked against its own sources. This is not
-perfection -- no automated system is -- but it is a **qualitative leap** over
-tools that generate text and hope for the best.
+These checks find claims without support in the sources you give. They do not prove that
+a claim is true, nor that a source is right: read the papers before you cite them.
 
 ### Cross-Reference
 
@@ -573,85 +547,43 @@ For the full anti-hallucination system documentation (beyond research), see
 
 ## 10. Research Agent Roles
 
-**What**: Three specialized agent roles for research workflows, available when
-both `research` and `multi-agent` features are enabled.
+**What**: Three agent roles for research, available with the `multi-agent` feature. Each
+one is a system prompt.
 
-**Why**: Research is not a single task. Searching papers, critiquing a draft,
-and improving prose are distinct skills that benefit from specialized agents
-with different system prompts and behaviors.
+**Why**: Searching papers, criticising a draft and improving prose are different jobs,
+and each goes better with its own instructions.
 
 **How**:
 
 | Role | Responsibility |
 |------|---------------|
-| `ResearchAssistant` | Searches papers across providers, filters results by relevance and quality, summarizes findings |
-| `PeerReviewer` | Critiques draft text, verifies claims against sources, identifies gaps in argumentation |
-| `WritingCoach` | Improves academic writing style, suggests restructuring, fixes clarity issues |
+| `ResearchAssistant` | Asked to look for papers, filter them and summarise them |
+| `PeerReviewer` | Asked to criticise a draft and point out what has no support |
+| `WritingCoach` | Asked to improve the style and the structure |
 
-These roles can be composed in a multi-agent pipeline:
-
-1. `ResearchAssistant` searches and summarizes.
-2. `PeerReviewer` checks the summary for accuracy.
-3. `WritingCoach` polishes the final text.
-
-The orchestration system handles passing context between agents automatically.
+A role brings no tools with it: give the agent the ones it needs, such as the MCP
+research tools. `AgentOrchestrator` records who has which task and runs none of them.
 
 ---
 
 ## 11. Server and API Integration
 
-**What**: Four REST endpoints expose the research pipeline over HTTP.
-
-**Why**: Not every consumer is a Rust application. Python scripts, web
-frontends, and other services need HTTP access to the research pipeline.
-
-**How**:
+**What**: Two REST endpoints for BibTeX, in the axum server (`server-axum`).
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/v1/research/search` | Search academic papers across providers |
-| `POST` | `/api/v1/research/review` | Generate a literature review from a query |
-| `POST` | `/api/v1/research/bibtex/import` | Import a `.bib` file into the RAG knowledge base |
-| `POST` | `/api/v1/research/bibtex/export` | Export collected citations as a `.bib` file |
-
-### Example: Search via API
+| `POST` | `/api/v1/research/bibtex/import` | Parses the text in `bibtex` and says how many entries it has. It stores nothing |
+| `POST` | `/api/v1/research/bibtex/export` | Turns the `entries` you send into BibTeX |
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/research/search \
+curl -X POST http://localhost:8090/api/v1/research/bibtex/import \
   -H "Content-Type: application/json" \
-  -d '{
-    "query": "transformer attention mechanisms",
-    "providers": ["arxiv", "semantic_scholar"],
-    "max_results": 20,
-    "year_range": [2020, 2026]
-  }'
+  -d '{"bibtex": "@article{vaswani2017, title={Attention Is All You Need}, year={2017}}"}'
 ```
 
-### Example: Generate Review via API
-
-```bash
-curl -X POST http://localhost:8080/api/v1/research/review \
-  -H "Content-Type: application/json" \
-  -d '{
-    "query": "RLHF reinforcement learning",
-    "format": "systematic",
-    "bibtex": true,
-    "faithfulness": true,
-    "quality_gates": true
-  }'
-```
-
-### Example: Import BibTeX into RAG
-
-```bash
-curl -X POST http://localhost:8080/api/v1/research/bibtex/import \
-  -H "Content-Type: application/octet-stream" \
-  --data-binary @references.bib
-```
-
-This parses the `.bib` file (with LaTeX injection sanitization), converts
-entries to documents, and indexes them in the RAG vector database. After
-import, paper content is available for retrieval-augmented generation.
+There is also `/api/v1/research/search`, which **answers "accepted" and searches
+nothing** today. To search or to build a review from another program, use
+`ai_mcp_server` or call `ai_cli research`.
 
 ---
 
@@ -670,13 +602,13 @@ switching to a terminal.
 |------|-------------|
 | `search_papers` | Search academic APIs with query, provider, and filter parameters |
 | `get_paper_metadata` | Retrieve detailed metadata for a specific paper by ID |
-| `import_bibtex` | Parse a `.bib` file and import entries into the RAG knowledge base |
-| `export_bibtex` | Export collected citations as a `.bib` file |
-| `literature_review` | Run the full literature review pipeline (search + filter + synthesize + cite + export) |
-| `extract_paper_metadata` | Extract metadata from a local PDF file |
+| `import_bibtex` | Parse BibTeX text and return how many entries it has and their keys. It stores nothing |
+| `export_bibtex` | Export citations as BibTeX |
+| `literature_review` | Search and assemble a review |
+| `extract_paper_metadata` | Extract metadata from the text of a paper |
 
-All six tools are registered automatically when the `research` feature is
-enabled and the MCP server is running. Confirm with:
+`ai_mcp_server` registers the six when it is built with `research`. Over HTTP, the
+research tools of the axum server answer "accepted" without doing the work. Confirm with:
 
 ```bash
 ai_mcp_server --list-tools
@@ -697,7 +629,7 @@ the library cannot reach.
 
 **What**: Security measures specific to the research pipeline.
 
-**Why**: The research pipeline handles untrusted input from three external APIs
+**Why**: The research pipeline handles untrusted input from five external APIs
 and processes user-uploaded `.bib` files. Every external data source is a
 potential attack vector.
 
@@ -707,85 +639,33 @@ potential attack vector.
 |---------|------------------------|
 | URL-encode all query parameters | Injection via search queries |
 | API keys from env vars, never logged | Credential leakage in logs |
-| Response Content-Type validation | Response spoofing / SSRF |
 | BibTeX sanitization | LaTeX injection (`\write18`, `\input`, etc.) |
 | File size limit (10 MB) | Memory exhaustion from oversized files |
 | Entry count limit (10,000) | CPU exhaustion during parsing |
-| Field length limit (10,000 chars) | Individual field abuse |
-| Per-provider rate limiting | Respecting API terms of service, avoiding bans |
+| Field length limit (10,000 bytes) | Individual field abuse |
+| Retry with backoff on 429 and 503 | Insisting to a provider that asks you to stop |
 
 ### API Key Handling
 
-API keys are loaded exclusively from environment variables:
+API keys are loaded from environment variables:
 
 ```bash
 export SEMANTIC_SCHOLAR_API_KEY="sk-..."
 export NCBI_API_KEY="..."
 ```
 
-Keys are never written to log files, never included in error messages, and
-never serialized to disk. The configuration file supports key fields as a
-fallback, but environment variables are the recommended approach.
+or given in Rust with `with_api_key`. The keys in the `[research]` section of the
+configuration file are not read.
 
 ---
 
-## 14. Comparison vs LangChain and LlamaIndex
+## 14. Compared With LangChain and LlamaIndex
 
-This section is for developers evaluating frameworks.
-
-### Academic Search
-
-- **LangChain**: No built-in academic search. You would need to write custom
-  tool wrappers for each API (arXiv, Semantic Scholar, PubMed), handle
-  authentication, implement rate limiting, and normalize the response formats
-  yourself. **No equivalent.**
-- **LlamaIndex**: No built-in academic search. Same situation as LangChain.
-  **No equivalent.**
-- **ai_assistant**: Three providers with unified `AcademicSearchProvider` trait,
-  automatic rate limiting, response normalization, and deduplication across
-  providers. Works out of the box.
-
-### BibTeX
-
-- **LangChain**: No BibTeX support. **No equivalent.**
-- **LlamaIndex**: No BibTeX support. **No equivalent.**
-- **ai_assistant**: Full BibTeX parsing and generation with security
-  sanitization. Parse `.bib` files, generate `.bib` from search results,
-  import into RAG.
-
-### Literature Review Pipeline
-
-- **LangChain**: You could build a chain that calls an LLM with paper
-  abstracts, but there is no built-in pipeline for search, filter, synthesize,
-  cite, and export. You would build it from scratch. **No equivalent.**
-- **LlamaIndex**: Similar situation. You could use the query engine over
-  indexed papers, but there is no structured literature review pipeline.
-  **No equivalent.**
-- **ai_assistant**: Complete five-stage pipeline (search, filter, synthesize,
-  cite, export) with configurable depth, synthesis style, and bibliography
-  format.
-
-### Anti-Hallucination Verification of Research Output
-
-- **LangChain**: No built-in verification of generated research content.
-  **No equivalent.**
-- **LlamaIndex**: No built-in verification of generated research content.
-  **No equivalent.**
-- **ai_assistant**: Three-layer verification (FaithfulnessScorer, quality
-  gates, CoVe) applied specifically to literature review output. Citations are
-  checked against real search results. Claims are verified against source
-  abstracts.
-
-### Summary
-
-| Capability | LangChain | LlamaIndex | ai_assistant |
-|------------|-----------|------------|--------------|
-| Academic paper search | Manual wrappers needed | Manual wrappers needed | Built-in, 3 providers |
-| BibTeX parse/generate | Not available | Not available | Built-in with security |
-| Literature review pipeline | Build from scratch | Build from scratch | Built-in, 5 stages |
-| Anti-hallucination for research | Not available | Not available | 3-layer verification |
-| Research agent roles | Generic agents only | Generic agents only | 3 specialized roles |
-| MCP integration | Not available | Not available | 6 research tools |
+LangChain has retrievers for arXiv and PubMed, and LlamaIndex has readers for arXiv,
+PubMed and Semantic Scholar. They are larger projects, with many more integrations.
+What this one has is the whole path without Python and without a model: five providers
+behind one trait, deduplication by DOI, an index you can ask, BibTeX in and out, and a
+document assembled from what it found.
 
 ---
 

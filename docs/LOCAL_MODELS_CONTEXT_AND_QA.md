@@ -30,7 +30,7 @@ invisible to the user.
 | Request | Answer |
 |---|---|
 | **without `num_ctx`** (old behaviour) | "no tengo información sobre un pliego…" ❌ |
-| **with `num_ctx = 32768`** | **490** ✅ |
+| **with `--num-ctx 32768`** (on its own it goes up to 16384) | **490** ✅ |
 
 **Fix (V192):** `providers::ollama_num_ctx` sizes `num_ctx` per request —
 auto-fits the prompt (+ a response reserve), quantized to power-of-two steps
@@ -290,7 +290,7 @@ in-memory conversation:
 - **older** turns relevant to the question are retrieved and prepended, in
   chronological order.
 
-With this, FreshContext passes all 5 scenarios on llama3.1:8b **and** the mobile
+With this, FreshContext passed the 5 scenarios there were then on llama3.1:8b **and** the mobile
 llama3.2:3b — including `fact_update` (a naive relevance-only retrieval could
 have surfaced the stale value). Run it with `ai_cli qa --fresh-context`.
 
@@ -413,7 +413,8 @@ Everything an on-device assistant needs runs **without a server**:
   information" or hallucinate. Fixed → `grounded_price` / `multi_grounded` pass.
   This was the concrete "loses context, invents prices" complaint.
 - **On-device paraphrase retrieval** — lexical retrieval missed reworded
-  queries; the in-process embedder finds them without a server (§7).
+  queries; the in-process embedder finds them without a server, built with
+  `embeddings-local` and `--embedding-model local` (§7).
 - **Robust fact-correction on weak models** — `--memory` rescues `fact_update`
   on the 1-bit Bonsai-4B (5/6 → 6/6, §6); a small Q4 already handles it.
 - **Out-of-the-box onboarding** — provider auto-detection + `127.0.0.1`
@@ -423,15 +424,15 @@ Everything an on-device assistant needs runs **without a server**:
 ### Rescue a cheap local model with a capable remote one (V206)
 
 **Does it make sense to "rescue" a cheap model with an expensive one?** Yes —
-and it fits this library's distributed design particularly well:
+because the extractor can be any model behind a URL:
 
 - **The expensive part is infrequent and small.** Fact extraction is *one short
   structured output per user turn* (a few facts as JSON), not a full generation.
   So offloading it costs little bandwidth/latency and buys a lot of accuracy.
 - **It can live on a stronger machine.** The phone runs the cheap chat model
   (fluent, low-latency, private); a capable model does the occasional
-  extraction — and with the **distributed / p2p** layer that extractor can run
-  on a home desktop/server, not the phone. This cleanly separates *conversation
+  extraction — and that one can run on a home desktop with Ollama or llama.cpp,
+  not the phone. This cleanly separates *conversation
   fluency* (cheap, local, private) from *memory accuracy* (occasional, capable,
   optionally remote).
 - **The local heuristic covers the common cases for free**, so the remote LLM

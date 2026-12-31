@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Runs feature-gated integration test categories without having to remember every `cargo test` incantation. Used by CI and by local developers to smoke-test a build against the real provider + browser path.
+Runs feature-gated integration test categories without having to remember every `cargo test` incantation. Used by CI and by local developers to smoke-test a build without a model; the categories that need one go with `--benchmarks`.
 
 ## Build
 
@@ -20,17 +20,17 @@ cargo build --release --bin ai_test_harness --features "full,browser"
 
 | Flag | Tests covered |
 |---|---|
-| `--category anti-hallucination` | 3 V88 tests |
-| `--category quality-gates` | 4 V88 tests |
-| `--category faithfulness` | 2 V88 tests |
-| `--category verification` | 2 V88 tests |
-| `--category research` | 4 V88 tests (requires `research` feature) |
+| `--category=anti-hallucination` | 3 V88 tests |
+| `--category=quality-gates` | 4 V88 tests |
+| `--category=faithfulness` | 2 V88 tests |
+| `--category=verification` | 2 V88 tests |
+| `--category=research` | 4 V88 tests (requires `research` feature) |
 
 ## Usage
 
 ```bash
 ai_test_harness --list
-ai_test_harness --category anti-hallucination
+ai_test_harness --category=anti-hallucination
 ai_test_harness --all
 ```
 

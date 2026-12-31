@@ -95,9 +95,8 @@ Ollama is not running or the model is not pulled. Start Ollama and
 `ollama pull llama3.2:3b`.
 
 ### Panics abort the process instead of returning `AI_ERR_PANIC`
-The default `release` Cargo profile uses `panic = "abort"`, which
-turns `catch_unwind` into a no-op. Use `--profile release-fast` as
-shown above.
+You built with a profile that has `panic = "abort"`, such as
+`release-protected`. Use `--profile release-fast` as shown above.
 
 ### Verifying exported symbols
 

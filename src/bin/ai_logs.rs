@@ -1,7 +1,7 @@
-//! `ai_logs` — Distributed log viewer and monitor.
+//! `ai_logs` — Viewer for the trace logs of a local folder.
 //!
-//! Read, search, tail, and export distributed log traces from local JSONL files
-//! or remote nodes.
+//! Lists, shows, follows and exports traces from local JSONL files. It collects
+//! nothing over the network.
 //!
 //! # Usage
 //!

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v563 (2026-12-31) - V679: la documentacion daba cifras sin medir y ordenes que no existen (0.2.646)
+
+Los tiempos y tamanos de `BENCHMARKS.md` no salian de ninguna medida.
+
+### Que cambia
+
+- Los documentos dicen como medir, que binarios hay y que hace cada uno.
+- Se quita lo que se prometia y no esta.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v562 (2026-12-31) - V678: la domotica decia «hecho» sin que nada saliera de la maquina (0.2.645)
 
 Publicar por MQTT devolvia exito sin conectar, los escuchadores no escuchaban y registrar un aparato no lo registraba.

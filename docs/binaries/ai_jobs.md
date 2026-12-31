@@ -12,7 +12,7 @@
 Cron-like daemon that runs declared jobs on a schedule. Two runtime modes per job:
 
 - **delegated** *(default)* — shells out to `ai_cli` or any shell command. Always available.
-- **embedded** — runs an in-process `AiAssistant` with access to RAG, tools, memory, and session state. Gated behind `--features full`.
+- **embedded** — runs an in-process `AiAssistant` that keeps the session between jobs. It has no RAG, tools or memory. Gated behind `--features full`.
 
 Manifest is **JSON** (see [`examples/jobs.json`](../../examples/jobs.json)).
 
@@ -22,7 +22,7 @@ Manifest is **JSON** (see [`examples/jobs.json`](../../examples/jobs.json)).
 # Delegated mode only (minimal)
 cargo build --release --bin ai_jobs --features scheduler
 
-# Embedded mode (adds RAG/tools/memory inside the daemon)
+# Embedded mode (the daemon asks the model itself)
 cargo build --release --bin ai_jobs --features "scheduler,full"
 ```
 
@@ -46,7 +46,7 @@ ai_jobs run       examples/jobs.json
 
 ## Security
 
-- Per-job `timeout_secs` (default 60s)
+- Per-job `timeout_secs` (default 60s): the process is killed; an embedded job is only no longer waited for
 - `MAX_JOBS = 1000` hard cap
 - `std::panic::catch_unwind` protects the daemon from job panics
 - Unknown providers downgrade to Ollama with a warning

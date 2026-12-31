@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Desktop viewer for distributed log streams emitted by [`ai_logs`](ai_logs.md). Provides live tail, per-node filtering, severity colour-coding, and JSON pretty-printing.
+Desktop viewer for the same local JSONL trace logs that [`ai_logs`](ai_logs.md) reads.
 
 ## Build
 

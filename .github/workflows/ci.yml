@@ -365,7 +365,7 @@ jobs:
       - name: Self-test the documented-CLI checker
         run: python3 scripts/check_documented_cli.py --self-test
       - name: Run documented-CLI checker
-        run: python3 scripts/check_documented_cli.py $(ls docs/*.md docs/runbooks/*.md | grep -v IMPROVEMENTS_V)
+        run: python3 scripts/check_documented_cli.py $(ls docs/*.md docs/runbooks/*.md docs/binaries/*.md | grep -v IMPROVEMENTS_V)
 
   guide-examples:
     name: Guide examples compile

@@ -19,7 +19,7 @@ cargo build --release --bin ai_cli --features "full,diagnostic-logging"
 
 ## Subcommands
 
-`scan`, `providers`, `models`, `config`, `butler`, `query`, `bench`, `test`, `cost` (V77), `verify` (V88), `research` (V88, needs `research`), `quality` (V88), `help`.
+`scan`, `providers`, `models`, `config`, `butler`, `query`, `qa`, `profiles`, `bench`, `test`, `cost`, `verify`, `vision-check`, `research`, `quality`, `tool`, `workflow`, `benchmark`, `retrieval`, `recipes`, `procedures`, `help`.
 
 ## Usage
 
@@ -45,7 +45,8 @@ ai_cli cost export  --snapshot cost.json --output cost.csv --force
 ai_cli verify "Is water wet?" --strategy mark --faithfulness --cove --quality-gates
 
 # V88 research (academic literature, gated on research)
-ai_cli research "transformer attention" --providers arxiv,scholar --bibtex --review
+ai_cli research "transformer attention" --providers arxiv,semantic_scholar --bibtex
+ai_cli research review "transformer attention"
 ```
 
 ## See also

@@ -19,12 +19,12 @@ cargo build --release --bin ai_skills --features skill-forge
 ## Usage
 
 ```bash
-ai_skills list <SKILLS_DIR>
+ai_skills list --dir <SKILLS_DIR>
 ai_skills inspect <SKILL.skill.json>
 ai_skills verify <SKILL.skill.json>
 ai_skills ledger-verify <LEDGER_JSONL>
 ai_skills ledger-show <LEDGER_JSONL> [--last N]
-ai_skills export <SKILL.skill.json> <OUT_DIR>
+ai_skills export <SKILL.skill.json> --out <BUNDLE.json>
 ```
 
 ## See also

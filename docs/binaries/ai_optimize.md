@@ -1,4 +1,4 @@
-# `ai_optimize` — Configuration optimiser
+# `ai_optimize` — Demo of the configuration optimiser
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Analyses a running deployment (provider mix, typical workloads, hardware) and proposes configuration changes to squeeze more throughput or lower cost. ML-assisted (V71) — learns from snapshot data across runs.
+Runs the configuration optimiser over a **built-in score**: a formula inside the program. It does not look at your deployment and asks no model, so its advice is a demonstration of the algorithm, not a recommendation for your machine.
 
 ## Build
 
@@ -19,8 +19,9 @@ cargo build --release --bin ai_optimize --features full
 ## Usage
 
 ```bash
-ai_optimize --snapshot cost.json
-ai_optimize --recommend --format json
+ai_optimize run --rounds 20
+ai_optimize status
+ai_optimize report --json
 ```
 
 ## See also

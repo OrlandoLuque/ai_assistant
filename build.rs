@@ -68,19 +68,17 @@ fn generate_ffi_header() {
         return;
     }
 
-    // Panic-strategy warning: the default `release` profile has
-    // `panic = "abort"`, which turns `catch_unwind` into a no-op in
-    // src/ffi.rs. FFI consumers almost certainly want `--profile
-    // release-fast` (which keeps `panic = "unwind"`). `CARGO_CFG_PANIC` is
-    // set by cargo to the active panic strategy and is reliable per the
-    // Cargo book.
+    // With `panic = "abort"`, `catch_unwind` is a no-op in src/ffi.rs and a panic closes
+    // the caller's process. `release` and `release-fast` unwind; `release-protected` does
+    // not. `PROFILE` says `release` for every profile that inherits from it, and
+    // `CARGO_CFG_PANIC` is the strategy in use.
     if std::env::var("PROFILE").as_deref() == Ok("release")
         && std::env::var("CARGO_CFG_PANIC").as_deref() == Ok("abort")
     {
         println!(
-            "cargo:warning=ai_assistant ffi: panic=abort in release; \
+            "cargo:warning=ai_assistant ffi: this profile has panic=abort; \
              catch_unwind is a no-op, panics abort the process. \
-             Prefer --profile release-fast for FFI consumers."
+             Use release or release-fast for FFI consumers."
         );
     }
 

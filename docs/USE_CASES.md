@@ -1,6 +1,6 @@
 # ai_assistant — Use Cases
 
-This document wires the 20 binaries listed in
+This document wires the binaries listed in
 [`docs/BINARIES.md`](BINARIES.md) into **end-to-end scenarios**. Each case
 answers four questions:
 
@@ -18,7 +18,7 @@ listed in the companion website page
 ## 1. Local chat with RAG over personal documents
 
 **Problem.** You want a desktop chat UI that answers questions using your own
-PDFs, markdown notes, and source files, 100% locally.
+markdown and text notes, 100% locally.
 
 **Binaries.** `ai_gui`, `kpkg_tool`.
 
@@ -28,18 +28,17 @@ PDFs, markdown notes, and source files, 100% locally.
 # 1. Package your docs into an encrypted .kpkg bundle
 cargo run --bin kpkg_tool --features rag -- create \
     --input ./my_notes \
-    --output ./knowledge.kpkg \
-    --password "$KPKG_PASS"
+    --output ./knowledge.kpkg
 
-# 2. Launch the desktop GUI pointing at the bundle
-cargo run --bin ai_gui --features "gui,rag" -- \
-    --rag-bundle ./knowledge.kpkg
+# 2. Launch the desktop GUI and open the bundle from its file dialog
+cargo run --bin ai_gui --features "gui,rag"
 ```
 
 **Required features.** `gui`, `rag` (and optionally `full` for tools + memory).
 
-**Security notes.** `.kpkg` files are AES-256-GCM encrypted; the password is
-never stored and must be supplied at launch.
+**Security notes.** `.kpkg` files are AES-256-GCM encrypted. Without a passphrase, the key is
+one built into the app: it keeps them from a glance, not from an attacker. `kpkg_tool`
+can use your own passphrase (`--passphrase`), but `ai_gui` cannot open those packages yet.
 
 ---
 
@@ -53,30 +52,25 @@ cost of an LLM-powered feature branch exceeds a budget.
 **Commands.**
 
 ```bash
-# In your CI step, after running the feature-branch workload:
-cargo run --bin ai_cli --features full -- \
-    cost budget --snapshot "$CI_ARTIFACT/cost_snapshot.json"
-
-# The command exits non-zero if projected_monthly_usd > the snapshot's limit.
-# Wire it into your job's exit gate:
-if ! ai_cli cost budget --snapshot "$CI_ARTIFACT/cost_snapshot.json"; then
-    echo "::error::Budget exceeded on feature branch"
-    exit 1
-fi
+# In your CI step, after running the feature-branch workload.
+# The command prints the figures as JSON; the limit is yours.
+ai_cli cost budget --snapshot "$CI_ARTIFACT/cost_snapshot.json" \
+    | jq -e '.projected_monthly_usd <= 50' \
+    || { echo "::error::Budget exceeded on feature branch"; exit 1; }
 ```
 
 **Required features.** `full` (for the `CostDashboard` API).
 
-**Security notes.** Snapshot paths are canonicalized before use. The JSON
-schema rejects `NaN` / `Infinity` (validated in V75).
+**Security notes.** Snapshot paths are canonicalized before use. `NaN`, infinite
+and negative costs are read as 0.
 
 ---
 
-## 3. Scheduled summaries of feeds or logs
+## 3. Scheduled questions to a model
 
-**Problem.** You want a cron-like daemon that runs LLM-backed summarization
-jobs on a schedule — for example, a weekday morning briefing generated from
-your internal knowledge base.
+**Problem.** You want a cron-like daemon that asks a model on a
+schedule — for example, a question for the model every
+weekday morning.
 
 **Binaries.** `ai_jobs` (new in V77), optionally `ai_cli` for delegated jobs.
 
@@ -93,13 +87,13 @@ cat > jobs.json <<'JSON'
   },
   "jobs": [
     {
-      "id": "rag_daily_brief",
-      "name": "RAG-enhanced daily brief",
+      "id": "daily_question",
+      "name": "Question of the day",
       "cron": "0 8 * * 1-5",
       "runtime": "embedded",
       "session_id": "daily_brief",
       "type": "agent",
-      "task": "Generate today's daily brief using the team knowledge base"
+      "task": "Write three questions to open today's team meeting"
     },
     {
       "id": "health_check",
@@ -120,7 +114,7 @@ cargo run --bin ai_jobs --features "full,scheduler" -- run jobs.json
 ```
 
 **Required features.** `scheduler` (minimum); add `full` to enable the
-`embedded` runtime mode (in-process `AiAssistant` with RAG + tools).
+`embedded` runtime mode (an in-process `AiAssistant`, without RAG or tools).
 
 **Security notes.** `MAX_JOBS = 1000`, per-job `timeout_secs` default 60s,
 `std::panic::catch_unwind` protects the daemon, API key env vars are
@@ -128,12 +122,11 @@ referenced by **name** (never logged).
 
 ---
 
-## 4. Private team assistant behind TLS + RBAC (with gateway guardrails)
+## 4. Private team assistant behind TLS, with a gateway
 
 **Problem.** You want a self-hosted HTTPS chat endpoint that multiple
-colleagues can use, with role-based access control **and** server-side
-PII redaction, budget enforcement, and audit logging — without bolting
-middlewares on top of every deployment.
+colleagues can use, with a key, a filter for
+personal data, a budget and an audit log.
 
 **Azure OpenAI note (V80).** The upstream server supports Azure OpenAI
 as a first-class provider. Set `provider = "azure_openai"` in your config,
@@ -148,21 +141,19 @@ the upstream, **`ai_proxy` (V78)** as the hardened gateway.
 **Commands.**
 
 ```bash
-# 1. Launch the upstream server(s) — normal RBAC + TLS as before
+# 1. Launch the upstream server, reachable only from this machine
 cargo run --bin ai_assistant_server --features full -- \
-    --bind 127.0.0.1:8090 \
-    --tls-cert /etc/ssl/ai_assistant.crt \
-    --tls-key  /etc/ssl/ai_assistant.key \
-    --rbac-config /etc/ai_assistant/rbac.toml
+    --host 127.0.0.1 --port 8090
 
-# 2. Put ai_proxy in front with the full middleware stack.
-#    See examples/ai_proxy.toml for every knob.
+# 2. Put ai_proxy in front, with TLS and the filters you turn on.
+#    See examples/ai_proxy.toml for every setting.
 export AI_PROXY_API_KEY="$(cat /etc/ai_proxy/key)"
-cargo run --bin ai_proxy --features "server-axum,security" -- \
-    --config /etc/ai_proxy/ai_proxy.toml
+cargo run --bin ai_proxy --features "server-axum,security,server-axum-tls" -- \
+    --config /etc/ai_proxy/ai_proxy.toml \
+    --tls-cert /etc/ssl/ai_proxy.crt \
+    --tls-key  /etc/ssl/ai_proxy.key
 
-# 3. Test from a client — every request is rate-limited, PII-redacted,
-#    budget-checked, and audited.
+# 3. Test from a client
 curl -H "Authorization: Bearer $AI_PROXY_API_KEY" \
      -H "Content-Type: application/json" \
      -d '{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}' \
@@ -171,67 +162,64 @@ curl -H "Authorization: Bearer $AI_PROXY_API_KEY" \
 
 **What the gateway adds over a plain `ai_assistant_server`:**
 
-- **PII redaction** on `messages[].content` for roles {user, system}
-  before the request ever reaches the upstream
-- **Budget enforcement** — requests over the monthly / per-request cap
+- **PII filter**: it blocks the request or the answer that contains personal data.
+  It does not redact it
+- **Budget enforcement** — requests over the monthly cap
   get 429 with `X-Reason: budget-exceeded`
-- **LRU response cache**, PII-safe (tainted responses never get stored)
+- **LRU response cache**
 - **Append-only JSONL audit log** with rotation and symlink-safe open;
   API keys only ever logged as SHA-256 hash
 - **Per-key rate limiting** with `key:/sess:/ip:` bucket priority
-- `X-Request-Id` and `X-Cache` headers on every response
+- `X-Request-Id` on every response, and `X-Cache` on chat answers that are not streamed
+- **Streamed chat** only goes through the output filters: the input filters, the budget
+  and the cache are skipped
 
-**Required features.** Upstream: `full` + `server-axum` (+ `server-axum-tls`).
-Gateway: `server-axum` + `security`. See `docs/IMPROVEMENTS_V78.md` for
+**Required features.** Upstream: `full`.
+Gateway: `server-axum` + `security` + `server-axum-tls`. See `docs/IMPROVEMENTS_V78.md` for
 the full design and the list of 13 security mitigations.
 
 ---
 
-## 5. Distributed RAG cluster
+## 5. A cluster of nodes
 
-**Problem.** You have more documents than fit in a single node's RAM and want
-to fan out RAG retrieval across a QUIC-meshed cluster.
+**Problem.** You want several servers that know about each other and which of them are
+alive. They do not share documents or split a search, and their counters are not merged yet.
 
 **Binaries.** `ai_cluster_node`.
 
 **Commands.**
 
 ```bash
-# Bootstrap peer
+# First node
 cargo run --bin ai_cluster_node --features "full,server-cluster" -- \
-    --bind 0.0.0.0:4433 --bootstrap
+    --node-id node1 --port 8091 --quic-port 9001
 
-# Follower nodes
+# The others
 cargo run --bin ai_cluster_node --features "full,server-cluster" -- \
-    --bind 0.0.0.0:4433 \
-    --peers quic://bootstrap.internal:4433
+    --node-id node2 --port 8092 --quic-port 9002 \
+    --bootstrap-peers 192.168.1.10:9001 --join-token <TOKEN>
 ```
 
 **Required features.** `full`, `server-cluster`.
 
 ---
 
-## 6. Voice assistant with emotional detection
+## 6. Speak with another voice
 
-**Problem.** You want a voice assistant that detects tone (including snoring)
-from the microphone stream, pipes it through STT, and speaks the reply back.
+**Problem.** You want your voice to come out changed: with effects, or written down and
+spoken again by a cloned voice, with the mood it guesses from your words.
 
-**Binaries.** `ai_virtual_mic`, `ai_assistant_cli` or `ai_gui`.
+**Binaries.** `ai_virtual_mic`.
 
 **Commands.**
 
 ```bash
-# 1. Start the virtual mic with the snore detector chain
-cargo run --bin ai_virtual_mic --features audio-io -- \
-    --mode transform \
-    --effects snore_detector,voice_anonymizer
-
-# 2. Point your chat client at the virtual device
-cargo run --bin ai_gui --features "gui,audio-io" -- \
-    --audio-input ai_virtual_mic
+# Opens a window: choose there the mode, the effects and the output device.
+# To use it in a meeting you need a virtual cable already installed, such as VB-Cable.
+cargo run --bin ai_virtual_mic --features audio-io
 ```
 
-**Required features.** `audio-io` (and `gui` for the client).
+**Required features.** `audio-io`.
 
 ---
 
@@ -246,11 +234,11 @@ starter config.
 **Commands.**
 
 ```bash
-# 1. Interactive butler advisor
+# 1. What it finds on this machine, and what it advises
 cargo run --bin ai_cli --features full -- butler
 
-# 2. Apply the recommendations via the terminal setup wizard
-cargo run --bin ai_setup --features full
+# 2. Write a starter config (it asks you again: it does not read the step above)
+cargo run --bin ai_setup --features full -- init
 ```
 
 **Required features.** `full`.
@@ -260,32 +248,30 @@ cargo run --bin ai_setup --features full
 ## 8. MCP server as a Claude Desktop backend
 
 **Problem.** You want Claude Desktop (or any other MCP client) to talk to
-your local `ai_assistant` instance — exposing 40+ MCP tools.
+your local `ai_assistant` instance — with 22 tools: configuration, tasks, knowledge
+search and research.
 
-**Binaries.** `ai_assistant_server` (MCP endpoint enabled by default when
-built with `full`).
+**Binaries.** `ai_mcp_server` (JSON-RPC over stdio).
 
 **Commands.**
 
 ```bash
-# 1. Launch the MCP endpoint on the Unix socket Claude Desktop listens on
-cargo run --bin ai_assistant_server --features full -- \
-    --mcp-transport stdio
+# 1. Build it, and see the tools it offers
+cargo build --release --bin ai_mcp_server --features full
+./target/release/ai_mcp_server --list-tools
 
-# 2. In Claude Desktop, add to ~/.config/Claude/claude_desktop_config.json:
+# 2. Add it to claude_desktop_config.json. Claude Desktop starts it by itself:
 # {
 #   "mcpServers": {
 #     "ai_assistant": {
-#       "command": "/path/to/target/release/ai_assistant_server",
-#       "args": ["--mcp-transport", "stdio", "--features", "full"]
+#       "command": "/path/to/target/release/ai_mcp_server",
+#       "args": []
 #     }
 #   }
 # }
 ```
 
-**Required features.** `full` (which enables MCP).
-
----
+**Required features.** `tools` is enough; `full` adds knowledge search and research.
 
 ---
 
@@ -293,8 +279,8 @@ cargo run --bin ai_assistant_server --features full -- \
 
 **Problem.** You're building a game in Unity, Unreal, or Bevy and want
 non-player characters to drive their dialogue and behavior through an
-LLM — with no out-of-process HTTP requests, no tokio runtime in the
-engine, and a native C ABI the game engine can consume directly.
+LLM — without your game making HTTP requests itself, no tokio
+runtime in the engine, and a native C ABI the game engine can consume directly.
 
 **Binaries / libraries.** `libai_assistant.{so,dylib,dll}` +
 `include/ai_assistant.h` — built with `--features ffi`.
@@ -341,7 +327,7 @@ LD_LIBRARY_PATH=target/release-fast /tmp/npc_demo
 
 **Required features.** `ffi` (minimum, zero-dep). Add `rag` to
 automatically build RAG context from an indexed world lore corpus.
-Add `full` to unlock every provider and tool the library supports.
+Add `full` for the rest of the providers and tools.
 
 **Security notes.**
 
@@ -352,9 +338,8 @@ Add `full` to unlock every provider and tool the library supports.
   never escape into the game engine.
 - Strings from `ai_assistant_send_message` must be freed via
   `ai_assistant_free_string`, **not** `free(3)`.
-- Build with `--profile release-fast`, not `release` — the default
-  `release` profile uses `panic = "abort"` and makes `catch_unwind`
-  a no-op. `build.rs` warns when it detects the dangerous combo.
+- Do not build with `release-protected`: it aborts on a panic, and that closes the
+  game. `release` and `release-fast` are fine.
 
 **See also.**
 
@@ -373,32 +358,22 @@ Add `full` to unlock every provider and tool the library supports.
 
 ## 10. Verified AI responses with anti-hallucination pipeline
 
-**Problem.** You need LLM responses that are factually grounded — for a
-medical assistant, legal research tool, or any application where
-hallucinations are unacceptable.
+**Problem.** You want to compare what a model says with a document you trust, and see
+which statements have no support in it. It helps you review; it does not replace a
+professional.
 
-**Binaries.** `ai_cli`, `ai_assistant_server`.
+**Binaries.** `ai_cli`.
 
 **Commands.**
 
 ```bash
-# 1. One-shot verified query with faithfulness scoring and quality gates
-cargo run --bin ai_cli --features full -- verify \
-    "What are the side effects of ibuprofen?" \
+# Compare the answer with a leaflet you have
+cargo run --bin ai_cli --features full -- \
+    verify "What are the side effects of ibuprofen?" \
+    --knowledge leaflet.md \
     --strategy verify-mark \
     --faithfulness \
-    --quality-gates \
-    --min-confidence 0.5
-
-# 2. Or run the server with verification enabled
-cargo run --bin ai_assistant_server --features full -- \
-    --enable-verification \
-    --verification-strategy mark
-
-# 3. Check quality gates from the API
-curl -X POST http://localhost:8090/api/v1/verify/quality-check \
-    -H "Content-Type: application/json" \
-    -d '{"text": "Paris is the capital of Germany.", "gates": "production"}'
+    --quality-gates --exit-code-on-fail
 ```
 
 **Required features.** `full` (includes `eval` which gates quality gates
@@ -406,7 +381,7 @@ and faithfulness scoring).
 
 **How it works.** The anti-hallucination pipeline decomposes the LLM
 response into atomic claims, scores each for groundedness against the
-provided context (RAG chunks, knowledge base), and applies the configured
+provided file (`--knowledge`), and applies the configured
 strategy to ungrounded claims. Seven strategies are available:
 `omit`, `mark`, `warn`, `footnote`, `verify-mark`, `verify-omit`, `ask`.
 
@@ -461,7 +436,7 @@ File size limits: max 10 MB, max 10K entries.
   guide to the anti-hallucination pipeline, strategies, and quality gates.
 - [`docs/GUIDE_RESEARCH.md`](GUIDE_RESEARCH.md) — practical guide to academic
   search, literature reviews, BibTeX, and verified research.
-- [`docs/BINARIES.md`](BINARIES.md) — the 20-binary authoritative inventory.
+- [`docs/BINARIES.md`](BINARIES.md) — the inventory of binaries.
 - [`docs/FFI.md`](FFI.md) — V79 C FFI API reference (updated V80: Azure setters).
 - [`docs/IMPROVEMENTS_V88.md`](IMPROVEMENTS_V88.md) — V88 anti-hallucination,
   research, and quality gates wiring.

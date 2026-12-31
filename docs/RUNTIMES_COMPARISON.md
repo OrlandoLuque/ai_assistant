@@ -29,9 +29,8 @@ The first two are **latency-bound**. The last five are
 ## Speedup table (rough, single-GPU)
 
 Numbers are aggregate-throughput estimates vs. Ollama on the same
-hardware. They're order-of-magnitude, not benchmarks — run
-`ai_assistant eval_benchmarks` against your own workload for
-exact numbers.
+hardware. They're order-of-magnitude, and nobody has measured
+them here. Try your own load on your machine before you decide.
 
 | Workload              | Ollama | LM Studio | llama.cpp | vLLM      |
 |-----------------------|--------|-----------|-----------|-----------|
@@ -45,7 +44,7 @@ exact numbers.
 
 The vLLM wins come from continuous batching: new requests fuse into
 the in-flight batch instead of queueing. Ollama, LM Studio, and
-llama.cpp process requests sequentially by default.
+llama.cpp serve a small fixed number of requests at once.
 
 ---
 
@@ -91,8 +90,8 @@ llama.cpp process requests sequentially by default.
 
 ### Ollama
 
-- **Concurrent load.** Sequential request handling. A second request
-  waits for the first to finish.
+- **Concurrent load.** It serves a few requests at once at most
+  (`OLLAMA_NUM_PARALLEL`); the others wait.
 - **Large context.** KV-cache fragmentation limits how many long
   prompts you can keep resident.
 
@@ -100,13 +99,12 @@ llama.cpp process requests sequentially by default.
 
 - **Automation.** The GUI is a feature for interactive use and a
   liability for unattended pipelines.
-- **Not available everywhere.** No Linux server install — macOS /
-  Windows GUI only.
 
 ### llama.cpp
 
 - **Raw GPU throughput.** Under concurrent load, vLLM wins. The
-  llama.cpp server processes requests sequentially.
+  llama.cpp server shares a fixed number of slots (`--parallel`) and splits the
+  context between them.
 - **vRAM efficiency.** Without PagedAttention, KV-cache fragmentation
   wastes GPU memory on long-context multi-agent workloads.
 
@@ -126,10 +124,10 @@ llama.cpp process requests sequentially by default.
 ## Decision tree (what the butler uses)
 
 ```
-workload is multi-agent / eval / autonomous / agentic / research?
+workload is multi-agent (2 or more) / eval (20 prompts or more) / autonomous / agentic / research?
 ├── GPU available?
-│   ├── yes → vLLM  (install hint: pip install vllm)
-│   └── no  → llama.cpp  (caveat: vLLM would be 5-10x faster with a GPU)
+│   ├── yes → vLLM  (install hint: ai_setup install vllm)
+│   └── no  → llama.cpp  (caveat: vLLM would give the biggest win but requires CUDA)
 │
 workload is interactive chat or code assist?
 ├── Ollama already running?     → Ollama
@@ -146,9 +144,9 @@ workload is Auto (unknown)?
 └── nothing running      → Ollama
 ```
 
-Every branch returns a fallback in case the primary isn't installed,
-plus caveats surfaced in `RuntimeRecommendation.caveats` (e.g.
-"vLLM does not support Windows natively").
+Most answers bring a second option in case the first one isn't installed, and
+the caveats go in `RuntimeRecommendation.caveats` (e.g. "vLLM does not
+support Windows natively").
 
 ---
 
@@ -160,8 +158,8 @@ Nothing stops you. Each runtime listens on a different default port
 
 The provider is per-`AiConfig`, so different agents or sessions can
 point at different runtimes. `Butler::recommend_runtime` is called
-once per workload — pass the right `WorkloadHint` and the butler
-picks the right port.
+once per workload — it says which runtime suits each one; you set its
+address.
 
 ---
 

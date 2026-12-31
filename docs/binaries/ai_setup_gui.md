@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Graphical setup wizard — guides first-time users through provider detection, API-key entry, and smoke tests. Graphical sibling of [`ai_setup`](ai_setup.md).
+Graphical setup, with tabs for setup, configuration, nodes, Docker, models, hardware and backup. Graphical sibling of [`ai_setup`](ai_setup.md).
 
 ## Build
 

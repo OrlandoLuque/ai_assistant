@@ -1,4 +1,4 @@
-# `ai_virtual_cam` — Virtual camera
+# `ai_virtual_cam` — Webcam preview with 19 video effects
 
 | Field | Value |
 |---|---|
@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Virtual camera output with 19 built-in video effects (blur, edge detect, sepia, cartoon, chromatic aberration, …). Registers a virtual camera device the OS can expose to any capture client.
+Shows your webcam (or a test pattern) with up to 19 effects in a chain (blur, edge detect, sepia, cartoon, chromatic aberration, …). It is a preview window: it does not create a virtual camera device yet, so Teams, Zoom or OBS cannot pick it as a camera.
 
 ## Build
 
@@ -19,9 +19,7 @@ cargo build --release --bin ai_virtual_cam --features video-io
 ## Usage
 
 ```bash
-ai_virtual_cam --effect blur
-ai_virtual_cam --effect edge-detect --source 0
-ai_virtual_cam --list-effects
+ai_virtual_cam
 ```
 
 ## See also

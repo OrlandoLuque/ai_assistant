@@ -204,23 +204,17 @@ caught panic:
 2. Stashed in the thread-local `LAST_ERROR` slot
 3. Returned as `AI_ERR_PANIC` (or `NULL` for pointer-returning functions)
 
-### ⚠ `panic = "abort"` caveat
+### Which profile to build with
 
-The default `release` Cargo profile in this crate has
-`panic = "abort"`, which **makes `catch_unwind` a no-op** — any
-panic aborts the whole process. For FFI consumers this is almost
-never what you want.
-
-**Recommendation**: always build with `--profile release-fast`,
-which keeps `panic = "unwind"`:
+`catch_unwind` needs a profile that unwinds on a panic. `release` and `release-fast`
+do; `release-fast` compiles sooner:
 
 ```bash
 cargo build --features ffi --profile release-fast
 ```
 
-`build.rs` detects the dangerous combo (`release` + `panic = "abort"`
-+ `ffi` feature) and emits a `cargo:warning` so you don't get
-surprised silently.
+Do not use `release-protected`: it has `panic = "abort"`, and there any panic closes the
+whole process.
 
 ## Data-bearing provider variants
 
@@ -412,7 +406,7 @@ V79 ships with 21 explicit mitigations:
 | S-5 | Double-free (handle) | `ai_assistant_free` null-safe; convention to NULL ptr |
 | S-6 | Double-free (string) | `ai_assistant_free_string` null-safe |
 | S-7 | Panic crossing FFI | `catch_unwind` on every entry |
-| S-8 | `panic = "abort"` trap | `build.rs` warning + docs recommend `release-fast` |
+| S-8 | A profile with `panic = "abort"` | `build.rs` warns; do not build the library with `release-protected` |
 | S-9 | Sync primitive poisoning | `AI_ERR_POISONED` (reserved) |
 | S-10 | Data race on last-error | `thread_local!` — per-thread, no sharing |
 | S-11 | Unaligned handle ptr | `Box::into_raw` guarantees alignment |

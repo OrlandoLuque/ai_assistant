@@ -17,7 +17,7 @@ Pick one with:
 ai_setup recommend --workload <kind>
 ```
 
-Then install with:
+It prints the steps to install one:
 
 ```
 ai_setup install <ollama|vllm|llamacpp>
@@ -208,8 +208,7 @@ export HF_TOKEN=hf_...
 vllm serve meta-llama/Llama-3.1-8B-Instruct --port 8000
 ```
 
-`ai_setup recommend` and the curated catalog flag which models are
-gated.
+The curated catalog flags which models are gated.
 
 ### Point ai_assistant at vLLM
 
