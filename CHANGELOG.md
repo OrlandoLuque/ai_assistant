@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v519 (2026-12-31) - V635: el documento de conceptos decia que RAPTOR no existia y que un paso se ejecuta exactamente una vez (0.2.602)
+
+RAPTOR esta desde V617, y desde V616 un paso interrumpido se repite.
+
+### Que cambia
+
+- Los dos conceptos dicen lo que hace la biblioteca, y lo que no.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v518 (2026-12-31) - V634: dos cosas creadas en el mismo tick de reloj tenian el mismo identificador (0.2.601)
 
 Reglas, recuerdos, tramos de traza, claves de cifrado y tareas. En Windows un tick son cientos de nanosegundos.

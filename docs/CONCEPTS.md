@@ -2492,13 +2492,13 @@ The key insight is that different questions need different levels of detail:
 
 RAPTOR retrieval searches **all levels simultaneously**, returning the best match regardless of level. This gives both precision (Level 0) and breadth (Level N) in a single query.
 
-### Integration with GraphCluster (v4 Planned)
+### The Same Idea in a Graph
 
-The same zoom-in/zoom-out principle applies to knowledge graph entities. A cluster of related entities ("Python", "pip", "virtualenv", "PyPI") can collapse into a summary node ("Python Ecosystem"). Users can zoom in to see individual entities or zoom out to see only clusters — combining RAPTOR's hierarchical abstraction with the relational structure of a knowledge graph.
+The same zoom-in/zoom-out principle applies to knowledge graph entities. A cluster of related entities ("Python", "pip", "virtualenv", "PyPI") can collapse into a summary node ("Python Ecosystem"). Users can zoom in to see individual entities or zoom out to see only clusters — combining RAPTOR's hierarchical abstraction with the relational structure of a knowledge graph. RAPTOR in this crate does not do it: its tree is of chunks.
 
 **Feature flag**: `rag`
 
-**In this crate**: not implemented. There is a configuration and one method, `summarize_group`, that asks a model to summarise a group of chunks. Nothing builds the tree, stores its levels or searches them.
+**In this crate**: `RaptorRetriever::build` makes the tree: it groups the chunks, asks a model for a summary of each group and repeats up to a single root. With embeddings it groups the ones that are alike; without them, the ones in a row, and not with the Gaussian mixtures of the paper. `RaptorTree` is saved and loaded, and searches all the levels at once. `RagPipeline::set_raptor_tree` adds it to a search. A corpus that changes needs a new tree.
 
 ---
 
@@ -2808,7 +2808,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 ## 87. Durable Execution
 
-**The fundamental idea**: Long-running workflows — data pipelines, multi-step agent tasks, approval chains — are vulnerable to crashes, restarts, and network failures. Durable execution solves this by automatically persisting state at every workflow step. Each step's input and output are written to a checkpoint store before the next step begins. If the process crashes and restarts, the execution engine replays the workflow from the last checkpoint, skipping already-completed steps. The result is exactly-once semantics for workflow steps, even across process boundaries. Configurable retention policies control how long checkpoints are kept, balancing storage cost against the ability to replay or debug old executions.
+**The fundamental idea**: Long-running workflows — data pipelines, multi-step agent tasks, approval chains — are vulnerable to crashes, restarts, and network failures. Durable execution solves this by automatically persisting state at every workflow step. Each step's input and output are written to a checkpoint store before the next step begins. If the process crashes and restarts, the execution engine replays the workflow from the last checkpoint, skipping already-completed steps. A step that was cut short runs again: what is guaranteed is that each step is done at least once, not exactly once. Configurable retention policies control how long checkpoints are kept, balancing storage cost against the ability to replay or debug old executions.
 
 **Feature flag**: `workflows`
 
