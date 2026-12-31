@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v654 (2026-12-31) - V770: acortar un prompt podia cambiar lo que decia (0.2.737)
+
+`PromptShortener` tocaba los huecos de la plantilla, dejaba `not just X` en `not X`, `rather than` en `than` y quitaba la sangria.
+
+### Que cambia
+
+- Lo que va entre llaves queda igual, la palabra que sigue a un `not` se queda, `rather` tambien, y la sangria no se toca.
+
+### Lo que NO es
+
+Sigue siendo una lista de palabras inglesas.
+
+**Verificacion:** 2 mutaciones (`shorter_and_the_same`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v653 (2026-12-31) - V769: un mensaje de voz cortado no seguia si no habia otro en la cola (0.2.736)
 
 La cola de grupo miraba solo los que esperaban, y el cortado se quedaba guardado para siempre. Y `stop_playback` lo guardaba como cortado en vez de pararlo.

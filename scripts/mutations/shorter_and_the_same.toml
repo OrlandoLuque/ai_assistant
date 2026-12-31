@@ -1,0 +1,26 @@
+# Acortar no toca los huecos ni el sentido.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/shorter_and_the_same.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/prompt_optimizer.rs"
+invariant = "lo de las llaves queda igual"
+before = '''            result.push_str(&rest[open..close]);
+'''
+after = '''            result.push_str(&self.shorten_words(&rest[open..close]));
+'''
+occurrences = 1
+filter = "shortening_leaves"
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_optimizer.rs"
+invariant = "tras un no se queda"
+before = '''if denied || !after'''
+after = '''if !after'''
+occurrences = 1
+filter = "shortening_leaves"

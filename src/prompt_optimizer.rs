@@ -603,7 +603,6 @@ impl PromptShortener {
                 "really",
                 "very",
                 "quite",
-                "rather",
             ],
             replacements: vec![
                 ("in order to", "to"),
@@ -619,27 +618,50 @@ impl PromptShortener {
         }
     }
 
-    /// Shorten a prompt
+    /// Shorten a prompt. What is between braces stays as it is, since it can be a gap
+    /// of the template or JSON, and so do the spaces that begin a line.
     pub fn shorten(&self, prompt: &str) -> String {
-        let mut result = prompt.to_string();
+        let mut result = String::new();
+        let mut rest = prompt;
+        while let Some(open) = rest.find('{') {
+            result.push_str(&self.shorten_words(&rest[..open]));
+            let mut depth = 0usize;
+            let close = rest[open..].char_indices().find_map(|(at, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + at + 1)
+            });
+            // One that is not closed goes on to the end
+            let close = close.unwrap_or(rest.len());
+            result.push_str(&rest[open..close]);
+            rest = &rest[close..];
+        }
+        result.push_str(&self.shorten_words(rest));
+        result.trim().to_string()
+    }
 
-        // Apply replacements
+    fn shorten_words(&self, text: &str) -> String {
+        let mut result = text.to_string();
         for (from, to) in &self.replacements {
             result = result.replace(from, to);
         }
-
-        // Remove filler words (simple approach)
         for word in &self.filler_words {
-            result = result.replace(&format!(" {} ", word), " ");
-            result = result.replace(&format!(" {},", word), ",");
+            result = without_word(&result, word);
         }
-
-        // Clean up extra spaces
-        while result.contains("  ") {
-            result = result.replace("  ", " ");
+        // Clean up extra spaces, but not those of the beginning of a line
+        let mut clean = String::with_capacity(result.len());
+        let mut starting = false;
+        for c in result.chars() {
+            if c == ' ' && !starting && clean.ends_with(' ') {
+                continue;
+            }
+            starting = c == '\n' || (starting && c == ' ');
+            clean.push(c);
         }
-
-        result.trim().to_string()
+        clean
     }
 
     /// Estimate token savings
@@ -649,6 +671,25 @@ impl PromptShortener {
         let new_tokens = shortened.len() / 4;
         original_tokens.saturating_sub(new_tokens)
     }
+}
+
+/// `text` without a word that stands between spaces, or before a comma. After a
+/// «not» it stays: «not just X» does not say the same as «not X».
+fn without_word(text: &str, word: &str) -> String {
+    let word = format!(" {word}");
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(&word) {
+        let (before, after) = (&rest[..at], &rest[at + word.len()..]);
+        result.push_str(before);
+        let said = result.to_lowercase();
+        let denied = said.ends_with("not") || said.ends_with("n't");
+        if denied || !after.starts_with([' ', ',']) {
+            result.push_str(&word);
+        }
+        rest = after;
+    }
+    result + rest
 }
 
 impl Default for PromptShortener {
@@ -966,5 +1007,24 @@ mod tests {
         let fb_low = Feedback::positive().with_rating(2);
         assert!(!fb_low.success); // rating < 3 means not success
         assert_eq!(fb_low.user_rating, Some(2));
+    }
+
+    #[test]
+    fn shortening_leaves_the_gaps_and_the_meaning() {
+        let shorter = |text: &str| PromptShortener::new().shorten(text);
+        assert_eq!(
+            shorter("Would you kindly translate { just this } in order to help {{ the name }}?"),
+            "Would you translate { just this } to help {{ the name }}?"
+        );
+        assert_eq!(
+            shorter("Say not just the date, but very  really all"),
+            "Say not just the date, but all"
+        );
+        assert_eq!(
+            shorter("Use tea rather than milk"),
+            "Use tea rather than milk"
+        );
+        assert_eq!(shorter("if x:\n    go  on"), "if x:\n    go on");
+        assert_eq!(shorter("a { just  open"), "a { just  open");
     }
 }
