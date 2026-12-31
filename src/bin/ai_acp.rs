@@ -65,6 +65,15 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let url = arg(args, "--url");
     let log_dir = arg(args, "--log-dir").unwrap_or_else(|| ".ai_assistant/acp_logs".into());
 
+    if let Some(url) = &url {
+        let mut config = ai_assistant::AiConfig::default();
+        config.provider = provider.clone().unwrap_or_default();
+        if let Err(e) = config.set_url(url) {
+            eprintln!("Error: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
     let llm = build_llm(provider, model, url);
     let mut server = AcpServer::new(AcpServerConfig::default()).with_llm(llm);
     if let Some(sink) = open_slo_sink(&log_dir) {
@@ -117,12 +126,13 @@ fn open_slo_sink(
     })
 }
 
+/// The provider of a flag. One that does not exist ends the program: until V694
+/// it was Ollama without a word, and so were OpenAI and all but LM Studio.
 fn provider_from_name(name: &str) -> AiProvider {
-    match name.to_lowercase().as_str() {
-        "ollama" => AiProvider::Ollama,
-        "lmstudio" | "lm_studio" | "lm-studio" => AiProvider::LMStudio,
-        _ => AiProvider::Ollama,
-    }
+    AiProvider::from_name(name).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2)
+    })
 }
 
 /// Build the LLM callback. Each call spins up a fresh `AiAssistant` configured
@@ -142,11 +152,8 @@ fn build_llm(
             a.config.selected_model = model.clone();
         }
         if !url.is_empty() {
-            match a.config.provider {
-                AiProvider::Ollama => a.config.ollama_url = url.clone(),
-                AiProvider::LMStudio => a.config.lm_studio_url = url.clone(),
-                _ => a.config.custom_url = url.clone(),
-            }
+            // `cmd_serve` has looked at it already.
+            let _ = a.config.set_url(&url);
         }
         if a.config.selected_model.is_empty() {
             let _ = tx.send(AcpChunk::Error(

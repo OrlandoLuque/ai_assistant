@@ -264,15 +264,8 @@ fn print_usage() {
     println!("  quality <subcommand>           Quality gate operations");
     println!("    gates list                     List configured quality gates");
     println!("    gates check <text>             Run quality gates on text");
-    println!("  tool <name> [options]          Delegated tool invocation (best-effort NL bridge)");
-    println!("    --args <json>                  JSON arguments for the tool (default: {{}})");
-    println!("    --provider <name>              Provider (ollama, openai, anthropic, ...)");
-    println!("    --model <name>                 Model name");
-    println!("    --url <url>                    Provider URL");
-    println!("  workflow <id> [options]        Delegated workflow invocation (best-effort)");
-    println!("    --provider <name>              Provider");
-    println!("    --model <name>                 Model name");
-    println!("    --url <url>                    Provider URL");
+    println!("  tool <name> [--args <json>]    Run a tool in the current folder, without a model");
+    println!("  tool list                      The tools there are");
     println!(
         "  benchmark <subcommand>         Dataset hallucination / faithfulness benchmarks (V90)"
     );
@@ -658,6 +651,7 @@ fn cmd_config_set(path: &str, args: &[String]) -> ExitCode {
     };
 
     let mut changes = Vec::new();
+    let mut new_url = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -692,11 +686,7 @@ fn cmd_config_set(path: &str, args: &[String]) -> ExitCode {
                     eprintln!("Error: --url requires a value");
                     return ExitCode::from(1);
                 }
-                changes.push(format!(
-                    "custom_url: '{}' -> '{}'",
-                    config.custom_url, args[i]
-                ));
-                config.custom_url = args[i].clone();
+                new_url = Some(args[i].clone());
             }
             "--temperature" => {
                 i += 1;
@@ -741,6 +731,12 @@ fn cmd_config_set(path: &str, args: &[String]) -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    // After the rest: it is the address of the provider, wherever it was said.
+    if let Some(url) = new_url {
+        changes.push(format!("url: '{}' -> '{}'", config.get_base_url(), url));
+        set_provider_url(&mut config, &url);
     }
 
     if changes.is_empty() {
@@ -1024,26 +1020,13 @@ fn cmd_profiles_list() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Route a `--url` value into the field the given provider actually reads, so
-/// `--url` works for every self-hosted provider AND for a generic
-/// OpenAI-compatible endpoint (a remote mesh / `ai_proxy` gateway / gpu-share
-/// node), whose base URL lives inside the provider enum itself.
+/// Set the address of the provider in use. One that does not have an address to
+/// change ends the program: until V694 most commands wrote it where nothing reads
+/// it, and asked the default address.
 fn set_provider_url(config: &mut ai_assistant::AiConfig, url: &str) {
-    use ai_assistant::AiProvider as P;
-    match config.provider {
-        P::Ollama => config.ollama_url = url.to_string(),
-        P::LMStudio => config.lm_studio_url = url.to_string(),
-        P::TextGenWebUI => config.text_gen_webui_url = url.to_string(),
-        P::KoboldCpp => config.kobold_url = url.to_string(),
-        P::LocalAI => config.local_ai_url = url.to_string(),
-        P::LlamaCpp => config.llamacpp_url = url.to_string(),
-        P::VLLM => config.vllm_url = url.to_string(),
-        P::OpenAICompatible { .. } => {
-            config.provider = P::OpenAICompatible {
-                base_url: url.to_string(),
-            }
-        }
-        _ => config.custom_url = url.to_string(),
+    if let Err(e) = config.set_url(url) {
+        eprintln!("Error: --url: {e}");
+        std::process::exit(2);
     }
 }
 
@@ -1431,12 +1414,7 @@ fn cmd_query(args: &[String]) -> ExitCode {
         assistant.config.selected_model = name.clone();
     }
     if let Some(ref url) = url_override {
-        match assistant.config.provider {
-            ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = url.clone(),
-            ai_assistant::AiProvider::LMStudio => assistant.config.lm_studio_url = url.clone(),
-            ai_assistant::AiProvider::LlamaCpp => assistant.config.llamacpp_url = url.clone(),
-            _ => assistant.config.custom_url = url.clone(),
-        }
+        set_provider_url(&mut assistant.config, url);
     }
     if let Some(t) = temperature {
         assistant.config.temperature = t;
@@ -1707,108 +1685,70 @@ fn cmd_query(args: &[String]) -> ExitCode {
 // invocation is required, prefer runtime="embedded".
 // =============================================================================
 
+/// Run a tool here, inside the current folder. Until V694 this asked a model to
+/// use it, and what the model wrote was the result.
 fn cmd_tool(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("Usage: ai_cli tool <name> [--args <json>] [--provider X] [--model Y] [--url Z]");
-        return ExitCode::from(1);
-    }
-    let tool_name = args[0].clone();
-    let rest = &args[1..];
-
-    let args_json = find_flag_value(rest, "--args").unwrap_or("{}").to_string();
-    let prompt = format!(
-        "Use the tool `{}` with these JSON arguments:\n{}\n\nReturn the tool's result.",
-        tool_name, args_json
-    );
-    run_delegated_llm(rest, &prompt)
-}
-
-fn cmd_workflow(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        eprintln!("Usage: ai_cli workflow <id> [--provider X] [--model Y] [--url Z]");
-        return ExitCode::from(1);
-    }
-    let workflow_id = args[0].clone();
-    let rest = &args[1..];
-    let prompt = format!("Run workflow `{}`.", workflow_id);
-    run_delegated_llm(rest, &prompt)
-}
-
-fn run_delegated_llm(args: &[String], prompt: &str) -> ExitCode {
-    let provider_name = find_flag_value(args, "--provider").map(String::from);
-    let model_name = find_flag_value(args, "--model").map(String::from);
-    let url_override = find_flag_value(args, "--url").map(String::from);
-
-    let mut assistant = AiAssistant::new();
-    if let Some(ref name) = provider_name {
-        assistant.config.provider = provider_from_name(name);
-    }
-    if let Some(ref name) = model_name {
-        assistant.config.selected_model = name.clone();
-    }
-    if let Some(ref url) = url_override {
-        match assistant.config.provider {
-            ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = url.clone(),
-            ai_assistant::AiProvider::LMStudio => assistant.config.lm_studio_url = url.clone(),
-            ai_assistant::AiProvider::LlamaCpp => assistant.config.llamacpp_url = url.clone(),
-            _ => assistant.config.custom_url = url.clone(),
+    #[cfg(feature = "autonomous")]
+    {
+        let Some(name) = args.first() else {
+            eprintln!("Usage: ai_cli tool <name> [--args <json>]   (ai_cli tool list)");
+            return ExitCode::from(1);
+        };
+        if let Some(other) = args[1..].iter().step_by(2).find(|a| *a != "--args") {
+            eprintln!("Error: unknown option '{other}': a tool runs here, without a model");
+            return ExitCode::from(1);
         }
-    }
-
-    if assistant.config.selected_model.is_empty() {
-        eprintln!(
-            "Error: no model set. Pass --provider and --model (e.g. --provider ollama \
-             --model mistral:7b-instruct)."
-        );
-        return ExitCode::from(1);
-    }
-
-    assistant.send_message(prompt.to_string(), "");
-    let start = Instant::now();
-    let deadline = Duration::from_secs(120);
-    let mut out = String::new();
-    let mut errored = false;
-
-    loop {
-        if start.elapsed() > deadline {
-            eprintln!(
-                "\nError: delegated LLM query exceeded {}s",
-                deadline.as_secs()
-            );
-            errored = true;
-            break;
+        let dir = match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if name == "list" {
+            let registry = ai_assistant::os_tools::tools_for_dir(&dir);
+            let mut tools = registry.list();
+            tools.sort_by(|a, b| a.name.cmp(&b.name));
+            for tool in tools {
+                println!("  {:<18} {}", tool.name, tool.description);
+            }
+            return ExitCode::SUCCESS;
         }
-        if let Some(response) = assistant.poll_response() {
-            match response {
-                AiResponse::Chunk(text) => {
-                    print!("{}", text);
-                    let _ = std::io::stdout().flush();
-                    out.push_str(&text);
-                }
-                AiResponse::Complete(text) => {
-                    if out.is_empty() && !text.is_empty() {
-                        print!("{}", text);
-                    }
-                    println!();
-                    break;
-                }
-                AiResponse::Error(e) => {
-                    eprintln!("\nError: {}", e);
-                    errored = true;
-                    break;
-                }
-                AiResponse::Cancelled(_) => break,
-                _ => {}
+        let arguments = match find_flag_value(args, "--args").map(serde_json::from_str) {
+            None => serde_json::Value::Null,
+            Some(Ok(arguments)) => arguments,
+            Some(Err(e)) => {
+                eprintln!("Error: --args is not JSON: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        match ai_assistant::os_tools::run_tool_in_dir(&dir, name, &arguments) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::from(1)
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
-
-    if errored {
+    #[cfg(not(feature = "autonomous"))]
+    {
+        let _ = args;
+        eprintln!("Error: tool requires the autonomous feature");
         ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
     }
+}
+
+/// There are no workflows here to run by name. Until V694 this asked a model to
+/// «run workflow X», and what the model wrote was the result.
+fn cmd_workflow(_args: &[String]) -> ExitCode {
+    eprintln!(
+        "Error: ai_cli has no workflows of its own. A workflow is built in Rust with \
+         `event_workflow`; for a sequence of prompts in a file, `ai_cli recipes run`."
+    );
+    ExitCode::from(1)
 }
 
 // =============================================================================
@@ -2183,40 +2123,13 @@ fn is_leap(year: u64) -> bool {
 // Helper functions
 // =============================================================================
 
+/// The provider of a flag. One that does not exist ends the program: until V694
+/// it was a warning and the answer came from Ollama.
 fn provider_from_name(name: &str) -> ai_assistant::AiProvider {
-    match name.to_lowercase().as_str() {
-        "ollama" => ai_assistant::AiProvider::Ollama,
-        "lmstudio" | "lm-studio" | "lm_studio" => ai_assistant::AiProvider::LMStudio,
-        "openai" => ai_assistant::AiProvider::OpenAI,
-        "anthropic" => ai_assistant::AiProvider::Anthropic,
-        "gemini" => ai_assistant::AiProvider::Gemini,
-        "groq" => ai_assistant::AiProvider::Groq,
-        "together" => ai_assistant::AiProvider::Together,
-        "fireworks" => ai_assistant::AiProvider::Fireworks,
-        "deepseek" => ai_assistant::AiProvider::DeepSeek,
-        "mistral" => ai_assistant::AiProvider::Mistral,
-        "perplexity" => ai_assistant::AiProvider::Perplexity,
-        "openrouter" => ai_assistant::AiProvider::OpenRouter,
-        "llamacpp" | "llama-cpp" | "llama_cpp" | "llama.cpp" => ai_assistant::AiProvider::LlamaCpp,
-        "vllm" => ai_assistant::AiProvider::VLLM,
-        "kobold" | "koboldcpp" | "kobold-cpp" | "kobold_cpp" => ai_assistant::AiProvider::KoboldCpp,
-        "localai" | "local-ai" | "local_ai" => ai_assistant::AiProvider::LocalAI,
-        "textgen" | "textgen-webui" | "text-gen-webui" => ai_assistant::AiProvider::TextGenWebUI,
-        // Generic OpenAI-compatible endpoint — the route for a remote mesh /
-        // `ai_proxy` gateway / gpu-share node. Pair with `--extractor-url` /
-        // `--url` to set the base URL.
-        "openai-compatible" | "openai_compatible" | "oai-compatible" | "compatible" | "proxy"
-        | "mesh" => ai_assistant::AiProvider::OpenAICompatible {
-            base_url: String::new(),
-        },
-        other => {
-            eprintln!(
-                "Warning: unknown provider '{}', defaulting to Ollama",
-                other
-            );
-            ai_assistant::AiProvider::Ollama
-        }
-    }
+    ai_assistant::AiProvider::from_name(name).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2)
+    })
 }
 
 // =============================================================================
@@ -2267,16 +2180,7 @@ fn cmd_vision_check(args: &[String]) -> ExitCode {
         config.selected_model = model.clone();
     }
     if let Some(url) = &url_override {
-        match config.provider {
-            ai_assistant::AiProvider::LlamaCpp => config.llamacpp_url = url.clone(),
-            ai_assistant::AiProvider::LMStudio => config.lm_studio_url = url.clone(),
-            ai_assistant::AiProvider::Ollama => config.ollama_url = url.clone(),
-            ai_assistant::AiProvider::KoboldCpp => config.kobold_url = url.clone(),
-            ai_assistant::AiProvider::LocalAI => config.local_ai_url = url.clone(),
-            ai_assistant::AiProvider::VLLM => config.vllm_url = url.clone(),
-            ai_assistant::AiProvider::TextGenWebUI => config.text_gen_webui_url = url.clone(),
-            _ => {}
-        }
+        set_provider_url(&mut config, url);
     }
     if let Some(p) = &mmproj {
         config.mmproj_path = Some(std::path::PathBuf::from(p));
@@ -2752,17 +2656,8 @@ fn apply_provider_url(
 ) {
     for p in &report.llm_providers {
         if p.provider_type == *provider {
-            match p.provider_type {
-                ai_assistant::AiProvider::Ollama => {
-                    assistant.config.ollama_url = p.url.clone();
-                }
-                ai_assistant::AiProvider::LMStudio => {
-                    assistant.config.lm_studio_url = p.url.clone();
-                }
-                _ => {
-                    assistant.config.custom_url = p.url.clone();
-                }
-            }
+            // A cloud provider has the address it has.
+            let _ = assistant.config.set_url(&p.url);
             break;
         }
     }
@@ -2962,12 +2857,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         assistant.config.selected_model = name.clone();
     }
     if let Some(ref url) = url_override {
-        match assistant.config.provider {
-            ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = url.clone(),
-            ai_assistant::AiProvider::LMStudio => assistant.config.lm_studio_url = url.clone(),
-            ai_assistant::AiProvider::LlamaCpp => assistant.config.llamacpp_url = url.clone(),
-            _ => assistant.config.custom_url = url.clone(),
-        }
+        set_provider_url(&mut assistant.config, url);
     }
 
     // Auto-detect model if not specified
@@ -3228,19 +3118,11 @@ fn cmd_verify(args: &[String]) -> ExitCode {
             cove_config.verification_source = VerificationSource::Both;
 
             // Build LLM verifier closure
-            let v_provider = assistant.config.provider.clone();
-            let v_model = assistant.config.selected_model.clone();
-            let v_ollama_url = assistant.config.ollama_url.clone();
-            let v_lm_url = assistant.config.lm_studio_url.clone();
-            let v_custom_url = assistant.config.custom_url.clone();
+            let v_config = assistant.config.clone();
 
             let llm_verify = move |prompt: &str| -> Option<String> {
                 let mut verifier = AiAssistant::new();
-                verifier.config.provider = v_provider.clone();
-                verifier.config.selected_model = v_model.clone();
-                verifier.config.ollama_url = v_ollama_url.clone();
-                verifier.config.lm_studio_url = v_lm_url.clone();
-                verifier.config.custom_url = v_custom_url.clone();
+                verifier.config = v_config.clone();
                 verifier.config.temperature = 0.1;
 
                 verifier.send_message(prompt.to_string(), "");
@@ -3977,19 +3859,11 @@ fn cmd_quality_judge(args: &[String]) -> ExitCode {
     // configuracion del proveedor y se habla con el por el bucle
     // `send_message` / `poll_response`. Reutilizado a proposito en vez de
     // inventar otra via al modelo.
-    let j_provider = assistant.config.provider.clone();
-    let j_model = assistant.config.selected_model.clone();
-    let j_ollama_url = assistant.config.ollama_url.clone();
-    let j_lm_url = assistant.config.lm_studio_url.clone();
-    let j_custom_url = assistant.config.custom_url.clone();
+    let j_config = assistant.config.clone();
 
     let generator = move |p: &str| -> Result<String, String> {
         let mut judge = AiAssistant::new();
-        judge.config.provider = j_provider.clone();
-        judge.config.selected_model = j_model.clone();
-        judge.config.ollama_url = j_ollama_url.clone();
-        judge.config.lm_studio_url = j_lm_url.clone();
-        judge.config.custom_url = j_custom_url.clone();
+        judge.config = j_config.clone();
         // Temperatura baja: un juez que cambia de opinion entre llamadas hace
         // inutil la mediana de `num_judges`, que es justo lo que la sostiene.
         judge.config.temperature = 0.1;
@@ -4515,11 +4389,7 @@ struct BenchmarkRunSetup {
     limit: Option<usize>,
     threshold: f64,
     json: bool,
-    provider: ai_assistant::AiProvider,
-    model: String,
-    ollama_url: String,
-    lm_studio_url: String,
-    custom_url: String,
+    config: AiConfig,
 }
 
 #[cfg(feature = "eval")]
@@ -4595,21 +4465,13 @@ fn prepare_benchmark_run(args: &[String]) -> Result<BenchmarkRunSetup, ExitCode>
         ExitCode::from(1)
     })?;
 
-    let provider = provider_from_name(&provider_name);
-    let (ollama_url, lm_studio_url, custom_url) = {
-        let defaults = AiConfig::default();
-        let mut o = defaults.ollama_url.clone();
-        let mut l = defaults.lm_studio_url.clone();
-        let mut c = defaults.custom_url.clone();
-        if let Some(u) = url_override {
-            match provider {
-                ai_assistant::AiProvider::Ollama => o = u,
-                ai_assistant::AiProvider::LMStudio => l = u,
-                _ => c = u,
-            }
-        }
-        (o, l, c)
-    };
+    let mut config = AiConfig::default();
+    config.provider = provider_from_name(&provider_name);
+    config.selected_model = model;
+    config.temperature = 0.1;
+    if let Some(url) = url_override {
+        set_provider_url(&mut config, &url);
+    }
 
     Ok(BenchmarkRunSetup {
         loader,
@@ -4617,30 +4479,14 @@ fn prepare_benchmark_run(args: &[String]) -> Result<BenchmarkRunSetup, ExitCode>
         limit,
         threshold,
         json,
-        provider,
-        model,
-        ollama_url,
-        lm_studio_url,
-        custom_url,
+        config,
     })
 }
 
 #[cfg(feature = "eval")]
-fn query_llm_for_benchmark(
-    provider: &ai_assistant::AiProvider,
-    model: &str,
-    ollama_url: &str,
-    lm_studio_url: &str,
-    custom_url: &str,
-    prompt: &str,
-) -> Result<String, String> {
+fn query_llm_for_benchmark(config: &AiConfig, prompt: &str) -> Result<String, String> {
     let mut assistant = AiAssistant::new();
-    assistant.config.provider = provider.clone();
-    assistant.config.selected_model = model.to_string();
-    assistant.config.ollama_url = ollama_url.to_string();
-    assistant.config.lm_studio_url = lm_studio_url.to_string();
-    assistant.config.custom_url = custom_url.to_string();
-    assistant.config.temperature = 0.1;
+    assistant.config = config.clone();
 
     assistant.send_message(prompt.to_string(), "");
     let start = Instant::now();
@@ -4688,18 +4534,12 @@ fn cmd_benchmark_run(args: &[String]) -> ExitCode {
         setup.limit
     );
 
-    let provider = setup.provider.clone();
-    let model = setup.model.clone();
-    let ollama = setup.ollama_url.clone();
-    let lm = setup.lm_studio_url.clone();
-    let custom = setup.custom_url.clone();
+    let config = setup.config.clone();
     let report = ai_assistant::eval_benchmarks::run(
         setup.loader.name(),
         &setup.samples,
         &opts,
-        move |prompt: &str| {
-            query_llm_for_benchmark(&provider, &model, &ollama, &lm, &custom, prompt)
-        },
+        move |prompt: &str| query_llm_for_benchmark(&config, prompt),
     );
 
     if setup.json {
@@ -4748,18 +4588,12 @@ fn cmd_benchmark_calibrate(args: &[String]) -> ExitCode {
         setup.samples.len()
     );
 
-    let provider = setup.provider.clone();
-    let model = setup.model.clone();
-    let ollama = setup.ollama_url.clone();
-    let lm = setup.lm_studio_url.clone();
-    let custom = setup.custom_url.clone();
+    let config = setup.config.clone();
     let report = ai_assistant::eval_benchmarks::run(
         setup.loader.name(),
         &setup.samples,
         &opts,
-        move |prompt: &str| {
-            query_llm_for_benchmark(&provider, &model, &ollama, &lm, &custom, prompt)
-        },
+        move |prompt: &str| query_llm_for_benchmark(&config, prompt),
     );
 
     let grid = ai_assistant::eval_benchmarks::default_grid();
@@ -5778,9 +5612,7 @@ fn cmd_recipes_run(args: &[String]) -> ExitCode {
                 a.config.selected_model = llm_model.clone();
             }
             if let Some(u) = &llm_url {
-                a.config.ollama_url = u.clone();
-                a.config.lm_studio_url = u.clone();
-                a.config.custom_url = u.clone();
+                set_provider_url(&mut a.config, u);
             }
             a.config.temperature = 0.2;
             a.send_message(prompt.to_string(), "");
@@ -6334,9 +6166,6 @@ mod tests {
             provider_from_name("anthropic"),
             AiProvider::Anthropic
         ));
-        assert!(matches!(
-            provider_from_name("unknown_xyz"),
-            AiProvider::Ollama
-        ));
+        assert!(AiProvider::from_name("unknown_xyz").is_err());
     }
 }

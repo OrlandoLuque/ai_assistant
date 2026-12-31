@@ -108,22 +108,13 @@ fn print_usage() {
     println!("  ai_assistant_cli --provider openai --model gpt-4o");
 }
 
+/// The provider of a flag. One that does not exist ends the program: until V694
+/// it was a warning and the answer came from Ollama.
 fn provider_from_name(name: &str) -> ai_assistant::AiProvider {
-    match name.to_lowercase().as_str() {
-        "ollama" => ai_assistant::AiProvider::Ollama,
-        "lmstudio" | "lm-studio" | "lm_studio" => ai_assistant::AiProvider::LMStudio,
-        "openai" => ai_assistant::AiProvider::OpenAI,
-        "anthropic" => ai_assistant::AiProvider::Anthropic,
-        "gemini" => ai_assistant::AiProvider::Gemini,
-        "groq" => ai_assistant::AiProvider::Groq,
-        "together" => ai_assistant::AiProvider::Together,
-        "fireworks" => ai_assistant::AiProvider::Fireworks,
-        "deepseek" => ai_assistant::AiProvider::DeepSeek,
-        "mistral" => ai_assistant::AiProvider::Mistral,
-        "perplexity" => ai_assistant::AiProvider::Perplexity,
-        "openrouter" => ai_assistant::AiProvider::OpenRouter,
-        _ => ai_assistant::AiProvider::Ollama,
-    }
+    ai_assistant::AiProvider::from_name(name).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(2)
+    })
 }
 
 fn main() -> ExitCode {
@@ -196,10 +187,9 @@ fn main() -> ExitCode {
         assistant.config.selected_model = model.clone();
     }
     if let Some(ref url) = cli.url_override {
-        match assistant.config.provider {
-            ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = url.clone(),
-            ai_assistant::AiProvider::LMStudio => assistant.config.lm_studio_url = url.clone(),
-            _ => assistant.config.custom_url = url.clone(),
+        if let Err(e) = assistant.config.set_url(url) {
+            eprintln!("Error: {e}");
+            return ExitCode::from(2);
         }
     }
 
@@ -395,15 +385,8 @@ fn main() -> ExitCode {
                         if idx >= 1 && idx <= report.llm_providers.len() {
                             let p = &report.llm_providers[idx - 1];
                             assistant.config.provider = p.provider_type.clone();
-                            match p.provider_type {
-                                ai_assistant::AiProvider::Ollama => {
-                                    assistant.config.ollama_url = p.url.clone()
-                                }
-                                ai_assistant::AiProvider::LMStudio => {
-                                    assistant.config.lm_studio_url = p.url.clone()
-                                }
-                                _ => assistant.config.custom_url = p.url.clone(),
-                            }
+                            // A cloud provider has the address it has.
+                            let _ = assistant.config.set_url(&p.url);
                             println!(
                                 "Switched to {} {} @ {}",
                                 p.provider_type.icon(),
@@ -438,7 +421,13 @@ fn main() -> ExitCode {
                         }
                     } else {
                         // Try as provider name
-                        let provider = provider_from_name(arg);
+                        let provider = match ai_assistant::AiProvider::from_name(arg) {
+                            Ok(provider) => provider,
+                            Err(e) => {
+                                println!("{e}");
+                                continue;
+                            }
+                        };
                         assistant.config.provider = provider;
                         println!("Switched to {}", assistant.config.provider.display_name());
                         eprint!("Fetching models...");
@@ -461,14 +450,26 @@ fn main() -> ExitCode {
                     }
                 } else {
                     // No scan report — switch by name
-                    let provider = provider_from_name(arg);
+                    let provider = match ai_assistant::AiProvider::from_name(arg) {
+                        Ok(provider) => provider,
+                        Err(e) => {
+                            println!("{e}");
+                            continue;
+                        }
+                    };
                     assistant.config.provider = provider;
                     println!("Switched to {}", assistant.config.provider.display_name());
                 }
             }
             #[cfg(not(feature = "butler"))]
             {
-                let provider = provider_from_name(arg);
+                let provider = match ai_assistant::AiProvider::from_name(arg) {
+                    Ok(provider) => provider,
+                    Err(e) => {
+                        println!("{e}");
+                        continue;
+                    }
+                };
                 assistant.config.provider = provider;
                 println!("Switched to {}", assistant.config.provider.display_name());
             }
@@ -890,13 +891,8 @@ fn apply_provider_url(
 ) {
     for p in &report.llm_providers {
         if p.provider_type == *provider {
-            match p.provider_type {
-                ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = p.url.clone(),
-                ai_assistant::AiProvider::LMStudio => {
-                    assistant.config.lm_studio_url = p.url.clone()
-                }
-                _ => assistant.config.custom_url = p.url.clone(),
-            }
+            // A cloud provider has the address it has.
+            let _ = assistant.config.set_url(&p.url);
             break;
         }
     }

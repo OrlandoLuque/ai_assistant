@@ -8,8 +8,12 @@
 //!
 //! - `delegated` (default) — shells out to `ai_cli` (or an arbitrary shell
 //!   command) as a subprocess. Always available.
-//! - `embedded` — runs an in-process [`ai_assistant::AiAssistant`] with access to RAG,
-//!   tools, memory, and session state. Gated behind `--features full`.
+//! - `embedded` — runs an in-process [`ai_assistant::AiAssistant`] that keeps the
+//!   session between jobs, without RAG, tools or memory. Gated behind
+//!   `--features full`.
+//!
+//! A job of type `tool` runs one of the tools of `ai_cli tool list` in the folder
+//! where `ai_jobs` started, without a model.
 //!
 //! ## Run
 //!
@@ -399,8 +403,10 @@ fn run_delegated_tool(
     )
 }
 
-fn run_delegated_workflow(id: &str, timeout_secs: u64) -> Result<String, String> {
-    run_delegated_ai_cli(&["workflow".to_string(), id.to_string()], timeout_secs)
+/// What a job of type `workflow` gets. Until V694 a model was asked to «run
+/// workflow X», and the job was a success with whatever it wrote.
+fn no_workflows(id: &str) -> String {
+    format!("no workflow '{id}': ai_jobs has none to run by name; use a job of type shell")
 }
 
 fn run_delegated_ai_cli(subcmd_args: &[String], timeout_secs: u64) -> Result<String, String> {
@@ -461,31 +467,22 @@ mod embedded {
                 Some(sp) => AiAssistant::with_system_prompt(sp),
                 None => AiAssistant::new(),
             };
-            assistant.config.provider = crate::provider_from_name(&cfg.provider);
+            assistant.config.provider = ai_assistant::AiProvider::from_name(&cfg.provider)?;
             if !cfg.model.is_empty() {
                 assistant.config.selected_model = cfg.model.clone();
             }
             if let Some(env_name) = &cfg.api_key_env {
                 match std::env::var(env_name) {
                     Ok(val) => assistant.config.api_key = val,
-                    Err(_) => eprintln!(
-                        "[ai_jobs] warning: env var '{}' not set for assistant.api_key_env",
-                        env_name
-                    ),
+                    Err(_) => {
+                        return Err(format!(
+                            "the variable '{env_name}' of assistant.api_key_env is not set"
+                        ))
+                    }
                 }
             }
             if let Some(url) = &cfg.base_url {
-                match assistant.config.provider {
-                    ai_assistant::AiProvider::Ollama => {
-                        assistant.config.ollama_url = url.clone();
-                    }
-                    ai_assistant::AiProvider::LMStudio => {
-                        assistant.config.lm_studio_url = url.clone();
-                    }
-                    _ => {
-                        assistant.config.custom_url = url.clone();
-                    }
-                }
+                assistant.config.set_url(url)?;
             }
             Ok(Self {
                 assistant,
@@ -557,33 +554,6 @@ mod embedded {
                 }
             }
         }
-
-        pub fn run_tool(
-            &mut self,
-            tool: &str,
-            args: &serde_json::Value,
-            session_id: Option<&str>,
-            timeout_secs: u64,
-        ) -> Result<String, String> {
-            // Bridge: fall back to a natural-language request so the tool
-            // dispatcher inside the assistant picks it up. A proper
-            // `invoke_tool()` API is deferred to V78.
-            let prompt = format!(
-                "Use the tool `{}` with the following JSON arguments: {}",
-                tool, args
-            );
-            self.run_agent_task(session_id, &prompt, timeout_secs)
-        }
-
-        pub fn run_workflow(
-            &mut self,
-            id: &str,
-            session_id: Option<&str>,
-            timeout_secs: u64,
-        ) -> Result<String, String> {
-            let prompt = format!("Run workflow `{}`.", id);
-            self.run_agent_task(session_id, &prompt, timeout_secs)
-        }
     }
 }
 
@@ -600,34 +570,6 @@ mod embedded {
 }
 
 // =============================================================================
-// provider_from_name — local copy (kept intentionally, see feedback_task_ordering)
-// =============================================================================
-
-fn provider_from_name(name: &str) -> ai_assistant::AiProvider {
-    match name.to_lowercase().as_str() {
-        "ollama" => ai_assistant::AiProvider::Ollama,
-        "lmstudio" | "lm-studio" | "lm_studio" => ai_assistant::AiProvider::LMStudio,
-        "openai" => ai_assistant::AiProvider::OpenAI,
-        "anthropic" => ai_assistant::AiProvider::Anthropic,
-        "gemini" => ai_assistant::AiProvider::Gemini,
-        "groq" => ai_assistant::AiProvider::Groq,
-        "together" => ai_assistant::AiProvider::Together,
-        "fireworks" => ai_assistant::AiProvider::Fireworks,
-        "deepseek" => ai_assistant::AiProvider::DeepSeek,
-        "mistral" => ai_assistant::AiProvider::Mistral,
-        "perplexity" => ai_assistant::AiProvider::Perplexity,
-        "openrouter" => ai_assistant::AiProvider::OpenRouter,
-        other => {
-            eprintln!(
-                "[ai_jobs] warning: unknown provider '{}', defaulting to Ollama",
-                other
-            );
-            ai_assistant::AiProvider::Ollama
-        }
-    }
-}
-
-// =============================================================================
 // Subcommand: validate
 // =============================================================================
 
@@ -635,6 +577,13 @@ fn cmd_validate(path: &str) -> Result<(), String> {
     let file = load_jobs_file(path)?;
     let mut errors = 0usize;
     let mut warnings = 0usize;
+
+    if let Some(cfg) = &file.assistant {
+        if let Err(e) = ai_assistant::AiProvider::from_name(&cfg.provider) {
+            eprintln!("[error] assistant: {e}");
+            errors += 1;
+        }
+    }
 
     for (idx, jc) in file.jobs.iter().enumerate() {
         match CronSchedule::parse(&jc.cron) {
@@ -646,6 +595,10 @@ fn cmd_validate(path: &str) -> Result<(), String> {
                 );
                 errors += 1;
             }
+        }
+        if let ActionConfig::Workflow { id } = &jc.action {
+            eprintln!("[error] job #{} '{}': {}", idx, jc.id, no_workflows(id));
+            errors += 1;
         }
         if jc.runtime == JobRuntime::Embedded && !full_feature_compiled() {
             eprintln!(
@@ -811,13 +764,8 @@ fn cmd_run(path: &str) -> Result<(), String> {
     #[cfg(feature = "full")]
     {
         if let Some(cfg) = &file.assistant {
-            match embedded::EmbeddedRuntime::new(cfg) {
-                Ok(rt) => embedded_rt = Some(rt),
-                Err(e) => eprintln!(
-                    "[ai_jobs] warning: could not initialise embedded runtime: {}",
-                    e
-                ),
-            }
+            embedded_rt =
+                Some(embedded::EmbeddedRuntime::new(cfg).map_err(|e| format!("assistant: {e}"))?);
         }
     }
 
@@ -923,9 +871,7 @@ fn execute_job(
             (JobRuntime::Delegated, ActionConfig::Tool { tool, args }) => {
                 run_delegated_tool(tool, args, meta.timeout_secs)
             }
-            (JobRuntime::Delegated, ActionConfig::Workflow { id }) => {
-                run_delegated_workflow(id, meta.timeout_secs)
-            }
+            (JobRuntime::Delegated, ActionConfig::Workflow { id }) => Err(no_workflows(id)),
 
             // Embedded paths.
             #[cfg(feature = "full")]
@@ -938,20 +884,11 @@ fn execute_job(
             }
             #[cfg(feature = "full")]
             (JobRuntime::Embedded, ActionConfig::Tool { tool, args }) => {
-                if let Some(rt) = embedded_rt {
-                    rt.run_tool(tool, args, meta.session_id.as_deref(), meta.timeout_secs)
-                } else {
-                    Err("embedded runtime not initialised".into())
-                }
+                let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+                ai_assistant::os_tools::run_tool_in_dir(&dir, tool, args)
             }
             #[cfg(feature = "full")]
-            (JobRuntime::Embedded, ActionConfig::Workflow { id }) => {
-                if let Some(rt) = embedded_rt {
-                    rt.run_workflow(id, meta.session_id.as_deref(), meta.timeout_secs)
-                } else {
-                    Err("embedded runtime not initialised".into())
-                }
-            }
+            (JobRuntime::Embedded, ActionConfig::Workflow { id }) => Err(no_workflows(id)),
             #[cfg(not(feature = "full"))]
             (JobRuntime::Embedded, _) => {
                 let _ = embedded_rt;
@@ -1299,18 +1236,47 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_from_name_known_and_unknown() {
-        assert!(matches!(
-            provider_from_name("ollama"),
-            ai_assistant::AiProvider::Ollama
-        ));
-        assert!(matches!(
-            provider_from_name("LM-Studio"),
-            ai_assistant::AiProvider::LMStudio
-        ));
-        assert!(matches!(
-            provider_from_name("made_up_provider"),
-            ai_assistant::AiProvider::Ollama
-        ));
+    fn what_cannot_be_done_is_said_before_the_daemon_starts() {
+        let dir = std::env::temp_dir().join(format!("ai_jobs_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("jobs.json");
+        let validate = |provider: &str, action: &str| {
+            let job = format!(
+                r#"{{"assistant": {{"provider": "{provider}", "model": "m"}}, "jobs": [
+                    {{"id": "a", "name": "a", "cron": "0 3 * * *", {action}}}]}}"#
+            );
+            std::fs::write(&file, job).unwrap();
+            cmd_validate(file.to_str().unwrap())
+        };
+        let shell = r#""type": "shell", "command": "echo""#;
+        assert!(validate("ollama", shell).is_ok());
+        assert!(validate("olama", shell).is_err());
+        assert!(validate("ollama", r#""type": "workflow", "id": "w""#).is_err());
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn a_tool_job_runs_the_tool() {
+        let run_in = |runtime: JobRuntime, action: ActionConfig| {
+            let meta = JobMeta {
+                runtime,
+                session_id: None,
+                timeout_secs: 5,
+                action,
+            };
+            execute_job(&meta, None)
+        };
+        let run = |action| run_in(JobRuntime::Embedded, action);
+        let tool = |name: &str| ActionConfig::Tool {
+            tool: name.to_string(),
+            args: serde_json::json!({"text": "four"}),
+        };
+        assert!(run(tool("string_length")).unwrap().contains('4'));
+        assert!(run(tool("nope")).is_err());
+        for runtime in [JobRuntime::Embedded, JobRuntime::Delegated] {
+            assert!(run_in(runtime, ActionConfig::Workflow { id: "w".into() }).is_err());
+        }
     }
 }

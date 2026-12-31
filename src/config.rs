@@ -82,6 +82,63 @@ impl Default for AiProvider {
 }
 
 impl AiProvider {
+    /// The provider that a configuration or a command line names, in any case
+    /// and with `-`, `_` or neither between its words.
+    ///
+    /// The address of `openai_compatible` is empty until
+    /// [`AiConfig::set_url`]. Bedrock takes its region from `AWS_REGION` and
+    /// Azure its endpoint and deployment from `AZURE_OPENAI_ENDPOINT` and
+    /// `AZURE_OPENAI_DEPLOYMENT`.
+    ///
+    /// # Errors
+    ///
+    /// If no provider has that name.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let plain = name.trim().to_lowercase().replace(['-', '_', '.'], "");
+        Ok(match plain.as_str() {
+            "ollama" => Self::Ollama,
+            "lmstudio" => Self::LMStudio,
+            "textgenwebui" | "textgen" => Self::TextGenWebUI,
+            "kobold" | "koboldcpp" => Self::KoboldCpp,
+            "localai" => Self::LocalAI,
+            "llamacpp" => Self::LlamaCpp,
+            "vllm" => Self::VLLM,
+            "openaicompatible" | "oaicompatible" | "compatible" | "proxy" | "mesh" => {
+                Self::OpenAICompatible {
+                    base_url: String::new(),
+                }
+            }
+            "openai" => Self::OpenAI,
+            "anthropic" => Self::Anthropic,
+            "gemini" | "google" => Self::Gemini,
+            "bedrock" | "awsbedrock" => Self::Bedrock {
+                region: Some(var("AWS_REGION"))
+                    .filter(|region| !region.is_empty())
+                    .unwrap_or_else(|| "us-east-1".to_string()),
+            },
+            "groq" => Self::Groq,
+            "together" => Self::Together,
+            "fireworks" => Self::Fireworks,
+            "deepseek" => Self::DeepSeek,
+            "mistral" => Self::Mistral,
+            "perplexity" => Self::Perplexity,
+            "openrouter" => Self::OpenRouter,
+            "azure" | "azureopenai" => Self::AzureOpenAI {
+                endpoint: var("AZURE_OPENAI_ENDPOINT"),
+                deployment: var("AZURE_OPENAI_DEPLOYMENT"),
+            },
+            _ => {
+                return Err(format!(
+                    "unknown provider '{name}': it can be ollama, lm_studio, text_gen_webui, \
+                     kobold, local_ai, llamacpp, vllm, openai_compatible, openai, anthropic, \
+                     gemini, bedrock, groq, together, fireworks, deepseek, mistral, perplexity, \
+                     openrouter or azure"
+                ))
+            }
+        })
+    }
+
     /// Get a human-readable name for the provider
     pub fn display_name(&self) -> &str {
         match self {
@@ -443,6 +500,39 @@ impl Default for AiConfig {
 }
 
 impl AiConfig {
+    /// Set the address of the current provider, which is what
+    /// [`get_base_url`](Self::get_base_url) gives. Set the provider first.
+    ///
+    /// # Errors
+    ///
+    /// If the provider has one address only, as OpenAI: for another service that
+    /// speaks its protocol, the provider is `OpenAICompatible`.
+    pub fn set_url(&mut self, url: &str) -> Result<(), String> {
+        let url = url.to_string();
+        match &mut self.provider {
+            AiProvider::Ollama => self.ollama_url = url,
+            AiProvider::LMStudio => self.lm_studio_url = url,
+            AiProvider::TextGenWebUI => self.text_gen_webui_url = url,
+            AiProvider::KoboldCpp => self.kobold_url = url,
+            AiProvider::LocalAI => self.local_ai_url = url,
+            AiProvider::LlamaCpp => self.llamacpp_url = url,
+            AiProvider::VLLM => self.vllm_url = url,
+            AiProvider::OpenAICompatible { base_url } => {
+                self.custom_url.clone_from(&url);
+                *base_url = url;
+            }
+            AiProvider::AzureOpenAI { endpoint, .. } => *endpoint = url,
+            fixed => {
+                return Err(format!(
+                    "the address of {} cannot be changed; for another service that speaks \
+                     like OpenAI, the provider is openai_compatible",
+                    fixed.display_name()
+                ))
+            }
+        }
+        Ok(())
+    }
+
     /// Get the base URL for the current provider
     pub fn get_base_url(&self) -> String {
         self.get_provider_url(&self.provider)
@@ -652,6 +742,51 @@ mod tests {
     fn test_ai_provider_defaults() {
         let provider = AiProvider::default();
         assert_eq!(provider, AiProvider::Ollama);
+    }
+
+    #[test]
+    fn a_provider_is_known_by_its_name_or_not_at_all() {
+        for name in ["lmstudio", "LM-Studio", "lm_studio"] {
+            assert_eq!(AiProvider::from_name(name), Ok(AiProvider::LMStudio));
+        }
+        assert_eq!(AiProvider::from_name("llama.cpp"), Ok(AiProvider::LlamaCpp));
+        assert!(AiProvider::from_name("olama")
+            .unwrap_err()
+            .contains("olama"));
+        assert!(AiProvider::from_name("").is_err());
+    }
+
+    #[test]
+    fn the_address_is_the_one_of_the_provider_in_use() {
+        let local = [
+            "ollama",
+            "lm_studio",
+            "text_gen_webui",
+            "kobold",
+            "local_ai",
+            "llamacpp",
+            "vllm",
+            "openai_compatible",
+            "azure",
+        ];
+        for name in local {
+            let mut config = AiConfig {
+                provider: AiProvider::from_name(name).unwrap(),
+                ..AiConfig::default()
+            };
+            config.set_url("http://10.0.0.9:77").unwrap();
+            assert!(
+                config.get_base_url().starts_with("http://10.0.0.9:77"),
+                "{name}: {}",
+                config.get_base_url()
+            );
+        }
+        let mut config = AiConfig {
+            provider: AiProvider::OpenAI,
+            ..AiConfig::default()
+        };
+        assert!(config.set_url("http://10.0.0.9:77").is_err());
+        assert_eq!(config.get_base_url(), "https://api.openai.com");
     }
 
     #[test]

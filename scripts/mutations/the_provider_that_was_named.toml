@@ -1,0 +1,80 @@
+# El proveedor, la direccion y la herramienta que se nombran son los que se usan, o hay un error.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_provider_that_was_named.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/config.rs"
+invariant = "un nombre que no existe no es Ollama"
+before = '''            _ => {
+                return Err(format!(
+                    "unknown provider'''
+after = '''            _ if true => Self::Ollama,
+            _ => {
+                return Err(format!(
+                    "unknown provider'''
+occurrences = 1
+filter = "a_provider_is_known"
+
+[[mutation]]
+id = "M2"
+file = "src/config.rs"
+invariant = "cada proveedor tiene su direccion"
+before = '''AiProvider::VLLM => self.vllm_url = url,'''
+after = '''AiProvider::VLLM => self.custom_url = url,'''
+occurrences = 1
+filter = "the_address_is"
+
+[[mutation]]
+id = "M3"
+file = "src/config.rs"
+invariant = "la del compatible va dentro"
+before = '''                *base_url = url;'''
+after = '''                let _ = base_url;'''
+occurrences = 1
+filter = "the_address_is"
+
+[[mutation]]
+id = "M4"
+file = "src/os_tools.rs"
+invariant = "la herramienta no sale de su carpeta"
+before = '''        .working_directory(dir)
+'''
+after = ''''''
+occurrences = 1
+filter = "a_tool_named"
+
+[[mutation]]
+id = "M5"
+file = "src/os_tools.rs"
+invariant = "ni a la red"
+before = '''.internet(crate::agent_policy::InternetMode::Disabled)'''
+after = '''.internet(crate::agent_policy::InternetMode::FullAccess)'''
+occurrences = 1
+filter = "a_tool_named"
+
+[[mutation]]
+id = "M6"
+file = "src/bin/ai_jobs.rs"
+invariant = "validate mira el proveedor"
+before = '''            eprintln!("[error] assistant: {e}");
+            errors += 1;'''
+after = '''            eprintln!("[error] assistant: {e}");'''
+occurrences = 1
+filter = "what_cannot_be_done"
+bin = "ai_jobs"
+features = "full,scheduler"
+
+[[mutation]]
+id = "M7"
+file = "src/bin/ai_jobs.rs"
+invariant = "no hay flujos"
+before = '''                Err(no_workflows(id))'''
+after = '''                Ok(no_workflows(id))'''
+occurrences = 2
+filter = "a_tool_job"
+bin = "ai_jobs"
+features = "full,scheduler"

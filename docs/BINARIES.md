@@ -309,7 +309,8 @@ Security:
   no longer waited for
 - `MAX_JOBS = 1000` hard cap
 - `std::panic::catch_unwind` protects the daemon from job panics
-- Unknown providers downgrade to Ollama with a warning
+- A provider that does not exist, or a job of type `workflow` (there are none to run by name), is an error of `validate`, and `run` does not start with that provider
+- A job of type `tool` runs one of the tools of `ai_cli tool list` in the folder where `ai_jobs` started, without a model or network
 - API key env vars are referenced by **name** — never logged
 
 #### `ai_logs`

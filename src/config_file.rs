@@ -801,55 +801,38 @@ impl ConfigFile {
 
     /// The provider that `provider.type` names. Empty is Ollama.
     fn known_provider(&self) -> Option<AiProvider> {
-        Some(match self.provider.provider_type.to_lowercase().as_str() {
-            "" | "ollama" => AiProvider::Ollama,
-            "lmstudio" | "lm_studio" => AiProvider::LMStudio,
-            "textgenwebui" | "text_gen_webui" => AiProvider::TextGenWebUI,
-            "kobold" | "koboldcpp" => AiProvider::KoboldCpp,
-            "localai" | "local_ai" => AiProvider::LocalAI,
-            "llamacpp" | "llama_cpp" | "llama.cpp" | "llama-cpp" => AiProvider::LlamaCpp,
-            "vllm" | "v_llm" | "v-llm" => AiProvider::VLLM,
-            "openai_compatible" => AiProvider::OpenAICompatible {
-                base_url: self.provider.custom_url.clone().unwrap_or_default(),
-            },
-            "openai" => AiProvider::OpenAI,
-            "anthropic" => AiProvider::Anthropic,
-            "gemini" | "google" => AiProvider::Gemini,
-            s if s.starts_with("bedrock") => {
-                let region = self
-                    .provider
-                    .custom_url
-                    .as_deref()
-                    .unwrap_or("us-east-1")
-                    .to_string();
-                AiProvider::Bedrock { region }
+        let name = match self.provider.provider_type.as_str() {
+            "" => "ollama",
+            // `bedrock-...` was accepted before there was a list of names.
+            name if name.to_lowercase().starts_with("bedrock") => "bedrock",
+            name => name,
+        };
+        let mut provider = AiProvider::from_name(name).ok()?;
+        let custom_url = self.provider.custom_url.as_ref();
+        match &mut provider {
+            AiProvider::OpenAICompatible { base_url } => {
+                *base_url = custom_url.cloned().unwrap_or_default();
             }
-            "groq" => AiProvider::Groq,
-            "together" => AiProvider::Together,
-            "fireworks" => AiProvider::Fireworks,
-            "deepseek" => AiProvider::DeepSeek,
-            "mistral" => AiProvider::Mistral,
-            "perplexity" => AiProvider::Perplexity,
-            "openrouter" => AiProvider::OpenRouter,
-            "azure" | "azure_openai" => {
-                let endpoint = self
-                    .provider
-                    .custom_url
-                    .clone()
-                    .or_else(|| std::env::var("AZURE_OPENAI_ENDPOINT").ok())
-                    .unwrap_or_default();
-                let deployment = if self.provider.model.is_empty() {
-                    std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_default()
-                } else {
-                    self.provider.model.clone()
-                };
-                AiProvider::AzureOpenAI {
-                    endpoint,
-                    deployment,
+            // Here `custom_url` is the region.
+            AiProvider::Bedrock { region } => {
+                if let Some(theirs) = custom_url {
+                    region.clone_from(theirs);
                 }
             }
-            _ => return None,
-        })
+            AiProvider::AzureOpenAI {
+                endpoint,
+                deployment,
+            } => {
+                if let Some(theirs) = custom_url {
+                    endpoint.clone_from(theirs);
+                }
+                if !self.provider.model.is_empty() {
+                    deployment.clone_from(&self.provider.model);
+                }
+            }
+            _ => {}
+        }
+        Some(provider)
     }
 
     /// Convert to AiConfig.

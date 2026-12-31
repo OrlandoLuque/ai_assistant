@@ -1134,13 +1134,8 @@ impl AiGuiApp {
     ) {
         for p in &report.llm_providers {
             if p.provider_type == *provider {
-                match p.provider_type {
-                    ai_assistant::AiProvider::Ollama => assistant.config.ollama_url = p.url.clone(),
-                    ai_assistant::AiProvider::LMStudio => {
-                        assistant.config.lm_studio_url = p.url.clone()
-                    }
-                    _ => assistant.config.custom_url = p.url.clone(),
-                }
+                // A cloud provider has the address it has.
+                let _ = assistant.config.set_url(&p.url);
                 break;
             }
         }

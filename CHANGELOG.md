@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v578 (2026-12-31) - V694: un proveedor mal escrito preguntaba a Ollama (0.2.661)
+
+Con un aviso, o sin el. Y `--url` se guardaba en un campo que no lee nadie, asi que se preguntaba a la direccion de siempre.
+
+### Que cambia
+
+- Un nombre que no existe es un error, y la direccion llega al proveedor que se usa.
+- `ai_cli tool` ejecuta la herramienta aqui, sin modelo. `ai_cli workflow` es un error: mandaba un texto al modelo y decia que estaba hecho.
+
+**Verificacion:** 7 mutaciones (`the_provider_that_was_named`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v577 (2026-12-31) - V693: dos nodos de un cluster no podian conocerse (0.2.660)
 
 Cada uno se hacia su propia CA y rechazaba al otro, y QUIC escuchaba solo en la propia maquina.

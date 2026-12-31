@@ -38,6 +38,50 @@ pub fn register_os_tools(registry: &mut ToolRegistry, sandbox: Arc<RwLock<Sandbo
     register_http_get(registry, Arc::clone(&sandbox));
 }
 
+/// The tools of a program that runs one because its user names it: the built-in
+/// ones and the ones of this module, inside `dir`. What the policy leaves for
+/// somebody to approve is refused, and so is the network.
+pub fn tools_for_dir(dir: &std::path::Path) -> ToolRegistry {
+    let policy = crate::agent_policy::AgentPolicyBuilder::new()
+        .working_directory(dir)
+        .internet(crate::agent_policy::InternetMode::Disabled)
+        .build();
+    let mut registry = ToolRegistry::with_builtins();
+    register_os_tools(
+        &mut registry,
+        Arc::new(RwLock::new(SandboxValidator::new(policy))),
+    );
+    registry
+}
+
+/// Run the tool `name` of [`tools_for_dir`] with `arguments`, a JSON object.
+///
+/// # Errors
+///
+/// If there is no such tool, the arguments are not its own, the policy refuses
+/// it, or it fails.
+pub fn run_tool_in_dir(
+    dir: &std::path::Path,
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Result<String, String> {
+    let arguments = match arguments {
+        serde_json::Value::Null => std::collections::HashMap::new(),
+        serde_json::Value::Object(map) => map.clone().into_iter().collect(),
+        _ => return Err("the arguments of a tool are a JSON object".to_string()),
+    };
+    let registry = tools_for_dir(dir);
+    if registry.get(name).is_none() {
+        let mut names: Vec<_> = registry.list().iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        return Err(format!("no tool '{name}': there are {}", names.join(", ")));
+    }
+    registry
+        .execute(&ToolCall::new(name, arguments))
+        .map(|output| output.content)
+        .map_err(|e| e.to_string())
+}
+
 // ============================================================================
 // Filesystem Tools
 // ============================================================================
@@ -624,6 +668,35 @@ mod tests {
         Arc::new(RwLock::new(SandboxValidator::with_approval(
             policy, handler,
         )))
+    }
+
+    #[test]
+    fn a_tool_named_by_the_user_runs_inside_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "the note").unwrap();
+        let run = |name: &str, arguments: serde_json::Value| {
+            run_tool_in_dir(dir.path(), name, &arguments)
+        };
+        let read = run("read_file", serde_json::json!({"path": "note.txt"}));
+        assert!(read.unwrap().contains("the note"));
+        let length = run("string_length", serde_json::json!({"text": "four"}));
+        assert!(length.unwrap().contains('4'));
+
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("other.txt");
+        std::fs::write(&file, "not yours").unwrap();
+        assert!(run("read_file", serde_json::json!({"path": file})).is_err());
+        assert!(run("http_get", serde_json::json!({"url": "http://127.0.0.1:9"})).is_err());
+        let refused = run(
+            "http_get",
+            serde_json::json!({"url": "http://nobody.invalid/"}),
+        );
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("URL not allowed"), "{refused}");
+        assert!(run("nope", serde_json::Value::Null)
+            .unwrap_err()
+            .contains("read_file"));
+        assert!(run("read_file", serde_json::json!("note.txt")).is_err());
     }
 
     #[test]
