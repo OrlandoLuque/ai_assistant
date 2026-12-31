@@ -1740,6 +1740,9 @@ impl RagDb {
     }
 }
 
+/// The version of [`KnowledgeExport`] that is written, and the last one that is read.
+const EXPORT_VERSION: u32 = 1;
+
 /// Export format for knowledge base
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeExport {
@@ -1788,8 +1791,7 @@ impl RagDb {
                     token_count: row.get::<_, i64>(3)? as usize,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         // Get all sources
         let mut stmt = self.conn.prepare(
@@ -1805,11 +1807,10 @@ impl RagDb {
                     total_tokens: row.get::<_, i64>(3)? as usize,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
 
         Ok(KnowledgeExport {
-            version: 1,
+            version: EXPORT_VERSION,
             exported_at: chrono::Utc::now().to_rfc3339(),
             chunks,
             sources,
@@ -1829,10 +1830,21 @@ impl RagDb {
     /// # Arguments
     /// * `data` - The knowledge export data
     /// * `replace` - If true, clears existing knowledge first. If false, merges.
+    ///
+    /// Merging keeps the documents that are already here as they are. If something
+    /// fails nothing changes, and what was going to be replaced is still there.
     pub fn import_knowledge(&self, data: &KnowledgeExport, replace: bool) -> Result<usize> {
+        if data.version > EXPORT_VERSION {
+            anyhow::bail!(
+                "the export has version {}, and this library reads up to {EXPORT_VERSION}",
+                data.version
+            );
+        }
+        let all_or_nothing = self.conn.unchecked_transaction()?;
         if replace {
             self.clear_knowledge()?;
         }
+        let already = self.get_knowledge_sources()?;
 
         let now = chrono::Utc::now().to_rfc3339();
         let mut imported = 0;
@@ -1860,20 +1872,8 @@ impl RagDb {
 
         // Import chunks
         for chunk in &data.chunks {
-            // Skip if source already has chunks (to avoid duplicates in merge mode)
-            if !replace {
-                let has_chunks: bool = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) > 0 FROM knowledge_chunks WHERE source = ?1",
-                        [&chunk.source],
-                        |row| row.get(0),
-                    )
-                    .unwrap_or(false);
-
-                if has_chunks {
-                    continue;
-                }
+            if already.contains(&chunk.source) {
+                continue;
             }
 
             self.conn.execute(
@@ -1890,6 +1890,7 @@ impl RagDb {
             imported += 1;
         }
 
+        all_or_nothing.commit()?;
         Ok(imported)
     }
 
@@ -4345,6 +4346,27 @@ Total gastado: $175
         assert!(source_names.contains(&"original"));
         // "extra" should be gone after replace
         assert!(!source_names.contains(&"extra"));
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn an_import_that_fails_leaves_what_there_was() {
+        let (db, path) = create_temp_db();
+        db.index_document("mine", "# Mine\nMy own notes")
+            .expect("index");
+        let mut export = db.export_knowledge().expect("export");
+        export.version = 2;
+        assert!(db.import_knowledge(&export, true).is_err());
+
+        export.version = 1;
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON knowledge_chunks
+                 BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+            )
+            .expect("trigger");
+        assert!(db.import_knowledge(&export, true).is_err());
+        assert_eq!(db.get_knowledge_sources().expect("sources"), ["mine"]);
         cleanup_db(&path);
     }
 

@@ -96,13 +96,7 @@ impl AiAssistant {
     ///
     /// Returns `Err` if `append_only_mode` is enabled in `RagConfig`.
     pub fn unregister_knowledge_document(&mut self, source: &str) -> AiResult<()> {
-        if self.knowledge.config.append_only_mode {
-            return Err(AiError::Other(format!(
-                "Cannot unregister knowledge document '{}': append-only mode is enabled. \
-                 Only adding new documents is allowed.",
-                source
-            )));
-        }
+        self.only_adds("unregister", source)?;
         self.knowledge.pending_documents.remove(source);
         self.knowledge.registered_sources.retain(|s| s != source);
         Ok(())
@@ -113,22 +107,24 @@ impl AiAssistant {
     ///
     /// Removes the document from both the pending list and the database.
     ///
-    /// Returns `Err` if `append_only_mode` is enabled in `RagConfig`.
+    /// Returns `Err` if `append_only_mode` is enabled in `RagConfig`, or if there is a
+    /// database and the document cannot be deleted from it.
     pub fn delete_knowledge_document(&mut self, source: &str) -> AiResult<()> {
-        if self.knowledge.config.append_only_mode {
-            return Err(AiError::Other(format!(
-                "Cannot delete knowledge document '{}': append-only mode is enabled. \
-                 Only adding new documents is allowed.",
-                source
-            )));
+        self.only_adds("delete", source)?;
+        if self.has_rag() {
+            self.knowledge.open()?.delete_document(source)?;
+            self.knowledge.changed();
         }
         self.knowledge.pending_documents.remove(source);
         self.knowledge.registered_sources.retain(|s| s != source);
+        Ok(())
+    }
 
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                db.delete_document(source)?;
-            }
+    #[cfg(feature = "rag")]
+    /// Refuse what would remove knowledge when it can only be added.
+    fn only_adds(&self, operation: &str, source: &str) -> AiResult<()> {
+        if self.knowledge.config.append_only_mode {
+            return Err(AiError::append_only_violation(operation, source));
         }
         Ok(())
     }
@@ -136,7 +132,8 @@ impl AiAssistant {
     #[cfg(feature = "rag")]
     /// Enable or disable append-only mode for knowledge
     ///
-    /// When enabled, knowledge documents can only be added, not removed.
+    /// When enabled, knowledge documents can only be added, not removed: deleting one,
+    /// clearing them all and importing over them are errors.
     /// This protects against accidental deletion of important knowledge.
     pub fn set_append_only_mode(&mut self, enabled: bool) {
         self.knowledge.config.append_only_mode = enabled;
@@ -161,7 +158,8 @@ impl AiAssistant {
     /// manually to force indexing.
     ///
     /// Returns a vector of (source_name, chunks_indexed) for documents that were indexed.
-    /// Documents that were already up-to-date return 0 chunks.
+    /// Documents that were already up-to-date return 0 chunks. One that cannot be
+    /// indexed is not in the vector: it is logged, and it goes on pending.
     pub fn process_pending_documents(&mut self) -> Vec<(String, usize)> {
         if self.knowledge.pending_documents.is_empty() {
             return Vec::new();
@@ -184,10 +182,12 @@ impl AiAssistant {
                     }
                     Err(e) => {
                         log::error!("[AI RAG] Failed to index '{}': {}", source, e);
+                        self.knowledge.pending_documents.insert(source, content);
                     }
                 }
             }
         }
+        self.knowledge.changed();
 
         results
     }
@@ -223,7 +223,8 @@ impl AiAssistant {
     /// Start background indexing of all pending documents
     ///
     /// Returns immediately. Use `poll_indexing()` to check progress.
-    /// When complete, `is_indexing` will be false.
+    /// When complete, `is_indexing` will be false, and the documents that could not be
+    /// indexed will be pending again.
     pub fn start_background_indexing(&mut self) {
         if self.knowledge.pending_documents.is_empty() || self.knowledge.is_indexing {
             return;
@@ -241,6 +242,7 @@ impl AiAssistant {
         let documents: Vec<(String, String)> = self.knowledge.pending_documents.drain().collect();
         let (tx, rx) = mpsc::channel();
 
+        self.knowledge.indexing = documents.iter().cloned().collect();
         self.knowledge.is_indexing = true;
         self.knowledge.rx_indexing = Some(rx);
 
@@ -299,16 +301,19 @@ impl AiAssistant {
         if let Some(ref rx) = self.knowledge.rx_indexing {
             match rx.try_recv() {
                 Ok(progress) => {
-                    if matches!(progress, IndexingProgress::AllComplete { .. }) {
-                        self.knowledge.is_indexing = false;
-                        self.knowledge.rx_indexing = None;
+                    match &progress {
+                        IndexingProgress::Completed(result) => {
+                            self.knowledge.indexing.remove(&result.source);
+                            self.knowledge.changed();
+                        }
+                        IndexingProgress::AllComplete { .. } => self.knowledge.indexing_is_over(),
+                        _ => {}
                     }
                     return Some(progress);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.knowledge.is_indexing = false;
-                    self.knowledge.rx_indexing = None;
+                    self.knowledge.indexing_is_over();
                 }
             }
         }
@@ -318,7 +323,8 @@ impl AiAssistant {
     #[cfg(feature = "rag")]
     /// Process pending documents with a progress callback
     ///
-    /// Blocks until all documents are indexed, but calls the callback for each.
+    /// Blocks until all documents are indexed, but calls the callback for each. One
+    /// that cannot be indexed goes on pending.
     pub fn process_with_callback<F>(&mut self, mut on_progress: F) -> Vec<IndexingResult>
     where
         F: FnMut(IndexingProgress),
@@ -327,7 +333,11 @@ impl AiAssistant {
             return Vec::new();
         }
 
-        if !self.ensure_rag_initialized() {
+        if let Err(e) = self.knowledge.open() {
+            on_progress(IndexingProgress::Error {
+                source: "database".to_string(),
+                error: e.to_string(),
+            });
             return Vec::new();
         }
 
@@ -357,13 +367,15 @@ impl AiAssistant {
                     }
                     Err(e) => {
                         on_progress(IndexingProgress::Error {
-                            source,
+                            source: source.clone(),
                             error: e.to_string(),
                         });
+                        self.knowledge.pending_documents.insert(source, content);
                     }
                 }
             }
         }
+        self.knowledge.changed();
 
         on_progress(IndexingProgress::AllComplete {
             results: results.clone(),
@@ -460,16 +472,12 @@ impl AiAssistant {
     /// Get or create user in RAG database, returns global notes. If there are any,
     /// they are the ones that go in the prompt from now on.
     pub fn ensure_user(&mut self) -> AiResult<String> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                let user = db.get_or_create_user(&self.knowledge.user_id)?;
-                if !user.global_notes.is_empty() {
-                    self.preferences.global_notes = user.global_notes.clone();
-                }
-                return Ok(user.global_notes);
-            }
+        let user = self.knowledge.user_id.clone();
+        let user = self.knowledge.open()?.get_or_create_user(&user)?;
+        if !user.global_notes.is_empty() {
+            self.preferences.global_notes = user.global_notes.clone();
         }
-        Ok(String::new())
+        Ok(user.global_notes)
     }
 
     #[cfg(feature = "rag")]
@@ -557,35 +565,30 @@ impl AiAssistant {
     /// Note: Prefer using `register_knowledge_document()` for automatic
     /// management of document indexing.
     pub fn index_knowledge_document(&mut self, source: &str, content: &str) -> AiResult<usize> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                return db.index_document(source, content).map_err(AiError::from);
-            }
-        }
-        Ok(0)
+        let chunks = self.knowledge.open()?.index_document(source, content)?;
+        self.knowledge.changed();
+        Ok(chunks)
     }
 
     #[cfg(feature = "rag")]
-    /// Clear all knowledge from the database
+    /// Clear all knowledge: what is in the database and what was registered.
+    ///
+    /// Returns `Err` if `append_only_mode` is enabled in `RagConfig`.
     pub fn clear_knowledge(&mut self) -> AiResult<()> {
-        self.knowledge.pending_documents.clear();
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                db.clear_knowledge()?;
-            }
+        self.only_adds("clear", "*")?;
+        if self.has_rag() {
+            self.knowledge.open()?.clear_knowledge()?;
+            self.knowledge.changed();
         }
+        self.knowledge.pending_documents.clear();
+        self.knowledge.registered_sources.clear();
         Ok(())
     }
 
     #[cfg(feature = "rag")]
     /// Get knowledge base statistics (chunk count, total tokens)
     pub fn get_knowledge_stats(&mut self) -> AiResult<(usize, usize)> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                return db.get_knowledge_stats().map_err(AiError::from);
-            }
-        }
-        Ok((0, 0))
+        Ok(self.knowledge.open()?.get_knowledge_stats()?)
     }
 
     #[cfg(feature = "rag")]
@@ -641,8 +644,11 @@ impl AiAssistant {
         if let Some(ref db) = self.knowledge.db {
             // Knowledge RAG with caching
             if self.knowledge.config.knowledge_rag_enabled {
-                // Check cache first (include effective tokens in cache key)
-                let cache_key = format!("{}_{}", query, effective_max_knowledge_tokens);
+                // Check cache first (what the search depends on is in the key)
+                let cache_key = format!(
+                    "{}_{}_{}",
+                    query, effective_max_knowledge_tokens, self.knowledge.config.top_k_chunks
+                );
                 let cached = self
                     .knowledge
                     .cache
@@ -654,18 +660,22 @@ impl AiAssistant {
                     cached_chunks
                 } else {
                     self.metrics.record_cache_miss();
-                    if let Ok(search_chunks) = db.search_knowledge(
+                    match db.search_knowledge(
                         query,
                         effective_max_knowledge_tokens,
                         self.knowledge.config.top_k_chunks,
                     ) {
-                        // Cache the result
-                        if let Some(ref mut cache) = self.knowledge.cache {
-                            cache.insert(cache_key, search_chunks.clone());
+                        Ok(search_chunks) => {
+                            // Cache the result
+                            if let Some(ref mut cache) = self.knowledge.cache {
+                                cache.insert(cache_key, search_chunks.clone());
+                            }
+                            search_chunks
                         }
-                        search_chunks
-                    } else {
-                        Vec::new()
+                        Err(e) => {
+                            log::error!("[AI RAG] The search failed: {}", e);
+                            Vec::new()
+                        }
                     }
                 };
 
@@ -978,21 +988,21 @@ impl AiAssistant {
     }
 
     #[cfg(feature = "rag")]
+    /// Whose messages and notes are read and written.
+    fn rag_user_and_session(&self) -> (String, String) {
+        let session = self.current_session.as_ref();
+        let session = session.map_or("default", |s| s.id.as_str());
+        (self.knowledge.user_id.clone(), session.to_string())
+    }
+
+    #[cfg(feature = "rag")]
     /// Store a message in the RAG database
     pub fn store_message_in_rag(&mut self, msg: &ChatMessage, in_context: bool) -> AiResult<()> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                let session_id = self
-                    .current_session
-                    .as_ref()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| "default".to_string());
-
-                let id = db.store_message(&self.knowledge.user_id, &session_id, msg, in_context)?;
-                if in_context {
-                    self.knowledge.message_ids.push(id);
-                }
-            }
+        let (user, session) = self.rag_user_and_session();
+        let db = self.knowledge.open()?;
+        let id = db.store_message(&user, &session, msg, in_context)?;
+        if in_context {
+            self.knowledge.message_ids.push(id);
         }
         Ok(())
     }
@@ -1001,42 +1011,25 @@ impl AiAssistant {
     /// Archive old messages from context to RAG storage
     /// This marks messages as out-of-context but keeps them searchable
     pub fn archive_messages_to_rag(&mut self, count: usize) -> AiResult<()> {
-        if self.knowledge.message_ids.len() < count {
+        let Some(oldest) = self.knowledge.message_ids.get(..count) else {
             return Ok(());
-        }
-
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                let session_id = self
-                    .current_session
-                    .as_ref()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| "default".to_string());
-
-                let to_archive: Vec<i64> = self.knowledge.message_ids.drain(..count).collect();
-                db.mark_messages_out_of_context(&self.knowledge.user_id, &session_id, &to_archive)?;
-            }
-        }
-
+        };
+        let oldest = oldest.to_vec();
+        let (user, session) = self.rag_user_and_session();
+        let db = self.knowledge.open()?;
+        db.mark_messages_out_of_context(&user, &session, &oldest)?;
+        self.knowledge.message_ids.drain(..count);
         Ok(())
     }
 
     #[cfg(feature = "rag")]
     /// Get conversation stats from RAG database
     pub fn get_conversation_rag_stats(&mut self) -> AiResult<(usize, usize, usize)> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                let session_id = self
-                    .current_session
-                    .as_ref()
-                    .map(|s| s.id.as_str())
-                    .unwrap_or("default");
-                return db
-                    .get_conversation_stats(&self.knowledge.user_id, session_id)
-                    .map_err(AiError::from);
-            }
-        }
-        Ok((0, 0, 0))
+        let (user, session) = self.rag_user_and_session();
+        Ok(self
+            .knowledge
+            .open()?
+            .get_conversation_stats(&user, &session)?)
     }
 
     #[cfg(feature = "rag")]
@@ -1137,14 +1130,12 @@ impl AiAssistant {
     #[cfg(feature = "rag")]
     /// Set notes for a specific knowledge source/guide
     pub fn set_knowledge_notes(&mut self, source: &str, notes: &str) -> AiResult<()> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                if notes.is_empty() {
-                    db.delete_knowledge_notes(&self.knowledge.user_id, source)?;
-                } else {
-                    db.set_knowledge_notes(&self.knowledge.user_id, source, notes)?;
-                }
-            }
+        let user = self.knowledge.user_id.clone();
+        let db = self.knowledge.open()?;
+        if notes.is_empty() {
+            db.delete_knowledge_notes(&user, source)?;
+        } else {
+            db.set_knowledge_notes(&user, source, notes)?;
         }
         Ok(())
     }
@@ -1213,13 +1204,8 @@ impl AiAssistant {
     /// [`ensure_user`](Self::ensure_user) brings them back. Without a database it is
     /// an error, and nothing changes.
     pub fn set_rag_global_notes(&mut self, notes: &str) -> AiResult<()> {
-        self.ensure_rag_initialized();
-        let Some(db) = &self.knowledge.db else {
-            return Err(crate::error::AiError::other(
-                "there is no RAG database to save the notes in",
-            ));
-        };
-        db.set_user_global_notes(&self.knowledge.user_id, notes)?;
+        let user = self.knowledge.user_id.clone();
+        self.knowledge.open()?.set_user_global_notes(&user, notes)?;
         self.preferences.global_notes = notes.to_string();
         Ok(())
     }
@@ -1249,19 +1235,12 @@ impl AiAssistant {
     #[cfg(feature = "rag")]
     /// Set session notes in RAG database for current user and session
     pub fn set_rag_session_notes(&mut self, notes: &str) -> AiResult<()> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                let session_id = self
-                    .current_session
-                    .as_ref()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| "default".to_string());
-                if notes.is_empty() {
-                    db.delete_session_notes(&self.knowledge.user_id, &session_id)?;
-                } else {
-                    db.set_session_notes(&self.knowledge.user_id, &session_id, notes)?;
-                }
-            }
+        let (user, session) = self.rag_user_and_session();
+        let db = self.knowledge.open()?;
+        if notes.is_empty() {
+            db.delete_session_notes(&user, &session)?;
+        } else {
+            db.set_session_notes(&user, &session, notes)?;
         }
         Ok(())
     }
@@ -1274,12 +1253,7 @@ impl AiAssistant {
     /// Exports all indexed documents and their chunks to a JSON file that can
     /// be imported later or shared between installations.
     pub fn export_knowledge_to_file(&mut self, path: &std::path::Path) -> AiResult<()> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                db.export_knowledge_to_file(path)?;
-            }
-        }
-        Ok(())
+        Ok(self.knowledge.open()?.export_knowledge_to_file(path)?)
     }
 
     #[cfg(feature = "rag")]
@@ -1295,14 +1269,13 @@ impl AiAssistant {
         path: &std::path::Path,
         replace: bool,
     ) -> AiResult<usize> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                return db
-                    .import_knowledge_from_file(path, replace)
-                    .map_err(AiError::from);
-            }
+        if replace {
+            self.only_adds("import over", "*")?;
         }
-        Ok(0)
+        let db = self.knowledge.open()?;
+        let chunks = db.import_knowledge_from_file(path, replace)?;
+        self.knowledge.changed();
+        Ok(chunks)
     }
 
     #[cfg(feature = "rag")]
@@ -1330,12 +1303,12 @@ impl AiAssistant {
         data: &crate::rag::KnowledgeExport,
         replace: bool,
     ) -> AiResult<usize> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                return db.import_knowledge(data, replace).map_err(AiError::from);
-            }
+        if replace {
+            self.only_adds("import over", "*")?;
         }
-        Ok(0)
+        let chunks = self.knowledge.open()?.import_knowledge(data, replace)?;
+        self.knowledge.changed();
+        Ok(chunks)
     }
 
     // =========================================================================
@@ -1564,5 +1537,247 @@ impl AiAssistant {
         }
 
         Ok(entity_count)
+    }
+}
+
+#[cfg(all(test, feature = "rag"))]
+mod tests {
+    use super::*;
+
+    /// An assistant with its knowledge in memory.
+    fn with_knowledge() -> AiAssistant {
+        let mut ai = AiAssistant::new();
+        ai.init_rag(Path::new(":memory:")).unwrap();
+        ai.set_knowledge_rag_enabled(true);
+        ai
+    }
+
+    /// One with its knowledge in a file, which another connection can open.
+    fn in_a_file(name: &str) -> (AiAssistant, std::path::PathBuf) {
+        let file = format!("ai_assistant_{name}_{}.db", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let _ = std::fs::remove_file(&path);
+        let mut ai = AiAssistant::new();
+        ai.set_rag_path(&path);
+        (ai, path)
+    }
+
+    const TEA: &str =
+        "# Tea\nThe kettle whistles when the water boils.\n\n# Cups\nCups are on the shelf.";
+    const RAIN: &str = "# Rain\nThe umbrella is behind the door.";
+
+    #[test]
+    fn a_registered_document_is_found_until_it_is_deleted() {
+        let mut ai = with_knowledge();
+        ai.register_knowledge_document("tea", TEA);
+        ai.register_documents(vec![DocumentInfo::new("rain", RAIN)]);
+        assert_eq!(ai.pending_document_count(), 2);
+        assert!(ai.get_document_info("tea").unwrap().is_pending);
+
+        // To ask is to index what was waiting
+        let (found, _, usage) = ai.build_rag_context_with_tracking("kettle whistles");
+        assert!(found.contains("water boils"), "{found}");
+        assert_eq!(usage.unwrap().sources[0].source, "tea");
+        assert!(!ai.has_pending_documents());
+        assert_eq!(ai.get_all_document_stats().len(), 2);
+        assert!(ai.get_document_info("tea").unwrap().chunk_count > 0);
+
+        // The same question, which had its answer kept
+        ai.delete_knowledge_document("tea").unwrap();
+        assert_eq!(ai.build_rag_context("kettle whistles").0, "");
+        assert!(ai.get_document_info("tea").is_none());
+        assert_eq!(ai.get_knowledge_sources(), ["rain"]);
+        assert_eq!(
+            ai.get_knowledge_source_frequency(),
+            [("tea".to_string(), 1)]
+        );
+        ai.clear_knowledge_usage_history();
+        assert!(ai.get_knowledge_usage_history().is_empty());
+    }
+
+    #[test]
+    fn a_question_asked_before_the_document_came_finds_it_after() {
+        let mut ai = with_knowledge();
+        assert_eq!(ai.build_rag_context("umbrella").0, "");
+        ai.index_knowledge_document("rain", RAIN).unwrap();
+        assert!(ai
+            .build_rag_context("umbrella")
+            .0
+            .contains("behind the door"));
+    }
+
+    #[test]
+    fn only_the_sources_that_are_asked_for_are_looked_at() {
+        let mut ai = with_knowledge();
+        ai.register_knowledge_document("tea", TEA);
+        ai.register_knowledge_document("other", "# Other\nAnother kettle, of copper.");
+        let only = ["other".to_string()];
+        let (found, _, _) = ai.build_rag_context_filtered("kettle", &only);
+        assert!(
+            found.contains("copper") && !found.contains("boils"),
+            "{found}"
+        );
+        assert_eq!(ai.build_rag_context_filtered("kettle", &[]).0, "");
+    }
+
+    #[test]
+    fn what_can_only_grow_is_not_deleted_nor_cleared_nor_replaced() {
+        let mut ai = with_knowledge();
+        ai.index_knowledge_document("tea", TEA).unwrap();
+        let copy = ai.export_knowledge().unwrap();
+        ai.set_append_only_mode(true);
+        assert!(ai.is_append_only_mode());
+        for refused in [
+            ai.unregister_knowledge_document("tea"),
+            ai.delete_knowledge_document("tea"),
+            ai.clear_knowledge(),
+            ai.import_knowledge(&copy, true).map(|_| ()),
+        ] {
+            let why = refused.unwrap_err().to_string();
+            assert!(why.contains("append-only"), "{why}");
+        }
+        assert!(ai.get_knowledge_stats().unwrap().0 > 0);
+        assert!(ai.import_knowledge(&copy, false).is_ok());
+
+        ai.set_append_only_mode(false);
+        ai.clear_knowledge().unwrap();
+        assert_eq!(ai.get_knowledge_stats().unwrap(), (0, 0));
+        assert!(ai.get_registered_sources().is_empty());
+    }
+
+    #[test]
+    fn without_a_database_nothing_is_said_to_be_saved() {
+        let mut ai = AiAssistant::new();
+        let nowhere = std::env::temp_dir().join("ai_assistant_no_such_export.json");
+        let message = ChatMessage::user("hello");
+        for (what, result) in [
+            ("index", ai.index_knowledge_document("a", "b").map(|_| ())),
+            ("notes", ai.set_knowledge_notes("a", "b")),
+            ("session notes", ai.set_rag_session_notes("a")),
+            ("global notes", ai.set_rag_global_notes("a")),
+            ("message", ai.store_message_in_rag(&message, true)),
+            ("export", ai.export_knowledge_to_file(&nowhere)),
+            ("user", ai.ensure_user().map(|_| ())),
+            ("stats", ai.get_knowledge_stats().map(|_| ())),
+        ] {
+            assert!(result.is_err(), "{what}");
+        }
+        // What waits needs no database to stop waiting
+        ai.register_knowledge_document("a", "b");
+        ai.delete_knowledge_document("a").unwrap();
+        assert!(!ai.has_pending_documents());
+    }
+
+    #[test]
+    fn a_document_that_cannot_be_indexed_goes_on_waiting() {
+        let (mut ai, path) = in_a_file("goes_on_waiting");
+        ai.set_knowledge_rag_enabled(true);
+        let refuse = "CREATE TRIGGER full BEFORE INSERT ON knowledge_sources
+            BEGIN SELECT RAISE(ABORT, 'full'); END";
+        rusqlite::Connection::open(&path)
+            .and_then(|db| db.execute_batch(refuse))
+            .unwrap();
+        ai.register_knowledge_document("tea", TEA);
+
+        assert!(ai.process_pending_documents().is_empty());
+        assert_eq!(ai.pending_document_count(), 1);
+
+        let mut errors = 0;
+        let done = ai.process_with_callback(|step| {
+            errors += usize::from(matches!(step, IndexingProgress::Error { .. }));
+        });
+        assert_eq!((done.len(), errors), (0, 1));
+        assert_eq!(ai.pending_document_count(), 1);
+
+        ai.start_background_indexing();
+        assert_eq!(ai.pending_document_count(), 0);
+        while ai.is_indexing() {
+            ai.poll_indexing();
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ai.pending_document_count(), 1);
+        drop(ai);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn indexing_in_the_background_tells_each_step() {
+        let (mut ai, path) = in_a_file("in_the_background");
+        ai.set_knowledge_rag_enabled(true);
+        assert_eq!(ai.build_rag_context("umbrella").0, "");
+        ai.register_knowledge_document("tea", TEA);
+        ai.register_knowledge_document("rain", RAIN);
+        ai.start_background_indexing();
+        let (mut started, mut all) = (Vec::new(), Vec::new());
+        while ai.is_indexing() {
+            match ai.poll_indexing() {
+                Some(IndexingProgress::Starting { source, .. }) => started.push(source),
+                Some(IndexingProgress::AllComplete { results }) => all = results,
+                Some(_) => {}
+                None => thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        }
+        started.sort();
+        assert_eq!(started, ["rain", "tea"]);
+        assert!(all.len() == 2 && all.iter().all(|r| r.chunks > 0 && !r.was_cached));
+        assert!(!ai.has_pending_documents());
+        assert!(ai
+            .build_rag_context("umbrella")
+            .0
+            .contains("behind the door"));
+        drop(ai);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_notes_are_of_one_user_and_an_empty_one_deletes_them() {
+        let mut ai = with_knowledge();
+        ai.set_user_id("ana");
+        ai.set_rag_global_notes("likes tea").unwrap();
+        ai.set_rag_session_notes("about cups").unwrap();
+        ai.set_knowledge_notes("tea", "only the kettle").unwrap();
+        assert_eq!(ai.ensure_user().unwrap(), "likes tea");
+        assert_eq!(ai.get_rag_session_notes(), "about cups");
+        assert_eq!(ai.get_knowledge_notes("tea").unwrap(), "only the kettle");
+        let context = ai.build_knowledge_notes_context();
+        assert_eq!(context, "Notes for 'tea':\nonly the kettle\n\n");
+
+        ai.set_user_id("luis");
+        assert_eq!(ai.get_rag_global_notes(), "");
+        assert_eq!(ai.get_knowledge_notes("tea"), None);
+
+        ai.set_user_id("ana");
+        ai.set_rag_session_notes("").unwrap();
+        ai.set_knowledge_notes("tea", "").unwrap();
+        assert_eq!(ai.get_rag_session_notes(), "");
+        assert_eq!(ai.build_knowledge_notes_context(), "");
+    }
+
+    #[test]
+    fn a_copy_brings_the_whole_document_to_another_assistant() {
+        let mut ai = with_knowledge();
+        let long = "The kettle whistles when the water boils. ".repeat(200);
+        let content = format!("# One\n{long}\n# Two\n{long}\n# Three\nCopper.");
+        let chunks = ai.index_knowledge_document("tea", &content).unwrap();
+        assert!(chunks > 1, "{chunks}");
+        let file = format!("ai_assistant_copy_{}.json", std::process::id());
+        let file = std::env::temp_dir().join(file);
+        ai.export_knowledge_to_file(&file).unwrap();
+
+        let mut other = with_knowledge();
+        other.index_knowledge_document("rain", RAIN).unwrap();
+        assert_eq!(other.build_rag_context("copper").0, "");
+        let imported = other.import_knowledge_from_file(&file, false).unwrap();
+        assert_eq!(imported, chunks);
+        assert!(other.build_rag_context("copper").0.contains("Copper"));
+        assert_eq!(other.get_all_document_stats().len(), 2);
+        // What is already there is not brought twice
+        assert_eq!(other.import_knowledge_from_file(&file, false).unwrap(), 0);
+        assert_eq!(
+            other.import_knowledge_from_file(&file, true).unwrap(),
+            chunks
+        );
+        assert_eq!(other.get_all_knowledge_sources(), ["tea"]);
+        let _ = std::fs::remove_file(&file);
     }
 }

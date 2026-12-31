@@ -1,0 +1,36 @@
+# The knowledge of the assistant: what is done is done, and what is not is an error.
+features = "full"
+filter = "rag::"
+
+[[mutation]]
+id = "the-search-of-before"
+file = "src/assistant/knowledge_store.rs"
+invariant = "after a change the searches that were kept are not used"
+before = '''            cache.clear();'''
+after = '''            let _ = cache;'''
+occurrences = 1
+
+[[mutation]]
+id = "what-was-not-indexed-is-lost"
+file = "src/assistant/knowledge_store.rs"
+invariant = "a document that the background did not index waits again"
+before = '''            self.pending_documents.entry(source).or_insert(content);'''
+after = '''            let _ = (source, content);'''
+occurrences = 1
+
+[[mutation]]
+id = "adding-only-also-clears"
+file = "src/assistant/rag.rs"
+invariant = "with knowledge that is only added to, it is not cleared"
+before = '''        self.only_adds("clear", "*")?;'''
+after = '''        let _ = self.only_adds("clear", "*");'''
+occurrences = 1
+
+[[mutation]]
+id = "half-an-import"
+file = "src/rag.rs"
+invariant = "an import that fails changes nothing"
+before = '''        let all_or_nothing = self.conn.unchecked_transaction()?;'''
+after = '''        let all_or_nothing = rusqlite::Connection::open_in_memory()?;
+        let all_or_nothing = all_or_nothing.unchecked_transaction()?;'''
+occurrences = 1

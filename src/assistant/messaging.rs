@@ -916,7 +916,9 @@ impl AiAssistant {
         // Auto-store user message in RAG if enabled
         #[cfg(feature = "rag")]
         if self.knowledge.config.auto_store_messages {
-            let _ = self.store_message_in_rag(&msg, true);
+            if let Err(e) = self.store_message_in_rag(&msg, true) {
+                log::warn!("[AI RAG] The message was not stored: {}", e);
+            }
         }
 
         let conversation = match self.context_mode {
@@ -1054,7 +1056,9 @@ impl AiAssistant {
                             // Auto-store assistant message in RAG if enabled
                             #[cfg(feature = "rag")]
                             if self.knowledge.config.auto_store_messages {
-                                let _ = self.store_message_in_rag(&msg, true);
+                                if let Err(e) = self.store_message_in_rag(&msg, true) {
+                                    log::warn!("[AI RAG] The message was not stored: {}", e);
+                                }
                             }
 
                             // Process messages into memory if enabled

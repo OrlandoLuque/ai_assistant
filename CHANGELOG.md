@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v667 (2027-01-01) - V783: sin base de datos, guardar conocimiento contestaba que todo habia ido bien (0.2.750)
+
+Las funciones del conocimiento que devuelven un `Result` contestaban `Ok` con cero, o con nada, cuando no habia base de datos o no se podia abrir. Y al importar sin reemplazar entraba solo el primer trozo de cada documento nuevo.
+
+### Que cambia
+
+- Sin base de datos son un error que dice como se pone una.
+- Importar es todo o nada: si falla, lo que habia sigue ahi. Una version del fichero que no se conoce se rechaza.
+- En modo de solo anadir, `clear_knowledge` e importar reemplazando se niegan, como ya hacia borrar un documento.
+- Una busqueda repetida ya no da lo que habia antes de anadir o borrar un documento.
+- Un documento que no se ha podido indexar sigue pendiente en vez de perderse.
+- Un mensaje que no se ha podido guardar se avisa en el registro.
+
+### Lo que NO es
+
+Las funciones que no devuelven un `Result` siguen contestando vacio, y lo que falla va al registro.
+
+**Verificacion:** 4 mutaciones (`knowledge_that_answers`): todas se notan. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v666 (2026-12-31) - V782: las pruebas de los conectores en la nube no las ejecutaba nadie (0.2.749)
 
 V781 dejo el CI en rojo: al probar los widgets con `gui-pro`, la lista de lo que se compila sin probar dejo de ser cierta, y su control lo dijo. La salida facil era borrar de ella `code-sandbox` y `cloud-connectors`, cuyas pruebas seguian sin ejecutarse porque aquel paso solo cogia las de los widgets.

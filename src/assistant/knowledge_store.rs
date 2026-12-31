@@ -17,6 +17,7 @@
 //! and not re-exported from `lib.rs`.
 
 use super::IndexingProgress;
+use crate::error::{AiError, AiResult};
 use crate::rag::{KnowledgeUsage, RagConfig, RagDb, DEFAULT_USER_ID};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,6 +49,8 @@ pub(crate) struct KnowledgeStore {
     pub(crate) db_path: Option<PathBuf>,
     /// Registered documents pending indexing: source_name -> content.
     pub(crate) pending_documents: HashMap<String, String>,
+    /// The documents that are being indexed in the background and are not yet.
+    pub(crate) indexing: HashMap<String, String>,
     /// Documents that have been registered (for tracking available sources).
     pub(crate) registered_sources: Vec<String>,
     /// Channel for receiving indexing progress/results.
@@ -80,6 +83,7 @@ impl KnowledgeStore {
             message_ids: Vec::new(),
             db_path: None,
             pending_documents: HashMap::new(),
+            indexing: HashMap::new(),
             registered_sources: Vec::new(),
             rx_indexing: None,
             cache: Some(crate::metrics::SearchCache::new(50, 300)),
@@ -94,24 +98,52 @@ impl KnowledgeStore {
     /// touches nothing else in the assistant. It used to be
     /// `AiAssistant::ensure_rag_initialized`, which still exists as a one-line
     /// delegate because a dozen call sites use it.
+    ///
+    /// Why it cannot be opened goes to the log. What has to tell the caller uses
+    /// [`Self::open`].
     pub(crate) fn ensure_initialized(&mut self) -> bool {
-        if self.db.is_some() {
-            return true;
+        if !self.has_rag() {
+            return false;
         }
-
-        if let Some(path) = self.db_path.clone() {
-            match RagDb::open(&path) {
-                Ok(db) => {
-                    self.db = Some(db);
-                    true
-                }
-                Err(e) => {
-                    log::error!("[AI RAG] Failed to initialize database: {}", e);
-                    false
-                }
+        match self.open() {
+            Ok(_) => true,
+            Err(e) => {
+                log::error!("[AI RAG] Failed to initialize database: {}", e);
+                false
             }
-        } else {
-            false
+        }
+    }
+
+    /// The database, which is opened if it was not. That there is none to open is an
+    /// error, and so is one that cannot be opened.
+    pub(crate) fn open(&mut self) -> AiResult<&RagDb> {
+        let db = match (self.db.take(), &self.db_path) {
+            (Some(db), _) => db,
+            (None, Some(path)) => RagDb::open(path)?,
+            (None, None) => {
+                return Err(AiError::other(
+                    "there is no knowledge database: say where it goes with set_rag_path",
+                ))
+            }
+        };
+        Ok(self.db.insert(db))
+    }
+
+    /// What the database has is not what it had: the searches that are kept are of
+    /// before.
+    pub(crate) fn changed(&mut self) {
+        if let Some(cache) = &mut self.cache {
+            cache.clear();
+        }
+    }
+
+    /// The indexing in the background is over. What it did not index waits again,
+    /// unless a newer version of the document already does.
+    pub(crate) fn indexing_is_over(&mut self) {
+        self.is_indexing = false;
+        self.rx_indexing = None;
+        for (source, content) in self.indexing.drain() {
+            self.pending_documents.entry(source).or_insert(content);
         }
     }
 
