@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v527 (2026-12-31) - V643: un webhook reintentaba lo que no iba a cambiar y daba por entregada una redireccion (0.2.610)
+
+Un 404 se repetia igual que un 503.
+
+### Que cambia
+
+- Solo se repite lo que puede cambiar: 408, 425, 429 y los errores del servidor.
+- Una redireccion no es una entrega, y el estado de la negativa se guarda.
+
+**Verificacion:** 5 mutaciones (`webhooks_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v526 (2026-12-31) - V642: una pagina de error se leia como un vLLM sin trabajo (0.2.609)
 
 Las metricas de un servidor que contesta 500 salian a cero.

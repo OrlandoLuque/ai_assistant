@@ -1,0 +1,47 @@
+# Los webhooks detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/webhooks_port.toml
+
+features = "full"
+filter = "webhooks::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/webhooks.rs"
+invariant = "una redireccion no es una entrega"
+before = '''            .max_redirects(0)
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/webhooks.rs"
+invariant = "lo que no va a cambiar no se repite"
+before = '''!may_change || attempts >= webhook.retry_count'''
+after = '''attempts >= webhook.retry_count'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/webhooks.rs"
+invariant = "quien pide tiempo lo tiene"
+before = '''matches!(status, 408 | 425 | 429)'''
+after = '''matches!(status, 408 | 425)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/webhooks.rs"
+invariant = "se manda siempre una vez y no mas de las dichas"
+before = '''attempts >= webhook.retry_count'''
+after = '''attempts > webhook.retry_count'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/webhooks.rs"
+invariant = "una negativa no es un exito"
+before = '''                success: error.is_none(),'''
+after = '''                success: status_code.is_some(),'''
+occurrences = 1

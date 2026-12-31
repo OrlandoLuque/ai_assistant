@@ -3,8 +3,10 @@
 //! Send event notifications via webhooks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 use crate::request_signing::sha256;
 
 /// Webhook event types
@@ -29,6 +31,8 @@ pub struct WebhookConfig {
     pub events: Vec<WebhookEvent>,
     pub secret: Option<String>,
     pub timeout: Duration,
+    /// How many times it is sent in all, and not how many after the first. It is
+    /// always sent once.
     pub retry_count: u32,
     pub retry_delay: Duration,
     pub headers: HashMap<String, String>,
@@ -106,6 +110,7 @@ impl WebhookPayload {
 #[derive(Debug, Clone)]
 pub struct DeliveryResult {
     pub success: bool,
+    /// What the receiver answered the last time, if it answered.
     pub status_code: Option<u16>,
     pub attempts: u32,
     pub duration: Duration,
@@ -117,6 +122,7 @@ pub struct WebhookManager {
     webhooks: Vec<WebhookConfig>,
     delivery_history: Vec<(Instant, DeliveryResult)>,
     max_history: usize,
+    client: Arc<dyn HttpClient>,
 }
 
 impl WebhookManager {
@@ -125,7 +131,14 @@ impl WebhookManager {
             webhooks: Vec::new(),
             delivery_history: Vec::new(),
             max_history: 1000,
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same manager over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn register(&mut self, config: WebhookConfig) {
@@ -160,55 +173,45 @@ impl WebhookManager {
         let start = Instant::now();
         let json = payload.to_json();
 
-        for attempt in 1..=webhook.retry_count {
-            let mut request = ureq::post(&webhook.url)
-                .config()
-                .timeout_global(Some(webhook.timeout))
-                .build()
-                .header("Content-Type", "application/json");
-
-            for (key, value) in &webhook.headers {
-                request = request.header(key, value);
-            }
-
-            if let Some(secret) = &webhook.secret {
-                let sig =
-                    sha256::hex_encode(&sha256::hmac_sha256(secret.as_bytes(), json.as_bytes()));
-                request = request.header("X-Webhook-Signature", &sig);
-            }
-
-            match request.send(&json) {
-                Ok(response) => {
-                    return DeliveryResult {
-                        // ureq 3 devuelve `StatusCode`, no `u16`.
-                        success: response.status().as_u16() < 400,
-                        status_code: Some(response.status().as_u16()),
-                        attempts: attempt,
-                        duration: start.elapsed(),
-                        error: None,
-                    };
-                }
-                Err(e) => {
-                    if attempt == webhook.retry_count {
-                        return DeliveryResult {
-                            success: false,
-                            status_code: None,
-                            attempts: attempt,
-                            duration: start.elapsed(),
-                            error: Some(e.to_string()),
-                        };
-                    }
-                    std::thread::sleep(webhook.retry_delay);
-                }
-            }
+        // No redirects: followed, the POST becomes a GET without the event, and
+        // the 200 of whatever page it ends at would count as delivered.
+        let mut request = HttpRequest::new(HttpMethod::Post, &webhook.url)
+            .body(json.clone().into_bytes())
+            .timeout(webhook.timeout)
+            .max_redirects(0)
+            .header("Content-Type", "application/json");
+        for (key, value) in &webhook.headers {
+            request = request.header(key, value);
+        }
+        if let Some(secret) = &webhook.secret {
+            let mac = sha256::hmac_sha256(secret.as_bytes(), json.as_bytes());
+            request = request.header("X-Webhook-Signature", sha256::hex_encode(&mac));
         }
 
-        DeliveryResult {
-            success: false,
-            status_code: None,
-            attempts: webhook.retry_count,
-            duration: start.elapsed(),
-            error: Some("Max retries exceeded".to_string()),
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let (status_code, error) = match self.client.send(&request) {
+                Ok(response) => {
+                    let refused = response.error_for_status().err();
+                    (Some(response.status), refused.map(|e| e.to_string()))
+                }
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
+            // What the receiver refuses today it refuses in a second too, unless
+            // it is asking for time or it is its own failure.
+            let may_change =
+                status_code.is_none_or(|status| status >= 500 || matches!(status, 408 | 425 | 429));
+            if error.is_none() || !may_change || attempts >= webhook.retry_count {
+                return DeliveryResult {
+                    success: error.is_none(),
+                    status_code,
+                    attempts,
+                    duration: start.elapsed(),
+                    error,
+                };
+            }
+            std::thread::sleep(webhook.retry_delay);
         }
     }
 
@@ -287,6 +290,55 @@ mod tests {
 
         let json = payload.to_json();
         assert!(json.contains("MessageReceived"));
+    }
+
+    fn delivered(client: Arc<dyn HttpClient>, retry_count: u32) -> DeliveryResult {
+        let hook = WebhookConfig::new("http://hook.test/x").with_retry_count(retry_count);
+        let hook = hook.with_retry_delay(Duration::ZERO).with_secret("s");
+        let mut manager = WebhookManager::new().with_http_client(client);
+        manager.register(hook);
+        let payload = WebhookPayload::new(WebhookEvent::Custom, serde_json::json!({"a": 1}));
+        manager.send(payload).remove(0)
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_status_and_is_repeated_only_if_it_may_change() {
+        use crate::http_client::{CannedHttpClient, FailingHttpClient};
+        let gone = Arc::new(CannedHttpClient::new(410, "gone"));
+        let result = delivered(gone.clone(), 3);
+        assert_eq!((result.success, result.status_code), (false, Some(410)));
+        assert_eq!((result.attempts, gone.calls()), (1, 1));
+        assert!(result.error.unwrap().contains("gone"));
+
+        let busy = CannedHttpClient::sequence(vec![(503, vec![]), (429, vec![]), (204, vec![])]);
+        let busy = Arc::new(busy);
+        let result = delivered(busy.clone(), 3);
+        assert_eq!((result.success, result.attempts), (true, 3));
+        assert_eq!((result.status_code, result.error), (Some(204), None));
+        let signed = busy.seen();
+        let mut names = signed.headers.iter().map(|(name, _)| name.as_str());
+        assert!(names.any(|name| name == "X-Webhook-Signature"));
+
+        let down = Arc::new(CannedHttpClient::new(500, ""));
+        let result = delivered(down.clone(), 2);
+        assert_eq!((result.attempts, result.status_code), (2, Some(500)));
+        let result = delivered(Arc::new(FailingHttpClient), 0);
+        assert_eq!((result.attempts, result.status_code), (1, None));
+        assert!(result.error.is_some());
+    }
+
+    #[test]
+    fn a_redirect_is_not_a_delivery() {
+        let server = crate::http_client::MockHttpServer::start();
+        let to = vec![("Location".to_string(), server.url())];
+        server.enqueue_with_headers(302, to, "");
+        server.enqueue_text(200, "a page");
+        let mut manager = WebhookManager::new();
+        manager.register(WebhookConfig::new(&server.url()));
+        let payload = WebhookPayload::new(WebhookEvent::Custom, serde_json::json!({}));
+        let result = manager.send(payload).remove(0);
+        assert_eq!((result.success, result.status_code), (false, Some(302)));
+        assert_eq!(server.request_count(), 1);
     }
 
     #[test]
