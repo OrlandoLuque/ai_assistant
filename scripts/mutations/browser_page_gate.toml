@@ -1,0 +1,44 @@
+# Las herramientas de navegador preguntan a la politica (V585).
+#
+# Solo browser_navigate lo hacia: clic, escribir, leer, ejecutar y capturar no.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/browser_page_gate.toml
+
+features = "full,browser"
+filter = "browser_tools::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_policy.rs"
+filter = "browser_tools::tests::every_page_tool_asks_the_policy"
+invariant = "sin saber en que pagina se esta, solo sigue el acceso completo"
+before = '''                    None => self.internet == InternetMode::FullAccess,'''
+after = '''                    None => true,'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/browser_tools.rs"
+filter = "browser_tools::tests::every_page_tool_asks_the_policy"
+invariant = "leer el texto de la pagina tambien pregunta"
+before = '''                authorize_page_action(&sbx, &mut session_guard, "browser_get_text")?;'''
+after = '''                let _ = &sbx;'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/browser_tools.rs"
+filter = "browser_tools::tests::full_internet_access_does_not_open_local_files"
+invariant = "file:// no es internet"
+before = '''                if !lower.starts_with("http://") && !lower.starts_with("https://") {'''
+after = '''                if lower.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_policy.rs"
+filter = "agent_policy::tests::search_only_may_search_and_disabled_may_not"
+invariant = "Disabled no busca"
+before = '''                if action.target == WEB_SEARCH_TOOL && !self.can_search_web() {'''
+after = '''                if action.target.is_empty() && !self.can_search_web() {'''
+occurrences = 1

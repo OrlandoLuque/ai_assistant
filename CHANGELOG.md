@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v469 (2026-12-31) - V585: las herramientas de navegador actuaban en cualquier pagina sin preguntar a la politica (0.2.552)
+
+Solo `browser_navigate` preguntaba. Las otras cinco (clic, escribir, leer el texto,
+ejecutar JavaScript y capturar) se ejecutaban en la pagina que hubiera abierta,
+aunque un clic o una redireccion hubieran llevado a un dominio no permitido.
+
+### Que cambia
+
+- Las seis preguntan a la politica con la direccion de la pagina **actual**, y
+  otra vez despues de actuar: si la accion acabo en un sitio no permitido, el
+  navegador sale de ahi y la herramienta devuelve un error.
+- `browser_navigate` solo abre `http://` y `https://`. Con acceso completo a
+  internet abria `file://`, que son los ficheros de la maquina.
+- `browser_evaluate` exige acceso completo o un permiso explicito para esa
+  herramienta: un guion puede llamar a cualquier sitio sin cambiar de pagina.
+- `InternetMode::SearchOnly` y `Disabled` se aplican a la busqueda web
+  (`WEB_SEARCH_TOOL`, `AgentPolicy::can_search_web`).
+
+### Cambio que se nota
+
+Un clic o una escritura es ahora una accion de riesgo medio: segun la autonomia
+del agente, pide aprobacion donde antes no pedia nada.
+
+### Lo que NO es
+
+No se ha probado contra un Chrome de verdad: las pruebas usan una sesion simulada
+en el protocolo. Y una pagina permitida puede seguir cargando recursos de otras.
+
+**Verificacion:** 3 pruebas nuevas; las 4 mutaciones de `scripts/mutations/browser_page_gate.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v468 (2026-12-31) - V584: el filtro de direcciones internas y la lista de dominios permitidos se saltaban con un «?» detras del host (0.2.551)
 
 La funcion que saca el host de una direccion cortaba solo en `/`. Con `?`, `#` o

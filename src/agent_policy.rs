@@ -27,6 +27,10 @@ pub enum AutonomyLevel {
     Autonomous,
 }
 
+/// The name under which a web search tool is known to the policy: it is allowed
+/// in every [`InternetMode`] except `Disabled`.
+pub const WEB_SEARCH_TOOL: &str = "web_search";
+
 /// How the agent can access the internet.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -532,6 +536,13 @@ impl AgentPolicy {
         }
     }
 
+    /// Whether the agent may search the web: every mode but
+    /// [`InternetMode::Disabled`]. This is what tells `SearchOnly` from
+    /// `Disabled`; neither may open an address.
+    pub fn can_search_web(&self) -> bool {
+        self.internet != InternetMode::Disabled
+    }
+
     /// Check if a tool is allowed by per-tool overrides.
     pub fn can_use_tool(&self, tool_name: &str) -> bool {
         match self.tool_permissions.get(tool_name) {
@@ -632,14 +643,25 @@ impl AgentPolicy {
                 if !self.can_use_tool(&action.target) {
                     return Err(format!("Tool not allowed: {}", action.target));
                 }
+                if action.target == WEB_SEARCH_TOOL && !self.can_search_web() {
+                    return Err("Web search not allowed: internet access is disabled".to_string());
+                }
             }
             ActionType::BrowserAction => {
-                // Browser actions need the browser feature enabled
-                // but policy-wise, check internet access for navigation
-                if let Some(url) = action.parameters.get("url") {
-                    if !self.can_access_internet(url) {
-                        return Err(format!("Browser URL not allowed: {}", url));
-                    }
+                // Without the address of the page there is nothing to compare
+                // with a list, so only full access goes on (V585).
+                let allowed = match action.parameters.get("url") {
+                    Some(url) => self.can_access_internet(url),
+                    None => self.internet == InternetMode::FullAccess,
+                };
+                if !allowed {
+                    return Err(format!(
+                        "Browser URL not allowed: {}",
+                        action
+                            .parameters
+                            .get("url")
+                            .map_or("(no page open)", String::as_str)
+                    ));
                 }
             }
         }
@@ -1347,6 +1369,18 @@ mod tests {
         ] {
             assert!(!p.can_access_internet(url), "{url} should be refused");
         }
+    }
+
+    #[test]
+    fn search_only_may_search_and_disabled_may_not() {
+        let search = ActionDescriptor::new(ActionType::ToolCall, WEB_SEARCH_TOOL);
+        let policy = |mode| AgentPolicyBuilder::new().internet(mode).build();
+        assert!(policy(InternetMode::SearchOnly)
+            .validate_action(&search, None)
+            .is_ok());
+        assert!(policy(InternetMode::Disabled)
+            .validate_action(&search, None)
+            .is_err());
     }
 
     #[test]

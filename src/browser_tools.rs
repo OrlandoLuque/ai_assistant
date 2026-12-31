@@ -6,7 +6,7 @@
 //! This module implements real CDP communication over a minimal WebSocket client.
 //! It can launch Chrome in headless mode or connect to an existing DevTools endpoint.
 
-use crate::agent_policy::{ActionDescriptor, ActionType};
+use crate::agent_policy::{ActionDescriptor, ActionType, InternetMode};
 use crate::agent_sandbox::SandboxValidator;
 use crate::unified_tools::{ToolBuilder, ToolCall, ToolError, ToolOutput, ToolRegistry};
 use std::sync::{Arc, RwLock};
@@ -803,6 +803,14 @@ impl BrowserSession {
         self.current_url.as_deref()
     }
 
+    /// The address of the page that is open right now, asked to the browser.
+    ///
+    /// [`current_url`](Self::current_url) is the last address navigated to:
+    /// a redirect, a click or a script may have left it since.
+    pub fn page_url(&mut self) -> Result<String, BrowserError> {
+        self.evaluate("location.href")
+    }
+
     /// Get the current page title, if any.
     pub fn current_title(&self) -> Option<&str> {
         self.current_title.as_deref()
@@ -824,6 +832,58 @@ impl Drop for BrowserSession {
 // ============================================================================
 // Tool Registration
 // ============================================================================
+
+/// Ask the policy whether `tool` may act on the page that is open.
+///
+/// With no page to ask about (no browser yet) only full access goes on, and the
+/// session then answers that it is not connected.
+fn authorize_page_action(
+    sandbox: &RwLock<SandboxValidator>,
+    session: &mut BrowserSession,
+    tool: &str,
+) -> Result<(), ToolError> {
+    let mut action = ActionDescriptor::new(ActionType::BrowserAction, tool).by_tool(tool);
+    if session.is_connected() {
+        let url = session.page_url().map_err(|e| {
+            ToolError::ExecutionFailed(format!("Could not read the page address: {}", e))
+        })?;
+        action = action.with_param("url", url);
+    }
+    sandbox
+        .write()
+        .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?
+        .validate(&action)
+        .map_err(|e| ToolError::ExecutionFailed(format!("Sandbox denied {}: {}", tool, e)))
+}
+
+/// After an action that may have changed the page: if the policy does not allow
+/// where it landed, leave it for a blank one and say so. Nothing read there is
+/// returned.
+fn leave_if_not_allowed(
+    sandbox: &RwLock<SandboxValidator>,
+    session: &mut BrowserSession,
+    tool: &str,
+) -> Result<(), ToolError> {
+    let url = session.page_url().map_err(|e| {
+        ToolError::ExecutionFailed(format!("Could not read the page address: {}", e))
+    })?;
+    let allowed = sandbox
+        .read()
+        .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?
+        .policy()
+        .can_access_internet(&url);
+    if allowed {
+        return Ok(());
+    }
+    let left = match session.navigate("about:blank") {
+        Ok(_) => "the page was closed",
+        Err(_) => "and the page could not be closed",
+    };
+    Err(ToolError::ExecutionFailed(format!(
+        "{} led to {}, which the policy does not allow; {}",
+        tool, url, left
+    )))
+}
 
 /// Register browser tools into a ToolRegistry.
 ///
@@ -856,6 +916,14 @@ pub fn register_browser_tools(
                 let url = call
                     .get_string("url")
                     .ok_or_else(|| ToolError::MissingParameter("url".to_string()))?;
+                // Full access is access to the internet, not to `file://`.
+                let lower = url.trim().to_ascii_lowercase();
+                if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "Only http and https addresses can be opened, not {}",
+                        url
+                    )));
+                }
 
                 // Validate URL with sandbox
                 {
@@ -874,6 +942,7 @@ pub fn register_browser_tools(
                 let content = session_guard
                     .navigate(url)
                     .map_err(|e| ToolError::ExecutionFailed(format!("Navigation failed: {}", e)))?;
+                leave_if_not_allowed(&sbx, &mut session_guard, "browser_navigate")?;
 
                 Ok(ToolOutput::text(format!(
                     "Navigated to {}\nTitle: {}\nText: {}",
@@ -891,6 +960,7 @@ pub fn register_browser_tools(
             .build();
 
         let sess = Arc::clone(&session);
+        let sbx = Arc::clone(&sandbox);
 
         registry.register(
             def,
@@ -902,9 +972,11 @@ pub fn register_browser_tools(
                 let mut session_guard = sess
                     .write()
                     .map_err(|_| ToolError::ExecutionFailed("session lock poisoned".into()))?;
+                authorize_page_action(&sbx, &mut session_guard, "browser_click")?;
                 session_guard
                     .click(selector)
                     .map_err(|e| ToolError::ExecutionFailed(format!("Click failed: {}", e)))?;
+                leave_if_not_allowed(&sbx, &mut session_guard, "browser_click")?;
 
                 Ok(ToolOutput::text(format!("Clicked element: {}", selector)))
             }),
@@ -920,6 +992,7 @@ pub fn register_browser_tools(
             .build();
 
         let sess = Arc::clone(&session);
+        let sbx = Arc::clone(&sandbox);
 
         registry.register(
             def,
@@ -934,9 +1007,11 @@ pub fn register_browser_tools(
                 let mut session_guard = sess
                     .write()
                     .map_err(|_| ToolError::ExecutionFailed("session lock poisoned".into()))?;
+                authorize_page_action(&sbx, &mut session_guard, "browser_type")?;
                 session_guard
                     .type_text(selector, text)
                     .map_err(|e| ToolError::ExecutionFailed(format!("Type text failed: {}", e)))?;
+                leave_if_not_allowed(&sbx, &mut session_guard, "browser_type")?;
 
                 Ok(ToolOutput::text(format!(
                     "Typed '{}' into element: {}",
@@ -957,6 +1032,7 @@ pub fn register_browser_tools(
         .build();
 
         let sess = Arc::clone(&session);
+        let sbx = Arc::clone(&sandbox);
 
         registry.register(
             def,
@@ -968,6 +1044,7 @@ pub fn register_browser_tools(
                 let mut session_guard = sess
                     .write()
                     .map_err(|_| ToolError::ExecutionFailed("session lock poisoned".into()))?;
+                authorize_page_action(&sbx, &mut session_guard, "browser_get_text")?;
                 let text = session_guard
                     .get_text(selector)
                     .map_err(|e| ToolError::ExecutionFailed(format!("Get text failed: {}", e)))?;
@@ -988,6 +1065,7 @@ pub fn register_browser_tools(
         .build();
 
         let sess = Arc::clone(&session);
+        let sbx = Arc::clone(&sandbox);
 
         registry.register(
             def,
@@ -999,9 +1077,27 @@ pub fn register_browser_tools(
                 let mut session_guard = sess
                     .write()
                     .map_err(|_| ToolError::ExecutionFailed("session lock poisoned".into()))?;
+                {
+                    // A script can send a request anywhere (an image is
+                    // enough), so a list of domains does not contain it.
+                    let guard = sbx
+                        .read()
+                        .map_err(|_| ToolError::ExecutionFailed("sandbox lock poisoned".into()))?;
+                    let policy = guard.policy();
+                    let named = policy.tool_permissions.get("browser_evaluate") == Some(&true);
+                    if policy.internet != InternetMode::FullAccess && !named {
+                        return Err(ToolError::ExecutionFailed(
+                            "Sandbox denied browser_evaluate: a script can reach any address, so \
+                             it needs full internet access or an explicit permission for this tool"
+                                .into(),
+                        ));
+                    }
+                }
+                authorize_page_action(&sbx, &mut session_guard, "browser_evaluate")?;
                 let result = session_guard
                     .evaluate(js)
                     .map_err(|e| ToolError::ExecutionFailed(format!("Evaluate failed: {}", e)))?;
+                leave_if_not_allowed(&sbx, &mut session_guard, "browser_evaluate")?;
 
                 Ok(ToolOutput::text(result))
             }),
@@ -1018,6 +1114,7 @@ pub fn register_browser_tools(
         .build();
 
         let sess = Arc::clone(&session);
+        let sbx = Arc::clone(&sandbox);
 
         registry.register(
             def,
@@ -1025,6 +1122,7 @@ pub fn register_browser_tools(
                 let mut session_guard = sess
                     .write()
                     .map_err(|_| ToolError::ExecutionFailed("session lock poisoned".into()))?;
+                authorize_page_action(&sbx, &mut session_guard, "browser_screenshot")?;
                 let data = session_guard
                     .screenshot()
                     .map_err(|e| ToolError::ExecutionFailed(format!("Screenshot failed: {}", e)))?;
@@ -1064,7 +1162,7 @@ pub fn register_browser_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent_policy::{AgentPolicyBuilder, InternetMode};
+    use crate::agent_policy::{AgentPolicyBuilder, ClosureApprovalHandler};
 
     #[test]
     fn test_find_chrome_binary_does_not_crash() {
@@ -1301,5 +1399,81 @@ mod tests {
         assert!(registry.get("browser_evaluate").is_some());
         assert!(registry.get("browser_screenshot").is_some());
         assert!(registry.get("browser_close").is_some());
+    }
+
+    /// What each page tool answers under `mode`, with no browser open.
+    fn answers(mode: InternetMode) -> Vec<(&'static str, String)> {
+        let mut registry = ToolRegistry::new();
+        let policy = AgentPolicyBuilder::new().internet(mode).build();
+        let sandbox = SandboxValidator::with_approval(
+            policy,
+            Arc::new(ClosureApprovalHandler::new(|_, _| true)),
+        );
+        register_browser_tools(
+            &mut registry,
+            Arc::new(RwLock::new(BrowserSession::new())),
+            Arc::new(RwLock::new(sandbox)),
+        );
+        [
+            "browser_click",
+            "browser_type",
+            "browser_get_text",
+            "browser_evaluate",
+            "browser_screenshot",
+        ]
+        .into_iter()
+        .map(|tool| {
+            let args = [("selector", "a"), ("text", "x"), ("js", "1")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+                .collect();
+            let answer = registry.execute(&ToolCall::new(tool, args));
+            (tool, answer.expect_err("no browser is open").to_string())
+        })
+        .collect()
+    }
+
+    #[test]
+    fn every_page_tool_asks_the_policy() {
+        for mode in [
+            InternetMode::Disabled,
+            InternetMode::SearchOnly,
+            InternetMode::AllowList(vec!["example.com".to_string()]),
+        ] {
+            for (tool, answer) in answers(mode.clone()) {
+                assert!(
+                    answer.contains("Sandbox denied"),
+                    "{tool} under {mode:?}: {answer}"
+                );
+            }
+        }
+        // With full access the policy lets them through and the session is the
+        // one that says there is no browser.
+        for (tool, answer) in answers(InternetMode::FullAccess) {
+            assert!(!answer.contains("Sandbox denied"), "{tool}: {answer}");
+        }
+    }
+
+    #[test]
+    fn full_internet_access_does_not_open_local_files() {
+        let mut registry = ToolRegistry::new();
+        let policy = AgentPolicyBuilder::new()
+            .internet(InternetMode::FullAccess)
+            .build();
+        register_browser_tools(
+            &mut registry,
+            Arc::new(RwLock::new(BrowserSession::new())),
+            Arc::new(RwLock::new(SandboxValidator::new(policy))),
+        );
+        for url in ["file:///etc/passwd", "chrome://settings", "javascript:1"] {
+            let args = [("url".to_string(), serde_json::json!(url))]
+                .into_iter()
+                .collect();
+            let answer = registry
+                .execute(&ToolCall::new("browser_navigate", args))
+                .expect_err("refused")
+                .to_string();
+            assert!(answer.contains("Only http and https"), "{url}: {answer}");
+        }
     }
 }
