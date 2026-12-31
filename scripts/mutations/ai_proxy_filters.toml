@@ -1,0 +1,151 @@
+# Lo que el proxy dice que filtra, cobra y reparte, lo hace: con y sin streaming.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/ai_proxy_filters.toml
+
+features = "full,server-axum"
+filter = ""
+bin = "ai_proxy"
+
+[[mutation]]
+id = "M1"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "la entrada se juzga antes de seguir"
+before = '''            self.input.judge(&seen.text)?;'''
+after = '''            let _ = self.input.judge(&seen.text);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "con redact, el texto sale sin el dato"
+before = '''                *text = redacted;
+            }
+            if !seen.text.is_empty()'''
+after = '''                let _ = redacted;
+            }
+            if !seen.text.is_empty()'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "los argumentos de una herramienta siguen siendo JSON"
+before = '''        if is_call(slot) {'''
+after = '''        if false && is_call(slot) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "el umbral de toxicidad es el que se da"
+before = '''            toxicity = toxicity.with_threshold(threshold as f32);'''
+after = '''            let _ = toxicity.clone().with_threshold(threshold as f32);'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "detras de una palabra corta no acaba la frase"
+before = '''    last.count() > 4'''
+after = '''    last.count() > 0'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "los eventos separados con CRLF tambien se miran"
+before = '''(line.is_empty() || line == b"\r")'''
+after = '''line.is_empty()'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "lo que queda al final se mira"
+before = '''    pub fn finish(&mut self) -> Result<Vec<u8>, String> {
+        self.release()'''
+after = '''    pub fn finish(&mut self) -> Result<Vec<u8>, String> {
+        Ok(std::mem::take(&mut self.held).into_bytes())'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/bin/ai_proxy/filters.rs"
+invariant = "lo que se cuenta se cobra"
+before = '''        self.gate.post_response(&self.model, input, output);'''
+after = '''        let _ = (&self.gate, &self.model, input, output);'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/bin/ai_proxy.rs"
+invariant = "la clave de la cache lleva la peticion entera"
+before = '''let whole = format!("{} {json}", parts.uri.path());'''
+after = '''let whole = format!("{} {scan}", parts.uri.path(), scan = extract_scan_text(&json));'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/bin/ai_proxy.rs"
+invariant = "un error no se guarda en la cache"
+before = '''    if !respect_no_cache && status.is_success() && !upstream_was_streaming {'''
+after = '''    if !respect_no_cache && !upstream_was_streaming {'''
+occurrences = 1
+
+[[mutation]]
+id = "M11"
+file = "src/bin/ai_proxy.rs"
+invariant = "una ruta que nadie mira se rechaza"
+before = '''        && !ctx.middleware_cfg.allow_unfiltered_routes
+'''
+after = '''        && ctx.middleware_cfg.allow_unfiltered_routes
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M12"
+file = "src/bin/ai_proxy.rs"
+invariant = "la rafaga limita"
+before = '''                if !too_soon.is_zero() {'''
+after = '''                if false && !too_soon.is_zero() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M13"
+file = "src/bin/ai_proxy.rs"
+invariant = "un reinicio sigue desde lo gastado"
+before = '''                    cost_usd: spent.usd,'''
+after = '''                    cost_usd: 0.0,'''
+occurrences = 1
+
+[[mutation]]
+id = "M14"
+file = "src/bin/ai_proxy.rs"
+invariant = "el gasto de otro mes no cuenta"
+before = '''            if spent.month != this_month() {'''
+after = '''            if false && spent.month != this_month() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M15"
+file = "src/bin/ai_proxy.rs"
+invariant = "se escucha donde dice el fichero"
+before = '''                host = address.to_string();'''
+after = '''                let _ = address;'''
+occurrences = 1
+
+[[mutation]]
+id = "M16"
+file = "src/bin/ai_proxy.rs"
+invariant = "el reparto sigue los pesos"
+before = '''    let weight = |idx: usize| state.backends[idx].weight as usize;'''
+after = '''    let weight = |idx: usize| state.backends[idx].weight.min(1) as usize;'''
+occurrences = 1
+
+[[mutation]]
+id = "M17"
+file = "src/bin/ai_proxy.rs"
+invariant = "sin /health se miran los modelos"
+before = '''    for path in ["health", "v1/models"] {'''
+after = '''    for path in ["health"] {'''
+occurrences = 1

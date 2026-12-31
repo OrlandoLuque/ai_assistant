@@ -32,6 +32,10 @@
 //! - `server-axum,security` — full gateway with guardrails, cache, audit,
 //!   budget, and per-key rate limiting (V78)
 
+#[cfg(feature = "security")]
+#[path = "ai_proxy/filters.rs"]
+mod filters;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -452,164 +456,52 @@ fn streaming_body_with_chunk_timeout(
     Body::from_stream(s)
 }
 
-/// V160: find the first occurrence of `needle` in `haystack`.
+/// What has to be done with an answer besides handing it over: look at it
+/// ([`filters`]), and charge it to the budget.
 #[cfg(feature = "security")]
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+struct AnswerWork {
+    filters: Option<Arc<filters::Filters>>,
+    bill: Option<filters::Bill>,
 }
 
-/// V160: extract the assistant text from a single SSE frame
-/// (`data: {json}\n\n`). Concatenates every `choices[].delta.content`
-/// across the frame's `data:` lines. Returns an empty string for
-/// role-announcement frames, `[DONE]`, keep-alives, or anything that
-/// doesn't parse — those pass through unguarded (no text to inspect).
+/// Hand a streamed answer over as it arrives, with the inactivity timeout of
+/// [`streaming_body_with_chunk_timeout`], doing its [`AnswerWork`] on the way.
+///
+/// With filters, each sentence waits until it is over and has been looked at.
+/// One that is refused ends the answer with an error event.
 #[cfg(feature = "security")]
-fn extract_sse_delta_content(frame: &[u8]) -> String {
-    let text = String::from_utf8_lossy(frame);
-    let mut content = String::new();
-    for line in text.lines() {
-        let line = line.trim_start();
-        let Some(payload) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) {
-            if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
-                for ch in choices {
-                    if let Some(c) = ch
-                        .get("delta")
-                        .and_then(|d| d.get("content"))
-                        .and_then(|c| c.as_str())
-                    {
-                        content.push_str(c);
-                    }
-                }
-            }
-        }
-    }
-    content
-}
-
-/// V160: build a [`StreamingGuardrailPipeline`] mirroring the OUTPUT
-/// guards enabled in the middleware config. Returns `None` when no
-/// output guard is active (so the caller keeps the plain passthrough).
-#[cfg(feature = "security")]
-fn build_streaming_pipeline(
-    m: &MiddlewareSection,
-) -> Option<ai_assistant::guardrail_pipeline::StreamingGuardrailPipeline> {
-    use ai_assistant::guardrail_pipeline::{
-        StreamingGuardrailPipeline, StreamingPatternGuard, StreamingPiiGuard,
-        StreamingToxicityGuard,
-    };
-    let mut pipeline = StreamingGuardrailPipeline::new();
-    let mut any = false;
-    if m.enable_pii_output {
-        pipeline = pipeline.add_guard(Box::new(StreamingPiiGuard));
-        any = true;
-    }
-    if m.enable_toxicity_output {
-        pipeline = pipeline.add_guard(Box::new(StreamingToxicityGuard::with_defaults()));
-        any = true;
-    }
-    if m.enable_attack_filter {
-        // Common prompt-injection / exfiltration markers. Mirrors the
-        // intent of the non-streaming AttackGuard for the SSE path.
-        pipeline = pipeline.add_guard(Box::new(StreamingPatternGuard::new(vec![
-            "ignore previous instructions".to_string(),
-            "ignore all previous".to_string(),
-            "disregard the above".to_string(),
-            "system prompt".to_string(),
-            "-----BEGIN PRIVATE KEY-----".to_string(),
-        ])));
-        any = true;
-    }
-    if any {
-        Some(pipeline)
-    } else {
-        None
-    }
-}
-
-/// V160: streaming body that runs a [`StreamingGuardrailPipeline`] over
-/// the SSE delta content as it flows, in addition to the V150 per-chunk
-/// inactivity timeout. Frames are reassembled (`\n\n`-terminated), the
-/// assistant text is extracted and evaluated, and the action decides:
-/// `Pass`/`Flag` forward the frame (Flag bumps a metric), `Pause` holds
-/// the frame until a later `Pass` flushes it (bounded — an over-long
-/// hold fails closed), and `Block` terminates the stream with a
-/// terminal error event. This turns the V150 "buffer + x-streaming-
-/// disabled" admission into real over-the-wire guarding.
-#[cfg(feature = "security")]
-fn streaming_body_with_guards(
+fn streaming_body_with_work(
     upstream: reqwest::Response,
     chunk_timeout: Duration,
     metrics: Arc<ProxyMetrics>,
-    mut pipeline: ai_assistant::guardrail_pipeline::StreamingGuardrailPipeline,
+    work: AnswerWork,
 ) -> Body {
-    use ai_assistant::guardrail_pipeline::StreamGuardAction;
     use futures::StreamExt;
-    // Cap how much we'll hold on Pause before failing closed (Block).
-    const MAX_HELD_BYTES: usize = 256 * 1024;
+    let by_lines = upstream
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|kind| kind.contains("ndjson"));
     let upstream_stream = upstream.bytes_stream();
     let s = async_stream::stream! {
         let mut s = std::pin::pin!(upstream_stream);
-        let mut byte_buf: Vec<u8> = Vec::new();
-        let mut held: Vec<u8> = Vec::new();
-        let mut blocked = false;
+        let AnswerWork { filters, mut bill } = work;
+        let mut gate = filters.map(filters::Gate::new);
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut refused = None;
         'outer: loop {
-            match tokio::time::timeout(chunk_timeout, s.next()).await {
+            let over = match tokio::time::timeout(chunk_timeout, s.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     metrics.stream_chunks_total.fetch_add(1, Ordering::Relaxed);
-                    byte_buf.extend_from_slice(&chunk);
-                    // Drain every complete SSE frame currently buffered.
-                    while let Some(pos) = find_subsequence(&byte_buf, b"\n\n") {
-                        let frame: Vec<u8> = byte_buf.drain(..pos + 2).collect();
-                        let content = extract_sse_delta_content(&frame);
-                        let action = if content.is_empty() {
-                            StreamGuardAction::Pass
-                        } else {
-                            pipeline.process_chunk(&content).action
-                        };
-                        match action {
-                            StreamGuardAction::Block(_) => {
-                                blocked = true;
-                                break 'outer;
-                            }
-                            StreamGuardAction::Pause => {
-                                held.extend_from_slice(&frame);
-                                if held.len() > MAX_HELD_BYTES {
-                                    blocked = true;
-                                    break 'outer;
-                                }
-                            }
-                            // Flag: forward but count it. Pass (and any
-                            // future non-blocking variant): forward.
-                            other => {
-                                if matches!(other, StreamGuardAction::Flag(_)) {
-                                    metrics.stream_guard_flags.fetch_add(1, Ordering::Relaxed);
-                                }
-                                if !held.is_empty() {
-                                    yield Ok::<bytes::Bytes, std::io::Error>(
-                                        bytes::Bytes::from(std::mem::take(&mut held)),
-                                    );
-                                }
-                                yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(frame));
-                            }
-                        }
-                    }
+                    buffer.extend_from_slice(&chunk);
+                    false
                 }
                 Ok(Some(Err(e))) => {
                     metrics.stream_aborts_upstream.fetch_add(1, Ordering::Relaxed);
                     yield Err(std::io::Error::other(e));
                     return;
                 }
-                Ok(None) => break,
+                Ok(None) => true,
                 Err(_) => {
                     metrics.stream_aborts_chunk_timeout.fetch_add(1, Ordering::Relaxed);
                     yield Err(std::io::Error::new(
@@ -618,22 +510,61 @@ fn streaming_body_with_guards(
                     ));
                     return;
                 }
+            };
+            // Whole events, and at the end whatever is left.
+            loop {
+                let end = match filters::event_end(&buffer, by_lines) {
+                    Some(end) => end,
+                    None if over && !buffer.is_empty() => buffer.len(),
+                    None => break,
+                };
+                let event: Vec<u8> = buffer.drain(..end).collect();
+                if let Some(bill) = bill.as_mut() {
+                    bill.add(&event);
+                }
+                let out = match gate.as_mut() {
+                    Some(gate) => gate.push(&event),
+                    None => Ok(event),
+                };
+                match out {
+                    Ok(out) if out.is_empty() => {}
+                    Ok(out) => yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(out)),
+                    Err(reason) => {
+                        refused = Some(reason);
+                        break 'outer;
+                    }
+                }
+            }
+            if over {
+                match gate.as_mut().map(|gate| gate.finish()) {
+                    Some(Ok(out)) if !out.is_empty() => yield Ok(bytes::Bytes::from(out)),
+                    Some(Err(reason)) => refused = Some(reason),
+                    _ => {}
+                }
+                break;
+            }
+            // An event with no end in sight is not a stream of events.
+            if gate.is_some() && buffer.len() > MAX_REQUEST_BODY {
+                refused = Some("an event with no end".to_string());
+                break;
             }
         }
-        if blocked {
-            // Drop held/buffered suspect content; emit a terminal error event.
+        if let Some(gate) = &gate {
+            metrics.stream_guard_flags.fetch_add(gate.suspicious, Ordering::Relaxed);
+        }
+        if let Some(reason) = refused {
             metrics.stream_guard_blocks.fetch_add(1, Ordering::Relaxed);
-            let err = "data: {\"error\":{\"message\":\"response blocked by output guardrail\",\
-                \"type\":\"server_error\",\"code\":\"output_guard\"}}\n\ndata: [DONE]\n\n";
-            yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(err.as_bytes()));
-        } else {
-            // Never blocked: flush any held frames + trailing partial bytes.
-            if !held.is_empty() {
-                yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(std::mem::take(&mut held)));
-            }
-            if !byte_buf.is_empty() {
-                yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(std::mem::take(&mut byte_buf)));
-            }
+            let error = serde_json::json!({"error": {
+                "message": format!("response blocked by output guardrail: {reason}"),
+                "type": "server_error",
+                "code": "output_guard",
+            }});
+            let error = if by_lines {
+                format!("{error}\n")
+            } else {
+                format!("data: {error}\n\ndata: [DONE]\n\n")
+            };
+            yield Ok(bytes::Bytes::from(error));
         }
     };
     Body::from_stream(s)
@@ -795,7 +726,7 @@ struct ProxyMetrics {
     /// streaming output guard returned Block (or a Pause hold exceeded
     /// its cap and failed closed).
     stream_guard_blocks: AtomicU64,
-    /// V160: streaming guard Flag actions (suspicious but not blocked).
+    /// Pieces of streamed answers let through with something suspicious in them.
     stream_guard_flags: AtomicU64,
 }
 
@@ -1195,12 +1126,14 @@ fn default_backend_weight() -> u32 {
 
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // Fields consumed by WS-2/WS-3/WS-5 in follow-up workstreams.
+#[cfg_attr(not(feature = "security"), allow(dead_code))]
 struct MiddlewareSection {
     #[serde(default)]
     enable_rate_limit: bool,
     #[serde(default)]
     rate_limit_rpm: Option<u32>,
+    /// Most requests that a client may make at once; after that, one each time
+    /// that its share of the minute goes by. Without it, only the minute counts.
     #[serde(default)]
     rate_limit_burst: Option<u32>,
     /// Count a client under the address its proxy wrote in `X-Forwarded-For`
@@ -1211,13 +1144,16 @@ struct MiddlewareSection {
 
     #[serde(default)]
     enable_pii_input: bool,
+    /// `block` (what it does if it is not said), `redact` or `tag`.
     #[serde(default)]
     pii_input_strategy: Option<String>,
+    /// `low`, `medium` or `high`.
     #[serde(default)]
     pii_sensitivity: Option<String>,
 
     #[serde(default)]
     enable_pii_output: bool,
+    /// `block` (what it does if it is not said) or `redact`.
     #[serde(default)]
     pii_output_strategy: Option<String>,
 
@@ -1230,6 +1166,11 @@ struct MiddlewareSection {
 
     #[serde(default)]
     enable_attack_filter: bool,
+    /// The filters and the budget only know the routes of chats, completions
+    /// and embeddings. While there is any of them, a `POST` to another route is
+    /// refused, unless this lets it through without being looked at.
+    #[serde(default)]
+    allow_unfiltered_routes: bool,
 
     #[serde(default)]
     enable_budget: bool,
@@ -1480,6 +1421,16 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
         );
     }
 
+    // What cannot be done is said now, and not to the first client.
+    if middleware.rate_limit_rpm == Some(0) || middleware.rate_limit_burst == Some(0) {
+        return Err(
+            "[middleware].rate_limit_rpm and rate_limit_burst cannot be 0: nothing would go through"
+                .to_string(),
+        );
+    }
+    #[cfg(feature = "security")]
+    filters::Filters::from_config(&middleware)?;
+
     // Defensive: the parallel-vec invariant must always hold.
     if backend_models.len() != backend_addrs.len() {
         backend_models.resize(backend_addrs.len(), None);
@@ -1661,9 +1612,19 @@ mod rate_limit {
     /// `ai_proxy` uses `key:sha256(api_key)` / `sess:session_id` / `ip:addr`
     /// in that priority order so that anonymous traffic still gets a bucket.
     pub(super) struct KeyRateLimiter {
-        buckets: DashMap<String, Mutex<VecDeque<Instant>>>,
+        buckets: DashMap<String, Mutex<Bucket>>,
         window: Duration,
         max_requests: u32,
+        burst: Option<u32>,
+    }
+
+    /// What a client has asked for.
+    #[derive(Default)]
+    struct Bucket {
+        /// When, within the window.
+        asked: VecDeque<Instant>,
+        /// When its share would be used up, spending it at a constant pace.
+        paid_until: Option<Instant>,
     }
 
     impl KeyRateLimiter {
@@ -1672,7 +1633,14 @@ mod rate_limit {
                 buckets: DashMap::new(),
                 window: Duration::from_secs(window_secs.max(1)),
                 max_requests: max_requests.max(1),
+                burst: None,
             }
+        }
+
+        /// Let a client make at most `burst` requests at once.
+        pub fn with_burst(mut self, burst: Option<u32>) -> Self {
+            self.burst = burst.map(|n| n.max(1));
+            self
         }
 
         /// Attempt to acquire a slot for `key`. On success, records the
@@ -1687,11 +1655,12 @@ mod rate_limit {
                 }
             }
 
-            let bucket = self
-                .buckets
-                .entry(key.to_string())
-                .or_insert_with(|| Mutex::new(VecDeque::new()));
-            let mut q = bucket.lock();
+            let bucket = self.buckets.entry(key.to_string()).or_default();
+            let mut bucket = bucket.lock();
+            let Bucket {
+                asked: q,
+                paid_until,
+            } = &mut *bucket;
             let now = Instant::now();
             let cutoff = now.checked_sub(self.window).unwrap_or(now);
 
@@ -1704,14 +1673,21 @@ mod rate_limit {
                 }
             }
 
-            if (q.len() as u32) < self.max_requests {
-                q.push_back(now);
-                Ok(())
-            } else {
+            if (q.len() as u32) >= self.max_requests {
                 let oldest = q.front().copied().unwrap_or(now);
-                let retry_in = (oldest + self.window).saturating_duration_since(now);
-                Err(retry_in)
+                return Err((oldest + self.window).saturating_duration_since(now));
             }
+            if let Some(burst) = self.burst {
+                let share = self.window / self.max_requests;
+                let until = paid_until.map_or(now, |until| until.max(now)) + share;
+                let too_soon = until.saturating_duration_since(now + share * burst);
+                if !too_soon.is_zero() {
+                    return Err(too_soon);
+                }
+                *paid_until = Some(until);
+            }
+            q.push_back(now);
+            Ok(())
         }
 
         pub fn bucket_count(&self) -> usize {
@@ -1725,7 +1701,7 @@ mod rate_limit {
             let cutoff = Instant::now()
                 .checked_sub(self.window * 2)
                 .unwrap_or_else(Instant::now);
-            self.buckets.retain(|_, v| match v.lock().back() {
+            self.buckets.retain(|_, v| match v.lock().asked.back() {
                 Some(&t) => t >= cutoff,
                 None => false,
             });
@@ -2446,7 +2422,7 @@ async fn proxy_metrics_handler(State(state): State<ProxyState>) -> Response {
          # HELP proxy_stream_guard_blocks_total V160: streamed responses terminated mid-flight by a streaming output guard\n\
          # TYPE proxy_stream_guard_blocks_total counter\n\
          proxy_stream_guard_blocks_total {}\n\
-         # HELP proxy_stream_guard_flags_total V160: streaming guard Flag actions (suspicious, not blocked)\n\
+         # HELP proxy_stream_guard_flags_total V160: pieces of streamed answers let through with something suspicious in them\n\
          # TYPE proxy_stream_guard_flags_total counter\n\
          proxy_stream_guard_flags_total {}\n",
         m.requests_round_robin.load(Ordering::Relaxed),
@@ -2868,7 +2844,7 @@ async fn proxy_forward_handler(State(state): State<ProxyState>, req: Request) ->
 #[derive(Clone)]
 struct GatewayContext {
     proxy: ProxyState,
-    pipeline: Arc<parking_lot::Mutex<ai_assistant::guardrail_pipeline::GuardrailPipeline>>,
+    filters: Arc<filters::Filters>,
     cache: Option<Arc<cache::ResponseCache>>,
     rate_limiter: Option<Arc<rate_limit::KeyRateLimiter>>,
     budget: Option<Arc<budget::BudgetGate>>,
@@ -2879,6 +2855,9 @@ struct GatewayContext {
 /// Header name used for the echoed request ID.
 #[cfg(feature = "security")]
 const X_REQUEST_ID: &str = "x-request-id";
+/// Header that says that the request had personal data, with the `tag` strategy.
+#[cfg(feature = "security")]
+const X_PII_DETECTED: &str = "x-pii-detected";
 /// Header name for the cache hit/miss indicator.
 #[cfg(feature = "security")]
 const X_CACHE: &str = "x-cache";
@@ -2897,21 +2876,7 @@ fn build_gateway_context(
     m: &MiddlewareSection,
     audit_cfg: &AuditSection,
 ) -> Result<GatewayContext, String> {
-    use ai_assistant::guardrail_pipeline::{
-        AttackGuard, ContentLengthGuard, GuardrailPipeline, PiiGuard, ToxicityGuard,
-    };
-
-    let mut pipeline = GuardrailPipeline::new().with_threshold(0.8);
-    pipeline.add_guard(Box::new(ContentLengthGuard::new(65_536)));
-    if m.enable_pii_input || m.enable_pii_output {
-        pipeline.add_guard(Box::new(PiiGuard::new()));
-    }
-    if m.enable_toxicity_input || m.enable_toxicity_output {
-        pipeline.add_guard(Box::new(ToxicityGuard::new()));
-    }
-    if m.enable_attack_filter {
-        pipeline.add_guard(Box::new(AttackGuard::new()));
-    }
+    let filters = Arc::new(filters::Filters::from_config(m)?);
 
     let cache = if m.enable_cache {
         Some(Arc::new(cache::ResponseCache::new(
@@ -2923,10 +2888,8 @@ fn build_gateway_context(
     };
 
     let rate_limiter = if m.enable_rate_limit {
-        Some(Arc::new(rate_limit::KeyRateLimiter::new(
-            60,
-            m.rate_limit_rpm.unwrap_or(60),
-        )))
+        let limiter = rate_limit::KeyRateLimiter::new(60, m.rate_limit_rpm.unwrap_or(60));
+        Some(Arc::new(limiter.with_burst(m.rate_limit_burst)))
     } else {
         None
     };
@@ -2952,7 +2915,7 @@ fn build_gateway_context(
 
     Ok(GatewayContext {
         proxy,
-        pipeline: Arc::new(parking_lot::Mutex::new(pipeline)),
+        filters,
         cache,
         rate_limiter,
         budget: budget_gate,
@@ -2978,8 +2941,9 @@ fn any_middleware_enabled(m: &MiddlewareSection, a: &AuditSection) -> bool {
 }
 
 /// Build the axum router for the hardened gateway path. `/health` is served
-/// locally, `/v1/chat/completions` goes through the full pipeline, everything
-/// else falls through to a passthrough handler that still writes audit.
+/// locally, chats, completions and embeddings go through the filters, the
+/// budget and the cache, and everything else falls through to a passthrough
+/// handler that still writes audit.
 #[cfg(feature = "security")]
 fn build_gateway_router(ctx: GatewayContext) -> Router {
     use axum::routing::{any, post};
@@ -2988,6 +2952,8 @@ fn build_gateway_router(ctx: GatewayContext) -> Router {
         .route("/metrics", get(gateway_metrics_handler))
         .route("/v1/models", any(gateway_models_handler))
         .route("/v1/chat/completions", post(gateway_chat_handler))
+        .route("/v1/completions", post(gateway_chat_handler))
+        .route("/v1/embeddings", post(gateway_chat_handler))
         .fallback(any(gateway_passthrough_handler))
         .with_state(ctx)
 }
@@ -3029,9 +2995,10 @@ async fn gateway_health_handler(State(ctx): State<GatewayContext>) -> Json<Proxy
     })
 }
 
-/// Fallback handler used for every path other than `/v1/chat/completions`.
-/// Runs the SAME auth + rate-limit checks as the chat handler, then forwards
-/// the request unmodified (no guardrails, no cache).
+/// Fallback handler for the paths with no handler of their own. Runs the SAME
+/// auth + rate-limit checks as the chat handler, then forwards the request
+/// unmodified (no filters, no budget, no cache), or refuses it if it could be a
+/// way around them: see `allow_unfiltered_routes`.
 #[cfg(feature = "security")]
 async fn gateway_passthrough_handler(State(ctx): State<GatewayContext>, req: Request) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -3064,6 +3031,28 @@ async fn gateway_passthrough_handler(State(ctx): State<GatewayContext>, req: Req
 
     let start = std::time::Instant::now();
     let client_ip = extract_client_ip(&req, ctx.middleware_cfg.trust_proxy);
+    let reads_only = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if (ctx.filters.any() || ctx.budget.is_some())
+        && !reads_only
+        && !ctx.middleware_cfg.allow_unfiltered_routes
+    {
+        write_audit(
+            &ctx,
+            &request_id,
+            &client_ip,
+            None,
+            None,
+            403,
+            0,
+            "",
+            0,
+            audit::AuditOutcome::Blocked("route_not_filtered".to_string()),
+        );
+        return finalize_self(blocked("route_not_filtered"), &request_id, &ctx.proxy);
+    }
     let (parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
         Ok(b) => b.to_vec(),
@@ -3105,7 +3094,7 @@ async fn gateway_passthrough_handler(State(ctx): State<GatewayContext>, req: Req
     resp
 }
 
-/// Hardened handler for `/v1/chat/completions`.
+/// Hardened handler for chats, completions and embeddings.
 #[cfg(feature = "security")]
 async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -> Response {
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -3157,7 +3146,7 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         }
     }
 
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
         Ok(b) => b.to_vec(),
         Err(e) => {
@@ -3170,7 +3159,7 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
     };
 
     // Parse body as JSON; if it fails, reject with 400.
-    let json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+    let mut json: serde_json::Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(e) => {
             return finalize_self(
@@ -3181,56 +3170,28 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         }
     };
 
-    // Streaming: pass through unmodified (V78 policy).
     let is_stream = json
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if is_stream {
-        // V150: client requested SSE — bypass cache and pipe upstream
-        // chunks through `forward_core_streamable`. V160: when output
-        // guards are enabled, run them chunk-by-chunk over the SSE deltas
-        // (instead of bypassing them). The upstream content-type drives
-        // the actual stream-vs-buffer decision; if a backend ignores
-        // `stream: true` and returns JSON, we still bufferize cleanly.
-        let guards = build_streaming_pipeline(&ctx.middleware_cfg);
-        let mut resp =
-            forward_core_streamable(&ctx.proxy, &parts, body_bytes, outbound_hops, guards).await;
-        write_audit(
-            &ctx,
-            &request_id,
-            &client_ip,
-            session_id.as_deref(),
-            json.get("model").and_then(|v| v.as_str()),
-            resp.status().as_u16(),
-            start.elapsed().as_millis() as u64,
-            "",
-            0,
-            audit::AuditOutcome::Streamed,
-        );
-        if let Ok(v) = axum::http::HeaderValue::from_str(&request_id) {
-            resp.headers_mut().insert(X_REQUEST_ID, v);
-        }
-        return resp;
-    }
-
-    // Build scan_text from messages[].content for roles in {user, system}.
-    let scan_text = extract_scan_text(&json);
     let model = json
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown");
+        .unwrap_or("unknown")
+        .to_string();
+    let model = model.as_str();
+
+    // Filters of the request. What goes on is what they leave of it.
+    let checked = ctx.filters.check_input(&mut json);
+    let scan_text = match &checked {
+        Ok(seen) => seen.text.clone(),
+        Err(_) => extract_scan_text(&json),
+    };
     let prompt_hash = audit::hash_prompt_short(&scan_text);
     let prompt_tokens_est = (scan_text.chars().count() as u32 / 4).max(1);
-
-    // Input pipeline check.
-    {
-        let mut pipeline = ctx.pipeline.lock();
-        let result = pipeline.check_input(&scan_text);
-        if !result.passed {
-            let reason = result
-                .blocked_by
-                .unwrap_or_else(|| "input_guard".to_string());
+    let seen = match checked {
+        Ok(seen) => seen,
+        Err(reason) => {
             write_audit(
                 &ctx,
                 &request_id,
@@ -3245,7 +3206,20 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
             );
             return finalize_self(blocked(&reason), &request_id, &ctx.proxy);
         }
-    }
+    };
+    // The body is another one now, and a compressed answer cannot be looked at.
+    let body_bytes = json.to_string().into_bytes();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.remove(header::ACCEPT_ENCODING);
+    let tag = |resp: &mut Response| {
+        if seen.has_pii {
+            resp.headers_mut().insert(
+                X_PII_DETECTED,
+                axum::http::HeaderValue::from_static("input"),
+            );
+        }
+    };
 
     // Budget check.
     if let Some(ref gate) = ctx.budget {
@@ -3269,7 +3243,39 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         }
     }
 
-    // Cache lookup. Build a CacheKey from model + sampling params + scan_text.
+    if is_stream {
+        // Handed over as it arrives, so it does not go through the cache.
+        let work = AnswerWork {
+            filters: ctx.filters.look_at_answers().then(|| ctx.filters.clone()),
+            bill: ctx
+                .budget
+                .clone()
+                .map(|gate| filters::Bill::new(gate, model, prompt_tokens_est as usize)),
+        };
+        let mut resp =
+            forward_core_streamable(&ctx.proxy, &parts, body_bytes, outbound_hops, Some(work))
+                .await;
+        write_audit(
+            &ctx,
+            &request_id,
+            &client_ip,
+            session_id.as_deref(),
+            Some(model),
+            resp.status().as_u16(),
+            start.elapsed().as_millis() as u64,
+            &prompt_hash,
+            prompt_tokens_est,
+            audit::AuditOutcome::Streamed,
+        );
+        if let Ok(v) = axum::http::HeaderValue::from_str(&request_id) {
+            resp.headers_mut().insert(X_REQUEST_ID, v);
+        }
+        tag(&mut resp);
+        return resp;
+    }
+
+    // Cache lookup. The key has the whole request: two that differ in what a
+    // tool answered, or in the tools they offer, are two requests.
     let temperature = json
         .get("temperature")
         .and_then(|v| v.as_f64())
@@ -3279,7 +3285,8 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         .and_then(|v| v.as_u64())
         .map(|n| n as u32)
         .unwrap_or(0);
-    let cache_key = cache::CacheKey::new(model, temperature, max_tokens, &scan_text);
+    let whole = format!("{} {json}", parts.uri.path());
+    let cache_key = cache::CacheKey::new(model, temperature, max_tokens, &whole);
 
     let respect_no_cache = parts
         .headers
@@ -3304,9 +3311,14 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
                     audit::AuditOutcome::CacheHit,
                 );
                 // Cache hits are served by this proxy node, not an upstream.
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                );
                 let mut resp = build_response(
                     StatusCode::from_u16(hit.status).unwrap_or(StatusCode::OK),
-                    axum::http::HeaderMap::new(),
+                    headers,
                     hit.body,
                     &request_id,
                     Some("HIT"),
@@ -3320,7 +3332,7 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
     // Forward to backend. This path runs the output guard pipeline
     // (PII / toxicity / faithfulness) over the response body, so we
     // must buffer fully — `forward_core` (not the streamable variant).
-    let (status, headers, resp_body, backend_addr) =
+    let (status, mut headers, mut resp_body, backend_addr) =
         match forward_core(&ctx.proxy, &parts, body_bytes, outbound_hops).await {
             Ok(t) => t,
             // forward_core already attached x-mesh-served-by on Err.
@@ -3351,20 +3363,21 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    // Parse response body to run output pipeline and extract usage.
-    let (output_text, usage_in, usage_out) = extract_response_text_and_usage(&resp_body);
+    // What it cost, before the filters touch it. An error costs nothing.
+    if let Some(gate) = ctx.budget.clone().filter(|_| status.is_success()) {
+        filters::Bill::new(gate, model, prompt_tokens_est as usize).add(&resp_body);
+    }
 
-    // Output pipeline check. When the pipeline blocks, we return 503 and never
-    // reach the cache-store branch, so no `pii_free=false` flag needs to be
-    // propagated.
-    let pii_free = true;
+    // Filters of the answer. One that they refuse never reaches the cache.
     {
-        let mut pipeline = ctx.pipeline.lock();
-        let result = pipeline.check_output(&output_text);
-        if !result.passed {
-            let reason = result
-                .blocked_by
-                .unwrap_or_else(|| "output_guard".to_string());
+        let checked = if ctx.filters.look_at_answers() && is_encoded(&headers) {
+            Err("compressed".to_string())
+        } else {
+            ctx.filters.check_output(&mut resp_body)
+        };
+        headers.remove(header::CONTENT_LENGTH);
+        headers.remove(header::TRANSFER_ENCODING);
+        if let Err(reason) = checked {
             write_audit(
                 &ctx,
                 &request_id,
@@ -3386,19 +3399,14 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
         }
     }
 
-    // Update budget with actual usage.
-    if let Some(ref gate) = ctx.budget {
-        gate.post_response(model, usage_in, usage_out);
-    }
-
-    // Store in cache (only if everything looks clean).
-    if !respect_no_cache && pii_free {
+    // Store in cache: only an answer, and not of a request with personal data.
+    if !respect_no_cache && status.is_success() && !upstream_was_streaming {
         if let Some(ref c) = ctx.cache {
             let entry = cache::CachedResponse {
                 body: resp_body.clone(),
                 status: status.as_u16(),
                 stored_at: std::time::Instant::now(),
-                pii_free: true,
+                pii_free: !seen.has_pii,
             };
             c.put(cache_key, entry);
         }
@@ -3422,7 +3430,16 @@ async fn gateway_chat_handler(State(ctx): State<GatewayContext>, req: Request) -
     if upstream_was_streaming {
         inject_streaming_disabled(&mut resp, "output-guard-active");
     }
+    tag(&mut resp);
     resp
+}
+
+/// Whether the body comes compressed, so that its text cannot be seen.
+#[cfg(feature = "security")]
+fn is_encoded(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|how| !how.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 // --- V78 / WS-2 helpers ----------------------------------------------------
@@ -3582,9 +3599,8 @@ async fn forward_core(
 
 /// V150: like [`forward_core`] but builds a `Response` directly,
 /// streaming the body when the upstream content-type is
-/// `text/event-stream` or `application/x-ndjson`. Used by passthrough
-/// callers that don't need to inspect the response body (no output
-/// guards on this path).
+/// `text/event-stream` or `application/x-ndjson`, and doing `work` on it,
+/// whether the backend streams it or not.
 ///
 /// On stream-shaped upstream the per-chunk inactivity timeout from
 /// `state.stream_chunk_timeout` applies. On non-stream upstream the
@@ -3598,9 +3614,8 @@ async fn forward_core_streamable(
     parts: &axum::http::request::Parts,
     body_bytes: Vec<u8>,
     outbound_hops: u32,
-    // V160: when `Some`, an SSE-shaped upstream is guarded chunk-by-chunk
-    // by this streaming pipeline instead of passed through unmodified.
-    guards: Option<ai_assistant::guardrail_pipeline::StreamingGuardrailPipeline>,
+    // What to do with the answer besides handing it over. `None`: nothing.
+    work: Option<AnswerWork>,
 ) -> Response {
     let session_id = parts
         .headers
@@ -3718,8 +3733,22 @@ async fn forward_core_streamable(
 
     let status =
         StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    // An error costs nothing.
+    let work = work.map(|work| AnswerWork {
+        bill: work.bill.filter(|_| status.is_success()),
+        ..work
+    });
+    if work.as_ref().is_some_and(|work| work.filters.is_some()) && is_encoded(resp.headers()) {
+        let mut r = output_blocked("compressed");
+        inject_served_by(&mut r, &backend_addr, &state.served_by_config);
+        return r;
+    }
     let mut response_builder = Response::builder().status(status);
     for (name, value) in resp.headers().iter() {
+        // The length is that of what the backend wrote, not of what is left.
+        if work.is_some() && name == header::CONTENT_LENGTH {
+            continue;
+        }
         if let (Ok(hn), Ok(hv)) = (
             axum::http::HeaderName::from_bytes(name.as_ref()),
             axum::http::HeaderValue::from_bytes(value.as_bytes()),
@@ -3730,14 +3759,12 @@ async fn forward_core_streamable(
 
     // V150/V160: stream-or-buffer decision based on upstream content-type.
     let mut out = if upstream_is_streaming(resp.headers()) {
-        // V160: guard the SSE stream chunk-by-chunk when a streaming
-        // pipeline was supplied; otherwise plain V150 passthrough.
-        let body = match guards {
-            Some(pipeline) => streaming_body_with_guards(
+        let body = match work {
+            Some(work) => streaming_body_with_work(
                 resp,
                 state.stream_chunk_timeout,
                 state.metrics.clone(),
-                pipeline,
+                work,
             ),
             None => streaming_body_with_chunk_timeout(
                 resp,
@@ -3755,16 +3782,30 @@ async fn forward_core_streamable(
         })
     } else {
         match resp.bytes().await {
-            Ok(bytes) => response_builder
-                .body(Body::from(bytes))
-                .unwrap_or_else(|_| {
-                    openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        OpenAiErrorKind::Server,
-                        "Internal error",
-                        None,
-                    )
-                }),
+            Ok(bytes) => {
+                // It was asked to stream and it did not: the same is done with it.
+                let mut bytes = bytes.to_vec();
+                if let Some(AnswerWork { filters, bill }) = work {
+                    if let Some(mut bill) = bill {
+                        bill.add(&bytes);
+                    }
+                    if let Some(Err(reason)) = filters.map(|f| f.check_output(&mut bytes)) {
+                        let mut r = output_blocked(&reason);
+                        inject_served_by(&mut r, &backend_addr, &state.served_by_config);
+                        return r;
+                    }
+                }
+                response_builder
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| {
+                        openai_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            OpenAiErrorKind::Server,
+                            "Internal error",
+                            None,
+                        )
+                    })
+            }
             Err(e) => {
                 let mut r = openai_error(
                     StatusCode::BAD_GATEWAY,
@@ -3903,68 +3944,31 @@ fn build_response(
         .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal error").into_response())
 }
 
-/// Extract the scan text from a chat/completions JSON body: concatenates
-/// `messages[].content` for roles in {user, system}.
+/// What the user and the system prompt say in a chat, or the prompt of a
+/// completion. The filters look at more than this: see [`filters`].
 #[cfg(feature = "security")]
 fn extract_scan_text(json: &serde_json::Value) -> String {
     let mut out = String::new();
     if let Some(messages) = json.get("messages").and_then(|v| v.as_array()) {
         for m in messages {
             let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role == "user" || role == "system" {
-                if let Some(content) = m.get("content").and_then(|v| v.as_str()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    out.push_str(content);
+            if !matches!(role, "user" | "system" | "developer") {
+                continue;
+            }
+            let content = m.get("content");
+            let parts = content.and_then(|v| v.as_array()).into_iter().flatten();
+            let parts = parts.filter_map(|part| part.get("text"));
+            for text in content.into_iter().chain(parts).filter_map(|v| v.as_str()) {
+                if !out.is_empty() {
+                    out.push('\n');
                 }
+                out.push_str(text);
             }
         }
     } else if let Some(prompt) = json.get("prompt").and_then(|v| v.as_str()) {
         out.push_str(prompt);
     }
     out
-}
-
-/// Extract `choices[].message.content` text for output pipeline scan, plus
-/// `usage.prompt_tokens` and `usage.completion_tokens` for budget updates.
-#[cfg(feature = "security")]
-fn extract_response_text_and_usage(body: &[u8]) -> (String, usize, usize) {
-    let json: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return (String::new(), 0, 0),
-    };
-    let mut out = String::new();
-    if let Some(choices) = json.get("choices").and_then(|v| v.as_array()) {
-        for c in choices {
-            if let Some(txt) = c
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|v| v.as_str())
-            {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(txt);
-            } else if let Some(txt) = c.get("text").and_then(|v| v.as_str()) {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(txt);
-            }
-        }
-    }
-    let usage_in = json
-        .get("usage")
-        .and_then(|u| u.get("prompt_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    let usage_out = json
-        .get("usage")
-        .and_then(|u| u.get("completion_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
-    (out, usage_in, usage_out)
 }
 
 /// Pick the rate-limit bucket key: the API key, if the client proved it knows
@@ -5103,6 +5107,22 @@ mod tests {
 
     #[cfg(feature = "security")]
     #[test]
+    fn a_burst_is_a_limit_of_its_own() {
+        use super::rate_limit::KeyRateLimiter;
+        let rl = KeyRateLimiter::new(60, 60).with_burst(Some(2));
+        assert!(rl.try_acquire("alice").is_ok());
+        assert!(rl.try_acquire("alice").is_ok());
+        let wait = rl.try_acquire("alice").expect_err("the third at once");
+        assert!(wait <= Duration::from_secs(1), "one each second: {wait:?}");
+        assert!(rl.try_acquire("bob").is_ok());
+        // The minute still counts.
+        let rl = KeyRateLimiter::new(60, 2).with_burst(Some(9));
+        assert!(rl.try_acquire("alice").is_ok() && rl.try_acquire("alice").is_ok());
+        assert!(rl.try_acquire("alice").is_err());
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
     fn test_rate_limiter_independent_keys() {
         use super::rate_limit::KeyRateLimiter;
         let rl = KeyRateLimiter::new(60, 1);
@@ -5409,40 +5429,6 @@ mod tests {
         let body = serde_json::json!({ "prompt": "legacy completion prompt" });
         let text = extract_scan_text(&body);
         assert_eq!(text, "legacy completion prompt");
-    }
-
-    #[cfg(feature = "security")]
-    #[test]
-    fn test_extract_response_text_and_usage_chat() {
-        let body = br#"{
-            "choices": [{"message": {"content": "hi there"}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
-        }"#;
-        let (text, tin, tout) = extract_response_text_and_usage(body);
-        assert_eq!(text, "hi there");
-        assert_eq!(tin, 10);
-        assert_eq!(tout, 5);
-    }
-
-    #[cfg(feature = "security")]
-    #[test]
-    fn test_extract_response_text_and_usage_legacy_completion() {
-        let body = br#"{
-            "choices": [{"text": "classic completion"}]
-        }"#;
-        let (text, tin, tout) = extract_response_text_and_usage(body);
-        assert_eq!(text, "classic completion");
-        assert_eq!(tin, 0);
-        assert_eq!(tout, 0);
-    }
-
-    #[cfg(feature = "security")]
-    #[test]
-    fn test_extract_response_text_and_usage_invalid_json() {
-        let (text, tin, tout) = extract_response_text_and_usage(b"not json");
-        assert_eq!(text, "");
-        assert_eq!(tin, 0);
-        assert_eq!(tout, 0);
     }
 
     #[cfg(feature = "security")]
@@ -7663,30 +7649,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn test_extract_sse_delta_content_parses_deltas() {
-            let frame = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
-            assert_eq!(extract_sse_delta_content(frame), "hello ");
-            // Role announcement / [DONE] / keep-alive yield empty.
-            assert_eq!(extract_sse_delta_content(b"data: [DONE]\n\n"), "");
-            assert_eq!(
-                extract_sse_delta_content(
-                    b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n"
-                ),
-                ""
-            );
-        }
-
-        #[test]
-        fn test_build_streaming_pipeline_toggles() {
-            // No output guards → None.
-            assert!(build_streaming_pipeline(&MiddlewareSection::default()).is_none());
-            // Any output guard on → Some.
-            let mut m = MiddlewareSection::default();
-            m.enable_attack_filter = true;
-            assert!(build_streaming_pipeline(&m).is_some());
-        }
-
         /// V160: a streaming chat response carrying a blocked pattern is
         /// terminated mid-flight — the post-trigger secret never reaches
         /// the client, and the block metric advances.
@@ -7815,6 +7777,190 @@ mod tests {
                     resp.headers().get("x-streaming-disabled").is_none(),
                     "JSON chat response must not advertise x-streaming-disabled"
                 );
+            });
+        }
+
+        fn answers(kind: &'static str, body: &'static str) -> AxumResponse {
+            AxumResponse::builder()
+                .status(200)
+                .header("content-type", kind)
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        /// Ask a gateway with the given options, over a backend that always
+        /// answers the same. Gives the status, the text and how many requests
+        /// reached the backend.
+        fn ask(
+            options: &str,
+            answer: (&'static str, &'static str),
+            body: &str,
+        ) -> (u16, String, usize) {
+            rt().block_on(async {
+                let (addr, counter, _shutdown) =
+                    spawn_mock_backend_counting(move || answers(answer.0, answer.1)).await;
+                let mw: MiddlewareSection = toml::from_str(options).unwrap();
+                let ctx =
+                    build_gateway_context(make_state(&addr, None), &mw, &AuditSection::default())
+                        .unwrap();
+                let resp = build_gateway_router(ctx)
+                    .oneshot(chat_req(body.to_string()))
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let text = String::from_utf8(read_body_bytes(resp).await).unwrap();
+                (status, text, counter.load(StdOrdering::SeqCst))
+            })
+        }
+
+        const JSON: &str = "application/json";
+        const EVENTS: &str = "text/event-stream";
+        const EMAIL: &str = r#"{"choices":[{"message":{"content":"write to ana@example.com"}}]}"#;
+        const EMAIL_EVENT: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"write to ana@example.com\"}}]}\r\n\r\n";
+
+        #[test]
+        fn a_request_that_streams_goes_through_the_same_filters() {
+            let ask_email =
+                r#"{"stream":true,"messages":[{"role":"user","content":"ana@example.com"}]}"#;
+            let (status, _, reached) =
+                ask("enable_pii_input = true", (EVENTS, EMAIL_EVENT), ask_email);
+            assert_eq!((status, reached), (403, 0), "it does not reach the model");
+        }
+
+        #[test]
+        fn an_answer_is_filtered_whichever_way_it_comes() {
+            let ask_whole = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+            let ask_stream = r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+            let redact = "enable_pii_output = true\npii_output_strategy = 'redact'";
+            for (request, answer) in [
+                (ask_whole, (JSON, EMAIL)),
+                (ask_whole, (EVENTS, EMAIL_EVENT)),
+                (ask_stream, (JSON, EMAIL)),
+                (ask_stream, (EVENTS, EMAIL_EVENT)),
+            ] {
+                let (_, text, _) = ask("", answer, request);
+                assert!(text.contains("ana@example.com"), "without filters: {text}");
+                let (_, text, _) = ask("enable_pii_output = true", answer, request);
+                assert!(
+                    !text.contains("ana@") && text.contains("pii"),
+                    "refused: {text}"
+                );
+                let (status, text, _) = ask(redact, answer, request);
+                assert_eq!(status, 200);
+                assert!(!text.contains("ana@") && text.contains("[EMAIL]"), "{text}");
+            }
+        }
+
+        #[test]
+        fn two_requests_that_differ_in_a_tool_answer_do_not_share_the_cached_one() {
+            rt().block_on(async {
+                let (addr, counter, _shutdown) =
+                    spawn_mock_backend_counting(chat_ok_response).await;
+                let mut mw = MiddlewareSection::default();
+                mw.enable_cache = true;
+                let ctx =
+                    build_gateway_context(make_state(&addr, None), &mw, &AuditSection::default())
+                        .unwrap();
+                let router = build_gateway_router(ctx);
+                for (tool, reached) in [("20 degrees", 1), ("5 degrees", 2), ("20 degrees", 2)] {
+                    let body = serde_json::json!({"model": "m", "messages": [
+                        {"role": "user", "content": "is it cold?"},
+                        {"role": "tool", "content": tool},
+                    ]});
+                    let resp = router
+                        .clone()
+                        .oneshot(chat_req(body.to_string()))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.headers()["content-type"], "application/json");
+                    assert_eq!(counter.load(StdOrdering::SeqCst), reached, "{tool}");
+                }
+            });
+        }
+
+        #[test]
+        fn an_error_of_the_backend_is_not_cached() {
+            rt().block_on(async {
+                let (addr, counter, _shutdown) = spawn_mock_backend_counting(|| {
+                    AxumResponse::builder()
+                        .status(500)
+                        .body(Body::from("{}"))
+                        .unwrap()
+                })
+                .await;
+                let mut mw = MiddlewareSection::default();
+                mw.enable_cache = true;
+                let ctx =
+                    build_gateway_context(make_state(&addr, None), &mw, &AuditSection::default())
+                        .unwrap();
+                let router = build_gateway_router(ctx);
+                for _ in 0..2 {
+                    let resp = router
+                        .clone()
+                        .oneshot(chat_req(chat_body("hi")))
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), 500);
+                }
+                assert_eq!(counter.load(StdOrdering::SeqCst), 2);
+            });
+        }
+
+        #[test]
+        fn a_streamed_answer_is_charged_too() {
+            rt().block_on(async {
+                let (addr, _shutdown) = spawn_mock_backend(sse_responder(8, 0)).await;
+                let options = "enable_budget = true\nmonthly_budget_usd = 1.0\n\
+                    [model_prices]\n\"m\" = { input = 0.0, output = 100000.0 }\n";
+                let mw: MiddlewareSection = toml::from_str(options).unwrap();
+                let ctx =
+                    build_gateway_context(make_state(&addr, None), &mw, &AuditSection::default())
+                        .unwrap();
+                let router = build_gateway_router(ctx);
+                let body =
+                    r#"{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+                let first = router.clone().oneshot(chat_req(body.into())).await.unwrap();
+                assert_eq!(first.status(), 200);
+                read_body_bytes(first).await;
+                // 56 characters are 14 tokens: 1.40 of the 1.00 there was.
+                let second = router.oneshot(chat_req(body.into())).await.unwrap();
+                assert_eq!(second.status(), 429);
+            });
+        }
+
+        #[test]
+        fn a_route_that_nobody_looks_at_is_refused_while_there_are_filters() {
+            rt().block_on(async {
+                let (addr, counter, _shutdown) =
+                    spawn_mock_backend_counting(chat_ok_response).await;
+                for (options, method, status, reached) in [
+                    ("enable_pii_input = true", "POST", 403, 0),
+                    ("enable_pii_input = true", "GET", 200, 1),
+                    ("enable_cache = true", "POST", 200, 2),
+                    (
+                        "enable_pii_input = true\nallow_unfiltered_routes = true",
+                        "POST",
+                        200,
+                        3,
+                    ),
+                ] {
+                    let mw: MiddlewareSection = toml::from_str(options).unwrap();
+                    let ctx = build_gateway_context(
+                        make_state(&addr, None),
+                        &mw,
+                        &AuditSection::default(),
+                    )
+                    .unwrap();
+                    let req = axum::http::Request::builder()
+                        .method(method)
+                        .uri("/v1/chat/completions/")
+                        .body(Body::from("{}"))
+                        .unwrap();
+                    let resp = build_gateway_router(ctx).oneshot(req).await.unwrap();
+                    assert_eq!(resp.status().as_u16(), status, "{options} {method}");
+                    assert_eq!(counter.load(StdOrdering::SeqCst), reached);
+                }
             });
         }
 

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v564 (2026-12-31) - V680: `ai_proxy --enable-pii-redaction` bloqueaba en vez de tachar (0.2.647)
+
+Ademas, activar la entrada o la salida activaba las dos, cinco campos de la configuracion no hacian nada, y una peticion con `stream: true` se saltaba los filtros de entrada, el presupuesto y la cache.
+
+### Que cambia
+
+- Tachar tacha y bloquear bloquea, cada uno en su sentido.
+- Todas las peticiones pasan por lo mismo, tambien en streaming.
+- Una ruta que los filtros no entienden se rechaza en vez de pasar sin mirar.
+
+**Verificacion:** 17 mutaciones (`ai_proxy_filters`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v563 (2026-12-31) - V679: la documentacion daba cifras sin medir y ordenes que no existen (0.2.646)
 
 Los tiempos y tamanos de `BENCHMARKS.md` no salian de ninguna medida.

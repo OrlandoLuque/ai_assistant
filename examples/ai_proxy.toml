@@ -47,21 +47,29 @@ weight = 1
 enable_rate_limit = true
 rate_limit_rpm = 60          # requests per minute per bucket (the API key, or the client address)
 # trust_proxy = true          # only behind a proxy of yours: the client address is the last one in X-Forwarded-For
-rate_limit_burst = 10        # allowed initial burst within the window
+rate_limit_burst = 10        # most requests at once; after that, one per second with 60 per minute
+
+# The filters look at chats, completions and embeddings, streamed or not, and
+# the budget charges them. While any of the two is on, a POST to another route is
+# refused with a 403. This lets those through without being looked at:
+# allow_unfiltered_routes = true
 
 # --- PII pre-filter (input side) ---
 enable_pii_input = true
-pii_input_strategy = "redact"  # "redact" | "block" | "tag"
+# "block" (the default) refuses the request, "redact" puts a mark such as
+# [EMAIL] in its place, and "tag" lets it through with `x-pii-detected: input`.
+pii_input_strategy = "redact"
 pii_sensitivity = "medium"     # "low" | "medium" | "high"
 
 # --- PII post-filter (output side) ---
 enable_pii_output = true
+# "block" (the default) or "redact". A streamed answer goes sentence by sentence.
 pii_output_strategy = "redact"
 
-# --- Toxicity filter (semantic) ---
+# --- Toxicity filter (by words) ---
 enable_toxicity_input = true
 enable_toxicity_output = true
-toxicity_threshold = 0.7
+toxicity_threshold = 0.7     # refused from this score up, above 0 and up to 1
 
 # --- Prompt-injection / attack pattern guard ---
 enable_attack_filter = true
@@ -75,7 +83,8 @@ per_request_limit_usd = 0.50
 # million tokens: zero for a local model, "*" for every model not listed.
 # model_prices = { "llama3.2" = { input = 0.0, output = 0.0 }, "*" = { input = 3.0, output = 15.0 } }
 
-# --- Response cache (LRU, skipped for requests containing PII) ---
+# --- Response cache (the oldest goes first; not for streamed answers, nor for
+# requests that "tag" lets through with personal data) ---
 enable_cache = true
 cache_max_entries = 10_000
 cache_ttl_secs = 3600
