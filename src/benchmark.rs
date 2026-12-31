@@ -24,7 +24,10 @@ pub struct BenchmarkConfig {
     pub timeout_ms: u64,
     /// Record individual timings
     pub record_individual: bool,
-    /// Include memory measurements
+    /// Leave in the metadata of the result the memory that the process has in RAM
+    /// before and after the iterations: `memory_before_bytes`, `memory_after_bytes`.
+    /// It needs the feature `hardware-detection`; without it there is a
+    /// `memory_not_measured` that says so.
     pub measure_memory: bool,
 }
 
@@ -266,6 +269,22 @@ impl BenchmarkRunner {
         Self { config }
     }
 
+    fn note_memory(&self, result: &mut BenchmarkResult, when: &str) {
+        if !self.config.measure_memory {
+            return;
+        }
+        #[cfg(feature = "hardware-detection")]
+        let measured = crate::hardware_info::process_memory_bytes()
+            .ok_or("the system does not say the memory of the process");
+        #[cfg(not(feature = "hardware-detection"))]
+        let measured = Err::<u64, _>("it needs the feature hardware-detection");
+        let (key, value) = match measured {
+            Ok(bytes) => (format!("memory_{when}_bytes"), bytes.to_string()),
+            Err(why) => ("memory_not_measured".to_string(), why.to_string()),
+        };
+        result.metadata.insert(key, value);
+    }
+
     /// Run a benchmark
     pub fn run<F>(&self, name: &str, description: &str, mut f: F) -> BenchmarkResult
     where
@@ -278,6 +297,8 @@ impl BenchmarkRunner {
         for _ in 0..self.config.warmup_iterations {
             let _ = f();
         }
+
+        self.note_memory(&mut result, "before");
 
         // Actual runs
         for _ in 0..self.config.iterations {
@@ -301,6 +322,7 @@ impl BenchmarkRunner {
         }
 
         // Calculate stats
+        self.note_memory(&mut result, "after");
         result.stats = BenchmarkStats::from_durations(&durations);
         result.stats.success_rate =
             (self.config.iterations - result.errors) as f64 / self.config.iterations as f64;
@@ -329,6 +351,8 @@ impl BenchmarkRunner {
             let _ = f(data);
         }
 
+        self.note_memory(&mut result, "before");
+
         // Actual runs
         for _ in 0..self.config.iterations {
             let data = setup();
@@ -352,6 +376,7 @@ impl BenchmarkRunner {
             }
         }
 
+        self.note_memory(&mut result, "after");
         result.stats = BenchmarkStats::from_durations(&durations);
         result.stats.success_rate =
             (self.config.iterations - result.errors) as f64 / self.config.iterations as f64;
@@ -692,5 +717,29 @@ mod tests {
         assert!((stats.min_ms - 10.0).abs() < 0.1);
         assert!((stats.max_ms - 50.0).abs() < 0.1);
         assert_eq!(stats.success_rate, 1.0);
+    }
+
+    #[test]
+    fn the_memory_is_measured_or_it_is_said_that_it_is_not() {
+        let run = |measure: bool| {
+            let config = BenchmarkConfig::default()
+                .with_iterations(1)
+                .with_measure_memory(measure);
+            BenchmarkRunner::new(config)
+                .run("m", "", || Ok(()))
+                .metadata
+        };
+        assert!(run(false).is_empty());
+        let measured = run(true);
+        if cfg!(feature = "hardware-detection") {
+            for when in ["memory_before_bytes", "memory_after_bytes"] {
+                assert!(
+                    measured[when].parse::<u64>().unwrap() > 100_000,
+                    "{measured:?}"
+                );
+            }
+        } else {
+            assert!(measured["memory_not_measured"].contains("hardware-detection"));
+        }
     }
 }

@@ -315,9 +315,18 @@ pub struct CompactionConfig {
     pub fragmentation_threshold: f32,
     /// Minimum time between compactions (hours)
     pub min_interval_hours: u32,
-    /// Vacuum after compaction
+    /// Rewrite the file without its free pages (`VACUUM`), which is what makes it
+    /// smaller and what takes long. Without it only the search indexes and the
+    /// statistics of the database are optimised.
     pub vacuum_after: bool,
 }
+
+with_setters!(CompactionConfig {
+    with_enabled -> enabled: bool,
+    with_fragmentation_threshold -> fragmentation_threshold: f32,
+    with_min_interval_hours -> min_interval_hours: u32,
+    with_vacuum_after -> vacuum_after: bool,
+});
 
 impl Default for CompactionConfig {
     fn default() -> Self {
@@ -385,20 +394,25 @@ impl DatabaseCompactor {
         // Estimate fragmentation (simplified - actual would query sqlite)
         let fragmentation_before = self.estimate_fragmentation(db_path)?;
 
-        // Open connection and run VACUUM
         let conn = rusqlite::Connection::open(db_path)?;
 
-        // Run VACUUM
-        conn.execute("VACUUM", [])?;
+        // The full text indexes that the database has
+        for table in ["knowledge_fts", "conversation_fts"] {
+            let there = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+            let count: i64 = conn.query_row(there, [table], |r| r.get(0))?;
+            if count > 0 {
+                let optimize = format!("INSERT INTO {table}({table}) VALUES('optimize')");
+                conn.execute(&optimize, [])?;
+            }
+        }
 
-        // Run ANALYZE for query optimization
+        // For query optimization
         conn.execute("ANALYZE", [])?;
 
-        // Optionally optimize FTS tables
-        let _ = conn.execute(
-            "INSERT INTO knowledge_fts(knowledge_fts) VALUES('optimize')",
-            [],
-        );
+        // The last one: what goes before leaves free pages
+        if self.config.vacuum_after {
+            conn.execute("VACUUM", [])?;
+        }
 
         conn.close().map_err(|(_, e)| e)?;
 
@@ -489,9 +503,11 @@ pub struct MigrationConfig {
     pub min_messages: usize,
     /// Maximum age for sessions to migrate (days)
     pub max_age_days: u32,
-    /// Delete original sessions after migration
+    /// Delete the sessions that have been migrated whole. It needs the store where
+    /// they are: [`SessionMigrator::migrate_store`].
     pub delete_after_migration: bool,
-    /// Index conversations for RAG search
+    /// Index conversations for RAG search. The database always does it: with `false`
+    /// nothing is migrated and the result has an error that says so.
     pub index_for_search: bool,
 }
 
@@ -516,6 +532,7 @@ impl Default for MigrationConfig {
 /// Result of migration
 #[derive(Debug, Clone)]
 pub struct MigrationResult {
+    /// Sessions with all their messages in the database
     pub sessions_migrated: usize,
     pub messages_migrated: usize,
     pub sessions_skipped: usize,
@@ -533,7 +550,11 @@ impl SessionMigrator {
         Self { config }
     }
 
-    /// Migrate sessions from JSON store to RAG database
+    /// Migrate sessions from JSON store to RAG database.
+    ///
+    /// With `delete_after_migration` nothing is migrated and the result has an error:
+    /// they can only be deleted from their store, with
+    /// [`migrate_store`](Self::migrate_store).
     #[cfg(feature = "rag")]
     pub fn migrate_sessions(
         &self,
@@ -541,6 +562,55 @@ impl SessionMigrator {
         rag_db: &crate::rag::RagDb,
         user_id: &str,
     ) -> MigrationResult {
+        if self.config.delete_after_migration {
+            return Self::refused("delete_after_migration needs migrate_store");
+        }
+        self.migrate(sessions, rag_db, user_id).0
+    }
+
+    /// Migrate the sessions of a store to the RAG database and, with
+    /// `delete_after_migration`, take away from the store the ones that have been
+    /// migrated whole. Saving the store is yours.
+    #[cfg(feature = "rag")]
+    pub fn migrate_store(
+        &self,
+        store: &mut crate::session::ChatSessionStore,
+        rag_db: &crate::rag::RagDb,
+        user_id: &str,
+    ) -> MigrationResult {
+        let (result, whole) = self.migrate(&store.sessions, rag_db, user_id);
+        if self.config.delete_after_migration {
+            for id in &whole {
+                store.delete_session(id);
+            }
+        }
+        result
+    }
+
+    #[cfg(feature = "rag")]
+    fn refused(why: &str) -> MigrationResult {
+        MigrationResult {
+            sessions_migrated: 0,
+            messages_migrated: 0,
+            sessions_skipped: 0,
+            errors: vec![why.to_string()],
+        }
+    }
+
+    /// What has been done and the sessions that have all their messages in the
+    /// database.
+    #[cfg(feature = "rag")]
+    fn migrate(
+        &self,
+        sessions: &[crate::session::ChatSession],
+        rag_db: &crate::rag::RagDb,
+        user_id: &str,
+    ) -> (MigrationResult, Vec<String>) {
+        if !self.config.index_for_search {
+            let why = "the database indexes every conversation: index_for_search cannot be false";
+            return (Self::refused(why), Vec::new());
+        }
+        let mut whole = Vec::new();
         let mut result = MigrationResult {
             sessions_migrated: 0,
             messages_migrated: 0,
@@ -564,6 +634,7 @@ impl SessionMigrator {
                 continue;
             }
 
+            let errors_before = result.errors.len();
             // Migrate messages
             for msg in &session.messages {
                 match rag_db.store_message(user_id, &session.id, msg, false) {
@@ -579,10 +650,13 @@ impl SessionMigrator {
                 }
             }
 
-            result.sessions_migrated += 1;
+            if result.errors.len() == errors_before {
+                result.sessions_migrated += 1;
+                whole.push(session.id.clone());
+            }
         }
 
-        result
+        (result, whole)
     }
 
     /// Check which sessions are eligible for migration
@@ -1724,5 +1798,74 @@ mod tests {
             missing_info.is_none(),
             "entry info should be None for missing key"
         );
+    }
+
+    #[cfg(feature = "rag")]
+    #[test]
+    fn a_session_leaves_its_store_when_it_is_in_the_database() {
+        use crate::messages::ChatMessage;
+        use crate::session::{ChatSession, ChatSessionStore};
+        let dir = tempdir().unwrap();
+        let db = crate::rag::RagDb::open(&dir.path().join("a.db")).unwrap();
+        let store = || {
+            let mut store = ChatSessionStore::new();
+            for (id, messages) in [("long", 2), ("short", 1)] {
+                let mut session = ChatSession::new(id);
+                session.id = id.to_string();
+                session.messages = vec![ChatMessage::user("zebra"); messages];
+                store.save_session(session);
+            }
+            store
+        };
+        let config = MigrationConfig::default().with_min_messages(2);
+        let there = |s: &ChatSessionStore| s.find_session("long").is_some();
+
+        let mut kept = store();
+        let migrator = SessionMigrator::new(config.clone());
+        assert_eq!(
+            migrator
+                .migrate_store(&mut kept, &db, "u")
+                .sessions_migrated,
+            1
+        );
+        assert!(there(&kept));
+
+        let config = config.with_delete_after_migration(true);
+        let migrator = SessionMigrator::new(config.clone());
+        let refused = migrator.migrate_sessions(&store().sessions, &db, "u");
+        assert_eq!((refused.sessions_migrated, refused.errors.len()), (0, 1));
+        let mut moved = store();
+        assert_eq!(
+            migrator
+                .migrate_store(&mut moved, &db, "u")
+                .messages_migrated,
+            2
+        );
+        assert!(!there(&moved) && moved.find_session("short").is_some());
+
+        let mut kept = store();
+        let migrator = SessionMigrator::new(config.with_index_for_search(false));
+        let result = migrator.migrate_store(&mut kept, &db, "u");
+        assert_eq!((result.sessions_migrated, result.errors.len()), (0, 1));
+        assert!(there(&kept));
+    }
+
+    #[cfg(feature = "rag")]
+    #[test]
+    fn the_file_shrinks_only_if_it_is_vacuumed() {
+        let dir = tempdir().unwrap();
+        for vacuum in [true, false] {
+            let path = dir.path().join(format!("{vacuum}.db"));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE t(x); CREATE VIRTUAL TABLE conversation_fts USING fts5(content);
+                 INSERT INTO t VALUES (randomblob(400000)); DELETE FROM t;",
+            )
+            .unwrap();
+            drop(db);
+            let config = CompactionConfig::default().with_vacuum_after(vacuum);
+            let result = DatabaseCompactor::new(config).compact(&path).unwrap();
+            assert_eq!(result.space_saved > 300_000, vacuum, "{result:?}");
+        }
     }
 }

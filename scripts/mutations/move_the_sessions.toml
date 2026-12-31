@@ -1,0 +1,24 @@
+# Mudar las sesiones hace lo que dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/move_the_sessions.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/benchmark.rs"
+invariant = "la memoria se mide si se pide"
+before = '''if !self.config.measure_memory {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_memory_is_measured"
+
+[[mutation]]
+id = "M2"
+file = "src/persistence.rs"
+invariant = "se compacta si se pide"
+before = '''if self.config.vacuum_after {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_file_shrinks"

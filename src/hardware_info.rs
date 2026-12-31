@@ -386,6 +386,19 @@ pub enum HardwareError {
 #[cfg(feature = "hardware-detection")]
 static CACHE: OnceLock<Arc<HardwareInfo>> = OnceLock::new();
 
+/// The memory that this process has in RAM now, in bytes. `None` if the system does
+/// not say it.
+#[cfg(feature = "hardware-detection")]
+pub fn process_memory_bytes() -> Option<u64> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let own = sysinfo::get_current_pid().ok()?;
+    let mut system = System::new();
+    let what = ProcessRefreshKind::new().with_memory();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[own]), true, what);
+    system.process(own).map(|p| p.memory())
+}
+
 /// Probe the host hardware now, bypassing the cache.
 ///
 /// Each subsection (CPU, RAM, GPUs, OS) is gathered independently — a

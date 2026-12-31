@@ -117,6 +117,9 @@ pub struct IndexChunkMetadata {
     pub section: Option<String>,
     /// Tags for classification and filtering.
     pub tags: Vec<String>,
+    /// What the document says about itself: `title`, `authors`, `language`...
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub document: HashMap<String, String>,
 }
 
 /// Result of an indexing operation.
@@ -179,7 +182,8 @@ pub struct AutoIndexConfig {
     pub default_tags: Vec<String>,
     /// Maximum document size in bytes (documents larger are skipped).
     pub max_document_size: usize,
-    /// Whether to preserve source metadata in chunks.
+    /// Whether a parsed document leaves its title, its authors and the rest of what
+    /// it says about itself in its entry and in each of its chunks.
     pub preserve_metadata: bool,
 }
 
@@ -293,6 +297,17 @@ impl AutoIndexer {
         source: &str,
         content_type: &str,
     ) -> Result<AutoIndexingResult> {
+        self.index_with(content, source, content_type, HashMap::new())
+    }
+
+    /// Index a text of which something more is known: `document`.
+    fn index_with(
+        &mut self,
+        content: &str,
+        source: &str,
+        content_type: &str,
+        document: HashMap<String, String>,
+    ) -> Result<AutoIndexingResult> {
         let start = Instant::now();
 
         if !self.config.force_reindex && !self.needs_reindex(source, content) {
@@ -307,7 +322,10 @@ impl AutoIndexer {
         self.remove_chunks(source)?;
 
         // Chunk the content
-        let chunks = self.chunk_content(content, source, content_type);
+        let mut chunks = self.chunk_content(content, source, content_type);
+        for chunk in &mut chunks {
+            chunk.metadata.document = document.clone();
+        }
         let chunk_count = chunks.len();
 
         // Store the chunks
@@ -332,7 +350,7 @@ impl AutoIndexer {
             chunk_count,
             char_count: content.len(),
             token_count,
-            metadata: HashMap::new(),
+            metadata: document,
         };
 
         self.state.total_chunks = self.state.total_chunks.saturating_sub(
@@ -379,7 +397,33 @@ impl AutoIndexer {
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             }
         };
-        self.index_text(&doc.text, &source, content_type)
+        let document = if self.config.preserve_metadata {
+            Self::known_of(&doc.metadata)
+        } else {
+            HashMap::new()
+        };
+        self.index_with(&doc.text, &source, content_type, document)
+    }
+
+    /// What a document says about itself. Its own keys do not replace the common ones.
+    #[cfg(feature = "documents")]
+    fn known_of(from: &super::document_parsing::DocumentMetadata) -> HashMap<String, String> {
+        let authors = (!from.authors.is_empty()).then(|| from.authors.join(", "));
+        let common = [
+            ("title", from.title.clone()),
+            ("authors", authors),
+            ("language", from.language.clone()),
+            ("date", from.date.clone()),
+            ("description", from.description.clone()),
+            ("publisher", from.publisher.clone()),
+        ];
+        let mut known = from.extra.clone();
+        for (key, value) in common {
+            if let Some(value) = value {
+                known.insert(key.to_string(), value);
+            }
+        }
+        known
     }
 
     /// Index a single file from the filesystem.
@@ -639,6 +683,7 @@ impl AutoIndexer {
                         position,
                         section: None,
                         tags: self.config.default_tags.clone(),
+                        document: HashMap::new(),
                     },
                 }
             })
@@ -1305,6 +1350,41 @@ mod tests {
             let second_start = chunks[1].1;
             // The second chunk should start before the first one ends (overlap region)
             assert!(second_start < first_end);
+        }
+    }
+
+    #[cfg(feature = "documents")]
+    #[test]
+    fn a_document_keeps_what_it_says_about_itself() {
+        use crate::document_parsing::{DocumentFormat, DocumentMetadata};
+        let metadata = DocumentMetadata {
+            title: Some("A title".to_string()),
+            authors: vec!["Ana".to_string(), "Luis".to_string()],
+            ..Default::default()
+        };
+        let text = "Some words of a document.".to_string();
+        let doc = ParsedDocument {
+            char_count: text.len(),
+            word_count: 5,
+            text,
+            metadata,
+            sections: Vec::new(),
+            tables: Vec::new(),
+            format: DocumentFormat::PlainText,
+            source_path: Some("a.txt".to_string()),
+        };
+        for keep in [true, false] {
+            let config = test_config().with_preserve_metadata(keep);
+            let mut indexer = AutoIndexer::new(":memory:", config).unwrap();
+            indexer.index_parsed_document(&doc).unwrap();
+            let entry = indexer.indexed_documents()[0].metadata.clone();
+            let sql = "SELECT metadata_json FROM indexed_chunks LIMIT 1";
+            let json: String = indexer.db.query_row(sql, [], |r| r.get(0)).unwrap();
+            let chunk: IndexChunkMetadata = serde_json::from_str(&json).unwrap();
+            assert_eq!(chunk.document, entry);
+            let authors = entry.get("authors").map(String::as_str);
+            assert_eq!(authors, keep.then_some("Ana, Luis"));
+            assert_eq!(entry.len(), if keep { 2 } else { 0 });
         }
     }
 }

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v625 (2026-12-31) - V741: medir la memoria daba cero y mudar las sesiones no hacia lo que decia (0.2.708)
+
+`measure_memory`, `vacuum_after` y otras se leian y no hacian nada.
+
+### Que cambia
+
+- La memoria se mide, o se dice que en este sistema no se puede.
+- La base se compacta si se pide.
+- `migrate_sessions` rechaza las dos opciones que no puede cumplir; para borrar el origen esta `migrate_store`.
+
+**Verificacion:** 2 mutaciones (`move_the_sessions`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v624 (2026-12-31) - V740: la analitica guardaba lo que se le decia que no guardara (0.2.707)
 
 Los patrones, la calidad y el detalle se recogian siempre, y las tandas de MCP iban una a una.
