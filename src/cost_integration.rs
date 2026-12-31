@@ -288,7 +288,7 @@ impl CostDashboard {
     /// Aggregate cost grouped by model name.
     pub fn cost_by_model(&self) -> HashMap<String, f64> {
         let mut map: HashMap<String, f64> = HashMap::new();
-        for e in &self.entries {
+        for e in self.entries.iter().filter(|e| !e.model.is_empty()) {
             *map.entry(e.model.clone()).or_insert(0.0) += e.cost_usd;
         }
         map
@@ -678,7 +678,8 @@ pub struct CostAwareConfig {
     pub per_request_limit: Option<f64>,
     /// Alert threshold as a fraction of budget (0.0–1.0). Default 0.8.
     pub alert_threshold_pct: f64,
-    /// Whether to track costs broken down by model.
+    /// Whether to track costs broken down by model. Without it the entries that are
+    /// kept do not say their model.
     pub track_by_model: bool,
 }
 
@@ -823,12 +824,17 @@ impl CostMiddleware for DefaultCostMiddleware {
         self.dashboard
             .record(model, input_tokens, output_tokens, RequestType::Chat);
 
-        // Return a clone of the most recently added entry.
-        self.dashboard
+        let entry = self
+            .dashboard
             .entries
-            .last()
-            .expect("just pushed entry via record()")
-            .clone()
+            .last_mut()
+            .expect("just pushed entry via record()");
+        // The one that is returned always says it
+        let whole = entry.clone();
+        if !self.config.track_by_model {
+            entry.model.clear();
+        }
+        whole
     }
 }
 
@@ -1504,5 +1510,17 @@ mod tests {
             "over-limit request should be blocked, got: {:?}",
             decision,
         );
+    }
+
+    #[test]
+    fn the_models_are_told_apart_only_if_the_configuration_says_so() {
+        for by_model in [true, false] {
+            let config = CostAwareConfig::default().with_track_by_model(by_model);
+            let mut middleware = DefaultCostMiddleware::new(config);
+            assert_eq!(middleware.post_response("gpt-4", 1000, 1000).model, "gpt-4");
+            let dashboard = middleware.dashboard();
+            assert!(dashboard.total_cost() > 0.0);
+            assert_eq!(dashboard.cost_by_model().len(), usize::from(by_model));
+        }
     }
 }

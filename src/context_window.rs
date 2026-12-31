@@ -109,6 +109,40 @@ fn compute_sentence_scores(text: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// The sentences and lines of a text with the words that it repeats most, in their
+/// order, as many as fit in `max_tokens`. `None` if not even one fits.
+pub(crate) fn best_sentences(text: &str, max_tokens: usize) -> Option<String> {
+    let mut times: HashMap<String, usize> = HashMap::new();
+    for word in text.split_whitespace() {
+        *times.entry(word.to_lowercase()).or_insert(0) += 1;
+    }
+    let score = |sentence: &str| {
+        let words: Vec<_> = sentence.split_whitespace().collect();
+        let all: usize = words.iter().map(|w| times[&w.to_lowercase()]).sum();
+        all as f64 / words.len().max(1) as f64
+    };
+    let sentences = text.split_inclusive(['.', '!', '?', '\n']);
+    let sentences: Vec<&str> = sentences.filter(|s| !s.trim().is_empty()).collect();
+    let mut by_score: Vec<(usize, f64)> = sentences
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, score(s)))
+        .collect();
+    by_score.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut room = max_tokens;
+    for (i, _) in by_score {
+        let tokens = crate::context::estimate_tokens(sentences[i]);
+        if tokens <= room {
+            room -= tokens;
+            chosen.push(i);
+        }
+    }
+    chosen.sort_unstable();
+    let best: String = chosen.into_iter().map(|i| sentences[i]).collect();
+    (!best.is_empty()).then(|| best.trim().to_string())
+}
+
 /// Context window configuration
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -121,7 +155,8 @@ pub struct ContextWindowConfig {
     pub min_messages: usize,
     /// Strategy for removing messages when over limit
     pub eviction_strategy: EvictionStrategy,
-    /// Whether to keep system message always
+    /// Whether to keep the system message always. Without it, it goes when the window
+    /// is still too full after evicting all the messages that can be evicted.
     pub preserve_system: bool,
 }
 
@@ -264,6 +299,7 @@ impl ContextWindow {
             .saturating_sub(self.config.response_reserve);
 
         while self.total_tokens > max_tokens && self.messages.len() > self.config.min_messages {
+            let before = self.messages.len();
             match self.config.eviction_strategy {
                 EvictionStrategy::OldestFirst => {
                     self.evict_oldest();
@@ -277,6 +313,18 @@ impl ContextWindow {
                 EvictionStrategy::KeepEnds => {
                     self.evict_middle();
                 }
+            }
+            if self.messages.len() >= before {
+                self.evict_oldest();
+            }
+            if self.messages.len() >= before {
+                // All that are left are pinned
+                break;
+            }
+        }
+        if self.total_tokens > max_tokens && !self.config.preserve_system {
+            if let Some(system) = self.system_message.take() {
+                self.total_tokens = self.total_tokens.saturating_sub(system.token_count);
             }
         }
     }
@@ -1165,5 +1213,53 @@ mod tests {
         let text = "This is a test message for verifying unified token estimation.";
         let msg = ContextMessage::new("user", text);
         assert_eq!(msg.token_count, crate::context::estimate_tokens(text));
+    }
+
+    #[test]
+    fn a_window_that_nothing_can_leave_does_not_wait_for_ever() {
+        for strategy in [
+            EvictionStrategy::OldestFirst,
+            EvictionStrategy::LeastImportant,
+            EvictionStrategy::Summarize,
+            EvictionStrategy::KeepEnds,
+        ] {
+            let config = ContextWindowConfig::default()
+                .with_max_tokens(20)
+                .with_response_reserve(0)
+                .with_min_messages(1)
+                .with_eviction_strategy(strategy);
+            let mut pinned = ContextWindow::new(config.clone());
+            let mut free = ContextWindow::new(config);
+            for _ in 0..4 {
+                pinned.add(ContextMessage::new("user", &"word ".repeat(30)).pinned());
+                free.add_user(&"word ".repeat(30));
+            }
+            assert_eq!(pinned.message_count(), 4, "{strategy:?}");
+            assert_eq!(free.message_count(), 1, "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn the_system_message_goes_only_if_it_is_not_preserved() {
+        for preserve in [true, false] {
+            let config = ContextWindowConfig::default()
+                .with_max_tokens(20)
+                .with_response_reserve(0)
+                .with_preserve_system(preserve);
+            let mut window = ContextWindow::new(config);
+            window.set_system(&"rule ".repeat(30));
+            window.add_user("hello");
+            assert_eq!(window.get_messages()[0].role == "system", preserve);
+            assert_eq!(window.token_count() > 20, preserve);
+        }
+    }
+
+    #[test]
+    fn the_best_sentences_are_the_ones_that_fit() {
+        let text = "Rust is safe. A digression about lunch. Rust is fast.";
+        let best = best_sentences(text, 8).unwrap();
+        assert!(best.contains("safe") && best.contains("fast"), "{best}");
+        assert!(!best.contains("lunch"), "{best}");
+        assert_eq!(best_sentences(text, 0), None);
     }
 }

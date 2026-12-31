@@ -167,7 +167,9 @@ pub struct ContextComposerConfig {
     pub overflow_detection: bool,
     /// Thresholds for overflow detection.
     pub overflow_thresholds: OverflowThresholds,
-    /// Whether hybrid compaction (summarise + trim) is enabled.
+    /// Whether what does not fit in the sections that are neither the system prompt
+    /// nor the message of the user leaves its most central sentences, and is cut only
+    /// if not even one fits. Without it, it is cut where its budget ends.
     pub hybrid_compaction: bool,
 }
 
@@ -711,7 +713,15 @@ impl ContextComposer {
             let (final_content, trimmed) = if content_tokens > alloc.allocated_tokens {
                 // Trim to fit: approximate char limit from token allocation
                 let char_limit = alloc.allocated_tokens * 4;
-                let truncated = if char_limit < content.len() {
+                let whole = [ContextSection::SystemPrompt, ContextSection::UserPrompt];
+                let summary = if self.config.hybrid_compaction && !whole.contains(&alloc.section) {
+                    crate::context_window::best_sentences(&content, alloc.allocated_tokens)
+                } else {
+                    None
+                };
+                let truncated = if let Some(summary) = summary {
+                    summary
+                } else if char_limit < content.len() {
                     let mut end = char_limit;
                     // Avoid splitting a multi-byte character
                     while end > 0 && !content.is_char_boundary(end) {
@@ -2444,5 +2454,25 @@ mod tests {
         c.insert("bar".to_string(), 1.0);
         let sim2 = ToolSearchIndex::cosine_similarity(&a, &c);
         assert!((sim2 - 0.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn what_does_not_fit_is_summarised_only_if_the_configuration_says_so() {
+        let chat = format!("{}Rust is fast.", "Rust is safe and fast. ".repeat(40));
+        for hybrid in [true, false] {
+            let mut config = ContextComposer::default_config().with_hybrid_compaction(hybrid);
+            config.total_budget = 200;
+            config.response_reserve = 0;
+            let sections = HashMap::from([(ContextSection::Conversation, chat.clone())]);
+            let composed = ContextComposer::new(config).compose(sections);
+            let section = &composed.sections[0];
+            assert!(section.trimmed);
+            assert_eq!(
+                section.content.ends_with("..."),
+                !hybrid,
+                "{}",
+                section.content
+            );
+        }
     }
 }

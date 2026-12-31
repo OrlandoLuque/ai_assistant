@@ -1,0 +1,33 @@
+# Una ventana en la que nada cabe no se queda dando vueltas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/windows_that_end.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/context_window.rs"
+invariant = "el del sistema se va solo si se dice"
+before = '''self.total_tokens > max_tokens && !self.config.preserve_system'''
+after = '''self.total_tokens > max_tokens'''
+occurrences = 1
+filter = "the_system_message_goes"
+
+[[mutation]]
+id = "M2"
+file = "src/context_composer.rs"
+invariant = "se resume si se dice"
+before = '''self.config.hybrid_compaction && !whole'''
+after = '''!whole'''
+occurrences = 1
+filter = "what_does_not_fit"
+
+[[mutation]]
+id = "M3"
+file = "src/cost_integration.rs"
+invariant = "los modelos aparte, si se dice"
+before = '''if !self.config.track_by_model {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_models_are_told"
