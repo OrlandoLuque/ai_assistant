@@ -6803,7 +6803,34 @@ match client.send_task(&A2AMessage::text(MessageRole::User, "Summarize this: ...
 }
 ```
 
-**The client sends since V546.** Until then `A2AClient` built the JSON-RPC request and nothing sent it, and the example here used calls that did not exist. `call(method, params)` posts to the agent's endpoint; `agent_card`, `send_task`, `get_task` and `cancel_task` are the four methods `A2AServer` answers. A JSON-RPC error is returned as `A2AClientError::Rpc` **whatever the HTTP status**, a non-2xx without one as `Http` with the start of its body, and a response carrying another request's id as `IdMismatch` rather than as the answer. `with_http_client` swaps the transport, which is how it is tested without a network. It is synchronous, and it does not stream or receive push notifications.
+**The client sends since V546.** Until then `A2AClient` built the JSON-RPC request and nothing sent it, and the example here used calls that did not exist. `call(method, params)` posts to the agent's endpoint; `agent_card`, `send_task`, `get_task` and `cancel_task` are the four methods `A2AServer` answers. A JSON-RPC error is returned as `A2AClientError::Rpc` **whatever the HTTP status**, a non-2xx without one as `Http` with the start of its body, and a response carrying another request's id as `IdMismatch` rather than as the answer. `with_http_client` swaps the transport, which is how it is tested without a network. `start_task` returns at once with the task under way, and `wait_for_task` asks for it until it ends. It does not stream.
+
+### Serving an agent
+
+```rust
+use std::sync::Arc;
+use ai_assistant::{A2AMessage, A2AServer, AgentCard, AiServer, MessageRole, ServerConfig};
+
+let card = AgentCard::new("echo", "Says it back", "https://agents.example/a2a");
+let agent = A2AServer::new(
+    card,
+    Box::new(|asked: &A2AMessage| {
+        // Your agent goes here: `asked.parts` has the text, files and data
+        println!("{} parts", asked.parts.len());
+        Ok(A2AMessage::text(MessageRole::Agent, "done"))
+    }),
+);
+// From the first token on, every caller needs one, and only sees its own tasks
+agent.allow_agent_with_token("planner", "<token>")?;
+
+// POST /a2a, and the card at GET /.well-known/agent.json
+let config = ServerConfig::default().with_a2a(Some(Arc::new(agent)));
+let server = AiServer::new(config);
+```
+
+- **Two locks.** The server's own authentication (`ServerConfig::auth`) comes first, for `/a2a` and for the card; add `/.well-known/agent.json` to `AuthConfig::exempt_paths` to publish the card. Then the agent's token, in `X-Agent-Token`, or in `Authorization: Bearer` if that header is absent. Without tokens, `sender_agent` is only what the caller says of itself.
+- **Tasks nobody waits for.** `tasks/send` with `"blocking": false` answers with the task in `Working`, and it goes on, up to 64 at once. `tasks/cancel` marks it as cancelled and throws the answer away; it does not interrupt the agent's function. Tasks are in memory and end with the process.
+- **Push notifications.** `register_push` tells an address when a task changes, with two retries. Callers may ask for it themselves, with `push` in `tasks/send` or with `tasks/pushNotification/set`, only after `accept_push_from_callers(true)`, and only to `https` addresses that are not internal. A public name that resolves to an internal address is not detected, so leave it off if the server can reach something it should not.
 
 **Feature flag**: `a2a`
 

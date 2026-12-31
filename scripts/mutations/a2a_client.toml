@@ -78,10 +78,8 @@ id = "M7"
 file = "src/a2a_protocol.rs"
 filter = "a2a_protocol::tests::an_allowlist_that_could_not_be_locked_cleanly_still_refuses"
 invariant = "si la lista de permitidos no se pudo bloquear limpiamente, se sigue comprobando"
-before = """                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !allowed.is_empty() {"""
-after = """                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !allowed.is_empty() && !self.allowed_agents.is_poisoned() {"""
+before = """            if !allowed.is_empty() && !sender"""
+after = """            if !allowed.is_empty() && !self.allowed_agents.is_poisoned() && !sender"""
 occurrences = 1
 
 # ===========================================================================
@@ -92,7 +90,7 @@ id = "M8"
 file = "src/a2a_protocol.rs"
 filter = "a2a_protocol::tests::a_task_whose_handler_failed_can_be_fetched_from_its_error"
 invariant = "el error de una tarea que fallo dice que tarea fue"
-before = """                        data: Some(failed_task),"""
-after = """                        data: None.or(Some(failed_task)).filter(|_| false),"""
+before = """data: Some(serde_json::json!({ "task_id": id })),"""
+after = """data: Some(serde_json::json!({ "task": id })),"""
 occurrences = 1
 

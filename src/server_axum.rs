@@ -833,6 +833,23 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
         .merge(admin_routes)
         .nest("/api/v1", api_routes);
 
+    // The agent of `ServerConfig::a2a`
+    #[cfg(feature = "a2a")]
+    if let Some(agent) = &config.a2a {
+        let (agent, published) = (Arc::clone(agent), Arc::clone(agent));
+        app = app
+            .route(
+                "/a2a",
+                post(move |headers: axum::http::HeaderMap, body: String| {
+                    a2a_handler(Arc::clone(&agent), headers, body)
+                }),
+            )
+            .route(
+                "/.well-known/agent.json",
+                get(move || std::future::ready(Json(published.published_card()))),
+            );
+    }
+
     // MCP endpoint for Docker container tools (behind containers + tools)
     #[cfg(all(feature = "containers", feature = "tools"))]
     {
@@ -2121,6 +2138,27 @@ async fn admin_unpublish_model(
         .model_registry
         .set_published(&name, crate::config::AiProvider::Ollama, false);
     Json(serde_json::json!({"unpublished": name}))
+}
+
+/// `POST /a2a`: a JSON-RPC request for the agent. The agent may take as long
+/// as it likes to answer, so it does it off the threads of the runtime.
+#[cfg(feature = "a2a")]
+async fn a2a_handler(
+    agent: Arc<crate::a2a_protocol::A2AServer>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    let answer = tokio::task::spawn_blocking(move || {
+        agent.handle_request_from(&body, crate::a2a_protocol::agent_token(&headers))
+    });
+    match answer.await {
+        Ok(answer) => ([(header::CONTENT_TYPE, "application/json")], answer).into_response(),
+        Err(e) => AppError::Internal(e.to_string()).into_response(),
+    }
 }
 
 // ============================================================================

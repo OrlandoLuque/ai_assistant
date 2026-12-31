@@ -1,0 +1,45 @@
+# El servidor A2A pide testigo y no llama a donde no debe.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a2a_server.toml
+
+features = "full,a2a"
+filter = "a2a_protocol"
+
+[[mutation]]
+id = "M1"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol"
+invariant = "cada agente ve lo suyo"
+before = '''            if lock(&self.owners).get(&id).map(String::as_str) != Some(caller) {'''
+after = '''            if lock(&self.owners).get(&id).is_none() && caller.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol"
+invariant = "sin testigo no se entra"
+before = '''        if tokens.is_empty() {
+            return Ok(None);'''
+after = '''        if tokens.is_empty() || token.is_none() {
+            return Ok(None);'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol"
+invariant = "una direccion interna no se acepta"
+before = '''            || crate::ssrf::is_ssrf_blocked_url(url)
+        {'''
+after = '''        {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/a2a_protocol.rs"
+filter = "a2a_protocol"
+invariant = "quien llama solo elige direccion si se abre"
+before = '''        if !self.accepts_push.load(Ordering::Relaxed) {'''
+after = '''        if false && !self.accepts_push.load(Ordering::Relaxed) {'''
+occurrences = 1

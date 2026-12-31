@@ -330,6 +330,12 @@ pub struct ServerConfig {
     /// Only enable when behind a trusted reverse proxy.
     #[serde(default)]
     pub trust_proxy: bool,
+    /// An agent to serve at `POST /a2a`, with its card at
+    /// `GET /.well-known/agent.json`. Both are behind `auth`: to publish the
+    /// card to anyone, add its path to [`AuthConfig::exempt_paths`].
+    #[serde(skip)]
+    #[cfg(feature = "a2a")]
+    pub a2a: Option<Arc<crate::a2a_protocol::A2AServer>>,
 }
 
 with_setters!(ServerConfig {
@@ -350,6 +356,8 @@ with_setters!(ServerConfig {
     with_guardrail_pipeline -> guardrail_pipeline: Option<Arc<Mutex<crate::guardrail_pipeline::GuardrailPipeline>>>,
     with_budget_manager -> budget_manager: Option<Arc<Mutex<crate::cost::BudgetManager>>>,
     with_trust_proxy -> trust_proxy: bool,
+    #[cfg(feature = "a2a")]
+    with_a2a -> a2a: Option<Arc<crate::a2a_protocol::A2AServer>>,
 });
 
 // ── Enrichment sub-config structs ────────────────────────────────────
@@ -1137,6 +1145,8 @@ impl Default for ServerConfig {
             guardrail_pipeline: None,
             budget_manager: None,
             trust_proxy: false,
+            #[cfg(feature = "a2a")]
+            a2a: None,
         }
     }
 }
@@ -2343,7 +2353,7 @@ impl ServerHandle {
 // ============================================================================
 
 /// Constant-time equality comparison to prevent timing attacks on token validation.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -2912,6 +2922,22 @@ fn route_request_with_config(
     metrics: &Arc<ServerMetrics>,
     config: &ServerConfig,
 ) -> (String, String) {
+    #[cfg(feature = "a2a")]
+    if let Some(agent) = &config.a2a {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/a2a") => {
+                let token = crate::a2a_protocol::agent_token(&request.headers);
+                let answer = agent.handle_request_from(&request.body, token);
+                return ("200 OK".to_string(), answer);
+            }
+            ("GET", "/.well-known/agent.json") => {
+                let card = serde_json::to_string(&agent.published_card());
+                return ("200 OK".to_string(), card.unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => handle_health(assistant, metrics),
         ("GET", "/models") => handle_list_models(assistant),
@@ -4518,6 +4544,61 @@ mod tests {
     // ========================================================================
     // Auth tests
     // ========================================================================
+
+    #[cfg(feature = "a2a")]
+    #[test]
+    fn an_agent_is_served_behind_the_authentication_of_the_server() {
+        use crate::a2a_protocol::{
+            A2AClient, A2AClientError, A2AMessage, A2AServer, AgentCard, MessageRole,
+            UNAUTHORIZED_AGENT,
+        };
+        let card = AgentCard::new("echo", "Repeats", "http://localhost/a2a");
+        let agent = Arc::new(A2AServer::new(card, Box::new(|m| Ok(m.clone()))));
+        agent.allow_agent_with_token("ana", "t-ana").unwrap();
+        let auth = AuthConfig::default()
+            .with_enabled(true)
+            .with_api_keys(vec!["key".to_string()]);
+        let config = ServerConfig::default()
+            .with_port(0)
+            .with_auth(auth)
+            .with_a2a(Some(agent));
+        let handle = AiServer::new(config).start_background().unwrap();
+        let url = format!("{}/a2a", handle.url());
+        let hello = A2AMessage::text(MessageRole::User, "hello");
+
+        // The token of the agent opens the agent, not the server.
+        let stranger = A2AClient::new(&url).with_api_key("X-Agent-Token", "t-ana");
+        let refused = stranger.send_task(&hello, None);
+        assert!(
+            matches!(refused, Err(A2AClientError::Http { status: 401, .. })),
+            "{refused:?}"
+        );
+        // And the key of the server opens the server, not the agent.
+        let guest = A2AClient::new(&url).with_api_key("X-API-Key", "key");
+        assert_eq!(guest.agent_card().unwrap().name, "echo");
+        assert!(matches!(
+            guest.send_task(&hello, None),
+            Err(A2AClientError::Rpc(e)) if e.code == UNAUTHORIZED_AGENT
+        ));
+        // A client with both. `A2AClient` has one header, so the port does it.
+        use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+        let send = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tasks/send",
+            "params": { "message": hello, "blocking": false }
+        });
+        let request = HttpRequest::post_json(&url, &send)
+            .unwrap()
+            .header("X-API-Key", "key")
+            .header("X-Agent-Token", "t-ana");
+        let answer = UreqClient.send(&request).unwrap().json().unwrap();
+        assert_eq!(answer["result"]["status"], "Working");
+        // The card is there too, for whoever has the key.
+        let card = HttpRequest::get(format!("{}/.well-known/agent.json", handle.url()));
+        assert_eq!(UreqClient.send(&card).unwrap().status, 401);
+        let card = UreqClient.send(&card.header("X-API-Key", "key")).unwrap();
+        assert_eq!(card.json().unwrap()["auth_schemes"][0], "bearer");
+        handle.shutdown();
+    }
 
     #[test]
     fn test_auth_disabled_passes_all() {

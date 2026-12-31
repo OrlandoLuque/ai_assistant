@@ -1264,6 +1264,53 @@ pub fn generate_server_api_spec() -> serde_json::Value {
         }
     });
 
+    let a2a_path = serde_json::json!({
+        "post": {
+            "summary": "Talk to the agent (A2A)",
+            "description": "A JSON-RPC 2.0 request of the Agent-to-Agent protocol: `tasks/send`, `tasks/get`, `tasks/cancel` or `tasks/pushNotification/set`. Served only when the server was given an agent (`ServerConfig::a2a`, feature `a2a`); 404 otherwise. What the agent refuses is a JSON-RPC `error` with status 200.",
+            "operationId": "a2aRequest",
+            "tags": ["agent"],
+            "requestBody": {
+                "required": true,
+                "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["jsonrpc", "method", "id"],
+                    "properties": {
+                        "jsonrpc": { "type": "string", "enum": ["2.0"] },
+                        "method": { "type": "string" },
+                        "params": { "type": "object" },
+                        "id": {}
+                    }
+                } } }
+            },
+            "responses": {
+                "200": { "description": "A JSON-RPC answer, with `result` or with `error`", "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "jsonrpc": { "type": "string" },
+                        "result": {},
+                        "error": { "type": "object" },
+                        "id": {}
+                    }
+                } } } },
+                "404": { "description": "This server has no agent" }
+            }
+        }
+    });
+
+    let agent_card_path = serde_json::json!({
+        "get": {
+            "summary": "The agent's card (A2A)",
+            "description": "Who the agent is, what it can do and where to send it tasks. Served only when the server was given an agent; 404 otherwise.",
+            "operationId": "agentCard",
+            "tags": ["agent"],
+            "responses": {
+                "200": { "description": "The card", "content": { "application/json": { "schema": { "type": "object" } } } },
+                "404": { "description": "This server has no agent" }
+            }
+        }
+    });
+
     serde_json::json!({
         "openapi": "3.0.0",
         "info": {
@@ -1288,7 +1335,8 @@ pub fn generate_server_api_spec() -> serde_json::Value {
             { "name": "config", "description": "Server configuration" },
             { "name": "server", "description": "Health, metrics and metadata" },
             { "name": "sessions", "description": "Conversation session management" },
-            { "name": "streaming", "description": "WebSocket and SSE streaming" }
+            { "name": "streaming", "description": "WebSocket and SSE streaming" },
+            { "name": "agent", "description": "Agent-to-Agent protocol, when there is an agent" }
         ],
         "paths": {
             "/health": health_path,
@@ -1309,6 +1357,8 @@ pub fn generate_server_api_spec() -> serde_json::Value {
             "/api/tags": ollama_tags_path,
             "/api/chat": ollama_chat_path,
             "/api/generate": ollama_generate_path,
+            "/a2a": a2a_path,
+            "/.well-known/agent.json": agent_card_path,
             "/api/v1/health": health_path,
             "/api/v1/chat": chat_path,
             "/api/v1/chat/stream": chat_stream_path,

@@ -4,25 +4,26 @@
 //! including agent discovery via AgentCards, task lifecycle management, JSON-RPC 2.0
 //! transport, and an agent directory for skill-based lookup.
 //!
+//! Put an [`A2AServer`] in [`ServerConfig::a2a`](crate::server::ServerConfig)
+//! and both HTTP servers of this crate answer `POST /a2a` with it and publish
+//! its card at `GET /.well-known/agent.json`, behind their own authentication
+//! and rate limit. Another transport calls [`A2AServer::handle_request_from`].
+//!
 //! What it does **not** do, so the names are not read as more than they are:
 //!
-//! - **Push notifications are not sent.** [`A2AServer::register_push`] stores a
-//!   configuration and nothing delivers to it.
-//! - **A task is finished when `tasks/send` returns.** The handler runs inside
-//!   the call, so a task is stored already completed or failed: there is no
-//!   task in progress to poll or cancel, and `input_required` is never entered.
-//! - **`sender_agent` is a label the caller writes, not authentication.** See
-//!   [`A2AServer::set_allowed_agents`]. A card's `auth_schemes` are advertised
-//!   and enforced by nothing here.
-//! - **Nothing serves or fetches `.well-known/agent.json`.** A card is read
-//!   with the `agent/card` method, and [`A2AServer::handle_request`] takes the
-//!   request as text: whoever exposes it brings the HTTP server.
+//! - **`input_required` is never entered**, and there is no `tasks/sendSubscribe`:
+//!   a task goes from working to completed, failed or cancelled.
+//! - **Cancelling does not interrupt the handler.** Its answer is thrown away.
+//! - **Tasks live in memory** and end with the process.
+//! - **`sender_agent` alone is a label the caller writes.** Give each agent a
+//!   token, with [`A2AServer::allow_agent_with_token`], for it to be proof.
 //!
 //! Gated behind the `a2a` feature flag.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -463,6 +464,10 @@ pub const TASK_NOT_FOUND: i32 = -32001;
 pub const INVALID_STATE: i32 = -32002;
 /// Sender agent not authorized (application-level)
 pub const UNAUTHORIZED_AGENT: i32 = -32003;
+/// This server does not deliver push notifications to that address, or to any.
+pub const PUSH_NOT_ACCEPTED: i32 = -32004;
+/// There are too many tasks running to start another one.
+pub const TOO_MANY_TASKS: i32 = -32005;
 
 impl JsonRpcRequest {
     /// Validate that the request is well-formed JSON-RPC 2.0.
@@ -511,8 +516,8 @@ impl JsonRpcResponse {
 // Push Notifications
 // =============================================================================
 
-/// The shape of a push notification about a task's status. Nothing in this
-/// crate sends one: see the module documentation.
+/// What is POSTed to a [`PushNotificationConfig::callback_url`] when a task
+/// changes status. `message` is the last one of the task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushNotification {
     pub task_id: String,
@@ -526,7 +531,10 @@ pub struct PushNotification {
 #[non_exhaustive]
 pub struct PushNotificationConfig {
     pub callback_url: String,
+    /// The statuses to tell about; empty, all of them.
+    #[serde(default)]
     pub events: Vec<A2ATaskStatus>,
+    /// Sent as `Authorization: Bearer`.
     pub auth_token: Option<String>,
 }
 
@@ -557,40 +565,260 @@ const MAX_A2A_TASKS: usize = 10_000;
 /// Maximum number of push notification configs retained.
 const MAX_PUSH_CONFIGS: usize = 5_000;
 
+/// Maximum number of tasks running at once that nobody waits for.
+const MAX_RUNNING_TASKS: usize = 64;
+
+/// What was here, whoever broke the lock: a task or a token that cannot be
+/// read is not a task that does not exist, nor a door without a lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What runs a task, on the thread of the call or on one of its own.
+#[derive(Clone)]
+struct Runner {
+    handler: Arc<dyn Fn(&A2AMessage) -> Result<A2AMessage, AiError> + Send + Sync>,
+    tasks: Arc<Mutex<HashMap<String, A2ATask>>>,
+    push_configs: Arc<Mutex<HashMap<String, PushNotificationConfig>>>,
+    push_client: Arc<dyn crate::http_client::HttpClient>,
+}
+
+impl Runner {
+    /// Run a task that is already stored as working. Returns the task as it
+    /// ended, and why it failed if it did.
+    fn run(&self, task_id: &str, message: &A2AMessage) -> (Option<A2ATask>, Option<String>) {
+        let answer = std::panic::AssertUnwindSafe(|| (self.handler)(message));
+        let answer = std::panic::catch_unwind(answer)
+            .unwrap_or_else(|_| Err(AiError::Other("the agent panicked".to_string())));
+        match answer {
+            Ok(reply) => (
+                self.move_to(task_id, A2ATaskStatus::Completed, Some(reply))
+                    .ok(),
+                None,
+            ),
+            Err(e) => {
+                let why = e.to_string();
+                let said = A2AMessage::text(MessageRole::Agent, why.clone());
+                (
+                    self.move_to(task_id, A2ATaskStatus::Failed, Some(said))
+                        .ok(),
+                    Some(why),
+                )
+            }
+        }
+    }
+
+    /// Move a task on, and tell whoever asked to be told. A task that was
+    /// cancelled stays cancelled: it is returned as it is.
+    fn move_to(
+        &self,
+        task_id: &str,
+        status: A2ATaskStatus,
+        said: Option<A2AMessage>,
+    ) -> Result<A2ATask, (i32, String)> {
+        let task = {
+            let mut tasks = lock(&self.tasks);
+            let task = tasks
+                .get_mut(task_id)
+                .ok_or_else(|| (TASK_NOT_FOUND, format!("Task '{task_id}' not found")))?;
+            if task.status == A2ATaskStatus::Canceled && status != A2ATaskStatus::Canceled {
+                return Ok(task.clone());
+            }
+            if task.transition(status).is_err() {
+                let now = task.status;
+                return Err((
+                    INVALID_STATE,
+                    format!("Cannot cancel task '{task_id}' in state '{now}'"),
+                ));
+            }
+            if status == A2ATaskStatus::Failed {
+                // Not one of the messages: the agent did not answer this.
+                if let Some(update) = task.history.last_mut() {
+                    update.message = said;
+                }
+            } else if let Some(said) = said {
+                task.add_message(said);
+            }
+            task.clone()
+        };
+        self.notify(&task);
+        Ok(task)
+    }
+
+    /// Tell the callback of a task, if it has one, on a thread of its own.
+    fn notify(&self, task: &A2ATask) {
+        let Some(config) = lock(&self.push_configs).get(&task.id).cloned() else {
+            return;
+        };
+        if !config.events.is_empty() && !config.events.contains(&task.status) {
+            return;
+        }
+        let update = task.history.last();
+        let news = PushNotification {
+            task_id: task.id.clone(),
+            status: task.status,
+            message: update
+                .and_then(|u| u.message.clone())
+                .or_else(|| task.messages.last().cloned()),
+            timestamp: update.map_or(0, |u| u.timestamp),
+        };
+        let client = Arc::clone(&self.push_client);
+        let deliver = move || {
+            let mut failure = String::new();
+            for attempt in 0..3u64 {
+                std::thread::sleep(std::time::Duration::from_secs(attempt * 2));
+                match post_push(client.as_ref(), &config, &news) {
+                    Ok(()) => return,
+                    Err(e) => failure = e,
+                }
+            }
+            log::warn!(
+                "the push notification of task {} was not delivered: {failure}",
+                news.task_id
+            );
+        };
+        let thread = std::thread::Builder::new().name("a2a-push".to_string());
+        if let Err(e) = thread.spawn(deliver) {
+            log::warn!("a push notification was not sent: {e}");
+        }
+    }
+}
+
+/// One attempt. It follows no redirect: the address was checked, and where it
+/// points to was not.
+fn post_push(
+    client: &dyn crate::http_client::HttpClient,
+    config: &PushNotificationConfig,
+    news: &PushNotification,
+) -> Result<(), String> {
+    let body = serde_json::to_value(news).map_err(|e| e.to_string())?;
+    let mut request = crate::http_client::HttpRequest::post_json(&config.callback_url, &body)
+        .map_err(|e| e.to_string())?
+        .timeout(std::time::Duration::from_secs(10))
+        .max_redirects(0);
+    if let Some(token) = &config.auth_token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let response = client.send(&request).map_err(|e| format!("{e:#}"))?;
+    if response.is_success() {
+        return Ok(());
+    }
+    Err(format!("it answered {}", response.status))
+}
+
 /// An A2A-protocol server that hosts an agent and processes JSON-RPC requests.
+///
+/// | Method | Parameters |
+/// |---|---|
+/// | `agent/card` | none |
+/// | `tasks/send` | `message`; `sender_agent`; `blocking`, true unless it says otherwise; `push`, a [`PushNotificationConfig`] |
+/// | `tasks/get`, `tasks/cancel` | `task_id` |
+/// | `tasks/pushNotification/set` | `task_id`, `push` |
+///
+/// With `"blocking": false`, `tasks/send` returns the task as `working` and it
+/// goes on by itself: ask for it with `tasks/get`, or be told with `push`.
 pub struct A2AServer {
     card: AgentCard,
-    handler: TaskHandler,
-    pub tasks: Mutex<HashMap<String, A2ATask>>,
-    push_configs: Mutex<HashMap<String, PushNotificationConfig>>,
+    pub tasks: Arc<Mutex<HashMap<String, A2ATask>>>,
+    runner: Runner,
+    /// How many tasks are running that nobody waits for.
+    running: Arc<AtomicUsize>,
     /// Allowlist of agent identifiers permitted to send tasks. If non-empty,
     /// only agents whose `sender_agent` param matches an entry are accepted.
     /// An empty set means all agents are allowed (open mode).
     allowed_agents: Mutex<HashSet<String>>,
+    /// The token of each agent, as (agent, token).
+    tokens: Mutex<Vec<(String, String)>>,
+    /// Which agent sent each task, for those that proved who they are.
+    owners: Mutex<HashMap<String, String>>,
+    accepts_push: AtomicBool,
 }
 
 impl fmt::Debug for A2AServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("A2AServer")
             .field("card", &self.card)
-            .field("handler", &"<...>")
-            .field("tasks", &self.tasks)
-            .field("push_configs", &self.push_configs)
+            .field("tasks", &lock(&self.tasks).len())
+            .field("push_configs", &lock(&self.runner.push_configs).len())
             .field("allowed_agents", &self.allowed_agents)
+            // Whose tokens there are, not which.
+            .field("tokens", &lock(&self.tokens).len())
             .finish()
+    }
+}
+
+/// An answer that is an error.
+fn refusal(request: &JsonRpcRequest, code: i32, message: impl Into<String>) -> JsonRpcResponse {
+    JsonRpcResponse::error(
+        request.id.clone(),
+        JsonRpcError {
+            code,
+            message: message.into(),
+            data: None,
+        },
+    )
+}
+
+/// An answer that is `value`.
+fn answer<T: Serialize>(request: &JsonRpcRequest, value: &T) -> JsonRpcResponse {
+    match serde_json::to_value(value) {
+        Ok(value) => JsonRpcResponse::success(request.id.clone(), value),
+        Err(e) => refusal(request, INTERNAL_ERROR, format!("Serialization error: {e}")),
     }
 }
 
 impl A2AServer {
     /// Create a new A2AServer with the given agent card and task handler.
     pub fn new(card: AgentCard, handler: TaskHandler) -> Self {
+        let tasks = Arc::new(Mutex::new(HashMap::new()));
         Self {
             card,
-            handler,
-            tasks: Mutex::new(HashMap::new()),
-            push_configs: Mutex::new(HashMap::new()),
+            runner: Runner {
+                handler: Arc::from(handler),
+                tasks: Arc::clone(&tasks),
+                push_configs: Arc::default(),
+                push_client: Arc::new(crate::http_client::UreqClient),
+            },
+            tasks,
+            running: Arc::default(),
             allowed_agents: Mutex::new(HashSet::new()),
+            tokens: Mutex::default(),
+            owners: Mutex::default(),
+            accepts_push: AtomicBool::new(false),
         }
+    }
+
+    /// Deliver push notifications through another client.
+    pub fn with_push_client(mut self, client: Arc<dyn crate::http_client::HttpClient>) -> Self {
+        self.runner.push_client = client;
+        self
+    }
+
+    /// Let whoever sends a task say where to be told about it. Off by default:
+    /// it makes this server send requests to addresses that others choose.
+    ///
+    /// Only to `https`, and never to an internal address written as such. A
+    /// public name that resolves to an internal address is not caught.
+    pub fn accept_push_from_callers(&self, accept: bool) {
+        self.accepts_push.store(accept, Ordering::Relaxed);
+    }
+
+    /// Give an agent a token. From the first one on, everything but
+    /// `agent/card` needs a token: the agent is the one it belongs to, whatever
+    /// `sender_agent` says, and it only sees its own tasks.
+    ///
+    /// An empty token is refused with an error.
+    pub fn allow_agent_with_token(
+        &self,
+        agent: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Result<(), AiError> {
+        let (agent, token) = (agent.into(), token.into());
+        if token.trim().is_empty() {
+            return Err(AiError::Other(format!("the token of '{agent}' is empty")));
+        }
+        lock(&self.tokens).push((agent, token));
+        Ok(())
     }
 
     /// Set the allowlist of agent identifiers permitted to send tasks.
@@ -605,6 +833,9 @@ impl A2AServer {
     /// in front of this server (TLS client certificates, a verified token).
     /// It applies to `tasks/send` only: `agent/card`, `tasks/get` and
     /// `tasks/cancel` are answered to anyone.
+    ///
+    /// With [`allow_agent_with_token`](Self::allow_agent_with_token) it is: the
+    /// name compared with this list is then that of the token.
     pub fn set_allowed_agents(&self, agents: HashSet<String>) {
         *self
             .allowed_agents
@@ -623,6 +854,18 @@ impl A2AServer {
     /// Return a reference to the agent card.
     pub fn card(&self) -> &AgentCard {
         &self.card
+    }
+
+    /// The card as it is published: with what this server asks for and does,
+    /// whether or not whoever wrote the card said so.
+    pub fn published_card(&self) -> AgentCard {
+        let mut card = self.card.clone();
+        let bearer = card.auth_schemes.iter().any(|s| s == "bearer");
+        if !bearer && !lock(&self.tokens).is_empty() {
+            card.auth_schemes.push("bearer".to_string());
+        }
+        let push = self.accepts_push.load(Ordering::Relaxed);
+        card.with_capability("pushNotifications", push)
     }
 
     /// Evict completed/failed tasks when over the limit, oldest first.
@@ -652,355 +895,271 @@ impl A2AServer {
         }
     }
 
-    /// Evict oldest push configs when over the limit.
-    fn evict_push_configs_if_needed(configs: &mut HashMap<String, PushNotificationConfig>) {
-        if configs.len() <= MAX_PUSH_CONFIGS {
-            return;
-        }
-        // No timestamp on PushNotificationConfig — just remove arbitrary excess
-        let to_remove = configs.len() - MAX_PUSH_CONFIGS;
-        let keys: Vec<String> = configs.keys().take(to_remove).cloned().collect();
-        for key in keys {
-            configs.remove(&key);
-        }
-    }
-
-    /// Register a push notification configuration for a task.
+    /// Tell an address about a task from now on. It is not checked: this is
+    /// for the program that runs the server. For what callers ask, see
+    /// [`accept_push_from_callers`](Self::accept_push_from_callers).
     pub fn register_push(
         &self,
         task_id: impl Into<String>,
         config: PushNotificationConfig,
     ) -> Result<(), AiError> {
         let task_id = task_id.into();
-        // Verify the task exists
-        {
-            let tasks = self
-                .tasks
-                .lock()
-                .map_err(|e| AiError::Other(format!("Failed to lock tasks: {}", e)))?;
-            if !tasks.contains_key(&task_id) {
-                return Err(A2AError::TaskNotFound {
-                    task_id: task_id.clone(),
-                }
-                .into());
-            }
+        if !lock(&self.tasks).contains_key(&task_id) {
+            return Err(A2AError::TaskNotFound { task_id }.into());
         }
-        let mut push = self
-            .push_configs
-            .lock()
-            .map_err(|e| AiError::Other(format!("Failed to lock push_configs: {}", e)))?;
-        push.insert(task_id, config);
-        Self::evict_push_configs_if_needed(&mut push);
+        self.store_push(task_id, config);
         Ok(())
+    }
+
+    fn store_push(&self, task_id: String, config: PushNotificationConfig) {
+        let mut push = lock(&self.runner.push_configs);
+        // Room first, so that what is thrown out is not what was just stored.
+        while push.len() >= MAX_PUSH_CONFIGS {
+            let Some(any) = push.keys().next().cloned() else {
+                break;
+            };
+            push.remove(&any);
+        }
+        push.insert(task_id, config);
     }
 
     /// Get push notification config for a task (if registered).
     pub fn get_push_config(&self, task_id: &str) -> Option<PushNotificationConfig> {
-        let push = self.push_configs.lock().ok()?;
-        push.get(task_id).cloned()
+        lock(&self.runner.push_configs).get(task_id).cloned()
     }
 
     /// Handle a raw JSON-RPC request string and return a JSON-RPC response string.
+    ///
+    /// For a caller without a token: see
+    /// [`handle_request_from`](Self::handle_request_from).
     pub fn handle_request(&self, json_str: &str) -> String {
-        // Parse the JSON
-        let request: JsonRpcRequest = match serde_json::from_str(json_str) {
-            Ok(req) => req,
-            Err(_) => {
-                let resp = JsonRpcResponse::error(
-                    serde_json::Value::Null,
-                    JsonRpcError {
-                        code: PARSE_ERROR,
-                        message: "Parse error: invalid JSON".to_string(),
-                        data: None,
-                    },
-                );
-                return serde_json::to_string(&resp).unwrap_or_default();
-            }
-        };
+        self.handle_request_from(json_str, None)
+    }
 
-        // Validate JSON-RPC 2.0 envelope
-        if let Err(err) = request.validate() {
-            let resp = JsonRpcResponse::error(request.id.clone(), err);
-            return serde_json::to_string(&resp).unwrap_or_default();
-        }
-
-        // Dispatch by method
-        let response = match request.method.as_str() {
-            "agent/card" => self.handle_agent_card(&request),
-            "tasks/send" => self.handle_tasks_send(&request),
-            "tasks/get" => self.handle_tasks_get(&request),
-            "tasks/cancel" => self.handle_tasks_cancel(&request),
-            _ => JsonRpcResponse::error(
-                request.id.clone(),
+    /// Handle a request of whoever shows `token`.
+    ///
+    /// The HTTP servers of this crate take it from `X-Agent-Token`, or from
+    /// `Authorization: Bearer` if there is none.
+    pub fn handle_request_from(&self, json_str: &str, token: Option<&str>) -> String {
+        let response = match serde_json::from_str::<JsonRpcRequest>(json_str) {
+            Ok(request) => match request.validate() {
+                Ok(()) => self.dispatch(&request, token),
+                Err(error) => JsonRpcResponse::error(request.id.clone(), error),
+            },
+            Err(_) => JsonRpcResponse::error(
+                serde_json::Value::Null,
                 JsonRpcError {
-                    code: METHOD_NOT_FOUND,
-                    message: format!("Method '{}' not found", request.method),
+                    code: PARSE_ERROR,
+                    message: "Parse error: invalid JSON".to_string(),
                     data: None,
                 },
             ),
         };
-
         serde_json::to_string(&response).unwrap_or_default()
     }
 
-    fn handle_agent_card(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-        match serde_json::to_value(&self.card) {
-            Ok(val) => JsonRpcResponse::success(request.id.clone(), val),
-            Err(e) => JsonRpcResponse::error(
-                request.id.clone(),
-                JsonRpcError {
-                    code: INTERNAL_ERROR,
-                    message: format!("Serialization error: {}", e),
-                    data: None,
-                },
-            ),
+    fn dispatch(&self, request: &JsonRpcRequest, token: Option<&str>) -> JsonRpcResponse {
+        if request.method == "agent/card" {
+            return answer(request, &self.published_card());
+        }
+        let Ok(caller) = self.who_shows(token) else {
+            return refusal(
+                request,
+                UNAUTHORIZED_AGENT,
+                "Missing or invalid agent token",
+            );
+        };
+        let caller = caller.as_deref();
+        let done = match request.method.as_str() {
+            "tasks/send" => return self.handle_tasks_send(request, caller),
+            "tasks/get" => self.own_task(request, caller),
+            "tasks/cancel" => self
+                .own_task(request, caller)
+                .and_then(|task| self.runner.move_to(&task.id, A2ATaskStatus::Canceled, None)),
+            "tasks/pushNotification/set" => self.own_task(request, caller).and_then(|task| {
+                let config = self
+                    .push_of(request)?
+                    .ok_or((INVALID_PARAMS, "Missing 'push' in params".to_string()))?;
+                self.store_push(task.id.clone(), config);
+                Ok(task)
+            }),
+            other => Err((METHOD_NOT_FOUND, format!("Method '{other}' not found"))),
+        };
+        match done {
+            Ok(task) => answer(request, &task),
+            Err((code, why)) => refusal(request, code, why),
         }
     }
 
-    fn handle_tasks_send(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-        // --- Declared sender against the allowlist (a label, not proof) ---
-        // A poisoned lock is read anyway: skipping the check because the
-        // list could not be read would let everybody in (V553).
-        {
-            let allowed = self
-                .allowed_agents
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !allowed.is_empty() {
-                let sender = request
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("sender_agent"))
-                    .and_then(|v| v.as_str());
-                match sender {
-                    Some(id) if allowed.contains(id) => { /* authorized */ }
-                    _ => {
-                        return JsonRpcResponse::error(
-                            request.id.clone(),
-                            JsonRpcError {
-                                code: UNAUTHORIZED_AGENT,
-                                message: "Sender agent not authorized".to_string(),
-                                data: None,
-                            },
-                        );
-                    }
-                }
+    /// The agent a token belongs to. `Ok(None)` if this server gave no tokens.
+    fn who_shows(&self, token: Option<&str>) -> Result<Option<String>, ()> {
+        let tokens = lock(&self.tokens);
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let shown = token.unwrap_or_default().as_bytes();
+        let found = tokens
+            .iter()
+            .find(|(_, t)| crate::server::ct_eq(t.as_bytes(), shown));
+        found.map(|(agent, _)| Some(agent.clone())).ok_or(())
+    }
+
+    /// The task a request names, if it is of whoever asks. That another agent
+    /// has it is not said.
+    fn own_task(
+        &self,
+        request: &JsonRpcRequest,
+        caller: Option<&str>,
+    ) -> Result<A2ATask, (i32, String)> {
+        let id = extract_task_id_from_params(&request.params).map_err(|e| (INVALID_PARAMS, e))?;
+        let not_found = || (TASK_NOT_FOUND, format!("Task '{id}' not found"));
+        if let Some(caller) = caller {
+            if lock(&self.owners).get(&id).map(String::as_str) != Some(caller) {
+                return Err(not_found());
             }
         }
+        lock(&self.tasks).get(&id).cloned().ok_or_else(not_found)
+    }
 
-        // Extract the user message from params
-        let message = match extract_message_from_params(&request.params) {
-            Ok(msg) => msg,
-            Err(err_msg) => {
-                return JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INVALID_PARAMS,
-                        message: err_msg,
-                        data: None,
-                    },
-                );
-            }
+    /// Where the caller wants to be told, if it says and it may.
+    fn push_of(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<Option<PushNotificationConfig>, (i32, String)> {
+        let asked = request.params.as_ref().and_then(|p| p.get("push"));
+        let Some(asked) = asked.filter(|p| !p.is_null()) else {
+            return Ok(None);
         };
+        let config: PushNotificationConfig = serde_json::from_value(asked.clone())
+            .map_err(|e| (INVALID_PARAMS, format!("Invalid push: {e}")))?;
+        if !self.accepts_push.load(Ordering::Relaxed) {
+            let why = "This agent does not send push notifications".to_string();
+            return Err((PUSH_NOT_ACCEPTED, why));
+        }
+        let url = config.callback_url.as_str();
+        if !url.starts_with("https://")
+            || crate::ssrf::extract_host(url).is_none()
+            || crate::ssrf::is_ssrf_blocked_url(url)
+        {
+            let why = "The callback must be https and not an internal address".to_string();
+            return Err((PUSH_NOT_ACCEPTED, why));
+        }
+        Ok(Some(config))
+    }
 
-        // Create a new task
-        let mut task = A2ATask::new();
-        task.add_message(message.clone());
-
-        // Transition to Working
-        if let Err(e) = task.transition(A2ATaskStatus::Working) {
-            return JsonRpcResponse::error(
-                request.id.clone(),
-                JsonRpcError {
-                    code: INTERNAL_ERROR,
-                    message: format!("State transition error: {}", e),
-                    data: None,
-                },
-            );
+    // TODO(security): Task results are not cryptographically signed. A malicious
+    // intermediary could tamper with the response. Future work: add HMAC or
+    // digital-signature envelope around the task so consumers can verify
+    // authenticity and integrity of task results.
+    fn handle_tasks_send(&self, request: &JsonRpcRequest, caller: Option<&str>) -> JsonRpcResponse {
+        let param = |name: &str| request.params.as_ref().and_then(|p| p.get(name));
+        {
+            let allowed = lock(&self.allowed_agents);
+            let declared = param("sender_agent").and_then(|v| v.as_str());
+            let sender = caller.or(declared);
+            if !allowed.is_empty() && !sender.is_some_and(|id| allowed.contains(id)) {
+                return refusal(request, UNAUTHORIZED_AGENT, "Sender agent not authorized");
+            }
+        }
+        let message = match extract_message_from_params(&request.params) {
+            Ok(message) => message,
+            Err(why) => return refusal(request, INVALID_PARAMS, why),
+        };
+        let blocking = match param("blocking") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::Bool(blocking)) => *blocking,
+            Some(_) => return refusal(request, INVALID_PARAMS, "'blocking' must be true or false"),
+        };
+        let push = match self.push_of(request) {
+            Ok(push) => push,
+            Err((code, why)) => return refusal(request, code, why),
+        };
+        if !blocking && self.running.fetch_add(1, Ordering::SeqCst) >= MAX_RUNNING_TASKS {
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            return refusal(request, TOO_MANY_TASKS, "Too many tasks running: try later");
         }
 
-        // Invoke the handler
-        // TODO(security): Task results are not cryptographically signed. A malicious
-        // intermediary could tamper with the response. Future work: add HMAC or
-        // digital-signature envelope around `task_value` so consumers can verify
-        // authenticity and integrity of task results.
-        match (self.handler)(&message) {
-            Ok(response_msg) => {
-                task.add_message(response_msg);
-                // Transition to Completed
-                if let Err(e) = task.transition(A2ATaskStatus::Completed) {
-                    return JsonRpcResponse::error(
-                        request.id.clone(),
-                        JsonRpcError {
-                            code: INTERNAL_ERROR,
-                            message: format!("State transition error: {}", e),
-                            data: None,
-                        },
-                    );
-                }
-                // Store the task
-                let task_id = task.id.clone();
-                let task_value = match serde_json::to_value(&task) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return JsonRpcResponse::error(
-                            request.id.clone(),
-                            JsonRpcError {
-                                code: INTERNAL_ERROR,
-                                message: format!("Serialization error: {}", e),
-                                data: None,
-                            },
-                        );
-                    }
-                };
-                if let Ok(mut tasks) = self.tasks.lock() {
-                    tasks.insert(task_id, task);
-                    Self::evict_tasks_if_needed(&mut tasks);
-                }
-                JsonRpcResponse::success(request.id.clone(), task_value)
+        let mut task = A2ATask::new();
+        let id = task.id.clone();
+        task.add_message(message.clone());
+        if let Some(push) = push {
+            self.store_push(id.clone(), push);
+        }
+        if let Some(caller) = caller {
+            lock(&self.owners).insert(id.clone(), caller.to_string());
+        }
+        {
+            let mut tasks = lock(&self.tasks);
+            tasks.insert(id.clone(), task);
+            Self::evict_tasks_if_needed(&mut tasks);
+            let mut owners = lock(&self.owners);
+            if owners.len() > MAX_A2A_TASKS {
+                owners.retain(|id, _| tasks.contains_key(id));
             }
-            Err(e) => {
-                // Handler failed — mark the task as Failed and store it
-                let _ = task.transition(A2ATaskStatus::Failed);
-                // The error names the task. It was stored as failed and the
-                // caller was told nothing that would let it ask for it
-                // (V557): `data` was empty, so the failed task was kept and
-                // unreachable.
-                let failed_task = serde_json::json!({ "task_id": task.id.clone() });
-                if let Ok(mut tasks) = self.tasks.lock() {
-                    tasks.insert(task.id.clone(), task);
-                    Self::evict_tasks_if_needed(&mut tasks);
+        }
+        let working = self.runner.move_to(&id, A2ATaskStatus::Working, None);
+
+        if !blocking {
+            let (runner, running) = (self.runner.clone(), Arc::clone(&self.running));
+            let work = move || {
+                runner.run(&id, &message);
+                running.fetch_sub(1, Ordering::SeqCst);
+            };
+            let thread = std::thread::Builder::new().name("a2a-task".to_string());
+            return match (thread.spawn(work), working) {
+                (Ok(_), Ok(task)) => answer(request, &task),
+                (Ok(_), Err((code, why))) => refusal(request, code, why),
+                (Err(e), working) => {
+                    self.running.fetch_sub(1, Ordering::SeqCst);
+                    let why = format!("The task could not start: {e}");
+                    if let Ok(task) = working {
+                        let said = A2AMessage::text(MessageRole::Agent, why.clone());
+                        let _ = self
+                            .runner
+                            .move_to(&task.id, A2ATaskStatus::Failed, Some(said));
+                    }
+                    refusal(request, INTERNAL_ERROR, why)
                 }
+            };
+        }
+
+        match self.runner.run(&id, &message) {
+            (Some(task), None) => answer(request, &task),
+            // It was cancelled meanwhile, and then failed: nobody wants to know.
+            (Some(task), Some(_)) if task.status == A2ATaskStatus::Canceled => {
+                answer(request, &task)
+            }
+            (_, why) => {
+                // The error names the task, so that the caller can ask for it
+                // (V557).
+                let why = why.unwrap_or_else(|| "the task was lost".to_string());
                 JsonRpcResponse::error(
                     request.id.clone(),
                     JsonRpcError {
                         code: INTERNAL_ERROR,
-                        message: format!("Handler error: {}", e),
-                        data: Some(failed_task),
+                        message: format!("Handler error: {why}"),
+                        data: Some(serde_json::json!({ "task_id": id })),
                     },
                 )
             }
         }
     }
+}
 
-    fn handle_tasks_get(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-        let task_id = match extract_task_id_from_params(&request.params) {
-            Ok(id) => id,
-            Err(err_msg) => {
-                return JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INVALID_PARAMS,
-                        message: err_msg,
-                        data: None,
-                    },
-                );
-            }
-        };
-
-        let tasks = match self.tasks.lock() {
-            Ok(t) => t,
-            Err(e) => {
-                return JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INTERNAL_ERROR,
-                        message: format!("Lock error: {}", e),
-                        data: None,
-                    },
-                );
-            }
-        };
-
-        match tasks.get(&task_id) {
-            Some(task) => match serde_json::to_value(task) {
-                Ok(val) => JsonRpcResponse::success(request.id.clone(), val),
-                Err(e) => JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INTERNAL_ERROR,
-                        message: format!("Serialization error: {}", e),
-                        data: None,
-                    },
-                ),
-            },
-            None => JsonRpcResponse::error(
-                request.id.clone(),
-                JsonRpcError {
-                    code: TASK_NOT_FOUND,
-                    message: format!("Task '{}' not found", task_id),
-                    data: None,
-                },
-            ),
-        }
-    }
-
-    fn handle_tasks_cancel(&self, request: &JsonRpcRequest) -> JsonRpcResponse {
-        let task_id = match extract_task_id_from_params(&request.params) {
-            Ok(id) => id,
-            Err(err_msg) => {
-                return JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INVALID_PARAMS,
-                        message: err_msg,
-                        data: None,
-                    },
-                );
-            }
-        };
-
-        let mut tasks = match self.tasks.lock() {
-            Ok(t) => t,
-            Err(e) => {
-                return JsonRpcResponse::error(
-                    request.id.clone(),
-                    JsonRpcError {
-                        code: INTERNAL_ERROR,
-                        message: format!("Lock error: {}", e),
-                        data: None,
-                    },
-                );
-            }
-        };
-
-        match tasks.get_mut(&task_id) {
-            Some(task) => {
-                if let Err(_) = task.transition(A2ATaskStatus::Canceled) {
-                    return JsonRpcResponse::error(
-                        request.id.clone(),
-                        JsonRpcError {
-                            code: INVALID_STATE,
-                            message: format!(
-                                "Cannot cancel task '{}' in state '{}'",
-                                task_id, task.status
-                            ),
-                            data: None,
-                        },
-                    );
-                }
-                match serde_json::to_value(&*task) {
-                    Ok(val) => JsonRpcResponse::success(request.id.clone(), val),
-                    Err(e) => JsonRpcResponse::error(
-                        request.id.clone(),
-                        JsonRpcError {
-                            code: INTERNAL_ERROR,
-                            message: format!("Serialization error: {}", e),
-                            data: None,
-                        },
-                    ),
-                }
-            }
-            None => JsonRpcResponse::error(
-                request.id.clone(),
-                JsonRpcError {
-                    code: TASK_NOT_FOUND,
-                    message: format!("Task '{}' not found", task_id),
-                    data: None,
-                },
-            ),
-        }
-    }
+/// The token an HTTP request shows, from its headers with lowercase names.
+pub(crate) fn agent_token(headers: &[(String, String)]) -> Option<&str> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    header("x-agent-token").or_else(|| {
+        let shown = header("authorization")?;
+        shown
+            .strip_prefix("Bearer ")
+            .or_else(|| shown.strip_prefix("bearer "))
+    })
 }
 
 // =============================================================================
@@ -1226,6 +1385,43 @@ impl A2AClient {
             map.insert("sender_agent".to_string(), serde_json::json!(sender));
         }
         self.call_as("tasks/send", Some(params))
+    }
+
+    /// Send `message` as a new task and return at once, with the task under
+    /// way. `push` is where to be told how it goes, for agents that do that.
+    pub fn start_task(
+        &self,
+        message: &A2AMessage,
+        sender_agent: Option<&str>,
+        push: Option<&PushNotificationConfig>,
+    ) -> Result<A2ATask, A2AClientError> {
+        let params = serde_json::json!({
+            "message": message,
+            "sender_agent": sender_agent,
+            "blocking": false,
+            "push": push,
+        });
+        self.call_as("tasks/send", Some(params))
+    }
+
+    /// Ask for a task until it ends, up to `timeout`, and return it as it is
+    /// then: after a timeout its status is not a final one.
+    pub fn wait_for_task(
+        &self,
+        task_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<A2ATask, A2AClientError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut pause = std::time::Duration::from_millis(50);
+        loop {
+            let task = self.get_task(task_id)?;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if task.status.is_terminal() || left.is_zero() {
+                return Ok(task);
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(std::time::Duration::from_secs(2));
+        }
     }
 
     /// A task by its id: `tasks/get`.
@@ -3023,6 +3219,174 @@ mod tests {
     }
 
     // ---- Push notification tests ----
+
+    /// Sends a request and returns its result or its error code.
+    fn ask(
+        server: &A2AServer,
+        token: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, i64> {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params
+        });
+        let answer = server.handle_request_from(&request.to_string(), token);
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        match answer["error"]["code"].as_i64() {
+            Some(code) => Err(code),
+            None => Ok(answer["result"].clone()),
+        }
+    }
+
+    fn hello(extra: serde_json::Value) -> serde_json::Value {
+        let mut params = serde_json::json!({
+            "message": A2AMessage::text(MessageRole::User, "hello")
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params
+    }
+
+    /// A server whose agent answers when the gate opens.
+    fn waiting_server() -> (A2AServer, std::sync::mpsc::Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let handler: TaskHandler = Box::new(move |_| {
+            let _ = lock(&gate).recv_timeout(std::time::Duration::from_secs(20));
+            Ok(A2AMessage::text(MessageRole::Agent, "answered"))
+        });
+        let card = AgentCard::new("a", "b", "https://agent.example/a2a");
+        (A2AServer::new(card, handler), open)
+    }
+
+    fn wait_until(what: impl Fn() -> bool) {
+        let start = std::time::Instant::now();
+        while !what() {
+            assert!(start.elapsed().as_secs() < 20, "it never happened");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_task_nobody_waits_for_goes_on_by_itself() {
+        let (server, open) = waiting_server();
+        let send = hello(serde_json::json!({ "blocking": false }));
+        let task = ask(&server, None, "tasks/send", send).unwrap();
+        assert_eq!(task["status"], "Working");
+        let id = serde_json::json!({ "task_id": task["id"] });
+        let status = || ask(&server, None, "tasks/get", id.clone()).unwrap()["status"].clone();
+        assert_eq!(status(), "Working");
+        open.send(()).unwrap();
+        wait_until(|| status() == "Completed");
+        let task = ask(&server, None, "tasks/get", id).unwrap();
+        assert_eq!(task["messages"].as_array().unwrap().len(), 2);
+        wait_until(|| server.running.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn a_cancelled_task_stays_cancelled_when_its_agent_answers() {
+        let (server, open) = waiting_server();
+        let send = hello(serde_json::json!({ "blocking": false }));
+        let task = ask(&server, None, "tasks/send", send).unwrap();
+        let id = serde_json::json!({ "task_id": task["id"] });
+        ask(&server, None, "tasks/cancel", id.clone()).unwrap();
+        open.send(()).unwrap();
+        wait_until(|| server.running.load(Ordering::SeqCst) == 0);
+        let task = ask(&server, None, "tasks/get", id).unwrap();
+        assert_eq!(task["status"], "Canceled");
+        assert_eq!(task["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_agent_that_panics_fails_its_task() {
+        let handler: TaskHandler = Box::new(|_| panic!("boom"));
+        let server = A2AServer::new(AgentCard::new("a", "b", "c"), handler);
+        let send = hello(serde_json::json!({}));
+        assert_eq!(
+            ask(&server, None, "tasks/send", send),
+            Err(i64::from(INTERNAL_ERROR))
+        );
+        let tasks = lock(&server.tasks);
+        let task = tasks.values().next().unwrap();
+        assert_eq!(task.status, A2ATaskStatus::Failed);
+        assert!(task.history.last().unwrap().message.is_some());
+    }
+
+    #[test]
+    fn a_token_says_who_asks_and_each_sees_its_own_tasks() {
+        let handler: TaskHandler = Box::new(|m| Ok(m.clone()));
+        let server = A2AServer::new(AgentCard::new("a", "b", "c"), handler);
+        assert!(server.allow_agent_with_token("x", " ").is_err());
+        server.allow_agent_with_token("ana", "t-ana").unwrap();
+        server.allow_agent_with_token("bob", "t-bob").unwrap();
+        server.allow_agent("ana");
+        let no = Err(i64::from(UNAUTHORIZED_AGENT));
+        let posing = hello(serde_json::json!({ "sender_agent": "ana" }));
+        for token in [None, Some(""), Some("t-an"), Some("t-bob")] {
+            assert_eq!(ask(&server, token, "tasks/send", posing.clone()), no);
+        }
+        let task = ask(&server, Some("t-ana"), "tasks/send", posing).unwrap();
+        let id = serde_json::json!({ "task_id": task["id"] });
+        for method in ["tasks/get", "tasks/cancel"] {
+            assert_eq!(ask(&server, None, method, id.clone()), no);
+            assert_eq!(
+                ask(&server, Some("t-bob"), method, id.clone()),
+                Err(i64::from(TASK_NOT_FOUND))
+            );
+        }
+        assert!(ask(&server, Some("t-ana"), "tasks/get", id).is_ok());
+        let card = ask(&server, None, "agent/card", serde_json::json!({})).unwrap();
+        assert_eq!(card["auth_schemes"], serde_json::json!(["bearer"]));
+        assert!(!format!("{server:?}").contains("t-ana"));
+    }
+
+    #[test]
+    fn a_caller_cannot_point_the_notifications_inside() {
+        let (server, open) = waiting_server();
+        open.send(()).unwrap();
+        let to = |url: &str| hello(serde_json::json!({ "push": { "callback_url": url } }));
+        let no = Err(i64::from(PUSH_NOT_ACCEPTED));
+        let good = "https://caller.example/hook";
+        assert_eq!(ask(&server, None, "tasks/send", to(good)), no, "off");
+        server.accept_push_from_callers(true);
+        for url in [
+            "https://127.0.0.1/hook",
+            "https://localhost?x",
+            "https://169.254.169.254/latest",
+            "http://caller.example/hook",
+            "https://",
+        ] {
+            assert_eq!(ask(&server, None, "tasks/send", to(url)), no, "{url}");
+        }
+        assert!(lock(&server.tasks).is_empty(), "and none of them ran");
+    }
+
+    #[test]
+    fn the_callback_is_told_what_it_asked_about() {
+        let callback = crate::http_client::MockHttpServer::start();
+        callback.enqueue_json(200, serde_json::json!({}));
+        let (server, open) = waiting_server();
+        let send = hello(serde_json::json!({ "blocking": false }));
+        let task = ask(&server, None, "tasks/send", send).unwrap();
+        let mut config = PushNotificationConfig::new(callback.url());
+        config.events = vec![A2ATaskStatus::Completed];
+        config.auth_token = Some("secret".to_string());
+        server
+            .register_push(task["id"].as_str().unwrap(), config)
+            .unwrap();
+        open.send(()).unwrap();
+        wait_until(|| callback.last_request().is_some());
+        let (_, _, body) = callback.last_request().unwrap();
+        let news: PushNotification = serde_json::from_str(&body).unwrap();
+        assert_eq!(news.task_id, task["id"].as_str().unwrap());
+        assert_eq!(news.status, A2ATaskStatus::Completed);
+        assert!(serde_json::to_string(&news.message)
+            .unwrap()
+            .contains("answered"));
+        let head = callback.last_request_head().unwrap().to_lowercase();
+        assert!(head.contains("authorization: bearer secret"), "{head}");
+    }
 
     #[test]
     fn test_push_notification_serialization() {
