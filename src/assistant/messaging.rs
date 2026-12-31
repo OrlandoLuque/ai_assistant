@@ -565,14 +565,6 @@ impl AiAssistant {
             let preview: String = context.chars().take(300).collect();
             log::debug!("[AI] Context preview: {}...", preview);
 
-            // Check for CCU-related content specifically
-            let context_lower = context.to_lowercase();
-            if context_lower.contains("cross-chassis") || context_lower.contains("ccu") {
-                log::debug!("[AI] CCU knowledge FOUND in context");
-            } else {
-                log::warn!("[AI] No CCU-related content found in context");
-            }
-
             // Count how many knowledge sections
             let section_count = context.matches("# ").count();
             log::debug!("[AI] Knowledge sections: {}", section_count);

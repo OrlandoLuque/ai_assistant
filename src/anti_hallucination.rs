@@ -408,15 +408,39 @@ impl AntiHallucinationPipeline {
     /// * `response` — The LLM-generated text to process.
     /// * `context` — Optional context/sources used for generation (for grounding checks).
     ///
-    /// It calls no model. So [`UngroundedClaimStrategy::VerifyThenMark`] and
+    /// It verifies nothing. So [`UngroundedClaimStrategy::VerifyThenMark`] and
     /// [`UngroundedClaimStrategy::Ask`] do here what `Mark` does, and
-    /// [`UngroundedClaimStrategy::VerifyThenOmit`] what `Omit` does: to verify
-    /// before, use [`ChainOfVerification`](crate::chain_of_verification::ChainOfVerification).
+    /// [`UngroundedClaimStrategy::VerifyThenOmit`] what `Omit` does: to verify or ask
+    /// before, use [`process_with`](Self::process_with).
     ///
     /// # Returns
     ///
     /// An `AntiHallucinationResult` with processed text and claim-level details.
     pub fn process(&self, response: &str, context: Option<&str>) -> AntiHallucinationResult {
+        self.run(response, context, None)
+    }
+
+    /// [`process`](Self::process), asking `verify` for each claim that nothing
+    /// supports if the strategy is `VerifyThenMark`, `VerifyThenOmit` or `Ask`: with
+    /// `true` the claim stays as it is. Yours can ask a model, look for it, or ask the
+    /// person. It is called `max_extra_llm_calls` times at most, and
+    /// `llm_calls_used` says how many it was; what is left without asking is marked
+    /// or removed.
+    pub fn process_with(
+        &self,
+        response: &str,
+        context: Option<&str>,
+        verify: &dyn Fn(&str) -> bool,
+    ) -> AntiHallucinationResult {
+        self.run(response, context, Some(verify))
+    }
+
+    fn run(
+        &self,
+        response: &str,
+        context: Option<&str>,
+        verify: Option<&dyn Fn(&str) -> bool>,
+    ) -> AntiHallucinationResult {
         if !self.config.enabled {
             return AntiHallucinationResult {
                 original_text: response.to_string(),
@@ -432,7 +456,7 @@ impl AntiHallucinationPipeline {
             };
         }
 
-        let llm_calls_used: usize = 0;
+        let mut llm_calls_used: usize = 0;
 
         // Step 1: Score overall confidence
         let confidence_score = self.confidence_scorer.score(response, None);
@@ -468,7 +492,7 @@ impl AntiHallucinationPipeline {
         let raw_claims = hallucination_result.claims;
 
         // Step 4: Score each claim's confidence
-        let processed_claims: Vec<ProcessedClaim> = raw_claims
+        let mut processed_claims: Vec<ProcessedClaim> = raw_claims
             .iter()
             .map(|claim| {
                 let claim_confidence = if self.config.confidence_scoring_enabled {
@@ -499,6 +523,22 @@ impl AntiHallucinationPipeline {
                 }
             })
             .collect();
+
+        let strategy = self.config.ungrounded_strategy;
+        if strategy.requires_verification() || strategy == UngroundedClaimStrategy::Ask {
+            if let Some(verify) = verify {
+                for claim in processed_claims.iter_mut().filter(|c| !c.grounded) {
+                    if llm_calls_used >= self.config.max_extra_llm_calls {
+                        break;
+                    }
+                    llm_calls_used += 1;
+                    if verify(&claim.text) {
+                        claim.grounded = true;
+                        claim.action_taken = UngroundedClaimStrategy::Mark;
+                    }
+                }
+            }
+        }
 
         // Step 5: Apply strategy to ungrounded claims
         let ungrounded_count = processed_claims.iter().filter(|c| !c.grounded).count();
@@ -1549,5 +1589,30 @@ mod cost_honesty_tests {
             !result.processed_text.is_empty(),
             "a zero budget must not disable the heuristic stages, which cost nothing"
         );
+    }
+
+    #[test]
+    fn a_claim_that_is_verified_stays_and_the_rest_go() {
+        let answer = "The tower was built in 1889. The bridge was built in 1450.";
+        let mut config = AntiHallucinationConfig::default();
+        config.enabled = true;
+        config.abstention_enabled = false;
+        config.max_extra_llm_calls = 5;
+        config.ungrounded_strategy = UngroundedClaimStrategy::VerifyThenOmit;
+        let nothing = Some("Bananas are yellow.");
+        let asked = std::cell::Cell::new(0);
+        let verify = |claim: &str| {
+            asked.set(asked.get() + 1);
+            claim.contains("1889")
+        };
+        let result =
+            AntiHallucinationPipeline::new(config.clone()).process_with(answer, nothing, &verify);
+        assert!(result.processed_text.contains("1889"), "{result:?}");
+        assert!(!result.processed_text.contains("1450"), "{result:?}");
+        assert_eq!((result.llm_calls_used, asked.get()), (2, 2));
+
+        config.max_extra_llm_calls = 1;
+        let short = AntiHallucinationPipeline::new(config).process_with(answer, nothing, &verify);
+        assert_eq!((short.llm_calls_used, asked.get()), (1, 3));
     }
 }

@@ -457,11 +457,15 @@ impl AiAssistant {
     }
 
     #[cfg(feature = "rag")]
-    /// Get or create user in RAG database, returns global notes
+    /// Get or create user in RAG database, returns global notes. If there are any,
+    /// they are the ones that go in the prompt from now on.
     pub fn ensure_user(&mut self) -> AiResult<String> {
         if self.ensure_rag_initialized() {
             if let Some(ref db) = self.knowledge.db {
                 let user = db.get_or_create_user(&self.knowledge.user_id)?;
+                if !user.global_notes.is_empty() {
+                    self.preferences.global_notes = user.global_notes.clone();
+                }
                 return Ok(user.global_notes);
             }
         }
@@ -1203,13 +1207,20 @@ impl AiAssistant {
     }
 
     #[cfg(feature = "rag")]
-    /// Set global notes in RAG database for current user
+    /// Save the notes of the current user in the RAG database and use them: they go
+    /// in the prompt of every message, as with
+    /// [`set_global_notes`](Self::set_global_notes). In another session,
+    /// [`ensure_user`](Self::ensure_user) brings them back. Without a database it is
+    /// an error, and nothing changes.
     pub fn set_rag_global_notes(&mut self, notes: &str) -> AiResult<()> {
-        if self.ensure_rag_initialized() {
-            if let Some(ref db) = self.knowledge.db {
-                db.set_user_global_notes(&self.knowledge.user_id, notes)?;
-            }
-        }
+        self.ensure_rag_initialized();
+        let Some(db) = &self.knowledge.db else {
+            return Err(crate::error::AiError::other(
+                "there is no RAG database to save the notes in",
+            ));
+        };
+        db.set_user_global_notes(&self.knowledge.user_id, notes)?;
+        self.preferences.global_notes = notes.to_string();
         Ok(())
     }
 

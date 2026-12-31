@@ -244,8 +244,8 @@ handling it. The strategy is configured via the `UngroundedClaimStrategy` enum:
 | **Mark** | Tag with `[unverified]` marker | General use **(DEFAULT)** | User sees noise |
 | **Warn** | Keep the claims and add a warning line to the text | Development, debugging | No user-facing protection |
 | **Footnote** | Add explanatory footnotes | Academic, research | Longer output |
-| **VerifyThenMark** | Says that you verify first. `process` calls no model: it marks | With `ChainOfVerification` before | Extra LLM calls, yours |
-| **VerifyThenOmit** | The same, and `process` removes | High-stakes with verification budget | Extra LLM calls, may lose info |
+| **VerifyThenMark** | `process_with` asks your function for each claim and marks the ones it denies. `process` only marks | With a function that verifies | Extra LLM calls, yours |
+| **VerifyThenOmit** | The same, and it removes them | High-stakes with verification budget | Extra LLM calls, may lose info |
 | **Ask** | Says that you ask the user. `process` marks what there is to ask about | Interactive, human-in-the-loop | You ask |
 
 ### Choosing a Strategy

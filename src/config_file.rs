@@ -45,7 +45,12 @@ use crate::error::{AiError, ConfigError, IoError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Complete configuration file structure
+/// Complete configuration file structure.
+///
+/// [`to_ai_config`](Self::to_ai_config) takes `provider`, `urls` and `generation`, and
+/// `ai_cli research` takes `research`. The other sections are data for your program:
+/// nothing here applies them, and
+/// [`sections_nobody_applies`](Self::sections_nobody_applies) says which ones a file has.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -898,6 +903,26 @@ impl ConfigFile {
         Some(provider)
     }
 
+    /// The sections that say something other than their defaults and that nothing in
+    /// this crate applies: writing them changes nothing unless your program reads them.
+    pub fn sections_nobody_applies(&self) -> Vec<&'static str> {
+        fn changed<T: Serialize + Default>(section: &T) -> bool {
+            serde_json::to_value(section).ok() != serde_json::to_value(T::default()).ok()
+        }
+        [
+            ("rag", changed(&self.rag)),
+            ("security", changed(&self.security)),
+            ("cache", changed(&self.cache)),
+            ("logging", changed(&self.logging)),
+            ("containers", changed(&self.containers)),
+            ("anti_hallucination", changed(&self.anti_hallucination)),
+            ("quality_gates", !self.quality_gates.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
+    }
+
     /// Convert to AiConfig.
     ///
     /// A `provider.type` that does not exist becomes Ollama here:
@@ -1158,6 +1183,14 @@ fn numbers_out_of_quotes(mut value: serde_json::Value) -> serde_json::Value {
 pub fn load_config(path: &Path) -> Result<AiConfig, AiError> {
     let config_file = ConfigFile::load(path)?;
     config_file.validate()?;
+    let idle = config_file.sections_nobody_applies();
+    if !idle.is_empty() {
+        log::warn!(
+            "{}: nothing applies these sections, only a program that reads them: {}",
+            path.display(),
+            idle.join(", ")
+        );
+    }
     Ok(config_file.to_ai_config())
 }
 
@@ -1803,6 +1836,16 @@ pub fn register_config_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sections_that_do_nothing_are_named() {
+        let read = |text: &str| ConfigFile::parse(text, ConfigFormat::Toml).unwrap();
+        assert!(ConfigFile::default().sections_nobody_applies().is_empty());
+        let used = read("[generation]\ntemperature = 0.1\n");
+        assert!(used.sections_nobody_applies().is_empty());
+        let idle = read("[rag]\nknowledge_tokens = 77\n[provider]\ntype = \"ollama\"\n");
+        assert_eq!(idle.sections_nobody_applies(), ["rag"]);
+    }
 
     #[test]
     fn a_key_is_not_printed_nor_saved() {

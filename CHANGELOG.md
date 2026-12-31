@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v611 (2026-12-31) - V727: las notas guardadas en la base del RAG no llegaban al modelo (0.2.694)
+
+`set_rag_global_notes` las escribia y nadie las leia; y sin base contestaba que bien.
+
+### Que cambia
+
+- Van en cada mensaje, `ensure_user` las recupera, y sin base es un error.
+- `AntiHallucinationPipeline::process_with` pregunta a una funcion tuya antes de marcar o quitar, tantas veces como diga `max_extra_llm_calls`.
+- `ConfigFile::sections_nobody_applies`: `load_config` y `ai_setup validate` dicen que secciones no hacen nada.
+
+**Verificacion:** 3 mutaciones (`verify_and_say`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v610 (2026-12-31) - V726: los proveedores descubiertos tenian cinco segundos para contestar (0.2.693)
 
 El plazo para ver si estan se quedaba como plazo para generar.

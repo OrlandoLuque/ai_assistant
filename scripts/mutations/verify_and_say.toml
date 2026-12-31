@@ -1,0 +1,33 @@
+# Se pregunta antes de quitar, con un limite, y las secciones que nadie aplica se dicen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/verify_and_say.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/anti_hallucination.rs"
+invariant = "lo verificado se queda"
+before = '''                    if verify(&claim.text) {'''
+after = '''                    if verify(&claim.text) && false {'''
+occurrences = 1
+filter = "a_claim_that_is_verified"
+
+[[mutation]]
+id = "M2"
+file = "src/anti_hallucination.rs"
+invariant = "con un limite"
+before = '''if llm_calls_used >= self.config.max_extra_llm_calls {'''
+after = '''if llm_calls_used > 99 {'''
+occurrences = 1
+filter = "a_claim_that_is_verified"
+
+[[mutation]]
+id = "M3"
+file = "src/config_file.rs"
+invariant = "se dicen"
+before = '''            ("rag", changed(&self.rag)),'''
+after = '''            ("rag", false),'''
+occurrences = 1
+filter = "the_sections_that_do_nothing"

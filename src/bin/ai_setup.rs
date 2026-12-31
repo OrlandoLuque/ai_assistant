@@ -427,6 +427,13 @@ fn cmd_validate(args: &[String]) -> ExitCode {
         Ok(config) => match config.validate_detailed() {
             Ok(()) => {
                 ok(&format!("{} is valid", path.display()));
+                let idle = config.sections_nobody_applies();
+                if !idle.is_empty() {
+                    println!(
+                        "  Nothing applies these sections, only a program that reads them: {}",
+                        idle.join(", ")
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Err(errors) => {
