@@ -1,0 +1,62 @@
+# Se restaura lo que se comprobo, dentro de su carpeta, y todo o nada.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/secure_backup.toml
+
+features = "full"
+filter = "secure_backup"
+
+[[mutation]]
+id = "M1"
+file = "src/secure_backup.rs"
+invariant = "una ruta que se sale para todo antes del primer fichero"
+before = '''    for entry in &report.manifest.entries {
+        check_safe_path(&entry.relative_path)?;
+    }
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/secure_backup.rs"
+invariant = "subir de carpeta es salirse"
+before = '''        if seg == ".." ||'''
+after = '''        if seg == "..." ||'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/secure_backup.rs"
+invariant = "el contenido cambiado se nota"
+before = '''        if sha != entry.sha256 {'''
+after = '''        if false && sha != entry.sha256 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/secure_backup.rs"
+invariant = "pedir la firma y no tenerla es un error"
+before = '''        if !sig_path.exists() {
+            return Err('''
+after = '''        if !sig_path.exists() && false {
+            return Err('''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/secure_backup.rs"
+invariant = "la firma se comprueba"
+before = '''        vk.verify(&archive_bytes, &sig)
+            .map_err(|e| BackupError::Verification(format!("Ed25519 verify failed: {e}")))?;
+'''
+after = '''        let _ = (vk, &sig);
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/secure_backup.rs"
+invariant = "la sal entra en la clave"
+before = '''Hkdf::<Sha256>::new(Some(salt), passphrase.as_bytes())'''
+after = '''Hkdf::<Sha256>::new(None, { let _ = salt; passphrase.as_bytes() })'''
+occurrences = 1

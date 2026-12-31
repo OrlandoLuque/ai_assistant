@@ -1,0 +1,78 @@
+# Quien puede que: negar gana, una condicion sin cumplir no da nada, y los roles pueden dar vueltas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/access_control.toml
+
+features = "full"
+filter = "access_control"
+
+[[mutation]]
+id = "M1"
+file = "src/access_control.rs"
+invariant = "negar gana a cualquier permiso"
+before = '''        if self.is_denied(principal, resource_type, permission) {
+'''
+after = '''        if false && self.is_denied(principal, resource_type, permission) {
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/access_control.rs"
+invariant = "una condicion de la aplicacion niega hasta que se cumple"
+before = '''                    if !self.satisfied.contains(&key) {'''
+after = '''                    if false && !self.satisfied.contains(&key) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/access_control.rs"
+invariant = "una entrada para un recurso no vale para otro"
+before = '''                    if resource_id != Some(rid.as_str()) {'''
+after = '''                    if resource_id.is_none() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/access_control.rs"
+invariant = "sin direccion conocida no se pasa"
+before = '''                            // Fail-closed: deny when IP is not available
+                            return Some(
+                                "IP not available for IpRange verification — denied by default"
+                                    .to_string(),
+                            );'''
+after = '''                            continue;'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/access_control.rs"
+invariant = "el limite de usos se alcanza"
+before = '''                    if current >= *max {'''
+after = '''                    if current > *max {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/access_control.rs"
+invariant = "una entrada que no cumple no tapa a otra que si"
+before = '''                        unmet.get_or_insert(reason);
+                        continue;'''
+after = '''                        return AccessResult::Denied(reason);'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/access_control.rs"
+invariant = "lo negado no se lista como tenido"
+before = '''            permissions.retain(|p| !self.is_denied(principal, *resource_type, *p));
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/access_control.rs"
+invariant = "el prefijo de la red se aplica entero"
+before = '''    let mask = !0u32 << (32 - prefix_len);'''
+after = '''    let mask = !0u32 << (31 - prefix_len.min(31));'''
+occurrences = 1

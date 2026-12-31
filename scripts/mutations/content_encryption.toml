@@ -1,0 +1,64 @@
+# Cifrar es cifrar con lo que se pidio, y lo tocado no abre.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/content_encryption.toml
+
+features = "full"
+filter = "content_encryption"
+
+[[mutation]]
+id = "M1"
+file = "src/content_encryption.rs"
+invariant = "lo que no esta hecho se rechaza"
+before = '''            EncryptionAlgorithm::ChaCha20Poly1305 => Err(EncryptionError::UnsupportedAlgorithm),'''
+after = '''            EncryptionAlgorithm::ChaCha20Poly1305 => Ok(plaintext.to_vec()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/content_encryption.rs"
+invariant = "una clave corta no cifra"
+before = '''                if key.len() != 32 {
+                    return Err(EncryptionError::EncryptionFailed);
+                }
+                let mut key_bytes = [0u8; 32];
+                key_bytes.copy_from_slice(key);'''
+after = '''                let mut key_bytes = [0u8; 32];
+                let n = key.len().min(32);
+                key_bytes[..n].copy_from_slice(&key[..n]);'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/content_encryption.rs"
+invariant = "una clave caducada no cifra"
+before = '''        if key.is_expired() {
+            return Err(EncryptionError::KeyExpired);
+        }
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/content_encryption.rs"
+invariant = "un nonce de otro tamano es un error"
+before = '''key.len() != 32 || nonce.len() != 12'''
+after = '''key.len() != 32'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/content_encryption.rs"
+invariant = "cada mensaje lleva su nonce"
+before = '''            OsRng.fill_bytes(&mut nonce);
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/content_encryption.rs"
+invariant = "el algoritmo del contenido tiene que ser el de la clave"
+before = '''        if key.algorithm != encrypted.algorithm {'''
+after = '''        if false && key.algorithm != encrypted.algorithm {'''
+occurrences = 1

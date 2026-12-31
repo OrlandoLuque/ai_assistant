@@ -1,0 +1,59 @@
+# Una clave retirada no vuelve, y cada una deja el sitio a su hora.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/api_key_rotation.toml
+
+features = "full"
+filter = "api_key_rotation"
+
+[[mutation]]
+id = "M1"
+file = "src/api_key_rotation.rs"
+invariant = "una clave revocada no vuelve con el fin de un limite"
+before = '''        if matches!(self.status, KeyStatus::Revoked | KeyStatus::Expired) {'''
+after = '''        if matches!(self.status, KeyStatus::Expired) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/api_key_rotation.rs"
+invariant = "la rotacion por tiempo se aplica"
+before = '''                .is_some_and(|interval| since.elapsed() >= interval)'''
+after = '''                .is_some_and(|_| false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/api_key_rotation.rs"
+invariant = "sin rotacion automatica no se rota por tiempo"
+before = '''        if self.config.auto_rotate
+            && self
+                .config
+                .rotation_interval'''
+after = '''        if self
+                .config
+                .rotation_interval'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/api_key_rotation.rs"
+invariant = "la clave no se imprime"
+before = '''.field("key", &"<REDACTED>")'''
+after = '''.field("key", &self.key)'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/api_key_rotation.rs"
+invariant = "una clave caducada no se da"
+before = '''            if Instant::now() >= expires {'''
+after = '''            if Instant::now() < expires {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/api_key_rotation.rs"
+invariant = "los errores hacen rotar al llegar al limite"
+before = '''key.error_count >= self.config.max_errors_before_rotation'''
+after = '''key.error_count > self.config.max_errors_before_rotation'''
+occurrences = 1

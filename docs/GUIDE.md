@@ -4591,7 +4591,7 @@ bus.clear_history();
 
 ## 64. Content Encryption
 
-**What**: Encrypt and decrypt conversation content using symmetric key encryption. Supports `Aes256Gcm`, `ChaCha20Poly1305`, and a simple `Xor` fallback. With the `rag` feature, AES-256-GCM uses real authenticated encryption.
+**What**: Encrypt and decrypt conversation content using symmetric key encryption. `Aes256Gcm` is authenticated encryption, with the `rag` feature; without it, encrypting is an error. `ChaCha20Poly1305` is not implemented and is an error too. `Xor` is for demonstrations and protects nothing.
 
 ### Creating Keys and Encrypting Content
 
@@ -4686,6 +4686,8 @@ let entry = AccessControlEntry::new("dave", ResourceType::Conversation)
 acl.add_entry(entry);
 acl.deny("dave", ResourceType::Conversation, Permission::Delete);
 ```
+
+`AccessCondition::Custom("license")` is a condition of your application: it denies until you say it holds, with `acl.satisfy_condition("dave", "license")`.
 
 ---
 

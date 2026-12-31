@@ -322,9 +322,17 @@ impl CredentialSource for CallbackSource {
 }
 
 /// Resolves credentials from a static in-memory map. Primarily for testing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StaticSource {
-    entries: HashMap<String, String>,
+    entries: HashMap<String, SecureString>,
+}
+
+impl fmt::Debug for StaticSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticSource")
+            .field("names", &self.entries.keys())
+            .finish()
+    }
 }
 
 impl StaticSource {
@@ -337,7 +345,7 @@ impl StaticSource {
 
     /// Insert a key-value pair.
     pub fn insert(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.entries.insert(key.into(), value.into());
+        self.entries.insert(key.into(), SecureString::new(value));
         self
     }
 }
@@ -354,9 +362,7 @@ impl CredentialSource for StaticSource {
     }
 
     fn resolve(&self, key_name: &str) -> Option<SecureString> {
-        self.entries
-            .get(key_name)
-            .map(|v| SecureString::new(v.clone()))
+        self.entries.get(key_name).cloned()
     }
 }
 
@@ -365,7 +371,8 @@ impl CredentialSource for StaticSource {
 // =============================================================================
 
 /// A chain-of-responsibility resolver that tries multiple `CredentialSource`s
-/// in order and returns the first hit.
+/// in order and returns the first hit. An empty value is not a hit: a variable
+/// that is set to nothing does not hide the key of the next source.
 pub struct CredentialResolver {
     chain: Vec<Box<dyn CredentialSource>>,
 }
@@ -401,7 +408,7 @@ impl CredentialResolver {
     /// Try each source in order and return the first successful resolution.
     pub fn resolve(&self, key_name: &str) -> Option<SecureString> {
         for source in &self.chain {
-            if let Some(value) = source.resolve(key_name) {
+            if let Some(value) = source.resolve(key_name).filter(|v| !v.is_empty()) {
                 return Some(value);
             }
         }
@@ -413,7 +420,7 @@ impl CredentialResolver {
         let mut sources_tried = Vec::new();
         for source in &self.chain {
             sources_tried.push(source.name().to_string());
-            if let Some(value) = source.resolve(key_name) {
+            if let Some(value) = source.resolve(key_name).filter(|v| !v.is_empty()) {
                 return Ok(value);
             }
         }
@@ -541,6 +548,8 @@ mod tests {
         let a = SecureString::new("value_a");
         let b = SecureString::new("value_b");
         assert_ne!(a, b);
+        // The last byte is not the only one that counts.
+        assert_ne!(a, SecureString::new("Value_a"));
     }
 
     #[test]
@@ -665,6 +674,26 @@ mod tests {
         assert_eq!(b.as_ref().map(|s| s.expose()), Some("value_b"));
 
         assert!(source.resolve("KEY_C").is_none());
+    }
+
+    #[test]
+    fn an_empty_value_does_not_hide_the_next_source_and_none_is_printed() {
+        let mut resolver = CredentialResolver::new();
+        resolver.add_source(StaticSource::new().insert("KEY", ""));
+        assert!(resolver.resolve("KEY").is_none());
+        assert!(resolver.resolve_or_error("KEY").is_err());
+        let source = StaticSource::new().insert("KEY", "hunter2");
+        let printed = format!("{source:?}");
+        assert!(
+            printed.contains("KEY") && !printed.contains("hunter2"),
+            "{printed}"
+        );
+        resolver.add_source(source);
+        assert_eq!(resolver.resolve("KEY").unwrap().expose(), "hunter2");
+        assert_eq!(
+            resolver.resolve_or_error("KEY").unwrap().expose(),
+            "hunter2"
+        );
     }
 
     #[test]

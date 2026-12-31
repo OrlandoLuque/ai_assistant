@@ -451,6 +451,16 @@ pub fn verify_backup(
     encryption_key: Option<&[u8; 32]>,
     verify_key: Option<&VerifyingKey>,
 ) -> Result<BackupReport, BackupError> {
+    open_verified(archive_path, encryption_key, verify_key).map(|(report, _)| report)
+}
+
+/// Verify a backup and return its inner ZIP: the bytes that were verified, and
+/// not what the file has when somebody reads it again.
+fn open_verified(
+    archive_path: &Path,
+    encryption_key: Option<&[u8; 32]>,
+    verify_key: Option<&VerifyingKey>,
+) -> Result<(BackupReport, Vec<u8>), BackupError> {
     let archive_bytes = fs::read(archive_path)?;
     let encrypted = archive_path
         .extension()
@@ -534,12 +544,13 @@ pub fn verify_backup(
         }
     }
 
-    Ok(BackupReport {
+    let report = BackupReport {
         manifest,
         archive_path: archive_path.to_path_buf(),
         encrypted,
         signed,
-    })
+    };
+    Ok((report, zip_bytes))
 }
 
 fn read_zip_entry<R: Read + std::io::Seek>(
@@ -549,7 +560,8 @@ fn read_zip_entry<R: Read + std::io::Seek>(
     let mut entry = zip
         .by_name(name)
         .map_err(|e| BackupError::Format(format!("zip entry '{name}' missing: {e}")))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    // Not `with_capacity(entry.size())`: that number is what the archive says.
+    let mut bytes = Vec::new();
     entry.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
@@ -563,22 +575,16 @@ pub fn restore_backup(
     encryption_key: Option<&[u8; 32]>,
     verify_key: Option<&VerifyingKey>,
 ) -> Result<BackupReport, BackupError> {
-    let report = verify_backup(archive_path, encryption_key, verify_key)?;
-
-    let archive_bytes = fs::read(archive_path)?;
-    let zip_bytes = if report.encrypted {
-        let key = encryption_key
-            .ok_or_else(|| BackupError::Verification("encrypted archive needs a key".into()))?;
-        decrypt_envelope(&archive_bytes, key)?
-    } else {
-        archive_bytes
-    };
+    let (report, zip_bytes) = open_verified(archive_path, encryption_key, verify_key)?;
+    // All of them before the first is written.
+    for entry in &report.manifest.entries {
+        check_safe_path(&entry.relative_path)?;
+    }
 
     fs::create_dir_all(output_dir)?;
     let mut zip = ZipArchive::new(Cursor::new(&zip_bytes))?;
 
     for entry in &report.manifest.entries {
-        check_safe_path(&entry.relative_path)?;
         let archived_name = format!("{FILES_PREFIX}{}", entry.relative_path);
         let bytes = read_zip_entry(&mut zip, &archived_name)?;
         let dest = output_dir.join(&entry.relative_path);
@@ -603,7 +609,8 @@ fn check_safe_path(rel: &str) -> Result<(), BackupError> {
         return Err(BackupError::UnsafePath(rel.to_string()));
     }
     for seg in rel.split(|c| c == '/' || c == '\\') {
-        if seg == ".." {
+        // On Windows a colon further on is a drive again, or a hidden stream.
+        if seg == ".." || (cfg!(windows) && seg.contains(':')) {
             return Err(BackupError::UnsafePath(rel.to_string()));
         }
     }
@@ -762,41 +769,82 @@ mod tests {
         assert!(check_safe_path("ok/path.txt").is_ok());
     }
 
+    /// An archive with files of one `x` whose manifest says `sha256`.
+    fn archive_of(names: &[&str], sha256: &str) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut entries = Vec::new();
+        for name in names {
+            zip.start_file(
+                format!("{FILES_PREFIX}{name}"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"x").unwrap();
+            entries.push(BackupEntry {
+                relative_path: name.to_string(),
+                size: 1,
+                sha256: sha256.to_string(),
+            });
+        }
+        let manifest = BackupManifest {
+            version: 1,
+            created_at: String::new(),
+            source_label: String::new(),
+            entries,
+            total_bytes: names.len() as u64,
+        };
+        zip.start_file(MANIFEST_NAME, SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_path_that_escapes_stops_the_restore_before_the_first_file() {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("evil.zip");
+        let names = ["good.txt", "../escaped.txt"];
+        fs::write(&archive, archive_of(&names, &sha256_hex(b"x"))).unwrap();
+
+        let out = dir.path().join("out");
+        assert!(matches!(
+            restore_backup(&archive, &out, None, None),
+            Err(BackupError::UnsafePath(_))
+        ));
+        assert!(!out.join("good.txt").exists());
+        assert!(!dir.path().join("escaped.txt").exists());
+    }
+
     #[test]
     fn detects_per_file_corruption() {
-        let src = tempdir().unwrap();
-        let dst = tempdir().unwrap();
-        write(&src.path().join("file.txt"), b"good-content");
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("snap.zip");
+        fs::write(&archive, archive_of(&["file.txt"], &sha256_hex(b"y"))).unwrap();
+        let why = verify_backup(&archive, None, None).unwrap_err().to_string();
+        assert!(why.contains("SHA-256 mismatch for file.txt"), "{why}");
+    }
 
-        let cfg = BackupConfig {
-            sources: vec![src.path().join("file.txt")],
-            output: dst.path().join("snap"),
-            encryption: None,
-            signing_key: None,
-            source_label: "corrupt".into(),
+    #[test]
+    fn a_signature_that_was_asked_for_is_there_and_is_right() {
+        let dir = tempdir().unwrap();
+        let archive = dir.path().join("snap.zip");
+        let bytes = archive_of(&["file.txt"], &sha256_hex(b"x"));
+        fs::write(&archive, &bytes).unwrap();
+        let ours = SigningKey::from_bytes(&[7; 32]);
+        let verify = || verify_backup(&archive, None, Some(&ours.verifying_key()));
+        let why = verify().unwrap_err().to_string();
+        assert!(why.contains("signature file missing"), "{why}");
+
+        let sign = |key: &SigningKey| {
+            let signature = key.sign(&bytes).to_bytes();
+            fs::write(sidecar(&archive, "sig"), signature).unwrap();
         };
-        let report = create_backup(&cfg).unwrap();
-
-        // Tamper with the SHA-256 sidecar so the archive-level check passes,
-        // forcing the per-file check to be the one that catches us.
-        let sha_path = sidecar(&report.archive_path, "sha256");
-        fs::remove_file(&sha_path).unwrap();
-
-        // Now corrupt the zip body so a per-file SHA-256 fails. We rewrite
-        // the manifest's sha256 entry to a known-wrong value via bytewise
-        // search-replace — easier than reconstructing a zip.
-        let mut bytes = fs::read(&report.archive_path).unwrap();
-        let target_sha = report.manifest.entries[0].sha256.as_bytes();
-        // Find the sha string and flip the last byte's hex digit.
-        if let Some(pos) = bytes
-            .windows(target_sha.len())
-            .position(|w| w == target_sha)
-        {
-            bytes[pos + target_sha.len() - 1] ^= 0x01;
-            fs::write(&report.archive_path, &bytes).unwrap();
-            let err = verify_backup(&report.archive_path, None, None).unwrap_err();
-            assert!(matches!(err, BackupError::Verification(_)));
-        }
+        sign(&SigningKey::from_bytes(&[8; 32]));
+        let why = verify().unwrap_err().to_string();
+        assert!(why.contains("Ed25519 verify failed"), "{why}");
+        sign(&ours);
+        assert!(verify().unwrap().signed);
     }
 
     #[test]
@@ -821,6 +869,7 @@ mod tests {
         assert_eq!(k1, k2);
         let k3 = derive_key("different", &salt);
         assert_ne!(k1, k3);
+        assert_ne!(k1, derive_key("password", &[8u8; 16]));
     }
 
     /// Fixed message of the cross-version signature witness below.

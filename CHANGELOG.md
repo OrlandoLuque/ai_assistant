@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v547 (2026-12-31) - V663: una condicion de acceso que nadie comprobaba dejaba pasar (0.2.630)
+
+`AccessCondition::Custom` daba permiso siempre, y dos roles que heredaban uno del otro agotaban la pila.
+
+### Que cambia
+
+- Niega hasta que la aplicacion dice que se cumple. Lo negado no se lista como tenido.
+- Pedir ChaCha20 cifraba con AES y lo llamaba ChaCha20: ahora se rechaza, y lo ya cifrado se sigue abriendo.
+- Una clave de API revocada no vuelve al acabar un limite, y `rotation_interval` se aplica.
+- Imprimir `StaticSource` sacaba los secretos, y una variable vacia tapaba la clave de la fuente siguiente.
+- Restaurar una copia escribe lo que se comprobo, y ninguna ruta que se salga llega a escribir nada.
+
+**Verificacion:** 32 mutaciones (`access_control`, `api_key_rotation`, `content_encryption`, `secure_backup`, `secure_credentials`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v546 (2026-12-31) - V662: dos agentes que decian lo contrario tenian un consenso (0.2.629)
 
 «Publicar hoy» y «no publicar hoy» comparten casi todas las palabras.

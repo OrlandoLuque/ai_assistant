@@ -20,8 +20,11 @@ use aes_gcm::{
 #[non_exhaustive]
 pub enum EncryptionAlgorithm {
     Aes256Gcm,
+    /// Not implemented: encrypting with it is an error. It used AES-256-GCM and
+    /// called it ChaCha20, and what was encrypted that way still opens.
     ChaCha20Poly1305,
-    Xor, // Simple for demo, not secure
+    /// For demonstrations: it hides nothing from anybody who tries.
+    Xor,
 }
 
 /// Encrypted content
@@ -229,8 +232,9 @@ impl ContentEncryptor {
                     .map(|(i, b)| b ^ key[i % key.len()])
                     .collect())
             }
+            EncryptionAlgorithm::ChaCha20Poly1305 => Err(EncryptionError::UnsupportedAlgorithm),
             #[cfg(feature = "aes-gcm")]
-            EncryptionAlgorithm::Aes256Gcm | EncryptionAlgorithm::ChaCha20Poly1305 => {
+            EncryptionAlgorithm::Aes256Gcm => {
                 // Require exactly 32 bytes for AES-256 (reject weak/short keys)
                 if key.len() != 32 {
                     return Err(EncryptionError::EncryptionFailed);
@@ -245,7 +249,7 @@ impl ContentEncryptor {
                     .map_err(|_| EncryptionError::EncryptionFailed)
             }
             #[cfg(not(feature = "aes-gcm"))]
-            EncryptionAlgorithm::Aes256Gcm | EncryptionAlgorithm::ChaCha20Poly1305 => {
+            EncryptionAlgorithm::Aes256Gcm => {
                 // Refuse to silently degrade to XOR when real encryption was requested.
                 // Enable the `aes-gcm` feature (included in `rag`) for AES-256-GCM support.
                 let _ = (plaintext, key, nonce);
@@ -268,7 +272,9 @@ impl ContentEncryptor {
             }
             #[cfg(feature = "aes-gcm")]
             EncryptionAlgorithm::Aes256Gcm | EncryptionAlgorithm::ChaCha20Poly1305 => {
-                if key.len() != 32 {
+                // `from_slice` panics on a nonce of another length, and this one
+                // comes with the content.
+                if key.len() != 32 || nonce.len() != 12 {
                     return Err(EncryptionError::DecryptionFailed);
                 }
 
@@ -311,6 +317,8 @@ pub enum EncryptionError {
     KeyNotFound,
     KeyExpired,
     AlgorithmMismatch,
+    /// This build does not implement the algorithm of the key.
+    UnsupportedAlgorithm,
     EncryptionFailed,
     DecryptionFailed,
 }
@@ -322,6 +330,9 @@ impl std::fmt::Display for EncryptionError {
             Self::KeyNotFound => write!(f, "Encryption key not found"),
             Self::KeyExpired => write!(f, "Encryption key has expired"),
             Self::AlgorithmMismatch => write!(f, "Algorithm mismatch"),
+            Self::UnsupportedAlgorithm => {
+                write!(f, "The algorithm of the key is not implemented")
+            }
             Self::EncryptionFailed => write!(f, "Encryption failed"),
             Self::DecryptionFailed => write!(f, "Decryption failed"),
         }
@@ -480,19 +491,74 @@ mod tests {
 
     #[cfg(feature = "aes-gcm")]
     #[test]
-    fn test_chacha20_uses_aes_backend() {
+    fn chacha20_is_refused_and_not_aes_with_another_name() {
+        let key = |id: &str, algorithm| {
+            EncryptionKey::new(id, b"32_bytes_key_for_chacha_compat!!".to_vec(), algorithm)
+        };
         let mut encryptor = ContentEncryptor::new();
-        let key = b"32_bytes_key_for_chacha_compat!!".to_vec();
-        encryptor.add_key(EncryptionKey::new(
-            "cc_key",
-            key,
-            EncryptionAlgorithm::ChaCha20Poly1305,
-        ));
+        encryptor.add_key(key("cc", EncryptionAlgorithm::ChaCha20Poly1305));
+        assert_eq!(
+            encryptor.encrypt_string("x").unwrap_err(),
+            EncryptionError::UnsupportedAlgorithm
+        );
 
-        let plaintext = "ChaCha20 routed to AES-256-GCM backend";
-        let encrypted = encryptor.encrypt_string(plaintext).unwrap();
-        let decrypted = encryptor.decrypt_string(&encrypted).unwrap();
-        assert_eq!(decrypted, plaintext);
+        // What was encrypted before it was refused still opens.
+        let mut aes = ContentEncryptor::new();
+        aes.add_key(key("cc", EncryptionAlgorithm::Aes256Gcm));
+        let mut old = aes.encrypt_string("written before").unwrap();
+        old.algorithm = EncryptionAlgorithm::ChaCha20Poly1305;
+        assert_eq!(encryptor.decrypt_string(&old).unwrap(), "written before");
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[test]
+    fn a_key_of_another_length_encrypts_nothing() {
+        for length in [0, 16, 31, 33] {
+            let mut encryptor = ContentEncryptor::new();
+            encryptor.add_key(EncryptionKey::new(
+                "k",
+                vec![7; length],
+                EncryptionAlgorithm::Aes256Gcm,
+            ));
+            assert_eq!(
+                encryptor.encrypt_string("x").unwrap_err(),
+                EncryptionError::EncryptionFailed
+            );
+        }
+    }
+
+    #[cfg(feature = "aes-gcm")]
+    #[test]
+    fn a_nonce_of_another_length_is_an_error_and_not_a_panic() {
+        let mut encryptor = ContentEncryptor::new();
+        encryptor.add_key(EncryptionKey::new(
+            "k",
+            vec![7; 32],
+            EncryptionAlgorithm::Aes256Gcm,
+        ));
+        let mut content = encryptor.encrypt_string("x").unwrap();
+        for length in [0, 11, 13] {
+            content.nonce = vec![0; length];
+            assert_eq!(
+                encryptor.decrypt(&content).unwrap_err(),
+                EncryptionError::DecryptionFailed
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_that_expired_encrypts_nothing_more_and_still_opens_what_it_closed() {
+        let mut encryptor = ContentEncryptor::new();
+        let key = || EncryptionKey::new("k", b"key".to_vec(), EncryptionAlgorithm::Xor);
+        encryptor.add_key(key());
+        let closed = encryptor.encrypt_string("x").unwrap();
+        encryptor.add_key(key().with_expiry(1));
+        assert_eq!(
+            encryptor.encrypt_string("x").unwrap_err(),
+            EncryptionError::KeyExpired
+        );
+        assert_eq!(encryptor.decrypt_string(&closed).unwrap(), "x");
+        assert!(!format!("{:?}", key()).contains("107, 101, 121"));
     }
 
     #[test]

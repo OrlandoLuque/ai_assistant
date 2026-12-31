@@ -95,6 +95,10 @@ impl ApiKey {
     }
 
     pub fn mark_rate_limited(&mut self, duration: Duration) {
+        // A key that was withdrawn does not come back when the limit is over.
+        if matches!(self.status, KeyStatus::Revoked | KeyStatus::Expired) {
+            return;
+        }
         self.status = KeyStatus::RateLimited;
         self.rate_limit_until = Some(Instant::now() + duration);
     }
@@ -104,7 +108,10 @@ impl ApiKey {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RotationConfig {
+    /// Go to the next key by itself: on errors, on a rate limit and with time.
     pub auto_rotate: bool,
+    /// How long a key is the current one before the next takes its place.
+    /// Nothing is renewed at the provider: with one key it goes on being that one.
     pub rotation_interval: Option<Duration>,
     pub max_errors_before_rotation: u64,
     pub rate_limit_recovery_time: Duration,
@@ -132,6 +139,7 @@ impl Default for RotationConfig {
 pub struct ApiKeyManager {
     keys: HashMap<String, Vec<ApiKey>>, // provider -> keys
     current_index: HashMap<String, usize>,
+    current_since: HashMap<String, Instant>,
     config: RotationConfig,
 }
 
@@ -140,6 +148,7 @@ impl ApiKeyManager {
         Self {
             keys: HashMap::new(),
             current_index: HashMap::new(),
+            current_since: HashMap::new(),
             config,
         }
     }
@@ -152,6 +161,18 @@ impl ApiKeyManager {
 
     pub fn get_key(&mut self, provider: &str) -> Option<&ApiKey> {
         self.cleanup_rate_limits(provider);
+        let since = *self
+            .current_since
+            .entry(provider.to_string())
+            .or_insert_with(Instant::now);
+        if self.config.auto_rotate
+            && self
+                .config
+                .rotation_interval
+                .is_some_and(|interval| since.elapsed() >= interval)
+        {
+            self.rotate(provider);
+        }
 
         let keys = self.keys.get(provider)?;
         let index = self.current_index.get(provider).copied().unwrap_or(0);
@@ -160,7 +181,10 @@ impl ApiKeyManager {
         for i in 0..keys.len() {
             let idx = (index + i) % keys.len();
             if keys[idx].is_usable() {
-                self.current_index.insert(provider.to_string(), idx);
+                if self.current_index.insert(provider.to_string(), idx) != Some(idx) {
+                    self.current_since
+                        .insert(provider.to_string(), Instant::now());
+                }
                 return Some(&keys[idx]);
             }
         }
@@ -207,6 +231,8 @@ impl ApiKeyManager {
         if let Some(keys) = self.keys.get(provider) {
             if let Some(index) = self.current_index.get_mut(provider) {
                 *index = (*index + 1) % keys.len();
+                self.current_since
+                    .insert(provider.to_string(), Instant::now());
             }
         }
     }
@@ -288,6 +314,43 @@ mod tests {
 
         let key = manager.get_key("openai").unwrap();
         assert_eq!(key.id, "key2");
+    }
+
+    #[test]
+    fn a_key_leaves_its_place_when_its_time_is_over() {
+        let two = |config: RotationConfig| {
+            let mut manager = ApiKeyManager::new(config);
+            manager.add_key(ApiKey::new("a", "s1", "p"));
+            manager.add_key(ApiKey::new("b", "s2", "p"));
+            manager
+        };
+        let next = |manager: &mut ApiKeyManager| manager.get_key("p").unwrap().id.clone();
+        let at_once = RotationConfig::default().with_rotation_interval(Some(Duration::ZERO));
+        let mut manager = two(at_once.clone());
+        assert_eq!(next(&mut manager), "b");
+        assert_eq!(next(&mut manager), "a");
+
+        for quiet in [
+            RotationConfig::default(),
+            at_once.clone().with_rotation_interval(None),
+            at_once.with_auto_rotate(false),
+        ] {
+            let mut manager = two(quiet);
+            assert_eq!(next(&mut manager), "a");
+            assert_eq!(next(&mut manager), "a");
+        }
+    }
+
+    #[test]
+    fn a_revoked_key_does_not_come_back_with_the_end_of_a_rate_limit() {
+        let config = RotationConfig::default().with_rate_limit_recovery_time(Duration::ZERO);
+        let mut manager = ApiKeyManager::new(config);
+        manager.add_key(ApiKey::new("a", "s1", "p"));
+        manager.revoke_key("p", "a");
+        manager.mark_rate_limited("p", "a");
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(manager.get_key("p").is_none());
+        assert!(!format!("{:?}", ApiKey::new("a", "s1", "p")).contains("s1"));
     }
 
     #[test]

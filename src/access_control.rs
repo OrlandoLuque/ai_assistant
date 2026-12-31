@@ -44,10 +44,15 @@ pub struct AccessControlEntry {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum AccessCondition {
-    TimeRange { start: u64, end: u64 },
+    TimeRange {
+        start: u64,
+        end: u64,
+    },
     IpRange(String),
     MaxUsage(u32),
     RequiresMfa,
+    /// A condition of the application. Nobody here can tell whether it holds, so
+    /// it denies until [`AccessControlManager::satisfy_condition`] says it does.
     Custom(String),
 }
 
@@ -125,6 +130,7 @@ pub struct AccessControlManager {
     mfa_verified: HashSet<String>,
     usage_counts: HashMap<(String, String), u32>,
     current_request_ip: Option<String>,
+    satisfied: HashSet<(String, String)>,
 }
 
 impl AccessControlManager {
@@ -137,6 +143,7 @@ impl AccessControlManager {
             mfa_verified: HashSet::new(),
             usage_counts: HashMap::new(),
             current_request_ip: None,
+            satisfied: HashSet::new(),
         };
 
         // Create default roles
@@ -197,14 +204,13 @@ impl AccessControlManager {
         resource_id: Option<&str>,
     ) -> AccessResult {
         // Check deny list first
-        if self
-            .deny_list
-            .contains(&(principal.to_string(), resource_type, permission))
-        {
+        if self.is_denied(principal, resource_type, permission) {
             return AccessResult::Denied("Explicitly denied".to_string());
         }
 
-        // Check direct entries
+        // Check direct entries. One whose conditions do not hold gives nothing,
+        // and takes nothing from the others: its reason is told if none allows.
+        let mut unmet = None;
         for entry in &self.entries {
             if entry.principal == principal && entry.resource_type == resource_type {
                 if let Some(ref rid) = entry.resource_id {
@@ -219,7 +225,8 @@ impl AccessControlManager {
                     if let Some(reason) =
                         self.check_conditions(principal, resource_key, &entry.conditions)
                     {
-                        return AccessResult::Denied(reason);
+                        unmet.get_or_insert(reason);
+                        continue;
                     }
                     return AccessResult::Allowed;
                 }
@@ -235,7 +242,17 @@ impl AccessControlManager {
             }
         }
 
-        AccessResult::Denied("No matching permission".to_string())
+        AccessResult::Denied(unmet.unwrap_or_else(|| "No matching permission".to_string()))
+    }
+
+    fn is_denied(
+        &self,
+        principal: &str,
+        resource_type: ResourceType,
+        permission: Permission,
+    ) -> bool {
+        self.deny_list
+            .contains(&(principal.to_string(), resource_type, permission))
     }
 
     fn role_has_permission(
@@ -290,6 +307,19 @@ impl AccessControlManager {
     /// Check if a principal has verified MFA
     pub fn is_mfa_verified(&self, principal: &str) -> bool {
         self.mfa_verified.contains(principal)
+    }
+
+    /// Say that an [`AccessCondition::Custom`] holds for a principal, until
+    /// [`withdraw_condition`](Self::withdraw_condition).
+    pub fn satisfy_condition(&mut self, principal: &str, condition: &str) {
+        self.satisfied
+            .insert((principal.to_string(), condition.to_string()));
+    }
+
+    /// Say that an [`AccessCondition::Custom`] no longer holds.
+    pub fn withdraw_condition(&mut self, principal: &str, condition: &str) {
+        self.satisfied
+            .remove(&(principal.to_string(), condition.to_string()));
     }
 
     /// Record a usage event for a principal on a resource
@@ -370,9 +400,11 @@ impl AccessControlManager {
                         return Some(format!("Usage limit exceeded ({}/{})", current, max));
                     }
                 }
-                AccessCondition::Custom(_name) => {
-                    // Custom conditions are application-defined and cannot be evaluated here.
-                    // They pass by default — the application should check them externally.
+                AccessCondition::Custom(name) => {
+                    let key = (principal.to_string(), name.clone());
+                    if !self.satisfied.contains(&key) {
+                        return Some(format!("Condition '{name}' was not satisfied"));
+                    }
                 }
             }
         }
@@ -380,6 +412,9 @@ impl AccessControlManager {
         None
     }
 
+    /// What a principal was given, by entries and by roles, less what was denied
+    /// to them. Conditions and resources are not looked at: that is
+    /// [`check_permission`](Self::check_permission).
     pub fn get_user_permissions(
         &self,
         principal: &str,
@@ -399,10 +434,14 @@ impl AccessControlManager {
         // Collect from roles
         if let Some(user_roles) = self.user_roles.get(principal) {
             for role_name in user_roles {
-                self.collect_role_permissions(role_name, &mut all_perms);
+                self.collect_role_permissions(role_name, &mut all_perms, &mut HashSet::new());
             }
         }
 
+        for (resource_type, permissions) in &mut all_perms {
+            permissions.retain(|p| !self.is_denied(principal, *resource_type, *p));
+        }
+        all_perms.retain(|_, permissions| !permissions.is_empty());
         all_perms
     }
 
@@ -410,7 +449,12 @@ impl AccessControlManager {
         &self,
         role_name: &str,
         perms: &mut HashMap<ResourceType, HashSet<Permission>>,
+        visited: &mut HashSet<String>,
     ) {
+        // Two roles may inherit from each other.
+        if !visited.insert(role_name.to_string()) {
+            return;
+        }
         if let Some(role) = self.roles.get(role_name) {
             for (resource_type, role_perms) in &role.permissions {
                 perms
@@ -420,7 +464,7 @@ impl AccessControlManager {
             }
 
             for inherited in &role.inherits {
-                self.collect_role_permissions(inherited, perms);
+                self.collect_role_permissions(inherited, perms, visited);
             }
         }
     }
@@ -447,6 +491,7 @@ impl AccessControlManager {
             }
         }
 
+        principals.retain(|p| !self.is_denied(p, resource_type, permission));
         principals.into_iter().collect()
     }
 }
@@ -739,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_condition_passes() {
+    fn a_condition_of_the_application_denies_until_it_says_so() {
         let mut acl = AccessControlManager::new();
 
         acl.add_entry(
@@ -748,10 +793,58 @@ mod tests {
                 .with_condition(AccessCondition::Custom("require_license".to_string())),
         );
 
-        // Custom conditions pass by default (application must check externally)
-        assert!(acl
-            .check_permission("user1", ResourceType::Plugin, Permission::Execute, None)
-            .is_allowed());
+        let allowed = |acl: &AccessControlManager| {
+            acl.check_permission("user1", ResourceType::Plugin, Permission::Execute, None)
+                .is_allowed()
+        };
+        assert!(!allowed(&acl));
+        acl.satisfy_condition("user2", "require_license");
+        acl.satisfy_condition("user1", "another");
+        assert!(!allowed(&acl));
+        acl.satisfy_condition("user1", "require_license");
+        assert!(allowed(&acl));
+        acl.withdraw_condition("user1", "require_license");
+        assert!(!allowed(&acl));
+    }
+
+    #[test]
+    fn an_entry_whose_conditions_do_not_hold_takes_nothing_from_the_others() {
+        let mut acl = AccessControlManager::new();
+        let entry = || {
+            AccessControlEntry::new("ana", ResourceType::Message).with_permission(Permission::Read)
+        };
+        acl.add_entry(entry().with_condition(AccessCondition::RequiresMfa));
+        let read = |acl: &AccessControlManager| {
+            acl.check_permission("ana", ResourceType::Message, Permission::Read, None)
+        };
+        assert_eq!(
+            read(&acl),
+            AccessResult::Denied("MFA verification required".to_string())
+        );
+        acl.add_entry(entry());
+        assert!(read(&acl).is_allowed());
+    }
+
+    #[test]
+    fn what_was_denied_is_not_listed_as_held_and_roles_may_go_round() {
+        let mut acl = AccessControlManager::new();
+        acl.add_role(Role::new("a").inherits_from("b"));
+        acl.add_role(
+            Role::new("b")
+                .inherits_from("a")
+                .with_permission(ResourceType::Memory, Permission::Read)
+                .with_permission(ResourceType::Memory, Permission::Write),
+        );
+        acl.assign_role("ana", "a");
+        acl.deny("ana", ResourceType::Memory, Permission::Write);
+        let held = acl.get_user_permissions("ana");
+        assert_eq!(
+            held[&ResourceType::Memory],
+            HashSet::from([Permission::Read])
+        );
+        let who = |p| acl.list_principals_with_access(ResourceType::Memory, p);
+        assert_eq!(who(Permission::Read), vec!["ana".to_string()]);
+        assert!(who(Permission::Write).is_empty());
     }
 
     #[test]
