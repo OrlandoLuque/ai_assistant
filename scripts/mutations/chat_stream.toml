@@ -1,0 +1,34 @@
+# Cada trozo sale cuando se escribe.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/chat_stream.toml
+
+features = "full"
+filter = "server::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+filter = "server::tests"
+invariant = "sale segun llega"
+before = '''            StreamTokenVerdict::Forward => Some(std::mem::take(&mut self.held)),'''
+after = '''            StreamTokenVerdict::Forward => Some(Vec::new()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+filter = "server::tests"
+invariant = "los filtros miran el final"
+before = '''            if let StreamGuardAction::Block(reason) = pipeline.finish().action {'''
+after = '''            if let (StreamGuardAction::Block(reason), true) = (pipeline.finish().action, false) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/server.rs"
+filter = "server::tests"
+invariant = "despues del primer trozo un fallo es un evento"
+before = '''            started = true;
+            if let Err(e) = send(event) {'''
+after = '''            if let Err(e) = send(event) {'''
+occurrences = 1

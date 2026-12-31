@@ -9294,7 +9294,7 @@ println!(
 
 ## 123. SSE Streaming
 
-**What**: The embedded HTTP server exposes a `POST /chat/stream` endpoint that returns Server-Sent Events (SSE). The answer is generated in full first; then each word of it is sent as an individual SSE frame (`data: {"token":"word"}\n\n`), and the stream terminates with a sentinel `data: [DONE]\n\n` frame. It has the shape of a token stream, not its latency: nothing arrives while the model is still generating. The response uses the standard SSE headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, and `Connection: keep-alive`.
+**What**: The embedded HTTP server exposes a `POST /chat/stream` endpoint that returns Server-Sent Events (SSE). Each piece of text the model writes is sent as it arrives, spaces included, as an SSE frame (`data: {"token":"text"}\n\n`), and the stream ends with a `data: [DONE]\n\n` frame. A failure before the first frame is an HTTP error (500, or 504 after five minutes without a word from the model); after it, a `data: {"error":"..."}` frame with no `[DONE]`. The output guards of `enrichment` look at the stream every few words and once more at its end, so a client can receive the beginning of an answer they then stop. The response has no `Content-Length`: it ends when the connection closes.
 
 **Why**: Token-by-token streaming gives users immediate visual feedback while the model is still generating, dramatically reducing perceived latency. SSE is a simple, well-supported protocol that works over standard HTTP/1.1 without requiring WebSocket upgrades, making it compatible with proxies, load balancers, and `curl`.
 
@@ -9315,12 +9315,12 @@ let server = AiServer::new(config);
 //   -H "Content-Type: application/json" \
 //   -d '{"message": "Explain Rust ownership"}'
 //
-// Output (one frame per word of the answer, sent when the answer is complete):
+// Output (one frame per piece the model writes, as it writes it):
 //   data: {"token":"Rust"}
 //
-//   data: {"token":"ownership"}
+//   data: {"token":" ownership"}
 //
-//   data: {"token":"ensures"}
+//   data: {"token":" ensures"}
 //
 //   data: [DONE]
 

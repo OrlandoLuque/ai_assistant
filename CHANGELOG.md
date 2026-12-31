@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v493 (2026-12-31) - V609: /chat/stream esperaba a tener la respuesta entera para empezar a mandarla (0.2.576)
+
+Los dos servidores generaban toda la respuesta y luego la partian en trozos. El cliente
+esperaba lo mismo que sin ella, y una respuesta larga podia agotar su plazo.
+
+### Que cambia
+
+- Cada trozo sale cuando el modelo lo escribe.
+- Los filtros miran segun pasa y otra vez al final: una respuesta mas corta que su minimo, o
+  las ultimas palabras, no se miraban.
+- Un fallo antes del primer trozo es un codigo de estado. Despues es un evento `error`, y no
+  hay `[DONE]`.
+- Se conservan los espacios y los saltos de linea, que antes se perdian al partir.
+- Un proveedor que no transmite da la respuesta entera en un trozo.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v492 (2026-12-31) - V608: una respuesta con razonamiento se guardaba dos veces seguidas (0.2.575)
 
 Con el razonamiento adaptativo y una respuesta que llega a trozos, al final se volvia a leer

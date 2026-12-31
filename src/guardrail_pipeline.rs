@@ -794,7 +794,26 @@ impl StreamingGuardrailPipeline {
             };
         }
 
-        // Run all guards and collect results.
+        self.evaluate(chunk)
+    }
+
+    /// Look at what has arrived since the last evaluation, however little it is.
+    ///
+    /// For the end of a stream: an answer shorter than the minimum, or its last
+    /// chunks, would otherwise never be looked at.
+    pub fn finish(&mut self) -> StreamChunkResult {
+        if self.tokens_since_eval == 0 {
+            return StreamChunkResult {
+                action: StreamGuardAction::Pass,
+                guard_results: Vec::new(),
+                was_evaluated: false,
+            };
+        }
+        self.evaluate("")
+    }
+
+    /// Run all guards and collect results.
+    fn evaluate(&mut self, chunk: &str) -> StreamChunkResult {
         self.tokens_since_eval = 0;
         self.metrics.chunks_evaluated += 1;
 

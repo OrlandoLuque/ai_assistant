@@ -820,17 +820,15 @@ pub(crate) fn apply_output_guardrails(
 }
 
 /// What the streaming guards decided about one token.
-///
-/// Gated on `server-axum` because its only consumers are that server's two SSE
-/// handlers; without the feature this is dead code, and `-D warnings` says so.
-#[cfg(feature = "server-axum")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamTokenVerdict {
     /// Forward the token (releasing anything held first).
     Forward,
     /// Hold it back; a later `Forward` releases what was held.
+    #[cfg(feature = "security")]
     Hold,
     /// Stop the stream. The caller emits its own terminal event.
+    #[cfg(feature = "security")]
     Stop,
 }
 
@@ -858,18 +856,18 @@ pub(crate) enum StreamTokenVerdict {
 /// finished text, and it is why the non-streaming path keeps its full pipeline
 /// over the complete answer instead of reusing this. A caller who cannot accept
 /// a partial leak should not offer streaming for that route.
-#[cfg(feature = "server-axum")]
 pub(crate) struct OutputStreamGuards {
     #[cfg(feature = "security")]
     inner: Option<crate::guardrail_pipeline::StreamingGuardrailPipeline>,
     /// Bytes currently held by a `Pause`. Bounded: holding for ever is a leak
     /// and a stall, so past the cap this fails closed like `ai_proxy` does.
+    #[cfg(feature = "security")]
     held_bytes: usize,
 }
 
-#[cfg(feature = "server-axum")]
 impl OutputStreamGuards {
     /// How much may be held by `Pause` before the stream fails closed.
+    #[cfg(feature = "security")]
     const MAX_HELD_BYTES: usize = 256 * 1024;
 
     /// Build the guards mirroring the *output* guards of `enrichment`.
@@ -914,7 +912,7 @@ impl OutputStreamGuards {
     /// Without `security` there are no guards to run, and every token passes.
     #[cfg(not(feature = "security"))]
     pub(crate) fn new(_enrichment: &EnrichmentConfig) -> Self {
-        Self { held_bytes: 0 }
+        Self {}
     }
 
     /// Feed one token to the guards and say what to do with it.
@@ -964,6 +962,76 @@ impl OutputStreamGuards {
     #[cfg(not(feature = "security"))]
     pub(crate) fn check(&mut self, _token: &str) -> StreamTokenVerdict {
         StreamTokenVerdict::Forward
+    }
+
+    /// Whether the guards object to the answer now that it has ended: they look
+    /// at what came after their last evaluation too.
+    fn object_at_the_end(&mut self) -> bool {
+        #[cfg(feature = "security")]
+        if let Some(pipeline) = &mut self.inner {
+            use crate::guardrail_pipeline::StreamGuardAction;
+            if let StreamGuardAction::Block(reason) = pipeline.finish().action {
+                log::warn!("[guardrails] stream stopped at its end: {}", reason);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// An answer on its way to a client: what each token of the model lets out.
+///
+/// `None` from either method means the guards stopped it: what was held is
+/// dropped, and the caller sends its own last event.
+pub(crate) struct AnswerStream {
+    guards: OutputStreamGuards,
+    held: Vec<String>,
+    received: String,
+}
+
+impl AnswerStream {
+    pub(crate) fn new(enrichment: &EnrichmentConfig) -> Self {
+        Self {
+            guards: OutputStreamGuards::new(enrichment),
+            held: Vec::new(),
+            received: String::new(),
+        }
+    }
+
+    /// The tokens to send now that the model has written `token`.
+    pub(crate) fn token(&mut self, token: String) -> Option<Vec<String>> {
+        self.received.push_str(&token);
+        let verdict = self.guards.check(&token);
+        self.held.push(token);
+        match verdict {
+            #[cfg(feature = "security")]
+            StreamTokenVerdict::Stop => None,
+            #[cfg(feature = "security")]
+            StreamTokenVerdict::Hold => Some(Vec::new()),
+            StreamTokenVerdict::Forward => Some(std::mem::take(&mut self.held)),
+        }
+    }
+
+    /// The tokens to send now that the model has ended, and `answer` is all of
+    /// it. That includes what never came as a token: a provider that does not
+    /// stream gives the whole answer here, and the reader of thinking tags its
+    /// last few characters.
+    pub(crate) fn finish(&mut self, answer: &str) -> Option<Vec<String>> {
+        let missing = answer
+            .trim_start()
+            .strip_prefix(self.received.trim_start())
+            .unwrap_or("")
+            .to_string();
+        let mut out = Vec::new();
+        for word in missing.split_inclusive(char::is_whitespace) {
+            out.extend(self.token(word.to_string())?);
+        }
+        if self.guards.object_at_the_end() {
+            return None;
+        }
+        // No guard objects, so holding it back would be cutting the answer.
+        out.append(&mut self.held);
+        Some(out)
     }
 }
 fn default_rate_limit_max() -> usize {
@@ -1516,15 +1584,21 @@ fn maybe_compress_response(body: &str, accept_encoding: Option<&str>) -> (Vec<u8
 // SSE Streaming (item 1.1)
 // ============================================================================
 
-/// Handle a POST /chat/stream request by returning Server-Sent Events.
+/// Longest silence of the model that `/chat/stream` waits through.
+const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Handle a POST /chat/stream request: `send` gets each Server-Sent Event as
+/// the model writes it.
 ///
-/// The response simulates streaming by splitting the LLM response into
-/// individual word tokens and sending each as an SSE `data:` event.
+/// `Err` is a status and a body, and only while nothing has been sent. After
+/// the first event a failure is one more event, `{"error": ...}`, and there is
+/// no `[DONE]`.
 fn handle_chat_stream(
     request: &IncomingRequest,
     assistant: &Arc<Mutex<AiAssistant>>,
     config: &ServerConfig,
-) -> Result<String, (String, String)> {
+    send: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), (String, String)> {
     let chat_req: ChatRequest = serde_json::from_str(&request.body).map_err(|e| {
         (
             "400 Bad Request".to_string(),
@@ -1555,54 +1629,96 @@ fn handle_chat_stream(
 
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
 
-    ass.send_message_with_notes(
+    let cancel = ass.send_message_cancellable_with_notes(
         chat_req.message.clone(),
         &chat_req.knowledge_context,
         &chat_req.system_prompt,
         "",
     );
 
-    // Collect the full response first, then we split into tokens for SSE
-    let gen_start = Instant::now();
-    let full_text = loop {
-        if gen_start.elapsed() > std::time::Duration::from_secs(300) {
-            return Err((
-                "504 Gateway Timeout".to_string(),
-                serde_json::to_string(&ErrorResponse {
-                    error: "LLM generation timed out after 300s".to_string(),
-                })
-                .unwrap_or_default(),
-            ));
-        }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => break text,
+    let mut answer = AnswerStream::new(&config.enrichment);
+    let mut started = false;
+    let mut last_word = Instant::now();
+    loop {
+        let (tokens, ended) = match ass.poll_response() {
+            Some(crate::messages::AiResponse::Chunk(token)) => (answer.token(token), false),
+            Some(crate::messages::AiResponse::Complete(text))
+            | Some(crate::messages::AiResponse::Cancelled(text)) => (answer.finish(&text), true),
             Some(crate::messages::AiResponse::Error(e)) => {
-                return Err((
-                    "500 Internal Server Error".to_string(),
-                    serde_json::to_string(&ErrorResponse { error: e }).unwrap_or_default(),
-                ));
+                return stream_failure(started, "500 Internal Server Error", &e, send);
             }
-            Some(crate::messages::AiResponse::Cancelled(partial)) => break partial,
             Some(_) => continue,
+            None if !ass.is_generating => {
+                let e = "the model ended without an answer";
+                return stream_failure(started, "500 Internal Server Error", e, send);
+            }
+            None if last_word.elapsed() > STREAM_STALL => {
+                cancel.cancel();
+                let e = format!("no word from the model in {}s", STREAM_STALL.as_secs());
+                return stream_failure(started, "504 Gateway Timeout", &e, send);
+            }
             None => {
                 std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+        };
+        last_word = Instant::now();
+
+        let Some(tokens) = tokens else {
+            cancel.cancel();
+            let e = "response withheld by content policy";
+            // The same event whether or not something went out before.
+            return stream_failure(true, "", e, send);
+        };
+        let mut events: Vec<String> = tokens
+            .iter()
+            .map(|token| format!("data: {}\n\n", serde_json::json!({ "token": token })))
+            .collect();
+        if ended {
+            events.push("data: [DONE]\n\n".to_string());
+        }
+        for event in &events {
+            started = true;
+            if let Err(e) = send(event) {
+                log::debug!("the client of a stream left: {e}");
+                cancel.cancel();
+                return Ok(());
             }
         }
-    };
-
-    // Build SSE event stream
-    let mut sse_body = String::new();
-    for word in full_text.split_whitespace() {
-        let token_json = serde_json::json!({"token": word});
-        sse_body.push_str(&format!("data: {}\n\n", token_json));
+        if ended {
+            return Ok(());
+        }
     }
-    sse_body.push_str("data: [DONE]\n\n");
-
-    Ok(sse_body)
 }
 
-/// Format SSE data into a full SSE HTTP response (used by `handle_chat_stream`
-/// when the stream is produced successfully).
+/// Say that a stream failed, the way that is still open.
+fn stream_failure(
+    started: bool,
+    status: &str,
+    error: &str,
+    send: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<(), (String, String)> {
+    let body = serde_json::json!({ "error": error }).to_string();
+    if !started {
+        return Err((status.to_string(), body));
+    }
+    if let Err(e) = send(&format!("data: {body}\n\n")) {
+        log::debug!("the client of a stream left: {e}");
+    }
+    Ok(())
+}
+
+/// The head of a response whose events are written as they happen: no length,
+/// and the end of the connection is the end of the body.
+fn sse_head(extra_headers: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
+        extra_headers
+    )
+}
+
+/// Format SSE data that is already complete into a full SSE HTTP response.
+#[cfg(any(test, feature = "adapters"))]
 fn build_sse_response(sse_body: &str, extra_headers: &str) -> String {
     format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{}Content-Length: {}\r\n\r\n{}",
@@ -2613,9 +2729,17 @@ fn handle_connection(
 
     if is_sse && request.method == "POST" {
         // Handle SSE streaming with its own Content-Type
-        match handle_chat_stream(&request, assistant, config) {
-            Ok(sse_body) => {
-                let response = build_sse_response(&sse_body, &extra_headers);
+        let mut started = false;
+        let mut send = |event: &str| {
+            if !started {
+                stream.write_all(sse_head(&extra_headers).as_bytes())?;
+                started = true;
+            }
+            stream.write_all(event.as_bytes())?;
+            stream.flush()
+        };
+        match handle_chat_stream(&request, assistant, config, &mut send) {
+            Ok(()) => {
                 log::info!(
                     "[{}] {} {} → 200 SSE ({:.1}ms)",
                     request_id,
@@ -2624,8 +2748,6 @@ fn handle_connection(
                     start.elapsed().as_secs_f64() * 1000.0
                 );
                 metrics.record_request("200", start.elapsed());
-                stream.write_all(response.as_bytes())?;
-                stream.flush()?;
             }
             Err((status, body)) => {
                 let status_code = status.split_whitespace().next().unwrap_or("500");
@@ -2824,13 +2946,16 @@ fn route_request_with_config(
         ("GET", "/api/v1/config") => handle_get_config(assistant),
         ("POST", "/api/v1/config") => handle_set_config(request, assistant),
         ("POST", "/chat/stream") | ("POST", "/api/v1/chat/stream") => {
-            // SSE streaming is handled separately in handle_connection to use
-            // the correct Content-Type.  When called through route_request
-            // (unit tests) we fall through to the same handler but return JSON-
-            // wrapped output so tests can validate correctness.
-            match handle_chat_stream(request, assistant, config) {
-                Ok(sse_body) => ("200 OK".to_string(), sse_body),
-                Err((status, body)) => (status, body),
+            // `handle_connection` writes the events as they come. Here there is
+            // no connection to write to, so they are gathered.
+            let mut events = String::new();
+            let mut send = |event: &str| {
+                events.push_str(event);
+                Ok(())
+            };
+            match handle_chat_stream(request, assistant, config, &mut send) {
+                Ok(()) => ("200 OK".to_string(), events),
+                Err(failure) => failure,
             }
         }
         ("GET", "/api/v1/openapi.json") | ("GET", "/openapi.json") => {
@@ -6063,7 +6188,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: "not json".to_string(),
         };
-        let result = handle_chat_stream(&request, &assistant, &config);
+        let result = handle_chat_stream(&request, &assistant, &config, &mut |_| Ok(()));
         assert!(result.is_err());
         let (status, body) = result.unwrap_err();
         assert_eq!(status, "400 Bad Request");
@@ -6084,7 +6209,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             body: serde_json::to_string(&serde_json::json!({"message": "This is too long"}))
                 .unwrap(),
         };
-        let result = handle_chat_stream(&request, &assistant, &config);
+        let result = handle_chat_stream(&request, &assistant, &config, &mut |_| Ok(()));
         assert!(result.is_err());
         let (status, body) = result.unwrap_err();
         assert_eq!(status, "422 Unprocessable Entity");
@@ -6192,7 +6317,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
         };
         // The handler will try to call the LLM, which will block/error — we just
         // verify it doesn't reject the request with 400 or 422
-        let result = handle_chat_stream(&request, &assistant, &config);
+        let result = handle_chat_stream(&request, &assistant, &config, &mut |_| Ok(()));
         // If it returns Err, it should be a 500 from the provider, not 400/422
         if let Err((status, _)) = &result {
             assert!(
@@ -6200,6 +6325,180 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
                 "Empty message should not be rejected as invalid"
             );
         }
+    }
+
+    /// A model that writes one word, waits to be told, and writes the rest.
+    struct Halting(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl crate::llm_provider::LlmProvider for Halting {
+        fn generate(&self, _: &[crate::messages::ChatMessage], _: &str) -> anyhow::Result<String> {
+            anyhow::bail!("this one only streams")
+        }
+        fn generate_streaming(
+            &self,
+            _: &[crate::messages::ChatMessage],
+            _: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+        ) -> anyhow::Result<()> {
+            use crate::messages::AiResponse;
+            tx.send(AiResponse::Chunk("One ".to_string()))?;
+            let told = self.0.lock().unwrap();
+            told.recv_timeout(std::time::Duration::from_secs(20))?;
+            tx.send(AiResponse::Chunk("two".to_string()))?;
+            tx.send(AiResponse::Complete("One two".to_string()))?;
+            Ok(())
+        }
+        fn generate_streaming_cancellable(
+            &self,
+            conversation: &[crate::messages::ChatMessage],
+            system_prompt: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+            _: &crate::conversation_control::CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.generate_streaming(conversation, system_prompt, tx)
+        }
+        fn backend_name(&self) -> &'static str {
+            "halting"
+        }
+    }
+
+    fn stream_request() -> IncomingRequest {
+        IncomingRequest {
+            method: "POST".to_string(),
+            path: "/chat/stream".to_string(),
+            headers: vec![],
+            body: r#"{"message": "count"}"#.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_first_word_reaches_the_client_before_the_model_ends() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(Halting(Mutex::new(told))));
+        let config = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            ..Default::default()
+        };
+        let server = AiServer::with_assistant(config, ai);
+        let handle = server.start_background().unwrap();
+        let mut client = TcpStream::connect(handle.url().trim_start_matches("http://")).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let body = r#"{"message": "count"}"#;
+        write!(
+            client,
+            "POST /chat/stream HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut got = String::new();
+        let mut buffer = [0u8; 1024];
+        while !got.contains("One ") {
+            // The model does not go on until this has been read.
+            let n = client.read(&mut buffer).expect("the first word, in time");
+            assert!(n > 0, "closed after: {got}");
+            got.push_str(&String::from_utf8_lossy(&buffer[..n]));
+        }
+        assert!(!got.contains("two"));
+        tell.send(()).unwrap();
+        client.read_to_string(&mut got).unwrap();
+        assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got}");
+        assert!(!got.contains("Content-Length"), "{got}");
+        assert!(
+            got.ends_with(
+                "data: {\"token\":\"One \"}\n\ndata: {\"token\":\"two\"}\n\ndata: [DONE]\n\n"
+            ),
+            "{got}"
+        );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn a_model_that_does_not_stream_still_gives_its_whole_answer() {
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("a  whole\nanswer")));
+        let assistant = Arc::new(Mutex::new(ai));
+        let mut text = String::new();
+        let mut last = String::new();
+        handle_chat_stream(
+            &stream_request(),
+            &assistant,
+            &ServerConfig::default(),
+            &mut |event| {
+                last = event.to_string();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(event[6..].trim()) {
+                    text.push_str(v["token"].as_str().unwrap());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "a  whole\nanswer");
+        assert_eq!(last, "data: [DONE]\n\n");
+    }
+
+    #[test]
+    fn a_model_that_fails_halfway_is_an_event_and_not_a_status() {
+        let (tell, told) = std::sync::mpsc::channel();
+        drop(tell);
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(Halting(Mutex::new(told))));
+        let mut events = Vec::new();
+        handle_chat_stream(
+            &stream_request(),
+            &Arc::new(Mutex::new(ai)),
+            &ServerConfig::default(),
+            &mut |event| {
+                events.push(event.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0], "data: {\"token\":\"One \"}\n\n");
+        assert!(events[1].starts_with("data: {\"error\":"), "{events:?}");
+    }
+
+    #[test]
+    fn a_failure_is_a_status_before_the_first_event_and_an_event_after_it() {
+        let mut events = Vec::new();
+        let mut send = |event: &str| {
+            events.push(event.to_string());
+            Ok(())
+        };
+        let before = stream_failure(false, "500 Internal Server Error", "x", &mut send);
+        assert_eq!(before.unwrap_err().0, "500 Internal Server Error");
+        stream_failure(true, "500 Internal Server Error", "x", &mut send).unwrap();
+        assert_eq!(events, ["data: {\"error\":\"x\"}\n\n"]);
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn the_stream_goes_through_the_guards_to_its_last_word() {
+        let mut config = ServerConfig::default();
+        config.enrichment.enable_guardrails = true;
+        config.enrichment.guardrails.blocked_patterns = vec!["hunter2".to_string()];
+        let mut ai = AiAssistant::new();
+        // Three words: fewer than the guards wait for before they look.
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("it is hunter2")));
+        let mut events = Vec::new();
+        handle_chat_stream(
+            &stream_request(),
+            &Arc::new(Mutex::new(ai)),
+            &config,
+            &mut |event| {
+                events.push(event.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            ["data: {\"error\":\"response withheld by content policy\"}\n\n"]
+        );
     }
 
     #[test]
@@ -6212,7 +6511,7 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             headers: vec![],
             body: r#"{"prompt": "hello"}"#.to_string(), // wrong field name
         };
-        let result = handle_chat_stream(&request, &assistant, &config);
+        let result = handle_chat_stream(&request, &assistant, &config, &mut |_| Ok(()));
         assert!(result.is_err());
         let (status, _) = result.unwrap_err();
         assert_eq!(status, "400 Bad Request");

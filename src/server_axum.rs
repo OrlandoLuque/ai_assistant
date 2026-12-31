@@ -726,8 +726,8 @@ pub struct ChatRequest {
 enum StreamEvent {
     /// A streaming token from the LLM provider.
     Token(String),
-    /// Generation is complete.
-    Done,
+    /// Generation is complete, and this is the whole answer.
+    Done(String),
     /// An error occurred during generation.
     Error(String),
 }
@@ -1132,16 +1132,16 @@ async fn chat_stream_handler(
                         break;
                     }
                 }
-                Some(crate::messages::AiResponse::Complete(_)) => {
-                    let _ = tx.blocking_send(StreamEvent::Done);
+                Some(crate::messages::AiResponse::Complete(text)) => {
+                    let _ = tx.blocking_send(StreamEvent::Done(text));
                     break;
                 }
                 Some(crate::messages::AiResponse::Error(e)) => {
                     let _ = tx.blocking_send(StreamEvent::Error(e));
                     break;
                 }
-                Some(crate::messages::AiResponse::Cancelled(_)) => {
-                    let _ = tx.blocking_send(StreamEvent::Done);
+                Some(crate::messages::AiResponse::Cancelled(text)) => {
+                    let _ = tx.blocking_send(StreamEvent::Done(text));
                     break;
                 }
                 Some(_) => continue,
@@ -1153,57 +1153,37 @@ async fn chat_stream_handler(
     // V321: the streamed answer goes through the same output guards the
     // non-streaming path applies, token by token. Until now asking for a stream
     // skipped every check the same request went through without one.
-    let mut guards = {
+    let mut answer = {
         let config = state.server_config.read().await;
-        crate::server::OutputStreamGuards::new(&config.enrichment)
+        crate::server::AnswerStream::new(&config.enrichment)
     };
 
     // Async SSE stream — yields events as real tokens arrive
     let stream = async_stream::stream! {
-        // Tokens a guard asked to hold, released together on the next Forward.
-        let mut held: Vec<String> = Vec::new();
         while let Some(event) = rx.recv().await {
-            match event {
-                StreamEvent::Token(token) => {
-                    match guards.check(&token) {
-                        crate::server::StreamTokenVerdict::Stop => {
-                            // Whatever is held dies with the stream: it was held
-                            // precisely because a guard was not happy with it.
-                            let err_json = serde_json::json!({
-                                "error": "response withheld by content policy"
-                            });
-                            yield Ok(SseEvent::default().data(err_json.to_string()));
-                            break;
-                        }
-                        crate::server::StreamTokenVerdict::Hold => {
-                            held.push(token);
-                            continue;
-                        }
-                        crate::server::StreamTokenVerdict::Forward => {}
-                    }
-                    for earlier in held.drain(..) {
-                        let token_json = serde_json::json!({"token": earlier});
-                        yield Ok(SseEvent::default().data(token_json.to_string()));
-                    }
-                    let token_json = serde_json::json!({"token": token});
-                    yield Ok(SseEvent::default().data(token_json.to_string()));
-                }
-                StreamEvent::Done => {
-                    // A clean end releases anything still held: the guards never
-                    // objected again, so holding it back for ever would be
-                    // silently truncating the answer.
-                    for earlier in held.drain(..) {
-                        let token_json = serde_json::json!({"token": earlier});
-                        yield Ok(SseEvent::default().data(token_json.to_string()));
-                    }
-                    yield Ok(SseEvent::default().data("[DONE]"));
-                    break;
-                }
+            let (tokens, ended) = match event {
+                StreamEvent::Token(token) => (answer.token(token), false),
+                StreamEvent::Done(text) => (answer.finish(&text), true),
                 StreamEvent::Error(e) => {
                     let err_json = serde_json::json!({"error": e});
                     yield Ok(SseEvent::default().data(err_json.to_string()));
                     break;
                 }
+            };
+            let Some(tokens) = tokens else {
+                let err_json = serde_json::json!({
+                    "error": "response withheld by content policy"
+                });
+                yield Ok(SseEvent::default().data(err_json.to_string()));
+                break;
+            };
+            for token in tokens {
+                let token_json = serde_json::json!({"token": token});
+                yield Ok(SseEvent::default().data(token_json.to_string()));
+            }
+            if ended {
+                yield Ok(SseEvent::default().data("[DONE]"));
+                break;
             }
         }
     };
@@ -1490,16 +1470,16 @@ async fn openai_completions_handler(
                             break;
                         }
                     }
-                    Some(crate::messages::AiResponse::Complete(_)) => {
-                        let _ = tx.blocking_send(StreamEvent::Done);
+                    Some(crate::messages::AiResponse::Complete(text)) => {
+                        let _ = tx.blocking_send(StreamEvent::Done(text));
                         break;
                     }
                     Some(crate::messages::AiResponse::Error(e)) => {
                         let _ = tx.blocking_send(StreamEvent::Error(e));
                         break;
                     }
-                    Some(crate::messages::AiResponse::Cancelled(_)) => {
-                        let _ = tx.blocking_send(StreamEvent::Done);
+                    Some(crate::messages::AiResponse::Cancelled(text)) => {
+                        let _ = tx.blocking_send(StreamEvent::Done(text));
                         break;
                     }
                     Some(_) => continue,
@@ -1513,9 +1493,9 @@ async fn openai_completions_handler(
 
         // V321: built before the stream so the config lock is not held across
         // the whole response.
-        let mut guards = {
+        let mut answer = {
             let config = state.server_config.read().await;
-            crate::server::OutputStreamGuards::new(&config.enrichment)
+            crate::server::AnswerStream::new(&config.enrichment)
         };
 
         // Async SSE stream — real tokens from the LLM provider
@@ -1578,62 +1558,38 @@ async fn openai_completions_handler(
                 };
             }
 
-            // V321: tokens go through the same output guards the non-streaming
-            // path applies. Before this, `stream: true` skipped all of them.
-            let mut held: Vec<String> = Vec::new();
-
-            // Real token chunks from LLM provider
+            // Real token chunks from LLM provider, through the output guards
+            // (V321).
             while let Some(event) = rx.recv().await {
-                match event {
-                    StreamEvent::Token(token) => {
-                        match guards.check(&token) {
-                            crate::server::StreamTokenVerdict::Stop => {
-                                // Held tokens die with the stream: they were held
-                                // because a guard was unhappy with them. The
-                                // client gets `content_filter`, which is what an
-                                // OpenAI-compatible client already understands.
-                                yield Ok(SseEvent::default().data(
-                                    serde_json::to_string(&final_chunk!("content_filter"))
-                                        .unwrap_or_default()
-                                ));
-                                yield Ok(SseEvent::default().data("[DONE]"));
-                                break;
-                            }
-                            crate::server::StreamTokenVerdict::Hold => {
-                                held.push(token);
-                                continue;
-                            }
-                            crate::server::StreamTokenVerdict::Forward => {}
-                        }
-                        for earlier in held.drain(..) {
-                            yield Ok(SseEvent::default().data(
-                                serde_json::to_string(&content_chunk!(earlier)).unwrap_or_default()
-                            ));
-                        }
-                        yield Ok(SseEvent::default().data(
-                            serde_json::to_string(&content_chunk!(token)).unwrap_or_default()
-                        ));
-                    }
-                    StreamEvent::Done => {
-                        // A clean end releases anything still held: no guard ever
-                        // objected again, and holding it back for good would be
-                        // truncating the answer without saying so.
-                        for earlier in held.drain(..) {
-                            yield Ok(SseEvent::default().data(
-                                serde_json::to_string(&content_chunk!(earlier)).unwrap_or_default()
-                            ));
-                        }
-                        yield Ok(SseEvent::default().data(
-                            serde_json::to_string(&final_chunk!("stop")).unwrap_or_default()
-                        ));
-                        yield Ok(SseEvent::default().data("[DONE]"));
-                        break;
-                    }
+                let (tokens, ended) = match event {
+                    StreamEvent::Token(token) => (answer.token(token), false),
+                    StreamEvent::Done(text) => (answer.finish(&text), true),
                     StreamEvent::Error(e) => {
                         let err_chunk = serde_json::json!({"error": {"message": e, "type": "server_error"}});
                         yield Ok(SseEvent::default().data(err_chunk.to_string()));
                         break;
                     }
+                };
+                let Some(tokens) = tokens else {
+                    // `content_filter` is what an OpenAI-compatible client
+                    // already understands.
+                    yield Ok(SseEvent::default().data(
+                        serde_json::to_string(&final_chunk!("content_filter")).unwrap_or_default()
+                    ));
+                    yield Ok(SseEvent::default().data("[DONE]"));
+                    break;
+                };
+                for token in tokens {
+                    yield Ok(SseEvent::default().data(
+                        serde_json::to_string(&content_chunk!(token)).unwrap_or_default()
+                    ));
+                }
+                if ended {
+                    yield Ok(SseEvent::default().data(
+                        serde_json::to_string(&final_chunk!("stop")).unwrap_or_default()
+                    ));
+                    yield Ok(SseEvent::default().data("[DONE]"));
+                    break;
                 }
             }
         };
@@ -1890,16 +1846,16 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                                     break;
                                 }
                             }
-                            Some(crate::messages::AiResponse::Complete(_)) => {
-                                let _ = tx.blocking_send(StreamEvent::Done);
+                            Some(crate::messages::AiResponse::Complete(text)) => {
+                                let _ = tx.blocking_send(StreamEvent::Done(text));
                                 break;
                             }
                             Some(crate::messages::AiResponse::Error(e)) => {
                                 let _ = tx.blocking_send(StreamEvent::Error(e));
                                 break;
                             }
-                            Some(crate::messages::AiResponse::Cancelled(_)) => {
-                                let _ = tx.blocking_send(StreamEvent::Done);
+                            Some(crate::messages::AiResponse::Cancelled(text)) => {
+                                let _ = tx.blocking_send(StreamEvent::Done(text));
                                 break;
                             }
                             Some(_) => continue,
@@ -1915,7 +1871,7 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                         StreamEvent::Token(token) => {
                             serde_json::json!({"type": "chunk", "content": token})
                         }
-                        StreamEvent::Done => {
+                        StreamEvent::Done(_) => {
                             let model = {
                                 let ass = state.assistant.lock().await;
                                 ass.config.selected_model.clone()
@@ -3836,8 +3792,8 @@ mod tests {
 
     #[test]
     fn test_stream_event_done() {
-        let event = StreamEvent::Done;
-        assert!(matches!(event, StreamEvent::Done));
+        let event = StreamEvent::Done(String::new());
+        assert!(matches!(event, StreamEvent::Done(_)));
     }
 
     #[test]
@@ -3859,14 +3815,14 @@ mod tests {
                 .unwrap();
             tx.blocking_send(StreamEvent::Token(" world".to_string()))
                 .unwrap();
-            tx.blocking_send(StreamEvent::Done).unwrap();
+            tx.blocking_send(StreamEvent::Done(String::new())).unwrap();
         });
 
         let mut tokens = Vec::new();
         while let Some(event) = rx.recv().await {
             match event {
                 StreamEvent::Token(t) => tokens.push(t),
-                StreamEvent::Done => break,
+                StreamEvent::Done(_) => break,
                 StreamEvent::Error(_) => panic!("Unexpected error"),
             }
         }
@@ -3893,7 +3849,7 @@ mod tests {
                     got_error = true;
                     break;
                 }
-                StreamEvent::Done => break,
+                StreamEvent::Done(_) => break,
             }
         }
         assert!(got_token);
@@ -3924,14 +3880,14 @@ mod tests {
             for token in expected_clone {
                 tx.blocking_send(StreamEvent::Token(token)).unwrap();
             }
-            tx.blocking_send(StreamEvent::Done).unwrap();
+            tx.blocking_send(StreamEvent::Done(String::new())).unwrap();
         });
 
         let mut received = Vec::new();
         while let Some(event) = rx.recv().await {
             match event {
                 StreamEvent::Token(t) => received.push(t),
-                StreamEvent::Done => break,
+                StreamEvent::Done(_) => break,
                 _ => {}
             }
         }
