@@ -14,18 +14,17 @@ use eframe::egui;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+
+#[path = "common/window.rs"]
+mod window;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_prompt_synth — Fragment Synthesis Auditor")
-            .with_inner_size([1180.0, 760.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_prompt_synth_gui",
-        options,
+        window::options(
+            "ai_prompt_synth: Fragment Synthesis Auditor",
+            [1180.0, 760.0],
+        ),
         Box::new(|_cc| Box::new(SynthApp::default())),
     )
 }
@@ -41,8 +40,7 @@ struct SynthApp {
     ledger_report: Option<LedgerReport>,
     selected_cluster: Option<String>,
     status: String,
-    last_load: Instant,
-    auto_refresh: bool,
+    refresh: window::Refresh,
     totals: Totals,
 }
 
@@ -92,19 +90,26 @@ struct LedgerReport {
     reason: String,
 }
 
+impl LedgerReport {
+    fn show(&self, ui: &mut egui::Ui) {
+        window::chain(ui, self.total, (!self.chain_ok).then_some(&self.reason));
+    }
+}
+
 impl Default for SynthApp {
     fn default() -> Self {
-        Self {
-            ledger_path: "./prompt_synth/ledger.jsonl".to_string(),
+        let mut app = Self {
+            ledger_path: window::path_given(0, "./prompt_synth/ledger.jsonl"),
             events: Vec::new(),
             clusters: BTreeMap::new(),
             ledger_report: None,
             selected_cluster: None,
-            status: "Ready. Point to a ledger JSONL and click Reload.".to_string(),
-            last_load: Instant::now() - Duration::from_secs(60),
-            auto_refresh: false,
+            status: String::new(),
+            refresh: window::Refresh::default(),
             totals: Totals::default(),
-        }
+        };
+        app.reload();
+        app
     }
 }
 
@@ -139,6 +144,7 @@ impl SynthApp {
             match serde_json::from_str::<FragmentEvent>(line) {
                 Ok(ev) => self.events.push(ev),
                 Err(e) => {
+                    self.events.clear();
                     self.status = format!("line {}: {e}", n + 1);
                     return;
                 }
@@ -147,12 +153,10 @@ impl SynthApp {
         self.verify_chain();
         self.replay();
         self.status = format!(
-            "Loaded {} events from {} — {} cluster(s)",
+            "Events: {}. Clusters: {}.",
             self.events.len(),
-            path.display(),
             self.clusters.len()
         );
-        self.last_load = Instant::now();
     }
 
     fn verify_chain(&mut self) {
@@ -269,18 +273,18 @@ fn ensure_cluster(clusters: &mut BTreeMap<String, ClusterView>, key: String) -> 
 
 impl eframe::App for SynthApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.auto_refresh && self.last_load.elapsed() > Duration::from_secs(5) {
+        if self.refresh.is_time(ctx) {
             self.reload();
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Ledger:");
-                ui.add(egui::TextEdit::singleline(&mut self.ledger_path).desired_width(420.0));
-                if ui.button("Reload").clicked() {
+                let mut done = false;
+                done |= window::path_field(ui, "Ledger:", &mut self.ledger_path, 420.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
-                ui.checkbox(&mut self.auto_refresh, "Auto (5s)");
+                self.refresh.checkbox(ui);
                 ui.separator();
                 ui.label(format!(
                     "Events: {} | Arms created: {} | Selections: {} | Rewards: {} | Retired: {}",
@@ -293,20 +297,14 @@ impl eframe::App for SynthApp {
             });
         });
 
+        window::status_bar(ctx, &self.status);
+
         egui::SidePanel::left("clusters")
             .min_width(260.0)
             .show(ctx, |ui| {
                 ui.heading("Clusters");
                 if let Some(rep) = &self.ledger_report {
-                    let (color, txt) = if rep.chain_ok {
-                        (
-                            egui::Color32::GREEN,
-                            format!("Chain OK ({} events)", rep.total),
-                        )
-                    } else {
-                        (egui::Color32::RED, format!("Chain BROKEN: {}", rep.reason))
-                    };
-                    ui.colored_label(color, txt);
+                    rep.show(ui);
                 }
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -318,7 +316,7 @@ impl eframe::App for SynthApp {
                         };
                         let active = c.arms.iter().filter(|(_, a)| !a.retired).count();
                         let label = format!(
-                            "cluster {} — {} arm(s), {} sel",
+                            "cluster {}: arms {}, selections {}",
                             c.cluster, active, c.selections
                         );
                         let selected = self.selected_cluster.as_deref() == Some(key.as_str());
@@ -338,14 +336,6 @@ impl eframe::App for SynthApp {
             },
             None => render_overview(ui, &self.totals, self.ledger_report.as_ref()),
         });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(&self.status);
-        });
-
-        if self.auto_refresh {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 
@@ -367,11 +357,7 @@ fn render_overview(ui: &mut egui::Ui, totals: &Totals, report: Option<&LedgerRep
     ui.separator();
     if let Some(rep) = report {
         ui.heading("Ledger chain");
-        if rep.chain_ok {
-            ui.colored_label(egui::Color32::GREEN, format!("OK — {} events", rep.total));
-        } else {
-            ui.colored_label(egui::Color32::RED, format!("BROKEN: {}", rep.reason));
-        }
+        rep.show(ui);
     }
 }
 
@@ -406,9 +392,9 @@ fn render_cluster(ui: &mut egui::Ui, c: &ClusterView) {
                     ui.label(a.samples.to_string());
                     ui.label(format!("{:.3}", a.mean_reward()));
                     if a.retired {
-                        ui.colored_label(egui::Color32::YELLOW, "retired");
+                        ui.colored_label(window::WARN, "retired");
                     } else {
-                        ui.colored_label(egui::Color32::GREEN, "active");
+                        ui.colored_label(window::GOOD, "active");
                     }
                     ui.end_row();
                 }
@@ -442,7 +428,7 @@ fn draw_sparkline(ui: &mut egui::Ui, values: &[f32]) {
         return;
     }
     let n = values.len();
-    let stroke = egui::Stroke::new(1.5, egui::Color32::from_rgb(120, 220, 160));
+    let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(120, 220, 160));
     for i in 1..n {
         let x0 = rect.left() + (i as f32 - 1.0) / (n as f32 - 1.0) * rect.width();
         let x1 = rect.left() + i as f32 / (n as f32 - 1.0) * rect.width();

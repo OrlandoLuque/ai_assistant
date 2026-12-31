@@ -20,6 +20,8 @@ cargo build --release --bin ai_skills_gui --features "skill-forge gui-pro"
 
 Launch the GUI, point the top bar at a skills directory and (optionally) a ledger JSONL file, click **Refresh**. Enable **Auto (5s)** to reload on a timer.
 
+It reads on opening: give the skills folder and the ledger on the command line, or write it in the window and press Enter. What cannot be read is told in the window.
+
 ## See also
 
 - [`ai_skills`](ai_skills.md) — CLI companion

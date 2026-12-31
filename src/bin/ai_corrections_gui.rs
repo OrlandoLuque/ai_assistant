@@ -19,16 +19,16 @@ use std::path::PathBuf;
 use ai_assistant::self_correction::{Quarantine, QuarantineRecord};
 use eframe::egui;
 
+#[path = "common/window.rs"]
+mod window;
+
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_corrections — self-correction review queue")
-            .with_inner_size([1100.0, 720.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_corrections_gui",
-        options,
+        window::options(
+            "ai_corrections: self-correction review queue",
+            [1100.0, 720.0],
+        ),
         Box::new(|_cc| Box::new(ReviewApp::default())),
     )
 }
@@ -56,14 +56,16 @@ impl Default for ReviewApp {
         let mut p = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         p.push(".ai_assistant");
         p.push("corrections");
-        Self {
-            dir_input: p.display().to_string(),
+        let mut app = Self {
+            dir_input: window::path_given(0, p.display().to_string()),
             view: View::Pending,
             items: Vec::new(),
             selected: None,
             artifact: String::new(),
-            status: "Press 'Reload' to read the queue.".into(),
-        }
+            status: String::new(),
+        };
+        app.reload();
+        app
     }
 }
 
@@ -71,6 +73,13 @@ impl ReviewApp {
     fn reload(&mut self) {
         self.selected = None;
         self.artifact.clear();
+        // Opening a queue makes its folders, and looking at one must not: a path
+        // written wrong would look like an empty queue.
+        if !std::path::Path::new(&self.dir_input).is_dir() {
+            self.items.clear();
+            self.status = "There is no folder at that path.".to_string();
+            return;
+        }
         let q = match Quarantine::open(&self.dir_input) {
             Ok(q) => q,
             Err(e) => {
@@ -87,8 +96,8 @@ impl ReviewApp {
             Ok(items) => {
                 self.status = match (self.view, items.len()) {
                     (View::Pending, 0) => "Nothing awaiting review.".to_string(),
-                    (View::Pending, n) => format!("{n} item(s) awaiting review."),
-                    (View::Resolved, n) => format!("{n} resolved item(s)."),
+                    (View::Pending, n) => format!("Awaiting review: {n}."),
+                    (View::Resolved, n) => format!("Resolved: {n}."),
                 };
                 self.items = items;
             }
@@ -117,8 +126,8 @@ impl ReviewApp {
         let id = rec.id.clone();
         match Quarantine::open(&self.dir_input).and_then(|q| q.resolve(&id)) {
             Ok(()) => {
-                self.status = format!("Resolved '{id}' — moved, not deleted.");
                 self.reload();
+                self.status = format!("Resolved '{id}': moved to `resolved`, not deleted.");
             }
             Err(e) => self.status = format!("could not resolve '{id}': {e}"),
         }
@@ -129,9 +138,8 @@ impl eframe::App for ReviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Directory:");
-                ui.add(egui::TextEdit::singleline(&mut self.dir_input).desired_width(420.0));
-                if ui.button("Reload").clicked() {
+                let done = window::path_field(ui, "Directory:", &mut self.dir_input, 420.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
                 ui.separator();
@@ -147,10 +155,8 @@ impl eframe::App for ReviewApp {
                     self.reload();
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
-            });
         });
+        window::status_bar(ctx, &self.status);
 
         egui::SidePanel::left("queue")
             .resizable(true)
@@ -162,7 +168,7 @@ impl eframe::App for ReviewApp {
                     let mut clicked = None;
                     for (i, rec) in self.items.iter().enumerate() {
                         let label = format!(
-                            "{}\n  {} · {} attempt(s) · {}",
+                            "{}\n  {} · attempts: {} · {}",
                             rec.id,
                             rec.evidence.task_name,
                             rec.evidence.attempts.len(),

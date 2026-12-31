@@ -16,12 +16,14 @@
 
 #![cfg(feature = "local-inference")]
 
-use std::fs;
-use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use ai_assistant::local_inference::SloRecord;
+
+#[path = "common/json_lines.rs"]
+mod json_lines;
+use json_lines::Log;
 
 const DEFAULT_DIR: &str = ".ai_assistant/local_infer_logs";
 pub(crate) const SLO_LOAD_MS: u64 = 30_000;
@@ -67,7 +69,7 @@ fn usage() -> &'static str {
 
 fn cmd_list(args: &[String]) -> ExitCode {
     let dir = arg(args, "--dir").unwrap_or_else(|| DEFAULT_DIR.into());
-    let files = match discover(&dir) {
+    let files = match json_lines::logs_in(&dir) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("ai_local_infer_audit list: {}", e);
@@ -79,8 +81,21 @@ fn cmd_list(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     println!("{:<48} {:>8} {:>10}", "FILE", "RECORDS", "BACKENDS");
+    let mut code = ExitCode::SUCCESS;
     for f in &files {
-        let recs = read_log(f).unwrap_or_default();
+        let log = match Log::<SloRecord>::read(f) {
+            Ok(log) => log,
+            Err(e) => {
+                eprintln!("ai_local_infer_audit list: {e}");
+                code = ExitCode::from(1);
+                continue;
+            }
+        };
+        if let Some(why) = log.left_out() {
+            eprintln!("ai_local_infer_audit list: {}: {why}", f.display());
+            code = ExitCode::from(1);
+        }
+        let recs = log.records;
         let backends: std::collections::HashSet<&str> =
             recs.iter().map(|r| r.backend.as_str()).collect();
         let name = f
@@ -89,18 +104,18 @@ fn cmd_list(args: &[String]) -> ExitCode {
             .unwrap_or_default();
         println!("{:<48} {:>8} {:>10}", name, recs.len(), backends.len());
     }
-    ExitCode::SUCCESS
+    code
 }
 
 fn cmd_show(args: &[String]) -> ExitCode {
     let path = match args.first() {
-        Some(p) => PathBuf::from(p),
+        Some(p) => Path::new(p),
         None => {
             eprintln!("ai_local_infer_audit show: missing FILE\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
-    let recs = match read_log(&path) {
+    let log = match Log::<SloRecord>::read(path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ai_local_infer_audit show: {}", e);
@@ -111,7 +126,7 @@ fn cmd_show(args: &[String]) -> ExitCode {
         "{:<12} {:>8} {:>10} {:>10} {:>9} {:>9} {:>9}",
         "BACKEND", "LOAD_MS", "FIRST_MS", "TOTAL_MS", "GEN_TOK", "PP_T/S", "TG_T/S"
     );
-    for r in &recs {
+    for r in &log.records {
         println!(
             "{:<12} {:>8} {:>10} {:>10} {:>9} {:>9} {:>9}",
             r.backend,
@@ -123,29 +138,32 @@ fn cmd_show(args: &[String]) -> ExitCode {
             rate_cell(r.generation_tokens_per_sec, r.predates_phase_split()),
         );
     }
-    ExitCode::SUCCESS
+    match log.left_out() {
+        Some(why) => {
+            eprintln!("ai_local_infer_audit show: {why}");
+            ExitCode::from(1)
+        }
+        None => ExitCode::SUCCESS,
+    }
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
     let dir = arg(args, "--dir").unwrap_or_else(|| DEFAULT_DIR.into());
     let strict = args.iter().any(|a| a == "--strict");
-    let files = match discover(&dir) {
-        Ok(f) => f,
+    let (files, all, problems) = match json_lines::all_of::<SloRecord>(&dir) {
+        Ok(read) => read,
         Err(e) => {
-            eprintln!("ai_local_infer_audit audit: {}", e);
+            eprintln!("ai_local_infer_audit audit: {e}");
             return ExitCode::from(1);
         }
     };
-    let mut all: Vec<SloRecord> = Vec::new();
-    for f in &files {
-        if let Ok(recs) = read_log(f) {
-            all.extend(recs);
-        }
+    for problem in &problems {
+        eprintln!("ai_local_infer_audit audit: {problem}");
     }
     let breaches = count_breaches(&all);
 
     println!("Local-inference audit ({})", dir);
-    println!("  Files:                     {}", files.len());
+    println!("  Files:                     {files}");
     println!("  Records:                   {}", all.len());
     println!(
         "  load_ms breaches >{}ms:    {}",
@@ -166,15 +184,14 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         );
     }
 
-    if breaches.any() {
-        if strict {
-            eprintln!("FAIL: SLO breaches detected and --strict is set");
-            return ExitCode::from(1);
-        } else {
-            println!("WARN: SLO breaches detected (run with --strict to fail)");
-        }
+    let (verdict, good) = json_lines::verdict(all.len(), problems.len(), breaches.any());
+    if good {
+        println!("OK: {verdict}");
+    } else if strict {
+        eprintln!("FAIL: {verdict}, and --strict is set");
+        return ExitCode::from(1);
     } else {
-        println!("OK: all records within SLO targets");
+        println!("WARN: {verdict} (run with --strict to fail)");
     }
     ExitCode::SUCCESS
 }
@@ -240,38 +257,6 @@ pub(crate) fn count_breaches(records: &[SloRecord]) -> BreachCounts {
         tps,
         legacy,
     }
-}
-
-fn discover(dir: &str) -> std::io::Result<Vec<PathBuf>> {
-    let p = Path::new(dir);
-    if !p.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(p)? {
-        let e = entry?;
-        let pth = e.path();
-        if pth.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-            files.push(pth);
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn read_log(path: &Path) -> std::io::Result<Vec<SloRecord>> {
-    let f = fs::File::open(path)?;
-    let mut out = Vec::new();
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<SloRecord>(&line) {
-            out.push(rec);
-        }
-    }
-    Ok(out)
 }
 
 fn arg(args: &[String], flag: &str) -> Option<String> {

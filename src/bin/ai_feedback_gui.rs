@@ -14,18 +14,14 @@ use eframe::egui;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+
+#[path = "common/window.rs"]
+mod window;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_feedback — Feedback Loop Auditor")
-            .with_inner_size([1180.0, 780.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_feedback_gui",
-        options,
+        window::options("ai_feedback: Feedback Loop Auditor", [1180.0, 780.0]),
         Box::new(|_cc| Box::new(FeedbackApp::default())),
     )
 }
@@ -45,8 +41,7 @@ struct FeedbackApp {
     sinks: BTreeMap<String, SinkStats>,
     drops: BTreeMap<String, u64>,
     status: String,
-    last_load: Instant,
-    auto_refresh: bool,
+    refresh: window::Refresh,
     show_tab: Tab,
 }
 
@@ -81,11 +76,17 @@ struct LedgerReport {
     reason: String,
 }
 
+impl LedgerReport {
+    fn show(&self, ui: &mut egui::Ui) {
+        window::chain(ui, self.total, (!self.chain_ok).then_some(&self.reason));
+    }
+}
+
 impl Default for FeedbackApp {
     fn default() -> Self {
-        Self {
-            ledger_path: "./feedback/dispatch.jsonl".to_string(),
-            retract_path: "./feedback/retractions.jsonl".to_string(),
+        let mut app = Self {
+            ledger_path: window::path_given(0, "./feedback/dispatch.jsonl"),
+            retract_path: window::path_given(1, "./feedback/retractions.jsonl"),
             events: Vec::new(),
             retract_events: Vec::new(),
             totals: Totals::default(),
@@ -93,11 +94,12 @@ impl Default for FeedbackApp {
             retract_report: None,
             sinks: BTreeMap::new(),
             drops: BTreeMap::new(),
-            status: "Ready. Point to a dispatch ledger and click Reload.".to_string(),
-            last_load: Instant::now() - Duration::from_secs(60),
-            auto_refresh: false,
+            status: String::new(),
+            refresh: window::Refresh::default(),
             show_tab: Tab::Overview,
-        }
+        };
+        app.reload();
+        app
     }
 }
 
@@ -127,7 +129,8 @@ impl FeedbackApp {
             }
         }
 
-        if !self.retract_path.trim().is_empty() && PathBuf::from(&self.retract_path).exists() {
+        let retractions = PathBuf::from(self.retract_path.trim());
+        if retractions.exists() {
             match load_events(&self.retract_path) {
                 Ok(events) => {
                     self.retract_events = events;
@@ -140,12 +143,12 @@ impl FeedbackApp {
             }
         }
 
-        self.status = format!(
-            "Loaded {} dispatch events, {} retraction events",
-            self.events.len(),
-            self.retract_events.len()
-        );
-        self.last_load = Instant::now();
+        self.status = format!("Dispatch events: {}. ", self.events.len());
+        self.status += &if retractions.exists() {
+            format!("Retraction events: {}.", self.retract_events.len())
+        } else {
+            "There is no file of retractions at that path.".to_string()
+        };
     }
 
     fn replay(&mut self) {
@@ -223,20 +226,19 @@ fn verify_chain(events: &[DispatchEvent]) -> LedgerReport {
 
 impl eframe::App for FeedbackApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.auto_refresh && self.last_load.elapsed() > Duration::from_secs(5) {
+        if self.refresh.is_time(ctx) {
             self.reload();
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Dispatch:");
-                ui.add(egui::TextEdit::singleline(&mut self.ledger_path).desired_width(360.0));
-                ui.label("Retractions:");
-                ui.add(egui::TextEdit::singleline(&mut self.retract_path).desired_width(260.0));
-                if ui.button("Reload").clicked() {
+                let mut done = false;
+                done |= window::path_field(ui, "Dispatch:", &mut self.ledger_path, 360.0);
+                done |= window::path_field(ui, "Retractions:", &mut self.retract_path, 260.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
-                ui.checkbox(&mut self.auto_refresh, "Auto (5s)");
+                self.refresh.checkbox(ui);
             });
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.show_tab, Tab::Overview, "Overview");
@@ -247,6 +249,8 @@ impl eframe::App for FeedbackApp {
             });
         });
 
+        window::status_bar(ctx, &self.status);
+
         egui::CentralPanel::default().show(ctx, |ui| match self.show_tab {
             Tab::Overview => render_overview(ui, &self.totals, self.ledger_report.as_ref()),
             Tab::Sinks => render_sinks(ui, &self.sinks),
@@ -256,14 +260,6 @@ impl eframe::App for FeedbackApp {
             }
             Tab::Events => render_events(ui, &self.events),
         });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(&self.status);
-        });
-
-        if self.auto_refresh {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 
@@ -281,11 +277,7 @@ fn render_overview(ui: &mut egui::Ui, totals: &Totals, report: Option<&LedgerRep
     ui.separator();
     if let Some(rep) = report {
         ui.heading("Dispatch ledger");
-        if rep.chain_ok {
-            ui.colored_label(egui::Color32::GREEN, format!("OK — {} events", rep.total));
-        } else {
-            ui.colored_label(egui::Color32::RED, format!("BROKEN: {}", rep.reason));
-        }
+        rep.show(ui);
     }
 }
 
@@ -309,7 +301,7 @@ fn render_sinks(ui: &mut egui::Ui, sinks: &BTreeMap<String, SinkStats>) {
                     ui.label(name);
                     ui.label(s.dispatched.to_string());
                     if s.failed > 0 {
-                        ui.colored_label(egui::Color32::YELLOW, s.failed.to_string());
+                        ui.colored_label(window::WARN, s.failed.to_string());
                     } else {
                         ui.label(s.failed.to_string());
                     }
@@ -344,22 +336,16 @@ fn render_drops(ui: &mut egui::Ui, drops: &BTreeMap<String, u64>) {
 fn render_retractions(ui: &mut egui::Ui, events: &[DispatchEvent], report: Option<&LedgerReport>) {
     ui.heading("Retractions");
     if let Some(rep) = report {
-        if rep.chain_ok {
-            ui.colored_label(
-                egui::Color32::GREEN,
-                format!("Chain OK — {} events", rep.total),
-            );
-        } else {
-            ui.colored_label(egui::Color32::RED, format!("Chain BROKEN: {}", rep.reason));
-        }
+        rep.show(ui);
     }
     ui.separator();
     if events.is_empty() {
         ui.label("No retractions recorded.");
         return;
     }
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for ev in events {
+    window::says_what_is_missing(ui, events.len());
+    egui::ScrollArea::both().show(ui, |ui| {
+        for ev in events.iter().rev().take(window::MOST_ROWS) {
             match &ev.kind {
                 DispatchEventKind::RetractionRequested { trajectory, reason } => {
                     ui.label(format!(
@@ -379,7 +365,9 @@ fn render_retractions(ui: &mut egui::Ui, events: &[DispatchEvent], report: Optio
                         sink
                     ));
                 }
-                _ => {}
+                other => {
+                    ui.label(format!("[{:>4}] {other:?}", ev.seq));
+                }
             }
         }
     });
@@ -388,8 +376,9 @@ fn render_retractions(ui: &mut egui::Ui, events: &[DispatchEvent], report: Optio
 fn render_events(ui: &mut egui::Ui, events: &[DispatchEvent]) {
     ui.heading("Raw dispatch events");
     ui.separator();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for ev in events.iter().rev().take(500) {
+    window::says_what_is_missing(ui, events.len());
+    egui::ScrollArea::both().show(ui, |ui| {
+        for ev in events.iter().rev().take(window::MOST_ROWS) {
             ui.label(format!(
                 "[{:>4}] {} signer={} {:?}",
                 ev.seq,

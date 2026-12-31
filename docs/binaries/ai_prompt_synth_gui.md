@@ -20,6 +20,8 @@ cargo build --release --bin ai_prompt_synth_gui --features "prompt-synthesis gui
 
 Launch, point at a ledger JSONL file, click **Reload**. Select a cluster to drill into its arms.
 
+It reads on opening: give the ledger on the command line, or write it in the window and press Enter. What cannot be read is told in the window.
+
 ## See also
 
 - [`ai_prompt_synth`](ai_prompt_synth.md) — CLI companion

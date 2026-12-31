@@ -20,6 +20,8 @@ cargo build --release --bin ai_feedback_gui --features "feedback-loop gui-pro"
 
 Launch, point the top bar at a dispatch ledger JSONL and (optionally) a retraction ledger JSONL, click **Reload**. Enable **Auto (5s)** for timer reload.
 
+It reads on opening: give the dispatch ledger and the retractions on the command line, or write it in the window and press Enter. What cannot be read is told in the window.
+
 ## See also
 
 - [`ai_feedback`](ai_feedback.md) — CLI companion

@@ -60,10 +60,10 @@ Each binary has a dedicated page in [`docs/binaries/`](binaries/) — click the 
 | 31 | `ai_recipes` | Self-Learning | — | Recipes auditor CLI |
 | 32 | `ai_recipes_gui` | Self-Learning | `gui-recipes` | Visual auditor for recipe definitions |
 | 33 | `ai_acp` | Server | `acp` | Agent Client Protocol server (JSON-RPC over stdio) |
-| 34 | `ai_acp_audit` | Testing | `acp` | Checks SLO compliance of `ai_acp serve` logs (exit 1 on breach) |
+| 34 | `ai_acp_audit` | Testing | `acp` | Checks SLO compliance of `ai_acp serve` logs (`--strict`: exit 1 on a breach, or with nothing to judge) |
 | 35 | `ai_acp_audit_gui` | GUI | `gui-acp` | Visual auditor for ACP SLO log files |
 | 36 | `ai_local_infer` | Media | `local-inference` | Drives the in-process `Backend` trait; streams chunks, logs SLO records |
-| 37 | `ai_local_infer_audit` | Testing | `local-inference` | Checks SLO compliance of `ai_local_infer` records |
+| 37 | `ai_local_infer_audit` | Testing | `local-inference` | Checks SLO compliance of `ai_local_infer` records (same `--strict`) |
 | 38 | `ai_local_infer_audit_gui` | GUI | `gui-local-inference` | Visual auditor for local-inference SLO logs |
 | 39 | `ai_backup` | Setup & Ops | `backup` | Encrypted, signed backup archives (create / restore / verify) |
 | 40 | `mock_llama_server` | Testing | `vision` | Stand-in for `llama-server` used by `embedded_server` integration tests |

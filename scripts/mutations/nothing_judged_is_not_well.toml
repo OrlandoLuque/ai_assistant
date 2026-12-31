@@ -1,0 +1,33 @@
+# Lo que no se ha podido leer se dice, y no cuenta como que todo va bien.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/nothing_judged_is_not_well.toml
+
+features = "acp"
+filter = "json_lines"
+
+[[mutation]]
+id = "M1"
+file = "src/bin/common/json_lines.rs"
+invariant = "la linea que no es un registro se cuenta"
+before = '''Err(_) => log.not_records.push(n + 1),'''
+after = '''Err(_) => {}'''
+occurrences = 1
+bin = "ai_acp_audit"
+
+[[mutation]]
+id = "M2"
+file = "src/bin/common/json_lines.rs"
+invariant = "sin registros no hay buen resultado"
+before = '''(0, _, _) => ("there are no records, so nothing was judged", false),'''
+after = '''(0, _, _) => ("there are no records, so nothing was judged", true),'''
+occurrences = 1
+bin = "ai_acp_audit"
+
+[[mutation]]
+id = "M3"
+file = "src/bin/common/json_lines.rs"
+invariant = "lo que no se leyo no es bueno"
+before = '''(_, 1.., _) => ("part of the logs could not be read", false),'''
+after = '''(_, 1.., _) => ("part of the logs could not be read", true),'''
+occurrences = 1
+bin = "ai_acp_audit"

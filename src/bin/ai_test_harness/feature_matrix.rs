@@ -222,16 +222,6 @@ const UNCOVERED_BACKLOG: &[&str] = &[
     "local-inference-candle",
     "embeddings-local",
     "redis-backend",
-    // GUI variants: windowing deps, same reason as `gui` itself. +45 a +65
-    // cajas y hasta +21,2 MiB. Estas SI son la decision de presupuesto que la
-    // nota de arriba describia, y comparten coste con `gui`, que el trabajo
-    // `clippy-gui` ya paga: la via barata es anadirlas alli, no un trabajo
-    // nuevo.
-    "gui-logs",
-    "gui-recipes",
-    "gui-acp",
-    "gui-corrections",
-    "gui-local-inference",
 ];
 
 /// Features that **cargo does enable** in some CI job --- so a compile error in
@@ -277,6 +267,26 @@ const COMPILED_BUT_NOT_EXERCISED: &[(&str, &str)] = &[
          que decia un comentario de `ci.yml`, no un paso; corregido en V457. Pasar el \
          trabajo a `cargo test` cuesta minutos y es decision del autor, escrita en el \
          propio `ci.yml`",
+    ),
+    (
+        "gui-logs",
+        "la enciende el trabajo de `clippy` de las ventanas, que no corre pruebas",
+    ),
+    (
+        "gui-recipes",
+        "la enciende el trabajo de `clippy` de las ventanas, que no corre pruebas",
+    ),
+    (
+        "gui-acp",
+        "la enciende el trabajo de `clippy` de las ventanas, que no corre pruebas",
+    ),
+    (
+        "gui-corrections",
+        "la enciende el trabajo de `clippy` de las ventanas, que no corre pruebas",
+    ),
+    (
+        "gui-local-inference",
+        "la enciende el trabajo de `clippy` de las ventanas, que no corre pruebas",
     ),
 ];
 

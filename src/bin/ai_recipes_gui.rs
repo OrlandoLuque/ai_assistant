@@ -13,16 +13,13 @@ use ai_assistant::{
 use eframe::egui;
 use std::path::PathBuf;
 
+#[path = "common/window.rs"]
+mod window;
+
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_recipes — Recipes Auditor")
-            .with_inner_size([1100.0, 720.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_recipes_gui",
-        options,
+        window::options("ai_recipes: Recipes Auditor", [1100.0, 720.0]),
         Box::new(|_cc| Box::new(RecipesAuditApp::default())),
     )
 }
@@ -39,12 +36,14 @@ impl Default for RecipesAuditApp {
         let mut p = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         p.push(".ai_assistant");
         p.push("recipes");
-        Self {
-            dir_input: p.display().to_string(),
+        let mut app = Self {
+            dir_input: window::path_given(0, p.display().to_string()),
             registry: RecipeRegistry::new(),
             selected: None,
-            status: "Press 'Reload' to discover recipes.".into(),
-        }
+            status: String::new(),
+        };
+        app.reload();
+        app
     }
 }
 
@@ -52,14 +51,13 @@ impl eframe::App for RecipesAuditApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Recipes dir:");
-                ui.text_edit_singleline(&mut self.dir_input);
-                if ui.button("Reload").clicked() {
+                let done = window::path_field(ui, "Recipes dir:", &mut self.dir_input, 520.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
-                ui.label(&self.status);
             });
         });
+        window::status_bar(ctx, &self.status);
 
         egui::SidePanel::left("recipes-list")
             .resizable(true)
@@ -79,8 +77,8 @@ impl eframe::App for RecipesAuditApp {
                 if !self.registry.load_errors.is_empty() {
                     ui.separator();
                     ui.colored_label(
-                        egui::Color32::YELLOW,
-                        format!("{} load error(s)", self.registry.load_errors.len()),
+                        window::WARN,
+                        format!("Files with errors: {}", self.registry.load_errors.len()),
                     );
                     egui::ScrollArea::vertical()
                         .id_source("errs")
@@ -104,7 +102,7 @@ impl eframe::App for RecipesAuditApp {
             } else {
                 ui.label("Select a recipe from the list to inspect it.");
                 ui.separator();
-                self.show_summary(ui, &cfg);
+                egui::ScrollArea::both().show(ui, |ui| self.show_summary(ui, &cfg));
             }
         });
     }
@@ -119,9 +117,9 @@ impl RecipesAuditApp {
             return;
         }
         let cfg = RecipeConfig::default();
-        self.registry = discover_recipes(&[dir.clone()], &cfg);
+        self.registry = discover_recipes(std::slice::from_ref(&dir), &cfg);
         self.status = format!(
-            "Loaded {} recipe(s), {} error(s)",
+            "Recipes: {}. Files with errors: {}.",
             self.registry.len(),
             self.registry.load_errors.len()
         );
@@ -155,9 +153,9 @@ impl RecipesAuditApp {
         ui.label(format!("Total steps: {}", step_total));
         ui.colored_label(
             if shell_count > 0 {
-                egui::Color32::YELLOW
+                window::WARN
             } else {
-                egui::Color32::WHITE
+                ui.visuals().text_color()
             },
             format!("Shell steps: {} (security-sensitive)", shell_count),
         );
@@ -174,7 +172,7 @@ impl RecipesAuditApp {
                     if exists {
                         ui.label(lbl);
                     } else {
-                        ui.colored_label(egui::Color32::RED, format!("{} (MISSING)", lbl));
+                        ui.colored_label(window::BAD, format!("{} (MISSING)", lbl));
                     }
                 }
             }
@@ -207,8 +205,8 @@ impl RecipesAuditApp {
 
         ui.separator();
         match validate_recipe(r, cfg) {
-            Ok(()) => ui.colored_label(egui::Color32::LIGHT_GREEN, "✓ Schema valid"),
-            Err(e) => ui.colored_label(egui::Color32::RED, format!("✗ {}", e)),
+            Ok(()) => ui.colored_label(window::GOOD, "Schema valid"),
+            Err(e) => ui.colored_label(window::BAD, format!("Not valid: {}", e)),
         };
 
         ui.separator();
@@ -234,8 +232,13 @@ impl RecipesAuditApp {
             ui.separator();
         }
 
+        if let Some(o) = &r.output {
+            ui.label(format!("Output: {}", short(o)));
+            ui.separator();
+        }
+
         ui.heading(format!("Steps ({})", r.steps.len()));
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             for s in &r.steps {
                 let (kind, detail) = match &s.kind {
                     StepKind::Prompt { prompt } => ("prompt", short(prompt)),
@@ -248,9 +251,9 @@ impl RecipesAuditApp {
                     StepKind::Shell { command } => ("shell", short(command)),
                 };
                 let color = if kind == "shell" {
-                    egui::Color32::YELLOW
+                    window::WARN
                 } else {
-                    egui::Color32::WHITE
+                    ui.visuals().text_color()
                 };
                 ui.horizontal(|ui| {
                     ui.colored_label(color, format!("[{}]", kind));
@@ -259,11 +262,6 @@ impl RecipesAuditApp {
                 });
             }
         });
-
-        if let Some(o) = &r.output {
-            ui.separator();
-            ui.label(format!("Output: {}", short(o)));
-        }
     }
 }
 

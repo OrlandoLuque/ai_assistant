@@ -557,11 +557,12 @@ pub use prompt_breeder::{
     CostEstimator as BreederCostEstimator, CrossoverStrategy, DiversityMetric, EvalAugmenter,
     EvalCache, EvalCacheMode, EvalDataset, EvalExample, ExactMatchEvaluator, FitnessEvaluator,
     FitnessObjective, FitnessScore, FitnessSmoothing, JsonSchemaEvaluator, LineageDag,
-    LineageNarrator, LlmClient as BreederLlmClient, LlmJudgeEvaluator, Metric, MockLlmClient,
-    MutationOperator, OperatorPhase, OperatorScheduler, OutputParser, Population, PromptBreeder,
-    PromptBreederConfig, ProviderFingerprint as BreederProviderFingerprint, RegexEvaluator,
-    RejectReason, ReplacementPolicy, RetryPolicy, SafetyFilter, SeedProvenance, SeedSource,
-    SelectionStrategy, TokenUsage as BreederTokenUsage, Unit, VoteRule,
+    LineageNarrator, LlmClient as BreederLlmClient, LlmJudgeEvaluator as BreederLlmJudgeEvaluator,
+    Metric, MockLlmClient, MutationOperator, OperatorPhase, OperatorScheduler, OutputParser,
+    Population, PromptBreeder, PromptBreederConfig,
+    ProviderFingerprint as BreederProviderFingerprint, RegexEvaluator, RejectReason,
+    ReplacementPolicy, RetryPolicy, SafetyFilter, SeedProvenance, SeedSource, SelectionStrategy,
+    TokenUsage as BreederTokenUsage, Unit, VoteRule,
 };
 
 #[cfg(feature = "self-correction")]
@@ -1828,12 +1829,16 @@ pub use benchmark::{
 // si salian. Por eso el juez no lo construia nadie: no es que estuviera sin
 // cablear, es que **no se podia nombrar** desde fuera del modulo sin escribir la
 // ruta larga `ai_assistant::evaluation::`.
+// With `eval` the name is of the judge of `evaluation`. The two at once did not
+// compile, and `eval` is in `full`.
 #[cfg(feature = "eval")]
 pub use evaluation::{
     AbTestConfig, AbTestManager, AbTestResult, BenchmarkResult as EvalBenchmarkResult, Benchmarker,
     EvalResult, EvalSample, EvalSuite, EvalSummary, Evaluator, LlmJudgeConfig, LlmJudgeEvaluator,
     MetricResult, MetricType, RelevanceEvaluator, SafetyEvaluator, TextQualityEvaluator,
 };
+#[cfg(all(feature = "prompt-breeder", not(feature = "eval")))]
+pub use prompt_breeder::LlmJudgeEvaluator;
 
 #[cfg(feature = "eval")]
 pub use fine_tuning::{

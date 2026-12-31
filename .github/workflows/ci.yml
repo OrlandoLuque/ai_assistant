@@ -274,6 +274,9 @@ jobs:
           key: clippy-gui
       - name: Lint ai_gui and ai_gui-pro
         run: cargo clippy --features gui,gui-pro --bin ai_gui --bin ai_gui-pro -- -D warnings
+      # Las ventanas de los auditores no las compilaba ningun trabajo.
+      - name: Lint the windows of the auditors
+        run: cargo clippy --features gui-pro,gui-acp,gui-local-inference,gui-corrections,gui-recipes,gui-logs,hardware-detection,model-recommender,skill-forge,advanced-memory,prompt-synthesis,feedback-loop,prompt-breeder --bin ai_acp_audit_gui --bin ai_local_infer_audit_gui --bin ai_corrections_gui --bin ai_recipes_gui --bin ai_logs_gui --bin ai_setup_gui --bin ai_skills_gui --bin ai_procedures_gui --bin ai_prompt_synth_gui --bin ai_feedback_gui --bin ai_breeder_gui -- -D warnings
 
   fmt:
     name: Format
@@ -879,6 +882,7 @@ jobs:
       - name: Los binarios y el ejemplo que nada compilaba
         run: |
           cargo check --no-default-features --features "$FEATURES_MIN,acp" --bin ai_acp --bin ai_acp_audit
+          cargo test --no-default-features --features "$FEATURES_MIN,acp" --bin ai_acp_audit
           cargo check --no-default-features --features "$FEATURES_MIN,prompt-synthesis" --bin ai_prompt_synth
           cargo check --no-default-features --features "$FEATURES_MIN,feedback-loop" --bin ai_feedback
           cargo check --no-default-features --features "$FEATURES_MIN,prompt-breeder" --bin ai_breeder

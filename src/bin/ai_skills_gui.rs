@@ -10,18 +10,14 @@ use ai_assistant::{LedgerEvent, SkillDefinition, SkillMode, SkillStatus};
 use eframe::egui;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+
+#[path = "common/window.rs"]
+mod window;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_skills — Skill Forge Auditor")
-            .with_inner_size([1100.0, 720.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_skills_gui",
-        options,
+        window::options("ai_skills: Skill Forge Auditor", [1100.0, 720.0]),
         Box::new(|_cc| Box::new(SkillsApp::default())),
     )
 }
@@ -37,6 +33,8 @@ struct SkillsApp {
     ledger_path: String,
     /// Loaded skills (latest per file).
     skills: Vec<LoadedSkill>,
+    /// The skill files that could not be read, and why.
+    unread: Vec<String>,
     /// Selected index in `skills`.
     selected: Option<usize>,
     /// Loaded ledger events.
@@ -45,10 +43,8 @@ struct SkillsApp {
     ledger_report: Option<LedgerReport>,
     /// Status line at the bottom.
     status: String,
-    /// Timestamp of last load (for refresh throttling).
-    last_load: Instant,
-    /// Auto-refresh every N seconds.
-    auto_refresh: bool,
+    /// Reading again by itself, if it is on.
+    refresh: window::Refresh,
 }
 
 struct LoadedSkill {
@@ -67,19 +63,27 @@ struct LedgerReport {
     reason: String,
 }
 
+impl LedgerReport {
+    fn show(&self, ui: &mut egui::Ui) {
+        window::chain(ui, self.total, (!self.chain_ok).then_some(&self.reason));
+    }
+}
+
 impl Default for SkillsApp {
     fn default() -> Self {
-        Self {
-            skills_dir: "./skills".to_string(),
-            ledger_path: "./skills/ledger.jsonl".to_string(),
+        let mut app = Self {
+            skills_dir: window::path_given(0, "./skills"),
+            ledger_path: window::path_given(1, "./skills/ledger.jsonl"),
             skills: Vec::new(),
+            unread: Vec::new(),
             selected: None,
             ledger: Vec::new(),
             ledger_report: None,
-            status: "Ready. Choose a skills directory and click Refresh.".to_string(),
-            last_load: Instant::now() - Duration::from_secs(60),
-            auto_refresh: false,
-        }
+            status: String::new(),
+            refresh: window::Refresh::default(),
+        };
+        app.reload();
+        app
     }
 }
 
@@ -89,8 +93,12 @@ impl Default for SkillsApp {
 
 impl SkillsApp {
     fn reload(&mut self) {
+        // The same one stays selected: reading again every five seconds would
+        // otherwise close what is being read.
+        let selected = self.selected.take().and_then(|i| self.skills.get(i));
+        let selected = selected.map(|s| s.path.clone());
         self.skills.clear();
-        self.selected = None;
+        self.unread.clear();
         let dir = PathBuf::from(&self.skills_dir);
         if !dir.is_dir() {
             self.status = format!("Not a directory: {}", dir.display());
@@ -137,14 +145,17 @@ impl SkillsApp {
                     });
                 }
                 Err(e) => {
-                    self.status = format!("skip {}: {e}", path.display());
+                    self.unread.push(format!("{}: {e}", path.display()));
                 }
             }
         }
         self.skills
             .sort_by(|a, b| a.def.id.as_str().cmp(b.def.id.as_str()));
-        self.status = format!("Loaded {} skills from {}", self.skills.len(), dir.display());
-        self.last_load = Instant::now();
+        self.selected = selected.and_then(|p| self.skills.iter().position(|s| s.path == p));
+        self.status = format!("Skills: {}.", self.skills.len());
+        if !self.unread.is_empty() {
+            self.status += &format!(" Files that could not be read: {}.", self.unread.len());
+        }
     }
 
     fn reload_ledger(&mut self) {
@@ -170,6 +181,7 @@ impl SkillsApp {
             match serde_json::from_str::<LedgerEvent>(line) {
                 Ok(ev) => self.ledger.push(ev),
                 Err(e) => {
+                    self.ledger.clear();
                     self.status = format!("ledger line {}: {e}", n + 1);
                     return;
                 }
@@ -216,26 +228,26 @@ impl SkillsApp {
 
 impl eframe::App for SkillsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.auto_refresh && self.last_load.elapsed() > Duration::from_secs(5) {
+        if self.refresh.is_time(ctx) {
             self.reload();
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Skills dir:");
-                ui.add(egui::TextEdit::singleline(&mut self.skills_dir).desired_width(320.0));
-                if ui.button("Refresh").clicked() {
+                let done = window::path_field(ui, "Skills dir:", &mut self.skills_dir, 320.0);
+                if ui.button("Refresh").clicked() || done {
                     self.reload();
                 }
-                ui.checkbox(&mut self.auto_refresh, "Auto (5s)");
+                self.refresh.checkbox(ui);
                 ui.separator();
-                ui.label("Ledger:");
-                ui.add(egui::TextEdit::singleline(&mut self.ledger_path).desired_width(320.0));
-                if ui.button("Verify ledger").clicked() {
+                let done = window::path_field(ui, "Ledger:", &mut self.ledger_path, 320.0);
+                if ui.button("Verify ledger").clicked() || done {
                     self.reload_ledger();
                 }
             });
         });
+
+        window::status_bar(ctx, &self.status);
 
         egui::SidePanel::left("skills_list")
             .min_width(280.0)
@@ -259,37 +271,21 @@ impl eframe::App for SkillsApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(i) = self.selected {
-                if let Some(s) = self.skills.get(i) {
-                    render_detail(ui, s);
-                }
+            if let Some(s) = self.selected.and_then(|i| self.skills.get(i)) {
+                egui::ScrollArea::both().show(ui, |ui| render_detail(ui, s));
             } else {
                 ui.heading("Skill Forge Auditor");
+                for why in &self.unread {
+                    ui.colored_label(window::BAD, why);
+                }
                 ui.label("Select a skill from the left panel to inspect.");
                 ui.separator();
                 if let Some(rep) = &self.ledger_report {
                     ui.heading("Ledger");
-                    ui.label(format!("Events: {}", rep.total));
-                    ui.label(format!(
-                        "Chain: {}",
-                        if rep.chain_ok { "OK" } else { "BROKEN" }
-                    ));
-                    if !rep.chain_ok {
-                        ui.colored_label(egui::Color32::RED, &rep.reason);
-                    }
+                    rep.show(ui);
                 }
             }
         });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status);
-            });
-        });
-
-        if self.auto_refresh {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 
@@ -309,17 +305,17 @@ fn render_detail(ui: &mut egui::Ui, s: &LoadedSkill) {
     });
     ui.separator();
     if s.content_ok {
-        ui.colored_label(egui::Color32::GREEN, "Content hash: OK");
+        ui.colored_label(window::GOOD, "Content hash: OK");
     } else {
-        ui.colored_label(egui::Color32::RED, "Content hash: MISMATCH");
+        ui.colored_label(window::BAD, "Content hash: MISMATCH");
         ui.label(format!("  expected: {}", s.content_expected));
         ui.label(format!("  stored:   {}", s.def.content_hash_hex));
     }
     if let Some(ok) = s.wasm_ok {
         if ok {
-            ui.colored_label(egui::Color32::GREEN, "WASM blake3: OK");
+            ui.colored_label(window::GOOD, "WASM blake3: OK");
         } else {
-            ui.colored_label(egui::Color32::RED, "WASM blake3: MISMATCH");
+            ui.colored_label(window::BAD, "WASM blake3: MISMATCH");
             if let Some(h) = &s.wasm_expected {
                 ui.label(format!("  expected: {h}"));
             }

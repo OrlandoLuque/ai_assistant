@@ -11,12 +11,14 @@
 
 #![cfg(feature = "acp")]
 
-use std::fs;
-use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use ai_assistant::acp::SloRecord;
+
+#[path = "common/json_lines.rs"]
+mod json_lines;
+use json_lines::Log;
 
 const DEFAULT_DIR: &str = ".ai_assistant/acp_logs";
 const SLO_HANDSHAKE_MS: u64 = 200;
@@ -58,7 +60,7 @@ fn usage() -> &'static str {
 
 fn cmd_list(args: &[String]) -> ExitCode {
     let dir = arg(args, "--dir").unwrap_or_else(|| DEFAULT_DIR.into());
-    let files = match discover(&dir) {
+    let files = match json_lines::logs_in(&dir) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("ai_acp_audit list: {}", e);
@@ -70,8 +72,21 @@ fn cmd_list(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     println!("{:<48} {:>8} {:>10}", "FILE", "RECORDS", "SESSIONS");
+    let mut code = ExitCode::SUCCESS;
     for f in &files {
-        let recs = read_log(f).unwrap_or_default();
+        let log = match Log::<SloRecord>::read(f) {
+            Ok(log) => log,
+            Err(e) => {
+                eprintln!("ai_acp_audit list: {e}");
+                code = ExitCode::from(1);
+                continue;
+            }
+        };
+        if let Some(why) = log.left_out() {
+            eprintln!("ai_acp_audit list: {}: {why}", f.display());
+            code = ExitCode::from(1);
+        }
+        let recs = log.records;
         let sessions: std::collections::HashSet<&str> = recs
             .iter()
             .filter_map(|r| r.session_id.as_deref())
@@ -82,18 +97,18 @@ fn cmd_list(args: &[String]) -> ExitCode {
             .unwrap_or_default();
         println!("{:<48} {:>8} {:>10}", name, recs.len(), sessions.len());
     }
-    ExitCode::SUCCESS
+    code
 }
 
 fn cmd_show(args: &[String]) -> ExitCode {
     let path = match args.first() {
-        Some(p) => PathBuf::from(p),
+        Some(p) => Path::new(p),
         None => {
             eprintln!("ai_acp_audit show: missing FILE\n\n{}", usage());
             return ExitCode::from(2);
         }
     };
-    let recs = match read_log(&path) {
+    let log = match Log::<SloRecord>::read(path) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("ai_acp_audit show: {}", e);
@@ -104,31 +119,34 @@ fn cmd_show(args: &[String]) -> ExitCode {
         "{:<14} {:<14} {:>9} {:>7} {:>10}",
         "KIND", "SESSION", "ELAPSED", "CHUNKS", "CHUNKS/S"
     );
-    for r in &recs {
+    for r in &log.records {
         let session = r.session_id.as_deref().unwrap_or("-");
         println!(
             "{:<14} {:<14} {:>7}ms {:>7} {:>10.1}",
             r.kind, session, r.elapsed_ms, r.chunks, r.chunks_per_sec
         );
     }
-    ExitCode::SUCCESS
+    match log.left_out() {
+        Some(why) => {
+            eprintln!("ai_acp_audit show: {why}");
+            ExitCode::from(1)
+        }
+        None => ExitCode::SUCCESS,
+    }
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
     let dir = arg(args, "--dir").unwrap_or_else(|| DEFAULT_DIR.into());
     let strict = args.iter().any(|a| a == "--strict");
-    let files = match discover(&dir) {
-        Ok(f) => f,
+    let (files, all, problems) = match json_lines::all_of::<SloRecord>(&dir) {
+        Ok(read) => read,
         Err(e) => {
-            eprintln!("ai_acp_audit audit: {}", e);
+            eprintln!("ai_acp_audit audit: {e}");
             return ExitCode::from(1);
         }
     };
-    let mut all: Vec<SloRecord> = Vec::new();
-    for f in &files {
-        if let Ok(recs) = read_log(f) {
-            all.extend(recs);
-        }
+    for problem in &problems {
+        eprintln!("ai_acp_audit audit: {problem}");
     }
     let total = all.len();
     let handshakes: Vec<&SloRecord> = all.iter().filter(|r| r.kind == "handshake").collect();
@@ -148,7 +166,7 @@ fn cmd_audit(args: &[String]) -> ExitCode {
         .collect();
 
     println!("ACP audit ({})", dir);
-    println!("  Files:                     {}", files.len());
+    println!("  Files:                     {files}");
     println!("  Records:                   {}", total);
     println!(
         "  Handshakes:                {} (breach >{}ms: {})",
@@ -170,49 +188,16 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     );
 
     let any_breach = !h_breach.is_empty() || !f_breach.is_empty() || !p_breach.is_empty();
-    if any_breach {
-        if strict {
-            eprintln!("FAIL: SLO breaches detected and --strict is set");
-            return ExitCode::from(1);
-        } else {
-            println!("WARN: SLO breaches detected (run with --strict to fail)");
-        }
+    let (verdict, good) = json_lines::verdict(all.len(), problems.len(), any_breach);
+    if good {
+        println!("OK: {verdict}");
+    } else if strict {
+        eprintln!("FAIL: {verdict}, and --strict is set");
+        return ExitCode::from(1);
     } else {
-        println!("OK: all records within SLO targets");
+        println!("WARN: {verdict} (run with --strict to fail)");
     }
     ExitCode::SUCCESS
-}
-
-fn discover(dir: &str) -> std::io::Result<Vec<PathBuf>> {
-    let p = Path::new(dir);
-    if !p.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for entry in fs::read_dir(p)? {
-        let e = entry?;
-        let pth = e.path();
-        if pth.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-            files.push(pth);
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn read_log(path: &Path) -> std::io::Result<Vec<SloRecord>> {
-    let f = fs::File::open(path)?;
-    let mut out = Vec::new();
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<SloRecord>(&line) {
-            out.push(rec);
-        }
-    }
-    Ok(out)
 }
 
 fn arg(args: &[String], flag: &str) -> Option<String> {

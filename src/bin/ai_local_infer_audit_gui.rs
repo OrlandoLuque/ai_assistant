@@ -13,20 +13,22 @@ use ai_assistant::local_inference::SloRecord;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+#[path = "common/json_lines.rs"]
+mod json_lines;
+#[path = "common/window.rs"]
+mod window;
+
 const SLO_LOAD_MS: u64 = 30_000;
 const SLO_FIRST_CHUNK_MS: u64 = 1_000;
 const SLO_MIN_TPS: f64 = 5.0;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_local_infer_audit — Local Inference SLO Auditor")
-            .with_inner_size([1100.0, 720.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_local_infer_audit_gui",
-        options,
+        window::options(
+            "ai_local_infer_audit: Local Inference SLO Auditor",
+            [1100.0, 720.0],
+        ),
         Box::new(|_cc| Box::new(AuditApp::default())),
     )
 }
@@ -36,6 +38,8 @@ struct AuditApp {
     files: Vec<PathBuf>,
     selected: Option<PathBuf>,
     records: Vec<SloRecord>,
+    /// What is wrong with the selected log.
+    problem: Option<String>,
     status: String,
 }
 
@@ -44,13 +48,16 @@ impl Default for AuditApp {
         let mut p = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         p.push(".ai_assistant");
         p.push("local_infer_logs");
-        Self {
-            dir_input: p.display().to_string(),
+        let mut app = Self {
+            dir_input: window::path_given(0, p.display().to_string()),
             files: Vec::new(),
             selected: None,
             records: Vec::new(),
-            status: "Press 'Reload' to discover SLO logs.".into(),
-        }
+            problem: None,
+            status: String::new(),
+        };
+        app.reload();
+        app
     }
 }
 
@@ -58,33 +65,42 @@ impl eframe::App for AuditApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Log dir:");
-                ui.text_edit_singleline(&mut self.dir_input);
-                if ui.button("Reload").clicked() {
+                let done = window::path_field(ui, "Log dir:", &mut self.dir_input, 520.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
-                ui.label(&self.status);
             });
         });
+        window::status_bar(ctx, &self.status);
         egui::SidePanel::left("files")
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.heading("Log files");
-                for f in &self.files.clone() {
-                    let label = f
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let selected = self.selected.as_ref() == Some(f);
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.selected = Some(f.clone());
-                        self.records = read_log(f).unwrap_or_default();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let mut clicked = None;
+                    for f in &self.files {
+                        let label = f.file_name().unwrap_or_default().to_string_lossy();
+                        let selected = self.selected.as_ref() == Some(f);
+                        if ui.selectable_label(selected, label).clicked() {
+                            clicked = Some(f.clone());
+                        }
                     }
-                }
+                    if let Some(f) = clicked {
+                        self.select(&f);
+                    }
+                });
             });
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.records.is_empty() {
+            if self.selected.is_none() {
                 ui.label("Select a log file from the left panel.");
+                return;
+            }
+            if let Some(problem) = &self.problem {
+                ui.colored_label(window::BAD, problem);
+                ui.separator();
+            }
+            if self.records.is_empty() {
+                ui.label("There are no records in this file.");
                 return;
             }
             self.summary_panel(ui);
@@ -95,18 +111,35 @@ impl eframe::App for AuditApp {
 }
 
 impl AuditApp {
+    /// Read the directory again, and the selected log, or the last one if there is
+    /// none.
     fn reload(&mut self) {
-        match discover(&self.dir_input) {
+        self.files.clear();
+        self.records.clear();
+        self.problem = None;
+        let selected = self.selected.take();
+        match json_lines::logs_in(&self.dir_input) {
             Ok(files) => {
-                let n = files.len();
+                self.status = format!("Log files: {}", files.len());
                 self.files = files;
-                self.status = format!("Discovered {} log file(s)", n);
             }
-            Err(e) => {
-                self.files.clear();
-                self.status = format!("Discovery error: {}", e);
-            }
+            Err(e) => self.status = e,
         }
+        let again = selected.filter(|f| self.files.contains(f));
+        if let Some(f) = again.or_else(|| self.files.last().cloned()) {
+            self.select(&f);
+        }
+    }
+
+    fn select(&mut self, path: &Path) {
+        self.selected = Some(path.to_path_buf());
+        (self.records, self.problem) = match json_lines::Log::read(path) {
+            Ok(log) => {
+                let left_out = log.left_out();
+                (log.records, left_out)
+            }
+            Err(e) => (Vec::new(), Some(e)),
+        };
     }
 
     fn summary_panel(&self, ui: &mut egui::Ui) {
@@ -151,9 +184,11 @@ impl AuditApp {
             let any_breach = load_breach + first_breach + tps_breach > 0;
             ui.label("Status");
             if any_breach {
-                ui.colored_label(egui::Color32::from_rgb(220, 80, 80), "BREACH");
+                ui.colored_label(window::BAD, "BREACH");
+            } else if self.problem.is_some() {
+                ui.colored_label(window::WARN, "OK in what could be read");
             } else {
-                ui.colored_label(egui::Color32::from_rgb(80, 200, 120), "OK");
+                ui.colored_label(window::GOOD, "OK");
             }
             ui.end_row();
         });
@@ -161,7 +196,7 @@ impl AuditApp {
 
     fn records_table(&self, ui: &mut egui::Ui) {
         ui.heading("Records");
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("records").striped(true).show(ui, |ui| {
                 ui.strong("backend");
                 ui.strong("load_ms");
@@ -180,7 +215,7 @@ impl AuditApp {
                         && r.generated_tokens > 0
                         && r.generation_tokens_per_sec < SLO_MIN_TPS;
                     let normal = ui.style().visuals.text_color();
-                    let red = egui::Color32::from_rgb(220, 80, 80);
+                    let red = window::BAD;
 
                     ui.label(&r.backend);
                     ui.colored_label(
@@ -216,37 +251,4 @@ impl AuditApp {
             });
         });
     }
-}
-
-fn discover(dir: &str) -> std::io::Result<Vec<PathBuf>> {
-    let p = Path::new(dir);
-    if !p.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(p)? {
-        let e = entry?;
-        let pth = e.path();
-        if pth.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-            files.push(pth);
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn read_log(path: &Path) -> std::io::Result<Vec<SloRecord>> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(path)?;
-    let mut out = Vec::new();
-    for line in std::io::BufReader::new(f).lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(rec) = serde_json::from_str::<SloRecord>(&line) {
-            out.push(rec);
-        }
-    }
-    Ok(out)
 }

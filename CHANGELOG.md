@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v584 (2026-12-31) - V700: los auditores decian OK sin haber leido nada (0.2.667)
+
+`ai_acp_audit` y `ai_local_infer_audit` pasaban por alto los ficheros que no podian leer y las lineas que no entendian, y sin registros la respuesta era «OK», tambien con `--strict`.
+
+### Que cambia
+
+- Lo que no se puede leer se dice, y no cuenta como que todo va bien. Con `--strict` es un error, y tambien lo es no tener nada que juzgar.
+- Una carpeta que no existe es un error, y no una carpeta sin registros.
+- Las ventanas de auditoria leen al abrirse, toman la ruta de la linea de ordenes, dicen lo que no han podido leer y cuantas lineas no ensenan, y la barra de abajo ya no tapa las ultimas filas.
+- `ai_corrections_gui` creaba las carpetas de una cola al mirar una ruta mal escrita, y la ensenaba vacia.
+- CI compila las once ventanas; antes, solo dos.
+- `prompt-breeder` y `eval` no compilaban juntas, y `eval` esta en `full`: las dos exportaban `LlmJudgeEvaluator`. Con las dos, el nombre es el de `evaluation`, y el otro es siempre `BreederLlmJudgeEvaluator`.
+
+### Lo que NO es
+
+No cambia lo que miden los auditores ni sus limites.
+
+**Verificacion:** 3 mutaciones (`nothing_judged_is_not_well`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v583 (2026-12-31) - V699: nueve programas preguntaban a GitHub al arrancar y no lo decia ningun documento (0.2.666)
 
 Miran si hay una version nueva. `AI_NO_EGRESS=1` no los paraba.

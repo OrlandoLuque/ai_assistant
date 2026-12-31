@@ -15,18 +15,14 @@ use eframe::egui;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+
+#[path = "common/window.rs"]
+mod window;
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_breeder — PromptBreeder V97 Auditor")
-            .with_inner_size([1240.0, 820.0]),
-        ..Default::default()
-    };
     eframe::run_native(
         "ai_breeder_gui",
-        options,
+        window::options("ai_breeder: PromptBreeder V97 Auditor", [1240.0, 820.0]),
         Box::new(|_cc| Box::new(BreederApp::default())),
     )
 }
@@ -52,8 +48,7 @@ struct BreederApp {
     fitness_per_gen: Vec<(u32, f64)>,
     diversity_per_gen: Vec<(u32, f64)>,
     status: String,
-    last_load: Instant,
-    auto_refresh: bool,
+    refresh: window::Refresh,
     show_tab: Tab,
 }
 
@@ -73,11 +68,17 @@ struct LedgerReport {
     reason: String,
 }
 
+impl LedgerReport {
+    fn show(&self, ui: &mut egui::Ui) {
+        window::chain(ui, self.total, (!self.chain_ok).then_some(&self.reason));
+    }
+}
+
 impl Default for BreederApp {
     fn default() -> Self {
-        Self {
-            ckpt_path: "./breeder/latest.ckpt".to_string(),
-            ledger_path: "./breeder/ledger.jsonl".to_string(),
+        let mut app = Self {
+            ckpt_path: window::path_given(0, "./breeder/latest.ckpt"),
+            ledger_path: window::path_given(1, "./breeder/ledger.jsonl"),
             checkpoint: None,
             ledger: Vec::new(),
             ledger_report: None,
@@ -91,11 +92,12 @@ impl Default for BreederApp {
             best_fitness: 0.0,
             fitness_per_gen: Vec::new(),
             diversity_per_gen: Vec::new(),
-            status: "Ready. Point to a checkpoint and click Reload.".to_string(),
-            last_load: Instant::now() - Duration::from_secs(60),
-            auto_refresh: false,
+            status: String::new(),
+            refresh: window::Refresh::default(),
             show_tab: Tab::Overview,
-        }
+        };
+        app.reload();
+        app
     }
 }
 
@@ -135,19 +137,18 @@ impl BreederApp {
             }
         }
 
-        if !self.ledger_path.trim().is_empty() {
-            let lpath = PathBuf::from(&self.ledger_path);
-            if lpath.exists() {
-                match load_ledger(&lpath) {
-                    Ok(entries) => {
-                        self.ledger_report = Some(verify_chain(&entries));
-                        self.extract_timeseries(&entries);
-                        self.ledger = entries;
-                    }
-                    Err(e) => {
-                        self.status = format!("ledger: {e}");
-                        return;
-                    }
+        let ledger = PathBuf::from(self.ledger_path.trim());
+        let has_ledger = ledger.exists();
+        if has_ledger {
+            match load_ledger(&ledger) {
+                Ok(entries) => {
+                    self.ledger_report = Some(verify_chain(&entries));
+                    self.extract_timeseries(&entries);
+                    self.ledger = entries;
+                }
+                Err(e) => {
+                    self.status = format!("ledger: {e}");
+                    return;
                 }
             }
         }
@@ -157,12 +158,12 @@ impl BreederApp {
             .as_ref()
             .map(|c| c.population.len())
             .unwrap_or(0);
-        self.status = format!(
-            "Loaded checkpoint ({} units) + {} ledger entries",
-            ck_len,
-            self.ledger.len()
-        );
-        self.last_load = Instant::now();
+        self.status = format!("Units in the checkpoint: {ck_len}. ");
+        self.status += &if has_ledger {
+            format!("Ledger entries: {}.", self.ledger.len())
+        } else {
+            "There is no ledger at that path.".to_string()
+        };
     }
 
     fn summarise_checkpoint(&mut self, c: &Checkpoint) {
@@ -372,20 +373,19 @@ fn event_label(ev: &BreederEvent) -> String {
 
 impl eframe::App for BreederApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.auto_refresh && self.last_load.elapsed() > Duration::from_secs(5) {
+        if self.refresh.is_time(ctx) {
             self.reload();
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Checkpoint:");
-                ui.add(egui::TextEdit::singleline(&mut self.ckpt_path).desired_width(340.0));
-                ui.label("Ledger:");
-                ui.add(egui::TextEdit::singleline(&mut self.ledger_path).desired_width(280.0));
-                if ui.button("Reload").clicked() {
+                let mut done = false;
+                done |= window::path_field(ui, "Checkpoint:", &mut self.ckpt_path, 340.0);
+                done |= window::path_field(ui, "Ledger:", &mut self.ledger_path, 280.0);
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
-                ui.checkbox(&mut self.auto_refresh, "Auto (5s)");
+                self.refresh.checkbox(ui);
             });
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.show_tab, Tab::Overview, "Overview");
@@ -397,6 +397,8 @@ impl eframe::App for BreederApp {
             });
         });
 
+        window::status_bar(ctx, &self.status);
+
         egui::CentralPanel::default().show(ctx, |ui| match self.show_tab {
             Tab::Overview => self.render_overview(ui),
             Tab::Population => self.render_population(ui),
@@ -405,14 +407,6 @@ impl eframe::App for BreederApp {
             Tab::Events => self.render_events(ui),
             Tab::Fitness => self.render_fitness(ui),
         });
-
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.label(&self.status);
-        });
-
-        if self.auto_refresh {
-            ctx.request_repaint_after(Duration::from_secs(1));
-        }
     }
 }
 
@@ -464,14 +458,7 @@ impl BreederApp {
         ui.separator();
         if let Some(rep) = &self.ledger_report {
             ui.heading("Ledger");
-            if rep.chain_ok {
-                ui.colored_label(
-                    egui::Color32::GREEN,
-                    format!("Chain OK — {} entries", rep.total),
-                );
-            } else {
-                ui.colored_label(egui::Color32::RED, format!("BROKEN: {}", rep.reason));
-            }
+            rep.show(ui);
         }
     }
 
@@ -482,7 +469,7 @@ impl BreederApp {
             ui.label("(no checkpoint loaded)");
             return;
         };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::both().show(ui, |ui| {
             egui::Grid::new("pop")
                 .num_columns(6)
                 .striped(true)
@@ -505,8 +492,12 @@ impl BreederApp {
                                 .unwrap_or_else(|| "-".to_string()),
                         );
                         ui.label(u.parents.len().to_string());
-                        let preview: String = u.task_prompt.chars().take(80).collect();
-                        ui.label(preview);
+                        let mut preview: String = u.task_prompt.chars().take(80).collect();
+                        if preview.len() < u.task_prompt.len() {
+                            preview.push('…');
+                        }
+                        ui.label(preview.replace('\n', " "))
+                            .on_hover_text(&u.task_prompt);
                         ui.end_row();
                     }
                 });
@@ -548,14 +539,7 @@ impl BreederApp {
         ui.heading("Ledger chain");
         ui.separator();
         if let Some(rep) = &self.ledger_report {
-            if rep.chain_ok {
-                ui.colored_label(
-                    egui::Color32::GREEN,
-                    format!("Chain OK — {} entries", rep.total),
-                );
-            } else {
-                ui.colored_label(egui::Color32::RED, format!("BROKEN: {}", rep.reason));
-            }
+            rep.show(ui);
         } else {
             ui.label("(no ledger loaded)");
         }
@@ -568,8 +552,9 @@ impl BreederApp {
             ui.label("(no ledger loaded)");
             return;
         }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for ev in self.ledger.iter().rev().take(500) {
+        window::says_what_is_missing(ui, self.ledger.len());
+        egui::ScrollArea::both().show(ui, |ui| {
+            for ev in self.ledger.iter().rev().take(window::MOST_ROWS) {
                 ui.label(format!(
                     "[{:>6}] {} signer={} {}",
                     ev.seq,
