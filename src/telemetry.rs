@@ -12,8 +12,11 @@ use std::time::{Duration, Instant};
 #[non_exhaustive]
 pub struct TelemetryConfig {
     pub enabled: bool,
+    /// Without it the events have no duration.
     pub collect_latency: bool,
+    /// Without it the events do not say their tokens.
     pub collect_tokens: bool,
+    /// Without it an event with an error is not kept.
     pub collect_errors: bool,
     pub sample_rate: f64,
     pub flush_interval: Duration,
@@ -122,9 +125,18 @@ impl TelemetryCollector {
         self.config.enabled
     }
 
-    pub fn record(&self, event: TelemetryEvent) {
+    pub fn record(&self, mut event: TelemetryEvent) {
         if !self.config.enabled {
             return;
+        }
+        if !self.config.collect_errors && event.properties.contains_key("error") {
+            return;
+        }
+        if !self.config.collect_latency {
+            event.duration_ms = None;
+        }
+        if !self.config.collect_tokens {
+            event.metrics.remove("tokens");
         }
 
         // Deterministic sample rate check based on event name + timestamp
@@ -528,5 +540,23 @@ mod tests {
             sampled,
             sampled as f64 / 10.0
         );
+    }
+
+    #[test]
+    fn what_is_not_collected_is_nowhere() {
+        let config = TelemetryConfig::default()
+            .with_enabled(true)
+            .with_collect_latency(false)
+            .with_collect_tokens(false)
+            .with_collect_errors(false);
+        let collector = TelemetryCollector::new(config);
+        collector.record_request("p", "m", Duration::from_millis(5), 7);
+        collector.record_error("p", "broken");
+        let totals = collector.get_aggregated();
+        assert_eq!((totals.total_requests, totals.total_tokens), (1, 0));
+        assert_eq!((totals.latency_samples, totals.total_errors), (0, 0));
+        let events = collector.flush();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].duration_ms.is_none() && events[0].metrics.is_empty());
     }
 }

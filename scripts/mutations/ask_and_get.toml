@@ -1,0 +1,42 @@
+# Lo que se pide a un resumen, a las sugerencias y a la telemetria se cumple.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/ask_and_get.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/smart_suggestions.rs"
+invariant = "las aclaraciones se pueden quitar"
+before = '''SuggestionType::Clarification => config.include_clarification,'''
+after = '''SuggestionType::Clarification => true,'''
+occurrences = 1
+filter = "only_the_types"
+
+[[mutation]]
+id = "M2"
+file = "src/analysis.rs"
+invariant = "el resumen cabe"
+before = '''while crate::context::estimate_tokens(&text) > self.config.max_summary_tokens {'''
+after = '''while false {'''
+occurrences = 1
+filter = "a_summary_says"
+
+[[mutation]]
+id = "M3"
+file = "src/telemetry.rs"
+invariant = "la latencia se puede no recoger"
+before = '''if !self.config.collect_latency {'''
+after = '''if false {'''
+occurrences = 1
+filter = "what_is_not_collected"
+
+[[mutation]]
+id = "M4"
+file = "src/telemetry.rs"
+invariant = "los errores se pueden no recoger"
+before = '''!self.config.collect_errors && '''
+after = '''false && '''
+occurrences = 1
+filter = "what_is_not_collected"

@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v621 (2026-12-31) - V737: los resumenes, las sugerencias y la telemetria no miraban su configuracion (0.2.704)
+
+Daban siempre lo mismo, estuviera activado o no.
+
+### Que cambia
+
+- Un resumen lleva las partes pedidas y cabe en el limite; las sugerencias son de los tipos pedidos; la telemetria no guarda lo que se le dice que no recoja.
+- Un compartimento lleno espera lo que dice `max_wait`.
+
+**Verificacion:** 4 mutaciones (`ask_and_get`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v620 (2026-12-31) - V736: los filtros de la busqueda en la web no se mandaban (0.2.703)
 
 El idioma, el pais, la fecha y la busqueda segura se leian y se quedaban aqui.

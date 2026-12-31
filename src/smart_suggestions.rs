@@ -126,6 +126,21 @@ impl SuggestionGenerator {
 
     /// Generate suggestions based on conversation context
     pub fn generate(&self, query: &str, response: &str, max: usize) -> Vec<Suggestion> {
+        let config = SuggestionConfig {
+            max_suggestions: max,
+            ..Default::default()
+        };
+        self.generate_with(query, response, &config)
+    }
+
+    /// Generate suggestions of the types that `config` includes, and no more than
+    /// it says.
+    pub fn generate_with(
+        &self,
+        query: &str,
+        response: &str,
+        config: &SuggestionConfig,
+    ) -> Vec<Suggestion> {
         let mut suggestions = Vec::new();
         let lower_query = query.to_lowercase();
         let lower_response = response.to_lowercase();
@@ -188,8 +203,17 @@ impl SuggestionGenerator {
 
         // Remove duplicates and limit
         let mut seen = HashSet::new();
-        suggestions.retain(|s| seen.insert(s.text.clone()));
-        suggestions.truncate(max);
+        suggestions.retain(|s| {
+            let asked = match s.suggestion_type {
+                SuggestionType::FollowUp => config.include_follow_up,
+                SuggestionType::Clarification => config.include_clarification,
+                SuggestionType::Related => config.include_related,
+                SuggestionType::DeepDive => config.include_deep_dive,
+                SuggestionType::Alternative => true,
+            };
+            asked && seen.insert(s.text.clone())
+        });
+        suggestions.truncate(config.max_suggestions);
 
         suggestions
     }
@@ -241,7 +265,8 @@ fn is_common_word(word: &str) -> bool {
     COMMON.contains(&word)
 }
 
-/// Context-aware suggestion config
+/// What [`SuggestionGenerator::generate_with`] gives. The alternatives come when
+/// the answer says that there are some.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SuggestionConfig {
@@ -251,6 +276,14 @@ pub struct SuggestionConfig {
     pub include_related: bool,
     pub include_deep_dive: bool,
 }
+
+with_setters!(SuggestionConfig {
+    with_max_suggestions -> max_suggestions: usize,
+    with_include_follow_up -> include_follow_up: bool,
+    with_include_clarification -> include_clarification: bool,
+    with_include_related -> include_related: bool,
+    with_include_deep_dive -> include_deep_dive: bool,
+});
 
 impl Default for SuggestionConfig {
     fn default() -> Self {
@@ -379,5 +412,34 @@ mod tests {
         assert!(config.include_clarification);
         assert!(config.include_related);
         assert!(config.include_deep_dive);
+    }
+
+    #[test]
+    fn only_the_types_that_are_asked_for_come_out() {
+        let generator = SuggestionGenerator::new();
+        let ask = |config: &SuggestionConfig| {
+            let answer = "The concept of network. A network has nodes. However...";
+            generator.generate_with("explain the code", answer, config)
+        };
+        let all = SuggestionConfig::default().with_max_suggestions(50);
+        for kind in [
+            SuggestionType::FollowUp,
+            SuggestionType::Clarification,
+            SuggestionType::Related,
+            SuggestionType::DeepDive,
+        ] {
+            assert!(
+                ask(&all).iter().any(|s| s.suggestion_type == kind),
+                "{kind:?}"
+            );
+            let without = match kind {
+                SuggestionType::FollowUp => all.clone().with_include_follow_up(false),
+                SuggestionType::Clarification => all.clone().with_include_clarification(false),
+                SuggestionType::Related => all.clone().with_include_related(false),
+                _ => all.clone().with_include_deep_dive(false),
+            };
+            assert!(ask(&without).iter().all(|s| s.suggestion_type != kind));
+        }
+        assert_eq!(ask(&all.with_max_suggestions(2)).len(), 2);
     }
 }

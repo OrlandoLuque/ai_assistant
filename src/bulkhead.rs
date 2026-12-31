@@ -35,7 +35,7 @@ pub struct BulkheadConfig {
     pub name: String,
     /// Maximum number of permits that can be held concurrently.
     pub max_concurrent: usize,
-    /// Maximum time a caller will wait for a permit in [`Bulkhead::acquire_timeout`].
+    /// Maximum time a caller will wait for a permit in [`Bulkhead::acquire`].
     pub max_wait: Duration,
 }
 
@@ -248,6 +248,13 @@ impl Bulkhead {
         Ok(BulkheadPermit {
             state: Arc::clone(&self.state),
         })
+    }
+
+    /// Acquire a permit, waiting for one as long as `max_wait` says.
+    ///
+    /// Returns [`BulkheadError::Timeout`] if there is none in that time.
+    pub fn acquire(&self) -> Result<BulkheadPermit, BulkheadError> {
+        self.acquire_timeout(self.config.max_wait)
     }
 
     /// Acquire a permit, blocking up to `timeout` for one to become available.
@@ -675,5 +682,23 @@ mod tests {
         // Verify std::error::Error is implemented.
         let err: &dyn std::error::Error = &full;
         assert!(err.source().is_none());
+    }
+
+    #[test]
+    fn a_place_is_waited_for_as_long_as_the_configuration_says() {
+        let config = BulkheadConfig::for_chat().with_max_concurrent(1);
+        let short = Bulkhead::new(config.clone().with_max_wait(Duration::ZERO));
+        let _busy = short.acquire().unwrap();
+        assert_eq!(short.acquire().unwrap_err(), BulkheadError::Timeout);
+
+        let long = Arc::new(Bulkhead::new(config.with_max_wait(Duration::from_secs(20))));
+        let busy = long.acquire().unwrap();
+        let waiting = {
+            let long = Arc::clone(&long);
+            std::thread::spawn(move || long.acquire().is_ok())
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        drop(busy);
+        assert!(waiting.join().unwrap());
     }
 }

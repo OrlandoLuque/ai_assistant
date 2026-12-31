@@ -929,7 +929,7 @@ pub struct SummaryConfig {
     pub enabled: bool,
     /// Trigger summary after this many messages
     pub trigger_message_count: usize,
-    /// Maximum tokens for summary
+    /// Maximum tokens of the text of the summary, as an estimate
     pub max_summary_tokens: usize,
     /// Include topic analysis in summary
     pub include_topics: bool,
@@ -970,7 +970,7 @@ pub struct SessionSummary {
     pub user_questions: Vec<String>,
     /// Solutions/answers provided
     pub solutions_provided: Vec<String>,
-    /// Overall sentiment
+    /// Overall sentiment. `Neutral` if the configuration does not ask for it.
     pub sentiment: Sentiment,
     /// Number of messages summarized
     pub message_count: usize,
@@ -1041,11 +1041,18 @@ impl SessionSummarizer {
             .collect();
 
         // Detect topics
-        let topics = self.topic_detector.detect_topics(messages);
-        let topic_names: Vec<String> = topics.iter().take(3).map(|t| t.name.clone()).collect();
+        let topic_names: Vec<String> = if self.config.include_topics {
+            let topics = self.topic_detector.detect_topics(messages);
+            topics.iter().take(3).map(|t| t.name.clone()).collect()
+        } else {
+            Vec::new()
+        };
 
         // Analyze sentiment
-        let sentiment_analysis = self.sentiment_analyzer.analyze_conversation(messages);
+        let sentiment_analysis = self
+            .config
+            .include_sentiment
+            .then(|| self.sentiment_analyzer.analyze_conversation(messages));
 
         // Extract key terms for key points
         let all_text: String = messages
@@ -1061,7 +1068,8 @@ impl SessionSummarizer {
             .collect();
 
         // Generate summary text
-        let summary = self.generate_summary_text(messages, &topic_names, &sentiment_analysis);
+        let summary =
+            self.generate_summary_text(messages, &topic_names, sentiment_analysis.as_ref());
 
         // Extract solutions (assistant messages that seem conclusive)
         let solutions: Vec<String> = messages
@@ -1086,7 +1094,7 @@ impl SessionSummarizer {
             topics: topic_names,
             user_questions,
             solutions_provided: solutions,
-            sentiment: sentiment_analysis.overall.sentiment,
+            sentiment: sentiment_analysis.map_or(Sentiment::Neutral, |s| s.overall.sentiment),
             message_count: messages.len(),
             generated_at: chrono::Utc::now(),
         }
@@ -1096,34 +1104,41 @@ impl SessionSummarizer {
         &self,
         messages: &[ChatMessage],
         topics: &[String],
-        sentiment: &ConversationSentimentAnalysis,
+        sentiment: Option<&ConversationSentimentAnalysis>,
     ) -> String {
         let user_count = messages.iter().filter(|m| m.role == "user").count();
         let assistant_count = messages.iter().filter(|m| m.role == "assistant").count();
+        let mut text = format!(
+            "Session with {user_count} user messages and {assistant_count} assistant responses."
+        );
 
-        let topic_str = if topics.is_empty() {
-            "general discussion".to_string()
-        } else {
-            topics.join(", ")
-        };
+        if self.config.include_topics {
+            let topics = if topics.is_empty() {
+                "general discussion".to_string()
+            } else {
+                topics.join(", ")
+            };
+            text.push_str(&format!(" Main topics: {topics}."));
+        }
+        if let Some(sentiment) = sentiment {
+            let tone = match sentiment.overall.sentiment {
+                Sentiment::VeryPositive | Sentiment::Positive => "positive",
+                Sentiment::Neutral => "neutral",
+                Sentiment::Negative | Sentiment::VeryNegative => "challenging",
+            };
+            let trend = match sentiment.trend {
+                SentimentTrend::Improving => " with improving engagement",
+                SentimentTrend::Declining => " with some difficulties",
+                SentimentTrend::Stable => "",
+            };
+            text.push_str(&format!(" Overall tone: {tone}{trend}."));
+        }
 
-        let sentiment_str = match sentiment.overall.sentiment {
-            Sentiment::VeryPositive | Sentiment::Positive => "positive",
-            Sentiment::Neutral => "neutral",
-            Sentiment::Negative | Sentiment::VeryNegative => "challenging",
-        };
-
-        let trend_str = match sentiment.trend {
-            SentimentTrend::Improving => " with improving engagement",
-            SentimentTrend::Declining => " with some difficulties",
-            SentimentTrend::Stable => "",
-        };
-
-        format!(
-            "Session with {} user messages and {} assistant responses. \
-            Main topics: {}. Overall tone: {}{}.",
-            user_count, assistant_count, topic_str, sentiment_str, trend_str
-        )
+        while crate::context::estimate_tokens(&text) > self.config.max_summary_tokens {
+            let shorter = text.rfind(' ').unwrap_or(0);
+            text.truncate(shorter);
+        }
+        text
     }
 
     /// Check if summarization should be triggered
@@ -2827,5 +2842,34 @@ mod tests {
         // (though the algorithm may split if similarity is below threshold)
         let total_messages: usize = clusters.iter().map(|(_, v)| v.len()).sum();
         assert_eq!(total_messages, 3, "All 3 messages should be clustered");
+    }
+
+    #[test]
+    fn a_summary_says_what_it_was_asked_for() {
+        let messages = [ChatMessage::user("I love this great code, thanks")];
+        let with = |config: SummaryConfig| SessionSummarizer::new(config).summarize(&messages);
+        let all = with(SummaryConfig::default());
+        assert!(
+            all.summary.contains("Overall tone: positive"),
+            "{}",
+            all.summary
+        );
+        assert!(all.summary.contains("Main topics"));
+
+        let plain = SummaryConfig::default()
+            .with_include_sentiment(false)
+            .with_include_topics(false);
+        let short = with(plain.clone());
+        assert!(
+            short.summary.ends_with("assistant responses."),
+            "{}",
+            short.summary
+        );
+        assert_eq!(short.sentiment, Sentiment::Neutral);
+        assert!(short.topics.is_empty());
+
+        let cut = with(plain.with_max_summary_tokens(4)).summary;
+        assert!(crate::context::estimate_tokens(&cut) <= 4);
+        assert!(cut.starts_with("Session with"), "{cut}");
     }
 }
