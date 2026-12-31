@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v648 (2026-12-31) - V764: el contenedor de pandoc podia terminar nada mas empezar (0.2.731)
+
+Las imagenes de pandoc arrancan `pandoc` con lo que se les da, y se les daba `sleep 7200`.
+
+### Que cambia
+
+- El contenedor arranca `sleep` sea cual sea su imagen.
+
+### Lo que NO es
+
+Sin Docker en esta comprobacion: se prueba lo que se pide, no el contenedor.
+
+**Verificacion:** 1 mutaciones (`a_container_that_waits`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v647 (2026-12-31) - V763: `RemoteToolRegistry` decia que llamaba a las herramientas y no podia (0.2.730)
 
 Su documentacion lo prometia y no habia metodo.

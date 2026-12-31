@@ -352,6 +352,17 @@ pub struct DocumentPipeline {
     container_id: Option<String>,
 }
 
+/// A container that waits two hours for the conversions, whatever its image runs
+/// by itself: those of pandoc start `pandoc` with what they are given, and
+/// `pandoc sleep 7200` ends at once.
+fn keep_alive_options() -> CreateOptions {
+    let mut opts = CreateOptions::default();
+    opts.entrypoint = Some(vec!["sleep".into()]);
+    opts.cmd = Some(vec!["7200".into()]);
+    opts.working_dir = Some("/workspace".into());
+    opts
+}
+
 impl DocumentPipeline {
     /// Create a new document pipeline.
     pub fn new(
@@ -555,7 +566,7 @@ impl DocumentPipeline {
             crate::unique_name::tag_at(crate::unique_name::now_nanos())
         );
 
-        let mut opts = CreateOptions::default();
+        let mut opts = keep_alive_options();
         opts.bind_mounts.push((
             self.shared_folder
                 .host_path()
@@ -563,8 +574,6 @@ impl DocumentPipeline {
                 .into_owned(),
             "/workspace".into(),
         ));
-        opts.working_dir = Some("/workspace".into());
-        opts.cmd = Some(vec!["sleep".into(), "7200".into()]); // 2 hour keep-alive
 
         let mut exec = self
             .executor
@@ -1148,5 +1157,12 @@ mod tests {
         assert_ne!(OutputFormat::Pdf, OutputFormat::Docx);
         assert_ne!(OutputFormat::Html, OutputFormat::Latex);
         assert_ne!(OutputFormat::Png, OutputFormat::Svg);
+    }
+
+    #[test]
+    fn the_container_waits_whatever_its_image_runs() {
+        let options = keep_alive_options();
+        assert_eq!(options.entrypoint, Some(vec!["sleep".to_string()]));
+        assert_eq!(options.cmd, Some(vec!["7200".to_string()]));
     }
 }

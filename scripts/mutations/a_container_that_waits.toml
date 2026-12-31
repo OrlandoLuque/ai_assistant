@@ -1,0 +1,16 @@
+# El contenedor espera aunque su imagen arranque pandoc.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_container_that_waits.toml
+
+features = "full,containers"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/document_pipeline.rs"
+invariant = "no arranca lo de la imagen"
+before = '''    opts.entrypoint = Some(vec!["sleep".into()]);
+'''
+after = ''''''
+occurrences = 1
+filter = "the_container_waits"
