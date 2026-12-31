@@ -307,7 +307,7 @@ impl MqttHomeBackend {
         }
         let topic = self.config.topic_convention.discovery_topic().to_string();
         let mut connection = self.connect()?;
-        connection.subscribe(&[topic.clone()])?;
+        connection.subscribe(std::slice::from_ref(&topic))?;
         let (_, list) = connection
             .next_message(wait)?
             .ok_or_else(|| format!("nothing arrived on {topic}"))?;

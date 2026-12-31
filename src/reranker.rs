@@ -1,4 +1,5 @@
-//! Neural cross-encoder reranking for RAG pipelines.
+//! Reranking for RAG pipelines. There is no neural model here: the scorer that comes
+//! with it compares words, and yours can ask a model.
 //!
 //! Provides multiple reranking strategies: cross-encoder, reciprocal rank fusion,
 //! maximal marginal relevance (diversity), and cascade pipelines.

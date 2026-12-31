@@ -89,8 +89,8 @@
 70. Prompt Optimizer #1
 73. OpenAPI Export #2
 74. Model Capability Registry #1
-76. REPL/CLI, Neural Reranking & A/B Testing #1
-76. REPL/CLI, Neural Reranking & A/B Testing #2
+76. REPL/CLI, Reranking & A/B Testing #1
+76. REPL/CLI, Reranking & A/B Testing #2
 77. Cost Tracking & Multi-Modal RAG #2
 77. Cost Tracking & Multi-Modal RAG #3
 77. Cost Tracking & Multi-Modal RAG #4

@@ -487,7 +487,9 @@ mod inner {
     pub enum InterruptionPolicy {
         /// Stop speaking instantly when user interrupts.
         Immediate,
-        /// Finish the current sentence before yielding.
+        /// Finish the current sentence before yielding. The agent does not play the
+        /// sound: for it, this is as `Immediate`, and it is your program that lets the
+        /// sentence end, when it sees this policy in the [`InterruptionEvent`].
         EndSentence,
         /// Never allow interruptions — agent speaks to completion.
         Never,
@@ -1631,8 +1633,7 @@ mod inner {
                     Ok(None)
                 }
                 InterruptionPolicy::EndSentence => {
-                    // In a real implementation, we would finish the current sentence.
-                    // For now, treat similarly to Immediate but record the policy.
+                    // Who plays the sound is the program, and it reads the policy
                     session.transition_to(VoiceSessionState::Interrupted)?;
                     session.record_interruption(InterruptionEvent {
                         timestamp_ms: self.vad.current_timestamp_ms(),

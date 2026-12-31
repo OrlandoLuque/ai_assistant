@@ -2627,10 +2627,10 @@ assert_eq!(registry.models_with_tools().len(), 1);
     Ok(())
 }
 
-/// docs/GUIDE.md, block `76. REPL/CLI, Neural Reranking & A/B Testing #1`.
+/// docs/GUIDE.md, block `76. REPL/CLI, Reranking & A/B Testing #1`.
 #[test]
 #[rustfmt::skip]
-fn the_guides_76_repl_cli_neural_reranking_a_b_testing_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+fn the_guides_76_repl_cli_reranking_a_b_testing_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::repl::{ReplAction, ReplCommand, ReplConfig, ReplEngine};
 
 // Create and configure the REPL
@@ -2661,10 +2661,10 @@ assert_eq!(
     Ok(())
 }
 
-/// docs/GUIDE.md, block `76. REPL/CLI, Neural Reranking & A/B Testing #2`.
+/// docs/GUIDE.md, block `76. REPL/CLI, Reranking & A/B Testing #2`.
 #[test]
 #[rustfmt::skip]
-fn the_guides_76_repl_cli_neural_reranking_a_b_testing_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+fn the_guides_76_repl_cli_reranking_a_b_testing_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::reranker::{
     CascadeReranker, CrossEncoderReranker, DiversityReranker, ReciprocalRankFusion, Reranker,
     RerankerConfig, RerankerPipeline, ScoredDocument,

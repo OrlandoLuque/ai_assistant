@@ -81,7 +81,7 @@ This guide covers every feature in the `ai_assistant` crate. Each section explai
 73. [OpenAPI Export](#73-openapi-export)
 74. [Model Capability Registry](#74-model-capability-registry)
 75. [Examples](#75-examples)
-76. [REPL/CLI, Neural Reranking & A/B Testing](#76-replcli-neural-reranking--ab-testing)
+76. [REPL/CLI, Reranking & A/B Testing](#76-replcli-reranking--ab-testing)
 77. [Cost Tracking & Multi-Modal RAG](#77-cost-tracking--multi-modal-rag)
 78. [UI Framework Hooks](#78-ui-framework-hooks)
 79. [Agent Graph Visualization](#79-agent-graph-visualization)
@@ -5071,9 +5071,9 @@ cargo run --example ab_testing_demo --features eval
 
 ---
 
-## 76. REPL/CLI, Neural Reranking & A/B Testing
+## 76. REPL/CLI, Reranking & A/B Testing
 
-**Phase 9** adds three modules: an interactive REPL engine, a neural reranking pipeline for RAG results, and a complete A/B testing framework.
+**Phase 9** adds three modules: an interactive REPL engine, a reranking pipeline for RAG results, and a complete A/B testing framework.
 
 ### REPL/CLI (`repl.rs` + `bin/ai_assistant_cli.rs`)
 
@@ -5120,7 +5120,7 @@ cargo run --bin ai_assistant_cli --features full
 
 The binary reads lines from standard input and hands them to `ReplEngine`. It has no tab completion, no colour themes and no multi-session management, and the command history lives in memory for the length of the run. `/save <path>` and `/load <path>` write and read one session.
 
-### Neural Reranking (`reranker.rs`)
+### Reranking (`reranker.rs`)
 
 **What**: A pipeline of reranking strategies that improve the precision of RAG retrieval and vector search results by re-scoring and reordering candidates after initial retrieval.
 
@@ -5969,7 +5969,7 @@ assert_eq!(summary.total_evaluations, 2);
 
 ## 84. Guardrail Pipeline
 
-**What**: A unified pipeline that orchestrates multiple safety/validation guards on LLM input and output. The `Guard` trait is the extension point; `GuardrailPipeline` is the orchestrator. Six built-in guards ship with the crate, and custom guards can be added by implementing `Guard`.
+**What**: A unified pipeline that orchestrates multiple safety/validation guards on LLM input and output. The `Guard` trait is the extension point; `GuardrailPipeline` is the orchestrator. The crate ships its own guards, and custom ones can be added by implementing `Guard`.
 
 **Why**: Production LLM applications need multiple safety layers: content length limits, rate limiting, PII detection, toxicity screening, and attack detection. Without a unified pipeline, each check is ad-hoc and easy to forget. The pipeline ensures every message passes through all configured guards before reaching the model (pre-send) and before reaching the user (post-receive).
 

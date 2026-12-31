@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v656 (2026-12-31) - V772: `InterruptionPolicy::EndSentence` prometia terminar la frase (0.2.739)
+
+El agente de voz no reproduce el sonido, asi que no puede. Hace lo mismo que `Immediate`, y apunta la politica.
+
+### Que cambia
+
+- La documentacion dice que terminar la frase es de tu programa, que ve la politica en `InterruptionEvent`.
+
+### Lo que NO es
+
+No cambia ningun comportamiento.
+
+**Verificacion:** El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v655 (2026-12-31) - V771: `PgVectorDb::parse_vector` se saltaba los numeros que no entendia (0.2.738)
 
 Salia un vector mas corto y distinto, sin aviso.

@@ -747,8 +747,8 @@ def self_test() -> int:
     case("a test is named after its block",
          test_name("25. Response Caching #1") == "the_guides_25_response_caching_1_example_runs")
     case("punctuation in a heading does not reach the test name",
-         test_name("76. REPL/CLI, Neural Reranking & A/B Testing #2")
-         == "the_guides_76_repl_cli_neural_reranking_a_b_testing_2_example_runs")
+         test_name("76. REPL/CLI, Reranking & A/B Testing #2")
+         == "the_guides_76_repl_cli_reranking_a_b_testing_2_example_runs")
     run = parse_run("# comment\n#\n\n2. Second #1\n1. First #1\n")
     case("the run list is read by name, in its own order", run == ["2. Second #1", "1. First #1"])
     try:
