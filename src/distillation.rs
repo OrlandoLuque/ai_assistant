@@ -1071,7 +1071,8 @@ mod inner {
     #[non_exhaustive]
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct FlywheelConfig {
-        /// How many hours back to consider trajectories. Default: 24.
+        /// How many hours back to consider trajectories; older ones are not in
+        /// the cycle. Default: 24.
         pub collection_window_hours: u64,
         /// Minimum trajectories required to run a cycle. Default: 50.
         pub min_trajectories: usize,
@@ -1230,6 +1231,11 @@ mod inner {
                 })
             })?;
 
+            // A window longer than the calendar has no beginning.
+            let since = i64::try_from(self.config.collection_window_hours)
+                .ok()
+                .and_then(chrono::Duration::try_hours)
+                .and_then(|window| cycle.started_at.checked_sub_signed(window));
             let mut trajectories = Vec::new();
             for id in &ids {
                 if let Some(t) = self.store.load(id).map_err(|e| {
@@ -1238,7 +1244,9 @@ mod inner {
                         reason: format!("Failed to load trajectory '{}': {}", id, e),
                     })
                 })? {
-                    trajectories.push(t);
+                    if since.is_none_or(|since| t.created_at >= since) {
+                        trajectories.push(t);
+                    }
                 }
             }
 
@@ -2288,6 +2296,26 @@ mod inner {
             assert_eq!(flywheel.get_history().len(), 1);
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn a_trajectory_from_before_the_window_is_not_in_the_cycle() {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let evaluated = |hours: u64| {
+                let mut store = InMemoryTrajectoryStore::new();
+                for (id, age) in [("now", 0), ("yesterday", 30), ("long ago", 24 * 400)] {
+                    let mut trajectory = simple_success_trajectory(id, 1);
+                    trajectory.created_at = Utc::now() - chrono::Duration::hours(age);
+                    store.save(&trajectory).expect("save");
+                }
+                let output = dir.path().join("dataset.jsonl");
+                let mut config = FlywheelConfig::new(&output.to_string_lossy());
+                config.collection_window_hours = hours;
+                config.min_trajectories = 1;
+                let mut flywheel = DataFlywheel::new(config, Box::new(store), Box::new(LogTrigger));
+                flywheel.run_cycle().expect("cycle").trajectories_evaluated
+            };
+            assert_eq!([24, 48, u64::MAX].map(evaluated), [1, 2, 3]);
         }
 
         #[test]
