@@ -149,8 +149,17 @@ impl BrowserPolicy {
 
         // 5. Private IP check
         if self.block_private_ips {
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                if is_private_ip(&ip) {
+            // A browser decodes `%31` and folds Unicode digits and dots before
+            // it connects, so a host written with them is not the one compared
+            // here. A real international name has an ASCII form (`xn--`).
+            if !host.is_ascii() || host.contains('%') {
+                return UrlValidation::Blocked {
+                    reason: format!("Host '{}' is written in an encoded form", host),
+                };
+            }
+            // `2130706433`, `0x7f.1` and `127.1` are addresses too.
+            if let Some(ip) = crate::ssrf::parse_host_ip(&host) {
+                if is_private_ip(&ip) || crate::ssrf::is_blocked_ip(&ip) {
                     return UrlValidation::Blocked {
                         reason: format!("IP {} is private/reserved (SSRF protection)", ip),
                     };
@@ -317,27 +326,10 @@ fn contains_critical_pattern(js: &str) -> bool {
     patterns.iter().any(|p| lower.contains(p))
 }
 
-/// Extract host from a URL string.
+/// The host of a URL, by the crate's one implementation (V584), or an empty
+/// string when there is none.
 fn extract_host(url: &str) -> String {
-    let without_scheme = url.split("://").nth(1).unwrap_or(url);
-    let authority = without_scheme.split('/').next().unwrap_or("");
-    // Strip userinfo: in `userinfo@host:port` the real host is after the
-    // LAST '@'. Without this, `https://attacker.com@192.168.1.1/` yields
-    // host `attacker.com@192.168.1.1`, which fails IP parsing, so the
-    // private-IP / metadata-endpoint checks are bypassed and the browser
-    // navigates to the real host (192.168.1.1) after the '@' — an SSRF hole.
-    let host_port = match authority.rsplit_once('@') {
-        Some((_userinfo, host)) => host,
-        None => authority,
-    };
-    // Drop the port. Bracketed IPv6 literals (`[::1]:443`) keep their
-    // colons inside the brackets, so split on the closing bracket first.
-    let host = if let Some(stripped) = host_port.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    host.to_string()
+    crate::ssrf::extract_host(url).unwrap_or("").to_string()
 }
 
 /// Check if an IP address is private/reserved.

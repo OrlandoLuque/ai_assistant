@@ -1,0 +1,37 @@
+# El host de una direccion (V584).
+#
+# El filtro de direcciones internas y la lista de dominios permitidos cortaban el
+# host solo en `/`: `http://127.0.0.1?x=1` y `https://evil.com?a=.github.com`
+# pasaban.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/url_host.toml
+
+features = "full"
+filter = "ssrf::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/ssrf.rs"
+filter = "ssrf::tests::what_follows_the_host_does_not_hide_an_internal_address"
+invariant = "el host acaba en ? igual que en /"
+before = '''        .split(['/', '?', '#', '\\'])'''
+after = '''        .split(['/', '#', '\\'])'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/ssrf.rs"
+filter = "ssrf::tests::what_follows_the_host_does_not_hide_an_internal_address"
+invariant = "el punto final no esconde localhost"
+before = '''    let host = host.trim_end_matches('.');'''
+after = '''    let host = host.trim_end_matches('_');'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_policy.rs"
+filter = "agent_policy::tests::an_allowed_domain_cannot_be_borrowed_by_another_address"
+invariant = "un esquema que no es http no pasa por la lista de dominios"
+before = '''            if !web {'''
+after = '''            if !web && scheme.is_empty() {'''
+occurrences = 1

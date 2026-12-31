@@ -19,14 +19,22 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-/// Extract the host from a URL, stripping the scheme, path, `userinfo@`
-/// prefix and `:port` suffix, and unwrapping a bracketed IPv6 literal.
+/// Extract the host from a URL, stripping the scheme, path, query, fragment,
+/// `userinfo@` prefix, `:port` suffix and the root dot, and unwrapping a
+/// bracketed IPv6 literal.
+///
+/// The authority ends at the first `/`, `?`, `#` or `\` (V584). Cutting at
+/// `/` alone made `http://127.0.0.1?x=1` a host called `127.0.0.1?x=1`, which
+/// is no address and so was let through, while the client went to 127.0.0.1.
 ///
 /// Returns `None` when there is no `://` authority or the host is empty.
 /// The returned slice borrows from `url`.
 pub fn extract_host(url: &str) -> Option<&str> {
     let without_scheme = url.split("://").nth(1)?;
-    let authority = without_scheme.split('/').next().unwrap_or("");
+    let authority = without_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or("");
     if authority.is_empty() {
         return None;
     }
@@ -42,6 +50,8 @@ pub fn extract_host(url: &str) -> Option<&str> {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
+    // `localhost.` and `127.0.0.1.` are the same places without the dot.
+    let host = host.trim_end_matches('.');
     if host.is_empty() {
         None
     } else {
@@ -199,6 +209,33 @@ mod tests {
         assert_eq!(extract_host("http://[::1]:8080/"), Some("::1"));
         assert_eq!(extract_host("http://[fd00::1]/"), Some("fd00::1"));
         assert_eq!(extract_host("not-a-url"), None);
+    }
+
+    #[test]
+    fn what_follows_the_host_does_not_hide_an_internal_address() {
+        for url in [
+            "http://127.0.0.1?x=1",
+            "http://127.0.0.1#x",
+            "http://127.0.0.1\\x",
+            "http://127.0.0.1:80?x=1",
+            "http://127.0.0.1./",
+            "http://localhost./",
+            "http://169.254.169.254?a=.example.com",
+            "http://[::1]?x=1",
+            "http://example.com@127.0.0.1?x=1",
+        ] {
+            assert!(is_ssrf_blocked_url(url), "{url} should be blocked");
+        }
+        // An `@` after the host is part of the path or the query, not userinfo.
+        assert_eq!(
+            extract_host("http://example.com/?to=a@127.0.0.1"),
+            Some("example.com")
+        );
+        assert_eq!(
+            extract_host("http://example.com?to=a@127.0.0.1"),
+            Some("example.com")
+        );
+        assert!(!is_ssrf_blocked_url("https://example.com?x=1"));
     }
 
     #[test]

@@ -792,19 +792,29 @@ impl Default for AgentPolicyBuilder {
 // Helpers
 // ============================================================================
 
+/// The host an http(s) address names, in lower case, or an empty string ---
+/// which no allow-list entry matches --- for any other scheme. An address with
+/// no scheme is read as http. The parsing is [`crate::ssrf::extract_host`]:
+/// this function had one of its own until V584, and with only `github.com`
+/// allowed it let `https://evil.com?a=.github.com` through.
 fn extract_domain(url: &str) -> String {
-    let without_scheme = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url);
-    without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
+    let url = url.trim();
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let host = match url.split_once("://") {
+        Some((scheme, _)) if is_scheme(scheme) => {
+            let web = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+            if !web {
+                return String::new();
+            }
+            crate::ssrf::extract_host(url).map(str::to_lowercase)
+        }
+        _ => crate::ssrf::extract_host(&format!("http://{url}")).map(str::to_lowercase),
+    };
+    host.unwrap_or_default()
 }
 
 fn is_dangerous_command(cmd: &str) -> bool {
@@ -1305,6 +1315,38 @@ mod tests {
             "api.openai.com"
         );
         assert_eq!(extract_domain("example.com/path"), "example.com");
+    }
+
+    #[test]
+    fn an_allowed_domain_cannot_be_borrowed_by_another_address() {
+        let p = AgentPolicyBuilder::new()
+            .internet(InternetMode::AllowList(vec!["github.com".to_string()]))
+            .build();
+        for url in [
+            "https://github.com/repo",
+            "https://api.github.com?x=1",
+            "HTTPS://GitHub.com/repo",
+            "https://github.com./repo",
+            "https://user@github.com:443/repo",
+            "github.com/repo",
+        ] {
+            assert!(p.can_access_internet(url), "{url} should be allowed");
+        }
+        for url in [
+            "https://evil.com?a=.github.com",
+            "https://evil.com#.github.com",
+            "https://evil.com\\.github.com/",
+            "https://github.com:x@evil.com/",
+            "https://github.com@evil.com/",
+            "https://notgithub.com/",
+            "evil.com?u=https://github.com",
+            "file://github.com/secret",
+            "javascript://github.com/%0aalert(1)",
+            "https:///github.com",
+            "",
+        ] {
+            assert!(!p.can_access_internet(url), "{url} should be refused");
+        }
     }
 
     #[test]

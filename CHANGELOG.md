@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v468 (2026-12-31) - V584: el filtro de direcciones internas y la lista de dominios permitidos se saltaban con un «?» detras del host (0.2.551)
+
+La funcion que saca el host de una direccion cortaba solo en `/`. Con `?`, `#` o
+`\` detras, el resto se quedaba pegado al nombre.
+
+| direccion | host que se comparaba | adonde va el cliente |
+|---|---|---|
+| `http://127.0.0.1?x=1` | `127.0.0.1?x=1`: no es una IP, pasa | 127.0.0.1 |
+| `https://evil.com?a=.github.com` | acaba en `.github.com`: permitido | evil.com |
+| `https://github.com:x@evil.com/` | `github.com`: permitido | evil.com |
+| `http://localhost./` | `localhost.`: no es `localhost`, pasa | localhost |
+
+La primera y la ultima son `ssrf::extract_host`, que usan la herramienta HTTP del
+agente, los conectores, la descarga de imagenes y los eventos. Las otras dos son una copia
+aparte en `agent_policy.rs`, la de `InternetMode::AllowList`. Se encontro leyendo
+esa copia para otra cosa, y al mirar la compartida estaba igual.
+
+### Que cambia
+
+- El host acaba en `/`, `?`, `#` o `\`, y pierde el punto final.
+- `AgentPolicy` y `BrowserPolicy` usan la funcion compartida en vez de una suya.
+- La lista de dominios solo deja pasar http y https, con el esquema en mayusculas
+  o minusculas (`HTTPS://` se rechazaba).
+- `BrowserPolicy` reconoce una IP escrita en decimal, hexadecimal o abreviada, y
+  rechaza un host con `%` o fuera de ASCII cuando bloquea direcciones privadas.
+
+### Lo que NO es
+
+Sigue siendo una comprobacion previa que no resuelve DNS: un nombre que apunte a
+una direccion interna pasa, como dice la cabecera de `ssrf.rs`. No se tiene
+constancia de que nadie lo haya aprovechado; tampoco hay con que saberlo.
+
+**Verificacion:** 2 pruebas nuevas; las 3 mutaciones de `scripts/mutations/url_host.toml` mueren. Bateria: 37 puertas en verde; 9444 pruebas de biblioteca y 380 de integracion, 0 fallos.
+
 ## [Unreleased] - v467 (2026-12-31) - V583: la guia entera compila, y 166 de sus ejemplos se ejecutan en CI (0.2.550)
 
 Segunda y ultima tanda de la decision del autor del 29/12. De los 320 bloques de
