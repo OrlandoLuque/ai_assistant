@@ -10,7 +10,8 @@
 mod inner {
     use std::collections::HashMap;
     use std::fmt;
-    use std::sync::Mutex;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use serde::{Deserialize, Serialize};
@@ -330,6 +331,325 @@ mod inner {
         ) -> Result<Option<WorkflowCheckpoint>, AiError>;
         fn list(&self, workflow_id: &str) -> Result<Vec<usize>, AiError>;
         fn latest(&self, workflow_id: &str) -> Result<Option<WorkflowCheckpoint>, AiError>;
+
+        /// Delete one checkpoint. It is not an error that there is none.
+        ///
+        /// A store that does not implement it cannot apply a
+        /// [`RetentionPolicy`] nor be cleaned up, and says so with an error.
+        fn delete(&self, workflow_id: &str, _step: usize) -> Result<(), AiError> {
+            Err(checkpoint_error(workflow_id, "this store cannot delete"))
+        }
+
+        /// The ids of the workflows that have checkpoints.
+        fn workflows(&self) -> Result<Vec<String>, AiError> {
+            Err(checkpoint_error(
+                "*",
+                "this store cannot list its workflows",
+            ))
+        }
+    }
+
+    fn checkpoint_error(workflow_id: &str, reason: impl fmt::Display) -> AiError {
+        WorkflowError::CheckpointFailed {
+            workflow_id: workflow_id.to_string(),
+            reason: reason.to_string(),
+        }
+        .into()
+    }
+
+    /// One store for several: an executor and a recovery manager, say.
+    impl<T: Checkpointer + ?Sized> Checkpointer for Arc<T> {
+        fn save(&self, checkpoint: &WorkflowCheckpoint) -> Result<(), AiError> {
+            (**self).save(checkpoint)
+        }
+        fn load(&self, id: &str, step: usize) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            (**self).load(id, step)
+        }
+        fn list(&self, id: &str) -> Result<Vec<usize>, AiError> {
+            (**self).list(id)
+        }
+        fn latest(&self, id: &str) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            (**self).latest(id)
+        }
+        fn delete(&self, id: &str, step: usize) -> Result<(), AiError> {
+            (**self).delete(id, step)
+        }
+        fn workflows(&self) -> Result<Vec<String>, AiError> {
+            (**self).workflows()
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Files
+    // ------------------------------------------------------------------------
+
+    /// Checkpoints as JSON files: a folder per workflow, a file per step.
+    ///
+    /// A checkpoint is written to another name, flushed to the disk and then
+    /// renamed, so after a crash there is a whole one or none. The state of the
+    /// workflow is in there in plain text.
+    #[derive(Debug, Clone)]
+    pub struct FileCheckpointer {
+        folder: PathBuf,
+    }
+
+    impl FileCheckpointer {
+        /// Keep them under `folder`, which is created if it does not exist.
+        pub fn new(folder: impl Into<PathBuf>) -> Result<Self, AiError> {
+            let folder = folder.into();
+            std::fs::create_dir_all(&folder)
+                .map_err(|e| checkpoint_error("*", format!("{}: {e}", folder.display())))?;
+            Ok(Self { folder })
+        }
+
+        /// The folder of a workflow. Whatever its id has, it is one folder in
+        /// here: everything but `a-z0-9_-` is written as `%XX`, the capitals
+        /// too because there are disks that do not tell them apart.
+        fn folder_of(&self, workflow_id: &str) -> PathBuf {
+            let mut name = "w-".to_string();
+            for byte in workflow_id.bytes() {
+                match byte {
+                    b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' => name.push(byte as char),
+                    _ => name.push_str(&format!("%{byte:02X}")),
+                }
+            }
+            self.folder.join(name)
+        }
+
+        fn id_of(name: &str) -> Option<String> {
+            let mut bytes = Vec::new();
+            let mut rest = name.strip_prefix("w-")?.bytes();
+            while let Some(byte) = rest.next() {
+                if byte != b'%' {
+                    bytes.push(byte);
+                    continue;
+                }
+                let digits = [rest.next()?, rest.next()?];
+                let digits = std::str::from_utf8(&digits).ok()?;
+                bytes.push(u8::from_str_radix(digits, 16).ok()?);
+            }
+            String::from_utf8(bytes).ok()
+        }
+    }
+
+    impl Checkpointer for FileCheckpointer {
+        fn save(&self, checkpoint: &WorkflowCheckpoint) -> Result<(), AiError> {
+            use std::io::Write;
+            let id = &checkpoint.workflow_id;
+            let folder = self.folder_of(id);
+            let body = serde_json::to_vec(checkpoint).map_err(|e| checkpoint_error(id, e))?;
+            let partial = folder.join(format!("{}.partial", uuid::Uuid::new_v4()));
+            let write = || -> std::io::Result<()> {
+                std::fs::create_dir_all(&folder)?;
+                let mut file = std::fs::File::create(&partial)?;
+                file.write_all(&body)?;
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&partial, folder.join(format!("{}.json", checkpoint.step)))
+            };
+            write().map_err(|e| {
+                let _ = std::fs::remove_file(&partial);
+                checkpoint_error(id, format!("{}: {e}", folder.display()))
+            })
+        }
+
+        fn load(&self, id: &str, step: usize) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            let path = self.folder_of(id).join(format!("{step}.json"));
+            let failed =
+                |e: &dyn fmt::Display| checkpoint_error(id, format!("{}: {e}", path.display()));
+            match std::fs::read(&path) {
+                Ok(body) => serde_json::from_slice(&body)
+                    .map(Some)
+                    .map_err(|e| failed(&e)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(failed(&e)),
+            }
+        }
+
+        fn list(&self, id: &str) -> Result<Vec<usize>, AiError> {
+            let entries = match std::fs::read_dir(self.folder_of(id)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(checkpoint_error(id, e)),
+            };
+            let mut steps = Vec::new();
+            for entry in entries {
+                let name = entry.map_err(|e| checkpoint_error(id, e))?.file_name();
+                let step = name.to_str().and_then(|n| n.strip_suffix(".json"));
+                steps.extend(step.and_then(|n| n.parse::<usize>().ok()));
+            }
+            steps.sort_unstable();
+            Ok(steps)
+        }
+
+        fn latest(&self, id: &str) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            match self.list(id)?.last() {
+                Some(step) => self.load(id, *step),
+                None => Ok(None),
+            }
+        }
+
+        fn delete(&self, id: &str, step: usize) -> Result<(), AiError> {
+            let folder = self.folder_of(id);
+            match std::fs::remove_file(folder.join(format!("{step}.json"))) {
+                // Only an empty folder goes: this fails, and well, if it is not.
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&folder);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(checkpoint_error(id, e)),
+            }
+        }
+
+        fn workflows(&self) -> Result<Vec<String>, AiError> {
+            let failed = |e| checkpoint_error("*", format!("{}: {e}", self.folder.display()));
+            let mut ids = Vec::new();
+            for entry in std::fs::read_dir(&self.folder).map_err(failed)? {
+                let name = entry.map_err(failed)?.file_name();
+                ids.extend(name.to_str().and_then(Self::id_of));
+            }
+            ids.sort();
+            Ok(ids)
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // SQLite
+    // ------------------------------------------------------------------------
+
+    /// Checkpoints in a table of a SQLite database, in plain text.
+    #[cfg(feature = "rusqlite")]
+    pub struct SqliteCheckpointer {
+        db: Mutex<rusqlite::Connection>,
+    }
+
+    #[cfg(feature = "rusqlite")]
+    impl fmt::Debug for SqliteCheckpointer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SqliteCheckpointer").finish_non_exhaustive()
+        }
+    }
+
+    #[cfg(feature = "rusqlite")]
+    impl SqliteCheckpointer {
+        /// Open or create the database at `path`. It can be one that has other
+        /// tables: this one is `workflow_checkpoints`.
+        pub fn new(path: impl AsRef<std::path::Path>) -> Result<Self, AiError> {
+            let failed = |e: rusqlite::Error| checkpoint_error("*", e);
+            let db = rusqlite::Connection::open(path).map_err(failed)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(failed)?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS workflow_checkpoints (
+                    workflow_id TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    body TEXT NOT NULL,
+                    PRIMARY KEY (workflow_id, step)
+                )",
+            )
+            .map_err(failed)?;
+            Ok(Self { db: Mutex::new(db) })
+        }
+
+        fn db(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
+            self.db.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The first checkpoint a query finds.
+        fn one(
+            &self,
+            id: &str,
+            sql: &str,
+            params: impl rusqlite::Params,
+        ) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            use rusqlite::OptionalExtension;
+            let body: Option<String> = self
+                .db()
+                .query_row(sql, params, |row| row.get(0))
+                .optional()
+                .map_err(|e| checkpoint_error(id, e))?;
+            body.map(|body| serde_json::from_str(&body))
+                .transpose()
+                .map_err(|e| checkpoint_error(id, e))
+        }
+    }
+
+    /// A step as SQLite keeps numbers.
+    #[cfg(feature = "rusqlite")]
+    fn as_row(id: &str, step: usize) -> Result<i64, AiError> {
+        i64::try_from(step).map_err(|e| checkpoint_error(id, e))
+    }
+
+    #[cfg(feature = "rusqlite")]
+    impl Checkpointer for SqliteCheckpointer {
+        fn save(&self, checkpoint: &WorkflowCheckpoint) -> Result<(), AiError> {
+            let id = &checkpoint.workflow_id;
+            let body = serde_json::to_string(checkpoint).map_err(|e| checkpoint_error(id, e))?;
+            self.db()
+                .execute(
+                    "INSERT OR REPLACE INTO workflow_checkpoints VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, as_row(id, checkpoint.step)?, body],
+                )
+                .map_err(|e| checkpoint_error(id, e))?;
+            Ok(())
+        }
+
+        fn load(&self, id: &str, step: usize) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            let sql = "SELECT body FROM workflow_checkpoints WHERE workflow_id = ?1 AND step = ?2";
+            self.one(id, sql, rusqlite::params![id, as_row(id, step)?])
+        }
+
+        fn list(&self, id: &str) -> Result<Vec<usize>, AiError> {
+            let failed = |e: rusqlite::Error| checkpoint_error(id, e);
+            let db = self.db();
+            let mut query = db
+                .prepare(
+                    "SELECT step FROM workflow_checkpoints WHERE workflow_id = ?1 ORDER BY step",
+                )
+                .map_err(failed)?;
+            let steps = query
+                .query_map([id], |row| row.get::<_, i64>(0))
+                .map_err(failed)?
+                .collect::<Result<Vec<i64>, _>>()
+                .map_err(failed)?;
+            Ok(steps
+                .into_iter()
+                .filter_map(|step| usize::try_from(step).ok())
+                .collect())
+        }
+
+        fn latest(&self, id: &str) -> Result<Option<WorkflowCheckpoint>, AiError> {
+            let sql = "SELECT body FROM workflow_checkpoints WHERE workflow_id = ?1
+                       ORDER BY step DESC LIMIT 1";
+            self.one(id, sql, [id])
+        }
+
+        fn delete(&self, id: &str, step: usize) -> Result<(), AiError> {
+            self.db()
+                .execute(
+                    "DELETE FROM workflow_checkpoints WHERE workflow_id = ?1 AND step = ?2",
+                    rusqlite::params![id, as_row(id, step)?],
+                )
+                .map_err(|e| checkpoint_error(id, e))?;
+            Ok(())
+        }
+
+        fn workflows(&self) -> Result<Vec<String>, AiError> {
+            let failed = |e: rusqlite::Error| checkpoint_error("*", e);
+            let db = self.db();
+            let mut query = db
+                .prepare(
+                    "SELECT DISTINCT workflow_id FROM workflow_checkpoints ORDER BY workflow_id",
+                )
+                .map_err(failed)?;
+            let ids = query
+                .query_map([], |row| row.get(0))
+                .map_err(failed)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(failed)?;
+            Ok(ids)
+        }
     }
 
     /// In-memory checkpoint store (for testing and lightweight usage).
@@ -416,6 +736,24 @@ mod inner {
                 .get(workflow_id)
                 .and_then(|v| v.iter().max_by_key(|c| c.step).cloned()))
         }
+
+        fn delete(&self, workflow_id: &str, step: usize) -> Result<(), AiError> {
+            let mut store = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = store.get_mut(workflow_id) {
+                entry.retain(|c| c.step != step);
+                if entry.is_empty() {
+                    store.remove(workflow_id);
+                }
+            }
+            Ok(())
+        }
+
+        fn workflows(&self) -> Result<Vec<String>, AiError> {
+            let store = self.data.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ids: Vec<String> = store.keys().cloned().collect();
+            ids.sort();
+            Ok(ids)
+        }
     }
 
     // ========================================================================
@@ -492,14 +830,36 @@ mod inner {
             &self,
             workflow_id: &str,
             initial_event: serde_json::Value,
-            mut state: WorkflowState,
+            state: WorkflowState,
         ) -> Result<WorkflowResult, AiError> {
-            let mut pending: Vec<serde_json::Value> = vec![initial_event];
-            let mut steps_executed: usize = 0;
-
+            let pending = vec![initial_event];
             // Save initial checkpoint (step 0).
             self.save_checkpoint(workflow_id, 0, &state, &pending)?;
+            self.drive(
+                workflow_id,
+                state,
+                pending,
+                0,
+                true,
+                &mut |step, state, pending| self.save_checkpoint(workflow_id, step, state, pending),
+            )
+        }
 
+        /// Handle events until there are none, handing what there is after
+        /// each step to `save` before the next one starts.
+        fn drive(
+            &self,
+            workflow_id: &str,
+            mut state: WorkflowState,
+            mut pending: Vec<serde_json::Value>,
+            mut steps_executed: usize,
+            stop_at_breakpoints: bool,
+            save: &mut dyn FnMut(
+                usize,
+                &WorkflowState,
+                &[serde_json::Value],
+            ) -> Result<(), AiError>,
+        ) -> Result<WorkflowResult, AiError> {
             while !pending.is_empty() {
                 if steps_executed >= self.max_steps {
                     return Ok(WorkflowResult {
@@ -531,17 +891,15 @@ mod inner {
 
                 for node_id in &handler_ids {
                     // Check breakpoints before executing.
-                    if let Some(bp) = self.check_breakpoint(node_id, &state) {
+                    let breakpoint = self
+                        .check_breakpoint(node_id, &state)
+                        .filter(|_| stop_at_breakpoints);
+                    if let Some(bp) = breakpoint {
                         // Save checkpoint so we can resume later.
                         // Re-insert the event at the front so resume picks it up.
                         let mut resume_pending = vec![event.clone()];
                         resume_pending.extend(pending.clone());
-                        self.save_checkpoint(
-                            workflow_id,
-                            steps_executed + 1,
-                            &state,
-                            &resume_pending,
-                        )?;
+                        save(steps_executed + 1, &state, &resume_pending)?;
                         return Err(WorkflowError::BreakpointHit {
                             node_id: bp.to_string(),
                         }
@@ -596,7 +954,7 @@ mod inner {
                 state.step_count = steps_executed;
 
                 // Checkpoint after each step.
-                self.save_checkpoint(workflow_id, steps_executed, &state, &pending)?;
+                save(steps_executed, &state, &pending)?;
             }
 
             Ok(WorkflowResult {
@@ -617,94 +975,16 @@ mod inner {
                 }
             })?;
 
-            // Resume: re-process the pending events from the checkpoint.
-            let mut state = checkpoint.state;
-            let mut pending = checkpoint.pending_events;
-            let mut steps_executed = checkpoint.step;
-
-            while !pending.is_empty() {
-                if steps_executed >= self.max_steps {
-                    return Ok(WorkflowResult {
-                        workflow_id: workflow_id.to_string(),
-                        final_state: state,
-                        steps_executed,
-                        completed: false,
-                        error_snapshot: None,
-                    });
-                }
-
-                let event = pending.remove(0);
-                let event_type = event
-                    .get("event_type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-
-                let handler_ids: Vec<String> = self.graph.handlers_for(&event_type).to_vec();
-
-                if handler_ids.is_empty() {
-                    continue;
-                }
-
-                for node_id in &handler_ids {
-                    // Skip breakpoints during resume to avoid infinite loop at
-                    // the same breakpoint.  The caller can re-add breakpoints
-                    // for nodes further along the pipeline.
-
-                    let node = self.graph.get_node(node_id).ok_or_else(|| {
-                        WorkflowError::NodeNotFound {
-                            node_id: node_id.clone(),
-                        }
-                    })?;
-
-                    if node.input_type != event_type {
-                        return Err(WorkflowError::EventTypeMismatch {
-                            expected: node.input_type.clone(),
-                            got: event_type.clone(),
-                        }
-                        .into());
-                    }
-
-                    let payload = event
-                        .get("payload")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-
-                    match (node.handler)(&payload, &mut state) {
-                        Ok(outputs) => {
-                            pending.extend(outputs);
-                        }
-                        Err(e) => {
-                            let snapshot = ErrorSnapshot {
-                                node_id: node_id.clone(),
-                                step: steps_executed,
-                                error_message: e.to_string(),
-                                state_at_failure: state.clone(),
-                                pending_events: pending.clone(),
-                            };
-                            return Ok(WorkflowResult {
-                                workflow_id: workflow_id.to_string(),
-                                final_state: state,
-                                steps_executed,
-                                completed: false,
-                                error_snapshot: Some(snapshot),
-                            });
-                        }
-                    }
-                }
-
-                steps_executed += 1;
-                state.step_count = steps_executed;
-                self.save_checkpoint(workflow_id, steps_executed, &state, &pending)?;
-            }
-
-            Ok(WorkflowResult {
-                workflow_id: workflow_id.to_string(),
-                final_state: state,
-                steps_executed,
-                completed: true,
-                error_snapshot: None,
-            })
+            // Resume: re-process the pending events from the checkpoint. The
+            // breakpoints are skipped, to not stop for ever at the same one.
+            self.drive(
+                workflow_id,
+                checkpoint.state,
+                checkpoint.pending_events,
+                checkpoint.step,
+                false,
+                &mut |step, state, pending| self.save_checkpoint(workflow_id, step, state, pending),
+            )
         }
 
         // -- helpers --------------------------------------------------------
@@ -917,17 +1197,43 @@ mod inner {
     // 7.1 — Automatic State Persistence (Durable Execution)
     // ========================================================================
 
-    /// Backend type for durable execution persistence.
+    /// Where [`DurableExecutor::open`] keeps the checkpoints.
     #[non_exhaustive]
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub enum DurableBackend {
-        /// In-memory storage (testing / lightweight).
+        /// In memory: it does not survive the process.
         InMemory,
-        /// Custom named backend (for future extensibility).
+        /// JSON files under this folder: see [`FileCheckpointer`].
+        File(PathBuf),
+        /// This SQLite database: see `SqliteCheckpointer`. An error in a build
+        /// without SQLite.
+        Sqlite(PathBuf),
+        /// One of your own, which only you can open: give it to
+        /// [`DurableExecutor::new`]. `open` refuses it.
         Custom(String),
     }
 
-    /// Policy controlling which checkpoints are retained after save.
+    impl DurableBackend {
+        /// Open the store this names.
+        pub fn open(&self) -> Result<Box<dyn Checkpointer>, AiError> {
+            match self {
+                Self::InMemory => Ok(Box::new(InMemoryCheckpointer::new())),
+                Self::File(folder) => Ok(Box::new(FileCheckpointer::new(folder)?)),
+                #[cfg(feature = "rusqlite")]
+                Self::Sqlite(path) => Ok(Box::new(SqliteCheckpointer::new(path)?)),
+                #[cfg(not(feature = "rusqlite"))]
+                Self::Sqlite(_) => Err(checkpoint_error("*", "this build has no SQLite")),
+                Self::Custom(name) => Err(checkpoint_error(
+                    "*",
+                    format!("only the program knows how to open the store '{name}'"),
+                )),
+            }
+        }
+    }
+
+    /// Policy controlling which checkpoints are retained after save, in the
+    /// store too. The latest one always is until the execution ends well: it is
+    /// what it would be resumed from.
     #[non_exhaustive]
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub enum RetentionPolicy {
@@ -945,13 +1251,15 @@ mod inner {
     #[non_exhaustive]
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct DurableConfig {
-        /// Which backend to persist to.
+        /// Which backend to persist to. For [`DurableExecutor::open`]: with
+        /// [`DurableExecutor::new`] it is the store you give it.
         pub backend: DurableBackend,
-        /// Whether to automatically checkpoint before/after every node.
+        /// Whether to checkpoint before the first step and after each one. If
+        /// not, only the end is saved and there is nothing to resume.
         pub auto_checkpoint: bool,
         /// Retention policy applied after each save.
         pub retention_policy: RetentionPolicy,
-        /// Whether recovery from interrupted executions is enabled.
+        /// Whether [`DurableExecutor::resume`] is allowed.
         pub recovery_enabled: bool,
     }
 
@@ -993,243 +1301,309 @@ mod inner {
         pub created_at: u64,
     }
 
-    /// Wraps a [`WorkflowRunner`] and automatically persists state before and
-    /// after every node execution, providing durable execution semantics.
+    /// Runs a workflow writing down where it is after each step, before it
+    /// starts the next, so that another process can go on from there.
+    ///
+    /// ```text
+    /// execute   initial -> step 1 -> step 2 -> [the process dies]
+    /// resume                                   step 3 -> completed
+    /// ```
+    ///
+    /// A step is handling one event. The one that was under way when the
+    /// process died runs again, from the start: **what a handler does outside
+    /// the state has to bear being done twice**.
     pub struct DurableExecutor {
         runner: WorkflowRunner,
+        journal: Journal,
+    }
+
+    /// What an executor writes down.
+    struct Journal {
         config: DurableConfig,
         checkpointer: Box<dyn Checkpointer>,
         execution_id: String,
         checkpoint_count: usize,
-        /// Internal store of DurableCheckpoint metadata, keyed by execution_id.
-        durable_store: Mutex<HashMap<String, Vec<DurableCheckpoint>>>,
+        kept: Vec<DurableCheckpoint>,
+    }
+
+    impl Journal {
+        /// Note a checkpoint, without writing it to the store.
+        fn note(&mut self, node_id: String, state: &WorkflowState, step: usize, is_auto: bool) {
+            self.kept.push(DurableCheckpoint {
+                execution_id: self.execution_id.clone(),
+                checkpoint_id: format!("{}-cp-{}", self.execution_id, self.checkpoint_count),
+                node_id,
+                state: state.clone(),
+                step_number: step,
+                is_auto,
+                created_at: _now_secs(),
+            });
+            self.checkpoint_count += 1;
+        }
+
+        /// Write a checkpoint to the store, and only then note it.
+        fn write(
+            &mut self,
+            node_id: String,
+            state: &WorkflowState,
+            pending: Vec<serde_json::Value>,
+            step: usize,
+            is_auto: bool,
+        ) -> Result<(), AiError> {
+            self.checkpointer.save(&WorkflowCheckpoint {
+                workflow_id: self.execution_id.clone(),
+                step,
+                state: state.clone(),
+                pending_events: pending,
+                timestamp: _now_secs(),
+            })?;
+            self.note(node_id, state, step, is_auto);
+            self.trim()
+        }
+
+        /// Apply the retention policy to what is noted and to the store.
+        fn trim(&mut self) -> Result<(), AiError> {
+            let kept = &mut self.kept;
+            match self.config.retention_policy {
+                RetentionPolicy::KeepAll => return Ok(()),
+                RetentionPolicy::KeepLast(n) => {
+                    kept.drain(..kept.len().saturating_sub(n));
+                }
+                RetentionPolicy::KeepDuration(secs) => {
+                    let now = _now_secs();
+                    kept.retain(|cp| now.saturating_sub(cp.created_at) <= secs);
+                }
+                RetentionPolicy::KeepCheckpointsOnly => kept.retain(|cp| !cp.is_auto),
+            }
+            let mut stored = self.checkpointer.list(&self.execution_id)?;
+            stored.sort_unstable();
+            stored.pop();
+            for step in stored {
+                if !self.kept.iter().any(|cp| cp.step_number == step) {
+                    self.checkpointer.delete(&self.execution_id, step)?;
+                }
+            }
+            Ok(())
+        }
     }
 
     impl fmt::Debug for DurableExecutor {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("DurableExecutor")
                 .field("runner", &self.runner)
-                .field("config", &self.config)
+                .field("config", &self.journal.config)
                 .field("checkpointer", &"<dyn Checkpointer>")
-                .field("execution_id", &self.execution_id)
-                .field("checkpoint_count", &self.checkpoint_count)
-                .field("durable_store", &self.durable_store)
+                .field("execution_id", &self.journal.execution_id)
+                .field("checkpoint_count", &self.journal.checkpoint_count)
+                .field("kept", &self.journal.kept)
                 .finish()
         }
     }
 
     impl DurableExecutor {
-        /// Create a new durable executor wrapping the given runner.
+        /// Create a new durable executor wrapping the given runner, that
+        /// writes to `checkpointer`. What the runner had is not used.
         pub fn new(
             runner: WorkflowRunner,
             config: DurableConfig,
             checkpointer: Box<dyn Checkpointer>,
         ) -> Self {
-            let execution_id = format!("exec-{}-{}", _now_secs(), runner.graph.entry_event());
+            // Not the time: two executions can start in the same second, and
+            // with the same id the second one would write over the first.
+            let id = uuid::Uuid::new_v4();
+            let execution_id = format!("exec-{id}-{}", runner.graph.entry_event());
             Self {
                 runner,
-                config,
-                checkpointer,
-                execution_id,
-                checkpoint_count: 0,
-                durable_store: Mutex::new(HashMap::new()),
+                journal: Journal {
+                    config,
+                    checkpointer,
+                    execution_id,
+                    checkpoint_count: 0,
+                    kept: Vec::new(),
+                },
             }
+        }
+
+        /// The same, with the store that `config.backend` says.
+        pub fn open(runner: WorkflowRunner, config: DurableConfig) -> Result<Self, AiError> {
+            let checkpointer = config.backend.open()?;
+            Ok(Self::new(runner, config, checkpointer))
+        }
+
+        /// Use this id for the execution, instead of a new one. An execution
+        /// writes over what the store has under its id.
+        pub fn with_execution_id(mut self, id: impl Into<String>) -> Self {
+            self.journal.execution_id = id.into();
+            self
         }
 
         /// Return the execution ID for this run.
         pub fn get_execution_id(&self) -> &str {
-            &self.execution_id
+            &self.journal.execution_id
         }
 
         /// Return the number of durable checkpoints saved so far.
         pub fn get_checkpoint_count(&self) -> usize {
-            self.checkpoint_count
+            self.journal.checkpoint_count
         }
 
-        /// Execute the workflow with automatic state persistence.
-        ///
-        /// This method drives execution step-by-step, saving durable
-        /// checkpoints before and after each node. On error, an error
-        /// checkpoint is saved and the error state is returned.
+        /// Execute the workflow, with an empty object as the payload of its
+        /// first event. See [`execute_with`](Self::execute_with).
         pub fn execute(&mut self, initial_state: WorkflowState) -> Result<WorkflowState, AiError> {
-            let workflow_id = self.execution_id.clone();
-            let entry_event = self.runner.graph.entry_event().to_string();
+            self.execute_with(serde_json::json!({}), initial_state)
+        }
 
-            // Build a default initial event.
-            let initial_event = serde_json::json!({
-                "event_type": entry_event,
-                "payload": {}
-            });
-
-            // Save initial durable checkpoint.
-            if self.config.auto_checkpoint {
-                self.save_durable_checkpoint("initial", &initial_state, 0, true)?;
+        /// Execute the workflow and return its state at the end.
+        ///
+        /// If a handler fails, or it takes more steps than the runner allows,
+        /// this is an error, and [`resume`](Self::resume) goes on from the last
+        /// checkpoint.
+        pub fn execute_with(
+            &mut self,
+            payload: serde_json::Value,
+            initial_state: WorkflowState,
+        ) -> Result<WorkflowState, AiError> {
+            // What an earlier run left under this id is not of this one, and
+            // its later steps would pass for the latest.
+            let id = self.journal.execution_id.clone();
+            for step in self.journal.checkpointer.list(&id)? {
+                self.journal.checkpointer.delete(&id, step)?;
             }
+            let pending = vec![serde_json::json!({
+                "event_type": self.runner.graph.entry_event(),
+                "payload": payload,
+            })];
+            if self.journal.config.auto_checkpoint {
+                let first = "initial".to_string();
+                self.journal
+                    .write(first, &initial_state, pending.clone(), 0, true)?;
+            }
+            self.go_on(initial_state, pending, 0, true)
+        }
 
-            // Delegate to the runner for actual execution.
-            let result = self
-                .runner
-                .run(&workflow_id, initial_event, initial_state)?;
-
-            // Save per-step auto-checkpoints after execution.
-            // The runner already saved WorkflowCheckpoints internally; we
-            // layer DurableCheckpoints on top using the step count.
-            if self.config.auto_checkpoint {
-                for step in 1..=result.steps_executed {
-                    // Load the underlying checkpoint if available.
-                    let state_at_step = self
-                        .runner
-                        .checkpointer
-                        .load(&workflow_id, step)?
-                        .map(|cp| cp.state.clone())
-                        .unwrap_or_else(|| result.final_state.clone());
-
-                    self.save_durable_checkpoint(
-                        &format!("step-{}", step),
-                        &state_at_step,
-                        step,
-                        true,
-                    )?;
+        /// Go on with an execution that did not end, from its last checkpoint:
+        /// of this process, or of another that is no longer there.
+        ///
+        /// The runner has to have the same graph. One that had ended returns
+        /// its state and runs nothing. Two processes resuming the same
+        /// execution at once is not prevented.
+        pub fn resume(&mut self, execution_id: &str) -> Result<WorkflowState, AiError> {
+            let refused = |why: String| WorkflowError::InvalidState {
+                workflow_id: execution_id.to_string(),
+                current_state: why,
+                attempted_action: "resume".to_string(),
+            };
+            if !self.journal.config.recovery_enabled {
+                return Err(refused("recovery disabled".to_string()).into());
+            }
+            let store = &self.journal.checkpointer;
+            let last = store
+                .latest(execution_id)?
+                .ok_or_else(|| checkpoint_error(execution_id, "it has no checkpoints"))?;
+            for event in &last.pending_events {
+                if !self.is_handled(event) {
+                    let why = format!("waiting for a node that takes {event}");
+                    return Err(refused(why).into());
                 }
             }
-
-            // Handle error snapshot.
-            if let Some(ref snapshot) = result.error_snapshot {
-                self.save_durable_checkpoint(
-                    &format!("error-{}", snapshot.node_id),
-                    &snapshot.state_at_failure,
-                    result.steps_executed,
-                    true,
-                )?;
-
-                // Save completion marker with error.
-                self.save_durable_checkpoint(
-                    "error",
-                    &result.final_state,
-                    result.steps_executed,
-                    false,
-                )?;
-            } else if result.completed {
-                // Save completion checkpoint.
-                self.save_durable_checkpoint(
-                    "completed",
-                    &result.final_state,
-                    result.steps_executed,
-                    false,
-                )?;
+            let mut before = Vec::new();
+            for step in store.list(execution_id)? {
+                before.extend(store.load(execution_id, step)?);
             }
+            self.journal.execution_id = execution_id.to_string();
+            self.journal.kept.clear();
+            self.journal.checkpoint_count = 0;
+            for old in before {
+                let name = format!("step-{}", old.step);
+                self.journal.note(name, &old.state, old.step, true);
+                if let Some(noted) = self.journal.kept.last_mut() {
+                    noted.created_at = old.timestamp;
+                }
+            }
+            if last.pending_events.is_empty() {
+                return Ok(last.state);
+            }
+            self.go_on(last.state, last.pending_events, last.step, false)
+        }
 
-            // Apply retention policy.
-            self.apply_retention_policy()?;
+        /// Whether some node takes this event.
+        fn is_handled(&self, event: &serde_json::Value) -> bool {
+            let kind = event.get("event_type").and_then(|v| v.as_str());
+            !self
+                .runner
+                .graph
+                .handlers_for(kind.unwrap_or_default())
+                .is_empty()
+        }
 
+        fn go_on(
+            &mut self,
+            state: WorkflowState,
+            pending: Vec<serde_json::Value>,
+            step: usize,
+            stop_at_breakpoints: bool,
+        ) -> Result<WorkflowState, AiError> {
+            let id = self.journal.execution_id.clone();
+            // The journal apart, to write in it while the runner runs.
+            let runner = &self.runner;
+            let journal = &mut self.journal;
+            let result = runner.drive(
+                &id,
+                state,
+                pending,
+                step,
+                stop_at_breakpoints,
+                &mut |step, state, pending| {
+                    if !journal.config.auto_checkpoint {
+                        return Ok(());
+                    }
+                    // An event that nobody takes is not something left to do.
+                    let left = pending.iter().filter(|event| {
+                        let kind = event.get("event_type").and_then(|v| v.as_str());
+                        let kind = kind.unwrap_or_default();
+                        !runner.graph.handlers_for(kind).is_empty()
+                    });
+                    let left = left.cloned().collect();
+                    journal.write(format!("step-{step}"), state, left, step, true)
+                },
+            )?;
+            let steps = result.steps_executed;
+            if let Some(failure) = result.error_snapshot {
+                // Noted and not written: the last checkpoint is still the one
+                // before the failure, and it is resumed from there.
+                let name = format!("error-{}", failure.node_id);
+                journal.note(name, &failure.state_at_failure, steps, true);
+                journal.note("error".to_string(), &result.final_state, steps, false);
+                journal.trim()?;
+                return Err(WorkflowError::NodeFailed {
+                    node_id: failure.node_id,
+                    step: steps,
+                    reason: failure.error_message,
+                }
+                .into());
+            }
+            if !result.completed {
+                return Err(WorkflowError::InvalidState {
+                    workflow_id: id,
+                    current_state: format!("stopped after {steps} steps, the most it may run"),
+                    attempted_action: "complete".to_string(),
+                }
+                .into());
+            }
+            let last = "completed".to_string();
+            journal.write(last, &result.final_state, Vec::new(), steps, false)?;
             Ok(result.final_state)
         }
 
-        /// Save a durable checkpoint with metadata.
-        fn save_durable_checkpoint(
-            &mut self,
-            node_id: &str,
-            state: &WorkflowState,
-            step_number: usize,
-            is_auto: bool,
-        ) -> Result<(), AiError> {
-            let checkpoint_id = format!("{}-cp-{}", self.execution_id, self.checkpoint_count);
-            let ts = _now_secs();
-
-            let durable_cp = DurableCheckpoint {
-                execution_id: self.execution_id.clone(),
-                checkpoint_id: checkpoint_id.clone(),
-                node_id: node_id.to_string(),
-                state: state.clone(),
-                step_number,
-                is_auto,
-                created_at: ts,
-            };
-
-            // Store in durable metadata.
-            {
-                let mut store =
-                    self.durable_store
-                        .lock()
-                        .map_err(|e| WorkflowError::CheckpointFailed {
-                            workflow_id: self.execution_id.clone(),
-                            reason: format!("durable store lock poisoned: {}", e),
-                        })?;
-                store
-                    .entry(self.execution_id.clone())
-                    .or_default()
-                    .push(durable_cp);
-            }
-
-            // Also persist via the Checkpointer trait for interop.
-            let workflow_cp = WorkflowCheckpoint {
-                workflow_id: self.execution_id.clone(),
-                step: self.checkpoint_count,
-                state: state.clone(),
-                pending_events: vec![],
-                timestamp: ts,
-            };
-            self.checkpointer.save(&workflow_cp)?;
-
-            self.checkpoint_count += 1;
-            Ok(())
-        }
-
-        /// Apply the configured retention policy to durable checkpoints.
-        fn apply_retention_policy(&mut self) -> Result<(), AiError> {
-            let mut store =
-                self.durable_store
-                    .lock()
-                    .map_err(|e| WorkflowError::CheckpointFailed {
-                        workflow_id: self.execution_id.clone(),
-                        reason: format!("durable store lock poisoned: {}", e),
-                    })?;
-
-            if let Some(checkpoints) = store.get_mut(&self.execution_id) {
-                match &self.config.retention_policy {
-                    RetentionPolicy::KeepAll => {
-                        // Nothing to do.
-                    }
-                    RetentionPolicy::KeepLast(n) => {
-                        let n = *n;
-                        if checkpoints.len() > n {
-                            let drain_count = checkpoints.len() - n;
-                            checkpoints.drain(..drain_count);
-                        }
-                    }
-                    RetentionPolicy::KeepDuration(secs) => {
-                        let secs = *secs;
-                        let now = _now_secs();
-                        checkpoints.retain(|cp| now.saturating_sub(cp.created_at) <= secs);
-                    }
-                    RetentionPolicy::KeepCheckpointsOnly => {
-                        checkpoints.retain(|cp| !cp.is_auto);
-                    }
-                }
-            }
-
-            Ok(())
-        }
-
-        /// List all durable checkpoint IDs for this execution.
+        /// List the ids of the durable checkpoints kept for this execution.
         pub fn list_checkpoints(&self) -> Vec<String> {
-            let store = match self.durable_store.lock() {
-                Ok(s) => s,
-                Err(_) => return vec![],
-            };
-            store
-                .get(&self.execution_id)
-                .map(|cps| cps.iter().map(|cp| cp.checkpoint_id.clone()).collect())
-                .unwrap_or_default()
+            let kept = self.journal.kept.iter();
+            kept.map(|cp| cp.checkpoint_id.clone()).collect()
         }
 
-        /// Retrieve all durable checkpoints for this execution.
+        /// Retrieve the durable checkpoints kept for this execution.
         pub fn get_durable_checkpoints(&self) -> Vec<DurableCheckpoint> {
-            let store = match self.durable_store.lock() {
-                Ok(s) => s,
-                Err(_) => return vec![],
-            };
-            store.get(&self.execution_id).cloned().unwrap_or_default()
+            self.journal.kept.clone()
         }
     }
 
@@ -1276,7 +1650,22 @@ mod inner {
             }
         }
 
-        /// Attempt to recover state from the latest good checkpoint.
+        /// Every execution of the store that did not end, to give to
+        /// [`DurableExecutor::resume`]. One that is running right now, here or
+        /// in another process, looks the same.
+        pub fn interrupted(&self) -> Result<Vec<String>, AiError> {
+            let mut left = Vec::new();
+            for id in self.checkpointer.workflows()? {
+                let last = self.checkpointer.latest(&id)?;
+                if last.is_some_and(|cp| !cp.pending_events.is_empty()) {
+                    left.push(id);
+                }
+            }
+            Ok(left)
+        }
+
+        /// The state of the latest checkpoint. To go on from it, see
+        /// [`DurableExecutor::resume`].
         pub fn recover(&self, execution_id: &str) -> Result<Option<WorkflowState>, AiError> {
             match self.checkpointer.latest(execution_id) {
                 Ok(Some(cp)) => Ok(Some(cp.state)),
@@ -1294,21 +1683,11 @@ mod inner {
         }
 
         /// Remove all checkpoints for the given execution.
-        pub fn cleanup(&self, execution_id: &str) {
-            // InMemoryCheckpointer does not expose a delete API, so we
-            // overwrite with an empty checkpoint at step 0 to logically
-            // "clean" it. In a real backend this would call a delete method.
-            //
-            // For the InMemoryCheckpointer we save a sentinel that the
-            // list() call will still return — consumers should treat a
-            // post-cleanup state as cleared.
-            let _ = self.checkpointer.save(&WorkflowCheckpoint {
-                workflow_id: execution_id.to_string(),
-                step: 0,
-                state: WorkflowState::new(),
-                pending_events: vec![],
-                timestamp: _now_secs(),
-            });
+        pub fn cleanup(&self, execution_id: &str) -> Result<(), AiError> {
+            for step in self.checkpointer.list(execution_id)? {
+                self.checkpointer.delete(execution_id, step)?;
+            }
+            Ok(())
         }
     }
 
@@ -2983,6 +3362,19 @@ mod inner {
         }
 
         #[test]
+        fn an_execution_that_runs_out_of_steps_is_an_error() {
+            let mut runner = WorkflowRunner::new(make_simple_pipeline());
+            runner.set_max_steps(2);
+            let kept = Box::new(InMemoryCheckpointer::new());
+            let mut executor = DurableExecutor::new(runner, DurableConfig::default(), kept);
+            let error = executor.execute(WorkflowState::new()).unwrap_err();
+            assert!(
+                error.to_string().contains("stopped after 2 steps"),
+                "{error}"
+            );
+        }
+
+        #[test]
         fn test_durable_executor_retention_keep_last() {
             let graph = make_simple_pipeline();
             let runner = WorkflowRunner::new(graph);
@@ -3038,15 +3430,13 @@ mod inner {
 
             let mut executor = DurableExecutor::new(runner, config, checkpointer);
             let state = WorkflowState::new();
-            // The runner returns Ok(WorkflowResult) with error_snapshot, so
-            // execute should still return Ok.
-            let result = executor.execute(state).expect("execute");
+            let error = executor.execute(state).unwrap_err().to_string();
+            assert!(error.contains("durable failure"), "{error}");
 
             // Should have error-related durable checkpoints.
             let durable_cps = executor.get_durable_checkpoints();
             let has_error_cp = durable_cps.iter().any(|cp| cp.node_id.starts_with("error"));
             assert!(has_error_cp, "expected an error checkpoint");
-            assert!(result.values.is_empty() || result.step_count == 0);
         }
 
         // -- RecoveryManager tests -----------------------------------------
@@ -3133,10 +3523,194 @@ mod inner {
                 .expect("save");
 
             let recovery = RecoveryManager::new(Box::new(cp_store));
-            recovery.cleanup("exec-clean");
-            // After cleanup, the latest checkpoint should be the sentinel (step 0, empty).
-            let cps = recovery.list_checkpoints("exec-clean");
-            assert!(!cps.is_empty()); // sentinel exists
+            recovery.cleanup("exec-clean").expect("cleanup");
+            assert!(recovery.list_checkpoints("exec-clean").is_empty());
+            assert!(recovery.recover("exec-clean").expect("recover").is_none());
+        }
+
+        /// Three steps that write their name in a file, and the last one does
+        /// what it is told.
+        fn three_steps(
+            log: PathBuf,
+            last: impl Fn() -> Result<(), AiError> + Send + Sync + 'static,
+        ) -> WorkflowRunner {
+            use std::io::Write;
+            let mut graph = WorkflowGraph::new("one");
+            let last = Arc::new(last);
+            for (name, next) in [("one", "two"), ("two", "three"), ("three", "nobody")] {
+                let (log, last) = (log.clone(), Arc::clone(&last));
+                graph.add_node(WorkflowNode {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                    handler: Box::new(move |payload, state| {
+                        let mut file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&log)?;
+                        writeln!(file, "{name}")?;
+                        if name == "three" {
+                            last()?;
+                        }
+                        state.set(name, payload.clone());
+                        Ok(vec![
+                            SimpleEvent::new(next, serde_json::json!(name)).to_json()
+                        ])
+                    }),
+                    input_type: name.to_string(),
+                    output_types: vec![next.to_string()],
+                    timeout_ms: None,
+                });
+            }
+            WorkflowRunner::new(graph)
+        }
+
+        fn backends(folder: &std::path::Path) -> Vec<DurableBackend> {
+            vec![
+                DurableBackend::File(folder.join("files")),
+                #[cfg(feature = "rusqlite")]
+                DurableBackend::Sqlite(folder.join("runs.db")),
+            ]
+        }
+
+        /// Not a test of its own: the process that the next one kills.
+        #[test]
+        fn child_that_dies_in_the_third_step() {
+            let Ok(folder) = std::env::var("AI_ASSISTANT_TEST_DURABLE_CHILD") else {
+                return;
+            };
+            let folder = PathBuf::from(folder);
+            let which: usize = std::env::var("AI_ASSISTANT_TEST_DURABLE_BACKEND")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let backend = backends(&folder).remove(which);
+            let runner = three_steps(folder.join("log"), || {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                Ok(())
+            });
+            let config = DurableConfig::default().with_backend(backend);
+            let mut executor = DurableExecutor::open(runner, config)
+                .unwrap()
+                .with_execution_id("The/run: 1");
+            let _ = executor.execute(WorkflowState::new());
+        }
+
+        #[test]
+        fn an_execution_goes_on_after_its_process_is_killed() {
+            let steps = |log: &PathBuf| std::fs::read_to_string(log).unwrap_or_default();
+            for which in 0..2 {
+                let folder = tempfile::tempdir().unwrap();
+                if which >= backends(folder.path()).len() {
+                    continue;
+                }
+                let log = folder.path().join("log");
+                let me = "event_workflow::inner::tests::child_that_dies_in_the_third_step";
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([me, "--exact"])
+                    .env("AI_ASSISTANT_TEST_DURABLE_CHILD", folder.path())
+                    .env("AI_ASSISTANT_TEST_DURABLE_BACKEND", which.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let start = std::time::Instant::now();
+                while !steps(&log).contains("three") {
+                    assert!(
+                        start.elapsed().as_secs() < 50,
+                        "the child did not get there"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                child.kill().unwrap();
+                child.wait().unwrap();
+
+                let backend = backends(folder.path()).remove(which);
+                let recovery = RecoveryManager::new(backend.open().unwrap());
+                assert_eq!(recovery.interrupted().unwrap(), ["The/run: 1"]);
+                let config = DurableConfig::default().with_backend(backend);
+                let runner = three_steps(log.clone(), || Ok(()));
+                let mut executor = DurableExecutor::open(runner, config).unwrap();
+                let state = executor.resume("The/run: 1").unwrap();
+                assert_eq!(state.step_count, 3);
+                assert_eq!(state.get("three"), Some(&serde_json::json!("two")));
+                // One and two were not done again; three, that was half way, was.
+                assert_eq!(steps(&log), "one\ntwo\nthree\nthree\n");
+                assert!(recovery.interrupted().unwrap().is_empty());
+                // And to resume what ended does nothing.
+                executor.resume("The/run: 1").unwrap();
+                assert_eq!(steps(&log).lines().count(), 4);
+            }
+        }
+
+        #[test]
+        fn what_failed_can_be_resumed_once_it_is_fixed() {
+            let folder = tempfile::tempdir().unwrap();
+            let store = Arc::new(InMemoryCheckpointer::new());
+            let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let state = Arc::clone(&broken);
+            let runner = three_steps(folder.path().join("log"), move || {
+                if state.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(AiError::Other("no network".to_string()));
+                }
+                Ok(())
+            });
+            let mut executor =
+                DurableExecutor::new(runner, DurableConfig::default(), Box::new(store.clone()));
+            let id = executor.get_execution_id().to_string();
+            let error = executor.execute(WorkflowState::new()).unwrap_err();
+            assert!(error.to_string().contains("no network"), "{error}");
+            broken.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(executor.resume(&id).unwrap().step_count, 3);
+            assert!(executor.resume("another").is_err());
+
+            executor.journal.config.recovery_enabled = false;
+            assert!(executor.resume(&id).is_err());
+        }
+
+        #[test]
+        fn the_retention_policy_reaches_the_store() {
+            let folder = tempfile::tempdir().unwrap();
+            for backend in backends(folder.path()) {
+                let config = DurableConfig::default()
+                    .with_backend(backend.clone())
+                    .with_retention_policy(RetentionPolicy::KeepLast(2));
+                let runner = three_steps(folder.path().join("log"), || Ok(()));
+                let mut executor = DurableExecutor::open(runner, config).unwrap();
+                executor.execute(WorkflowState::new()).unwrap();
+                let store = backend.open().unwrap();
+                // Two notes, "step-3" and "completed", are the same step.
+                assert_eq!(store.list(executor.get_execution_id()).unwrap(), [3]);
+            }
+            assert!(DurableBackend::Custom("mine".to_string()).open().is_err());
+        }
+
+        #[test]
+        fn a_store_keeps_apart_what_a_file_system_would_mix() {
+            let folder = tempfile::tempdir().unwrap();
+            let ids = ["../up", "A", "CON", "a", "a.", "ñ %41"];
+            for backend in backends(folder.path()) {
+                let store = backend.open().unwrap();
+                for (step, id) in ids.iter().enumerate() {
+                    let checkpoint = WorkflowCheckpoint {
+                        workflow_id: id.to_string(),
+                        step: step + 9,
+                        state: WorkflowState::new(),
+                        pending_events: vec![],
+                        timestamp: 0,
+                    };
+                    store.save(&checkpoint).unwrap();
+                    store.save(&checkpoint).unwrap();
+                }
+                assert_eq!(store.workflows().unwrap(), ids);
+                for (step, id) in ids.iter().enumerate() {
+                    assert_eq!(store.list(id).unwrap(), [step + 9], "{id}");
+                    assert_eq!(store.latest(id).unwrap().unwrap().workflow_id, *id);
+                }
+                store.delete("a", 12).unwrap();
+                assert!(store.latest("a").unwrap().is_none());
+                assert!(store.load("a", 12).unwrap().is_none());
+                assert_eq!(store.workflows().unwrap().len(), ids.len() - 1);
+            }
         }
 
         // -- DurableCheckpoint tests ---------------------------------------

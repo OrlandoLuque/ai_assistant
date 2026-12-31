@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v500 (2026-12-31) - V616: la ejecucion durable no guardaba nada hasta terminar (0.2.583)
+
+`DurableExecutor` escribia sus puntos de control al acabar y en memoria: si el proceso moria,
+no quedaba nada que reanudar. Una ejecucion que fallaba contestaba `Ok`.
+
+### Que cambia
+
+- Un punto de control despues de **cada paso**, en ficheros (`DurableBackend::File`) o en
+  SQLite.
+- `RecoveryManager::interrupted` dice que quedo a medias y `resume` sigue desde el paso
+  siguiente al ultimo guardado.
+- Un nodo que falla, o pasarse de pasos, es un error, con el nodo y el paso
+  (`WorkflowError::NodeFailed`).
+- La retencion se aplica a lo guardado.
+- Cambia una firma publica: `cleanup` devuelve `Result`.
+
+Hay una prueba que mata un proceso a medias y lo reanuda en otro, con los dos almacenes. El
+paso que estaba corriendo se repite: lo que haga fuera tiene que aguantar hacerse dos veces.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v499 (2026-12-31) - V615: el agente autonomo tenia herramientas y el modelo no sabia cuales (0.2.582)
 
 El bucle ejecutaba las llamadas que leia en la respuesta, y en el prompt no estaban ni los

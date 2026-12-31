@@ -991,6 +991,12 @@ pub enum WorkflowError {
     TimeoutExceeded { node_id: String, timeout_ms: u64 },
     /// Breakpoint was hit during execution
     BreakpointHit { node_id: String },
+    /// The handler of a node returned an error, `step` steps into the run
+    NodeFailed {
+        node_id: String,
+        step: usize,
+        reason: String,
+    },
     /// Workflow serialization/deserialization failed
     SerializationFailed { reason: String },
     /// Workflow is in an invalid state for the requested operation
@@ -1038,6 +1044,13 @@ impl fmt::Display for WorkflowError {
             WorkflowError::BreakpointHit { node_id } => {
                 write!(f, "Breakpoint hit at node '{}'", node_id)
             }
+            WorkflowError::NodeFailed {
+                node_id,
+                step,
+                reason,
+            } => {
+                write!(f, "Node '{node_id}' failed after {step} steps: {reason}")
+            }
             WorkflowError::SerializationFailed { reason } => {
                 write!(f, "Workflow serialization failed: {}", reason)
             }
@@ -1077,6 +1090,9 @@ impl WorkflowError {
             WorkflowError::BreakpointHit { .. } => {
                 Some("Call resume() to continue execution past the breakpoint")
             }
+            WorkflowError::NodeFailed { .. } => {
+                Some("Fix what the node needs and resume the execution from its last checkpoint")
+            }
             WorkflowError::SerializationFailed { .. } => {
                 Some("Check that all workflow node handlers are serializable")
             }
@@ -1092,6 +1108,7 @@ impl WorkflowError {
             WorkflowError::TimeoutExceeded { .. }
                 | WorkflowError::CheckpointFailed { .. }
                 | WorkflowError::BreakpointHit { .. }
+                | WorkflowError::NodeFailed { .. }
         )
     }
 }
@@ -3022,6 +3039,7 @@ impl ErrorCode for WorkflowError {
             WorkflowError::CheckpointFailed { .. } => "WORKFLOW_CHECKPOINT_FAILED",
             WorkflowError::TimeoutExceeded { .. } => "WORKFLOW_TIMEOUT_EXCEEDED",
             WorkflowError::BreakpointHit { .. } => "WORKFLOW_BREAKPOINT_HIT",
+            WorkflowError::NodeFailed { .. } => "WORKFLOW_NODE_FAILED",
             WorkflowError::SerializationFailed { .. } => "WORKFLOW_SERIALIZATION_FAILED",
             WorkflowError::InvalidState { .. } => "WORKFLOW_INVALID_STATE",
         }
@@ -3049,6 +3067,15 @@ impl ErrorCode for WorkflowError {
                 ("timeout_ms", timeout_ms.to_string()),
             ],
             WorkflowError::BreakpointHit { node_id } => vec![("node_id", node_id.clone())],
+            WorkflowError::NodeFailed {
+                node_id,
+                step,
+                reason,
+            } => vec![
+                ("node_id", node_id.clone()),
+                ("step", step.to_string()),
+                ("reason", reason.clone()),
+            ],
             WorkflowError::SerializationFailed { reason } => vec![("reason", reason.clone())],
             WorkflowError::InvalidState {
                 workflow_id,

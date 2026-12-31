@@ -2713,13 +2713,15 @@ pub use a2a_protocol::{
 #[cfg(feature = "workflows")]
 pub mod event_workflow;
 
+#[cfg(all(feature = "workflows", feature = "rusqlite"))]
+pub use event_workflow::SqliteCheckpointer;
 #[cfg(feature = "workflows")]
 pub use event_workflow::{
     Checkpointer, DurableBackend, DurableCheckpoint, DurableConfig, DurableExecutor, ErrorSnapshot,
-    InMemoryCheckpointer, NodeHandler, RecoveryManager, RetentionPolicy, SimpleEvent,
-    WorkflowBreakpoint, WorkflowCheckpoint, WorkflowDefinition, WorkflowEdgeDef, WorkflowEvent,
-    WorkflowGraph, WorkflowNode, WorkflowNodeDef, WorkflowResult, WorkflowRunner, WorkflowState,
-    WorkflowTool, WorkflowToolDefinition, WorkflowToolParam,
+    FileCheckpointer, InMemoryCheckpointer, NodeHandler, RecoveryManager, RetentionPolicy,
+    SimpleEvent, WorkflowBreakpoint, WorkflowCheckpoint, WorkflowDefinition, WorkflowEdgeDef,
+    WorkflowEvent, WorkflowGraph, WorkflowNode, WorkflowNodeDef, WorkflowResult, WorkflowRunner,
+    WorkflowState, WorkflowTool, WorkflowToolDefinition, WorkflowToolParam,
 };
 
 // =============================================================================

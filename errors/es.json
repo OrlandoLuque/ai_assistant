@@ -104,6 +104,7 @@
   "WORKFLOW_CHECKPOINT_FAILED": "Fallo de checkpoint para el workflow '{workflow_id}': {reason}",
   "WORKFLOW_TIMEOUT_EXCEEDED": "Nodo de workflow '{node_id}' agotó el tiempo tras {timeout_ms}ms",
   "WORKFLOW_BREAKPOINT_HIT": "Breakpoint alcanzado en el nodo '{node_id}'",
+  "WORKFLOW_NODE_FAILED": "El nodo '{node_id}' falló tras {step} pasos: {reason}",
   "WORKFLOW_SERIALIZATION_FAILED": "Error de serialización del workflow: {reason}",
   "WORKFLOW_INVALID_STATE": "Workflow '{workflow_id}' en estado '{current_state}', no puede realizar '{attempted_action}'",
 

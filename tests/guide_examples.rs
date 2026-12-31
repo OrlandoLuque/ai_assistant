@@ -3688,68 +3688,59 @@ println!("This call cost: ${:.4}", cost);
 #[rustfmt::skip]
 fn the_guides_108_durable_execution_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::event_workflow::{
-    Checkpointer, DurableConfig, DurableExecutor, InMemoryCheckpointer, RecoveryManager,
-    RetentionPolicy, WorkflowCheckpoint, WorkflowGraph, WorkflowNode, WorkflowRunner,
-    WorkflowState,
+    DurableBackend, DurableConfig, DurableExecutor, RecoveryManager, RetentionPolicy, SimpleEvent,
+    WorkflowEvent, WorkflowGraph, WorkflowNode, WorkflowRunner, WorkflowState,
 };
+use serde_json::json;
 
-// Build a workflow graph: one node that handles the entry event
-let mut graph = WorkflowGraph::new("start");
-graph.add_node(WorkflowNode {
-    id: "greet".to_string(),
-    name: "Greet".to_string(),
-    handler: Box::new(|_payload, state| {
-        state.set("greeted", serde_json::json!(true));
-        Ok(vec![]) // no follow-up events: the workflow ends here
-    }),
-    input_type: "start".to_string(),
-    output_types: vec![],
-    timeout_ms: None,
-});
-
-let runner = WorkflowRunner::new(graph);
-
-// Wrap in a durable executor
-let config = DurableConfig::default()
-    .with_auto_checkpoint(true)
-    .with_retention_policy(RetentionPolicy::KeepAll);
-// InMemoryCheckpointer is the only store the crate ships. To survive a process
-// restart, implement `Checkpointer` over a file or a database.
-let checkpointer: Box<dyn Checkpointer> = Box::new(InMemoryCheckpointer::new());
-
-let mut executor = DurableExecutor::new(runner, config, checkpointer);
-println!("Execution ID: {}", executor.get_execution_id());
-
-// Execute with automatic persistence
-let initial_state = WorkflowState::new();
-let final_state = executor.execute(initial_state)?;
-// "initial", "step-1" and "completed"
-assert_eq!(executor.get_checkpoint_count(), 3);
-println!("Workflow completed with {} checkpoints", executor.get_checkpoint_count());
-
-// --- Recovery after interruption ---
-// A RecoveryManager reads the store it is given. This one holds a stand-in for
-// what an interrupted run leaves behind: a checkpoint with events still pending.
-let store = InMemoryCheckpointer::new();
-store.save(&WorkflowCheckpoint {
-    workflow_id: "exec-interrupted".to_string(),
-    step: 1,
-    state: final_state.clone(),
-    pending_events: vec![serde_json::json!({ "event_type": "start", "payload": {} })],
-    timestamp: 0,
-})?;
-let recovery = RecoveryManager::new(Box::new(store));
-
-// Ask about one execution by id (there is no listing of all executions)
-let incomplete = recovery.find_interrupted("exec-interrupted");
-assert_eq!(incomplete.len(), 1);
-for exec_id in &incomplete {
-    println!("Incomplete execution: {}", exec_id);
-    // State of its last checkpoint
-    if let Some(state) = recovery.recover(exec_id)? {
-        println!("Recovered at step {}", state.step_count);
-    }
+// Two steps. The same function builds the graph in the process that starts the
+// execution and in the one that resumes it: handlers are code, and are not saved.
+fn pipeline() -> WorkflowRunner {
+    let mut graph = WorkflowGraph::new("start");
+    graph.add_node(WorkflowNode {
+        id: "fetch".to_string(),
+        name: "Fetch".to_string(),
+        handler: Box::new(|_payload, state| {
+            state.set("pages", json!(12));
+            Ok(vec![SimpleEvent::new("fetched", json!({})).to_json()])
+        }),
+        input_type: "start".to_string(),
+        output_types: vec!["fetched".to_string()],
+        timeout_ms: None,
+    });
+    graph.add_node(WorkflowNode {
+        id: "report".to_string(),
+        name: "Report".to_string(),
+        handler: Box::new(|_payload, state| {
+            state.set("done", json!(true));
+            Ok(vec![]) // no follow-up events: the workflow ends here
+        }),
+        input_type: "fetched".to_string(),
+        output_types: vec![],
+        timeout_ms: None,
+    });
+    WorkflowRunner::new(graph)
 }
+
+// JSON files in a folder. `Sqlite(path)` keeps them in a database instead.
+let folder = std::env::temp_dir().join("guide-durable-execution");
+let config = DurableConfig::default()
+    .with_backend(DurableBackend::File(folder))
+    .with_retention_policy(RetentionPolicy::KeepLast(3));
+
+let mut executor = DurableExecutor::open(pipeline(), config.clone())?;
+let state = executor.execute(WorkflowState::new())?;
+assert_eq!(state.step_count, 2);
+
+// When the program starts: what did not end the last time, and go on with it
+let recovery = RecoveryManager::new(config.backend.open()?);
+for id in recovery.interrupted()? {
+    let state = DurableExecutor::open(pipeline(), config.clone())?.resume(&id)?;
+    println!("{id} ended after {} steps", state.step_count);
+}
+
+// The store keeps the executions that ended too, until you clean them up
+recovery.cleanup(executor.get_execution_id())?;
     #[allow(unreachable_code)]
     Ok(())
 }

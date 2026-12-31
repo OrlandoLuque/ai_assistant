@@ -2812,7 +2812,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `workflows`
 
-**In this crate**: the state is checkpointed through a `Checkpointer`, and the only one included keeps it in memory, so nothing survives a crash unless you write one over a file or a database. The per-step checkpoints are written when the workflow ends, not while it runs.
+**In this crate**: `DurableExecutor` writes the state and the pending events after each step, to files or to SQLite, and `resume` goes on from the last checkpoint. The step that was under way runs again, so what it does outside the state has to bear being done twice.
 
 ---
 

@@ -6638,7 +6638,7 @@ let config = RaptorConfig::default()
 
 ## 92. Event-Driven Workflows
 
-**What**: A workflow engine that lets you define directed acyclic graphs of processing nodes, where each node reacts to typed events. Workflows are checkpointed after every step (in memory by default; implement `Checkpointer` and pass it to `WorkflowRunner::with_checkpointer` to persist elsewhere), can be replayed from any checkpoint with `resume`, and can pause at a named node with a breakpoint. Handlers are synchronous, and nodes are connected by the event types they take and emit, not by explicit edges. `WorkflowTool` describes a workflow as a tool definition; running it when the tool is called is up to you.
+**What**: A workflow engine that lets you define directed acyclic graphs of processing nodes, where each node reacts to typed events. Workflows are checkpointed after every step (in memory by default; pass a `FileCheckpointer`, a `SqliteCheckpointer` or your own `Checkpointer` to `WorkflowRunner::with_checkpointer` to persist elsewhere, or see Section 108), can be replayed from any checkpoint with `resume`, and can pause at a named node with a breakpoint. Handlers are synchronous, and nodes are connected by the event types they take and emit, not by explicit edges. `WorkflowTool` describes a workflow as a tool definition; running it when the tool is called is up to you.
 
 **Why**: Complex AI pipelines -- RAG + reranking + validation + formatting -- are hard to debug and recover when they fail mid-way. Event-driven workflows give you reproducibility and observability for free.
 
@@ -7844,79 +7844,77 @@ What this is not: a benchmark. It is one model, one run per pattern and prompts 
 
 ## 108. Durable Execution
 
-**What**: Checkpoints for the event-driven workflow engine (Section 92). The `DurableExecutor` wraps a `WorkflowRunner` and writes checkpoints through a `Checkpointer`; a `RecoveryManager` reads them back. Retention policies (KeepAll, KeepLast N, KeepCheckpointsOnly) trim the executor's own list of checkpoints.
+**What**: Workflows of the event-driven engine (Section 92) that survive their process. The `DurableExecutor` writes where the workflow is after each step, before it starts the next; after a crash, `resume` goes on from there, in the same process or in another.
 
-**What it does not do yet**: the name promises more than the code delivers. The only `Checkpointer` the crate ships is `InMemoryCheckpointer`, so nothing survives a process crash unless you implement the trait over a file or a database. The executor saves an `initial` checkpoint, runs the **whole** workflow in one call, and writes the per-step checkpoints afterwards: an interruption in the middle leaves only `initial`. `RecoveryManager::find_interrupted` answers for one execution id (there is no listing) and reports a checkpoint only if it has pending events, which the checkpoints written by `DurableExecutor` never have. `recover` returns the state of the last checkpoint; resuming from it is `WorkflowRunner::resume`.
-
-**Why**: Long-running agent workflows (multi-step research, code generation pipelines) must survive interruptions. Without durable execution, a crash means restarting from scratch. With it, the workflow resumes exactly where it left off.
+**Why**: Long-running agent workflows (multi-step research, code generation pipelines) must survive interruptions. Without durable execution, a crash means restarting from scratch.
 
 ```rust
 use ai_assistant::event_workflow::{
-    Checkpointer, DurableConfig, DurableExecutor, InMemoryCheckpointer, RecoveryManager,
-    RetentionPolicy, WorkflowCheckpoint, WorkflowGraph, WorkflowNode, WorkflowRunner,
-    WorkflowState,
+    DurableBackend, DurableConfig, DurableExecutor, RecoveryManager, RetentionPolicy, SimpleEvent,
+    WorkflowEvent, WorkflowGraph, WorkflowNode, WorkflowRunner, WorkflowState,
 };
+use serde_json::json;
 
-// Build a workflow graph: one node that handles the entry event
-let mut graph = WorkflowGraph::new("start");
-graph.add_node(WorkflowNode {
-    id: "greet".to_string(),
-    name: "Greet".to_string(),
-    handler: Box::new(|_payload, state| {
-        state.set("greeted", serde_json::json!(true));
-        Ok(vec![]) // no follow-up events: the workflow ends here
-    }),
-    input_type: "start".to_string(),
-    output_types: vec![],
-    timeout_ms: None,
-});
-
-let runner = WorkflowRunner::new(graph);
-
-// Wrap in a durable executor
-let config = DurableConfig::default()
-    .with_auto_checkpoint(true)
-    .with_retention_policy(RetentionPolicy::KeepAll);
-// InMemoryCheckpointer is the only store the crate ships. To survive a process
-// restart, implement `Checkpointer` over a file or a database.
-let checkpointer: Box<dyn Checkpointer> = Box::new(InMemoryCheckpointer::new());
-
-let mut executor = DurableExecutor::new(runner, config, checkpointer);
-println!("Execution ID: {}", executor.get_execution_id());
-
-// Execute with automatic persistence
-let initial_state = WorkflowState::new();
-let final_state = executor.execute(initial_state)?;
-// "initial", "step-1" and "completed"
-assert_eq!(executor.get_checkpoint_count(), 3);
-println!("Workflow completed with {} checkpoints", executor.get_checkpoint_count());
-
-// --- Recovery after interruption ---
-// A RecoveryManager reads the store it is given. This one holds a stand-in for
-// what an interrupted run leaves behind: a checkpoint with events still pending.
-let store = InMemoryCheckpointer::new();
-store.save(&WorkflowCheckpoint {
-    workflow_id: "exec-interrupted".to_string(),
-    step: 1,
-    state: final_state.clone(),
-    pending_events: vec![serde_json::json!({ "event_type": "start", "payload": {} })],
-    timestamp: 0,
-})?;
-let recovery = RecoveryManager::new(Box::new(store));
-
-// Ask about one execution by id (there is no listing of all executions)
-let incomplete = recovery.find_interrupted("exec-interrupted");
-assert_eq!(incomplete.len(), 1);
-for exec_id in &incomplete {
-    println!("Incomplete execution: {}", exec_id);
-    // State of its last checkpoint
-    if let Some(state) = recovery.recover(exec_id)? {
-        println!("Recovered at step {}", state.step_count);
-    }
+// Two steps. The same function builds the graph in the process that starts the
+// execution and in the one that resumes it: handlers are code, and are not saved.
+fn pipeline() -> WorkflowRunner {
+    let mut graph = WorkflowGraph::new("start");
+    graph.add_node(WorkflowNode {
+        id: "fetch".to_string(),
+        name: "Fetch".to_string(),
+        handler: Box::new(|_payload, state| {
+            state.set("pages", json!(12));
+            Ok(vec![SimpleEvent::new("fetched", json!({})).to_json()])
+        }),
+        input_type: "start".to_string(),
+        output_types: vec!["fetched".to_string()],
+        timeout_ms: None,
+    });
+    graph.add_node(WorkflowNode {
+        id: "report".to_string(),
+        name: "Report".to_string(),
+        handler: Box::new(|_payload, state| {
+            state.set("done", json!(true));
+            Ok(vec![]) // no follow-up events: the workflow ends here
+        }),
+        input_type: "fetched".to_string(),
+        output_types: vec![],
+        timeout_ms: None,
+    });
+    WorkflowRunner::new(graph)
 }
+
+// JSON files in a folder. `Sqlite(path)` keeps them in a database instead.
+let folder = std::env::temp_dir().join("guide-durable-execution");
+let config = DurableConfig::default()
+    .with_backend(DurableBackend::File(folder))
+    .with_retention_policy(RetentionPolicy::KeepLast(3));
+
+let mut executor = DurableExecutor::open(pipeline(), config.clone())?;
+let state = executor.execute(WorkflowState::new())?;
+assert_eq!(state.step_count, 2);
+
+// When the program starts: what did not end the last time, and go on with it
+let recovery = RecoveryManager::new(config.backend.open()?);
+for id in recovery.interrupted()? {
+    let state = DurableExecutor::open(pipeline(), config.clone())?.resume(&id)?;
+    println!("{id} ended after {} steps", state.step_count);
+}
+
+// The store keeps the executions that ended too, until you clean them up
+recovery.cleanup(executor.get_execution_id())?;
 ```
 
-**Key types**: `DurableExecutor`, `DurableConfig`, `DurableBackend`, `DurableCheckpoint`, `RetentionPolicy`, `RecoveryManager`, `Checkpointer`, `InMemoryCheckpointer`
+What to know before relying on it:
+
+- **A step can run twice.** The one that was under way when the process died starts again. What a handler does outside the workflow's state (send an email, charge a card) has to bear it: check first, or use a key that makes the second time do nothing.
+- **A failure is resumable too.** If a handler returns an error, `execute` returns `WorkflowError::NodeFailed` and `resume` tries that step again.
+- **`interrupted` cannot tell a dead execution from one that is running** in another process, and nothing stops two processes from resuming the same one.
+- **Checkpoints are plain text**, with everything the handlers put in the state.
+- The retention policy deletes from the store as well, but never the latest checkpoint of an execution that has not ended.
+- A `Checkpointer` of your own works through `DurableExecutor::new`. Implement `delete` and `workflows` if you want retention, `cleanup` and `interrupted`: without them those return an error.
+
+**Key types**: `DurableExecutor`, `DurableConfig`, `DurableBackend`, `DurableCheckpoint`, `RetentionPolicy`, `RecoveryManager`, `Checkpointer`, `FileCheckpointer`, `SqliteCheckpointer` (with SQLite in the build), `InMemoryCheckpointer`
 
 **Feature flag**: `workflows`
 

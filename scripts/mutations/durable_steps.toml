@@ -1,0 +1,35 @@
+# Un punto de control por paso, y se reanuda.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/durable_steps.toml
+
+features = "full,workflows"
+filter = "event_workflow"
+
+[[mutation]]
+id = "M1"
+file = "src/event_workflow.rs"
+filter = "event_workflow"
+invariant = "lo guardado dice donde va"
+before = '''                    journal.write(format!("step-{step}"), state, left, step, true)'''
+after = '''                    journal.write(format!("step-{step}"), state, left, 0, true)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/event_workflow.rs"
+filter = "event_workflow"
+invariant = "interrumpida es la que tiene algo pendiente"
+before = '''                if last.is_some_and(|cp| !cp.pending_events.is_empty()) {'''
+after = '''                if last.is_some() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/event_workflow.rs"
+filter = "event_workflow"
+invariant = "pasarse de pasos es un error"
+before = '''            if !result.completed {
+                return Err(WorkflowError::InvalidState {'''
+after = '''            if !result.completed && steps == 0 {
+                return Err(WorkflowError::InvalidState {'''
+occurrences = 1
