@@ -1,0 +1,97 @@
+# El aislamiento de los contenedores no depende de si habia que descargar la imagen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/container_isolation.toml
+
+features = "full,containers"
+filter = "container_"
+
+[[mutation]]
+id = "M1"
+file = "src/container_executor.rs"
+invariant = "el segundo intento es la misma peticion"
+before = '''                        .create_container(Some(create_opts), container_config)
+'''
+after = '''                        .create_container(Some(create_opts), BollardConfig::<String>::default())
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/container_executor.rs"
+invariant = "solo se descarga lo que falta"
+before = '''                        status_code: 404,
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/container_executor.rs"
+invariant = "sin auto_pull no se descarga"
+before = '''                if !self.config.auto_pull {'''
+after = '''                if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/container_executor.rs"
+invariant = "las etiquetas propias mandan"
+before = '''    let mut labels = extra.clone();
+'''
+after = '''    let mut labels = HashMap::new();
+    if !extra.is_empty() {
+        return extra.clone();
+    }
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/container_executor.rs"
+invariant = "un directorio no es un fichero"
+before = '''            b'5' => return'''
+after = '''            b'9' => return'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/container_executor.rs"
+invariant = "la salida se corta en el limite"
+before = '''        self.cut |= piece.len() > room;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/container_sandbox.rs"
+invariant = "el codigo que no llega no se ejecuta"
+before = '''                if let Err(e) = self.put_code(&id, &file, code) {'''
+after = '''                if let (Err(e), true) = (self.put_code(&id, &file, code), false) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/container_sandbox.rs"
+invariant = "el que ya no esta se sustituye"
+before = '''Some(id) if self.put_code(&id, &file, code).is_ok() => id,'''
+after = '''Some(id) if self.put_code(&id, &file, code).is_ok() || true => id,'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/container_sandbox.rs"
+invariant = "lo que la base prohibe no se ejecuta"
+before = '''            Some(refusal) => Ok(refusal),
+'''
+after = '''            Some(_) => self.execute_inner(language, code),
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/container_sandbox.rs"
+invariant = "las claves no entran en el contenedor"
+before = '''sanitize_env(&sandbox.env_vars).into_iter()'''
+after = '''sandbox.env_vars.clone().into_iter()'''
+occurrences = 1

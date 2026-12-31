@@ -97,6 +97,33 @@ impl Default for SandboxConfig {
     }
 }
 
+impl SandboxConfig {
+    /// The command that runs `language`: the one configured, or the usual one.
+    pub(crate) fn interpreter_for(&self, language: &Language) -> String {
+        let lang_key = format!("{:?}", language).to_lowercase();
+        self.interpreters
+            .get(&lang_key)
+            .cloned()
+            .unwrap_or_else(|| language.interpreter().to_string())
+    }
+
+    /// The answer to code that this configuration does not let run.
+    pub(crate) fn refusal(&self, code: &str) -> Option<ExecutionResult> {
+        if !self.detect_dangerous {
+            return None;
+        }
+        let warnings = detect_dangerous_commands(code);
+        (!warnings.is_empty()).then(|| ExecutionResult {
+            stdout: String::new(),
+            stderr: format!("Execution blocked: {}", warnings.join("; ")),
+            exit_code: -1,
+            duration: Duration::ZERO,
+            timed_out: false,
+            truncated: false,
+        })
+    }
+}
+
 // ============================================================================
 // Reading a child's output while it runs
 // ============================================================================
@@ -311,12 +338,7 @@ impl CodeSandbox {
 
     /// Get the interpreter for a language, checking custom config first.
     pub fn get_interpreter(&self, language: &Language) -> String {
-        let lang_key = format!("{:?}", language).to_lowercase();
-        self.config
-            .interpreters
-            .get(&lang_key)
-            .cloned()
-            .unwrap_or_else(|| language.interpreter().to_string())
+        self.config.interpreter_for(language)
     }
 
     /// Prepare code for execution: write to temp file, return path.
@@ -352,19 +374,8 @@ impl CodeSandbox {
     /// Returns an ExecutionResult with stdout, stderr, exit code, and timing info.
     /// If dangerous command detection is enabled, returns an error result without executing.
     pub fn execute(&self, language: &Language, code: &str) -> ExecutionResult {
-        // Check for dangerous commands
-        if self.config.detect_dangerous {
-            let warnings = detect_dangerous_commands(code);
-            if !warnings.is_empty() {
-                return ExecutionResult {
-                    stdout: String::new(),
-                    stderr: format!("Execution blocked: {}", warnings.join("; ")),
-                    exit_code: -1,
-                    duration: Duration::ZERO,
-                    timed_out: false,
-                    truncated: false,
-                };
-            }
+        if let Some(refusal) = self.config.refusal(code) {
+            return refusal;
         }
 
         // Prepare code file

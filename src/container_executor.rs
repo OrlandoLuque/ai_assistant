@@ -381,6 +381,31 @@ impl From<bollard::errors::Error> for ContainerError {
 }
 
 // =============================================================================
+// Helper: output of a command
+// =============================================================================
+
+/// One output of a command. It is kept as bytes until the end, because it comes
+/// in pieces that may split a character.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+
+impl Captured {
+    fn add(&mut self, piece: &[u8], cap: usize) {
+        let room = cap.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&piece[..piece.len().min(room)]);
+        self.cut |= piece.len() > room;
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+// =============================================================================
 // Helper: generate management labels
 // =============================================================================
 
@@ -390,17 +415,15 @@ fn management_labels(
     agent_id: Option<&str>,
     extra: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let mut labels = HashMap::new();
+    // The caller's first: they must not say that a container is not ours, or
+    // that it is another session's.
+    let mut labels = extra.clone();
     labels.insert("ai.assistant.managed".to_string(), "true".to_string());
     if let Some(sid) = session_id {
         labels.insert("ai.assistant.session".to_string(), sid.to_string());
     }
     if let Some(aid) = agent_id {
         labels.insert("ai.assistant.agent".to_string(), aid.to_string());
-    }
-    // Merge user-supplied labels (user labels take precedence for non-management keys).
-    for (k, v) in extra {
-        labels.insert(k.clone(), v.clone());
     }
     labels
 }
@@ -667,55 +690,36 @@ impl ContainerExecutor {
         // === Create the container ===
         let response = self.runtime.block_on(async {
             self.docker
-                .create_container(Some(create_opts), container_config)
+                .create_container(Some(create_opts.clone()), container_config.clone())
                 .await
         });
 
         let response = match response {
             Ok(r) => r,
             Err(e) => {
-                // Check if this is an image-not-found error and auto_pull is enabled
-                let err_str = e.to_string();
-                if self.config.auto_pull && err_str.contains("No such image") {
-                    // Attempt to pull the image
-                    log::info!("Image '{}' not found locally, pulling...", image);
-                    self.pull_image(image)?;
-                    // Retry create
-                    let retry_config = BollardConfig {
-                        image: Some(image.to_string()),
-                        env: if opts.env_vars.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                opts.env_vars
-                                    .iter()
-                                    .map(|(k, v)| format!("{}={}", k, v))
-                                    .collect(),
-                            )
-                        },
-                        working_dir: opts.working_dir.clone(),
-                        entrypoint: opts.entrypoint.clone(),
-                        cmd: opts.cmd.clone(),
-                        tty: Some(false),
-                        attach_stdin: Some(false),
-                        attach_stdout: Some(true),
-                        attach_stderr: Some(true),
-                        ..Default::default()
-                    };
-                    let retry_opts = CreateContainerOptions {
-                        name: full_name.as_str(),
-                        platform: None,
-                    };
-                    self.runtime
-                        .block_on(async {
-                            self.docker
-                                .create_container(Some(retry_opts), retry_config)
-                                .await
-                        })
-                        .map_err(|e2| ContainerError::OperationFailed(e2.to_string()))?
-                } else {
-                    return Err(ContainerError::OperationFailed(err_str));
+                let missing = matches!(
+                    e,
+                    bollard::errors::Error::DockerResponseServerError {
+                        status_code: 404,
+                        ..
+                    }
+                );
+                if !missing {
+                    return Err(ContainerError::OperationFailed(e.to_string()));
                 }
+                if !self.config.auto_pull {
+                    return Err(ContainerError::ImageNotFound(format!("{image}: {e}")));
+                }
+                log::info!("Image '{}' not found locally, pulling...", image);
+                self.pull_image(image)?;
+                // The same request. Until V656 the second one was made anew and
+                // left out the limits: with an image that had to be downloaded,
+                // the container had network, no memory limit and no labels.
+                self.runtime.block_on(async {
+                    self.docker
+                        .create_container(Some(create_opts), container_config)
+                        .await
+                })?
             }
         };
 
@@ -876,13 +880,28 @@ impl ContainerExecutor {
     /// Execute a command inside a running container.
     ///
     /// Captures stdout and stderr, enforces the specified timeout. If the timeout
-    /// expires, the exec process is abandoned and `ExecResult::timed_out` is set.
+    /// expires, `ExecResult::timed_out` is set and nobody waits for the process,
+    /// **which goes on running** in the container: [`remove`](Self::remove) the
+    /// container to stop it.
     pub fn exec(
         &self,
         container_id: &str,
         cmd: &[&str],
         timeout: Duration,
     ) -> Result<ExecResult, ContainerError> {
+        let (result, _) = self.exec_up_to(container_id, cmd, timeout, usize::MAX)?;
+        Ok(result)
+    }
+
+    /// [`exec`](Self::exec) keeping the first `cap` bytes of each output, and
+    /// whether that cut stdout and stderr.
+    pub(crate) fn exec_up_to(
+        &self,
+        container_id: &str,
+        cmd: &[&str],
+        timeout: Duration,
+        cap: usize,
+    ) -> Result<(ExecResult, (bool, bool)), ContainerError> {
         let start = Instant::now();
 
         let exec_config = CreateExecOptions {
@@ -894,7 +913,7 @@ impl ContainerExecutor {
             ..Default::default()
         };
 
-        let result = self.runtime.block_on(async {
+        self.runtime.block_on(async {
             // Create exec instance
             let exec = self
                 .docker
@@ -909,8 +928,8 @@ impl ContainerExecutor {
                 .await
                 .map_err(|e| ContainerError::OperationFailed(e.to_string()))?;
 
-            let mut stdout = String::new();
-            let mut stderr = String::new();
+            let mut stdout = Captured::default();
+            let mut stderr = Captured::default();
 
             match start_result {
                 StartExecResults::Attached { mut output, .. } => {
@@ -919,10 +938,10 @@ impl ContainerExecutor {
                         while let Some(chunk) = output.next().await {
                             match chunk {
                                 Ok(LogOutput::StdOut { message }) => {
-                                    stdout.push_str(&String::from_utf8_lossy(&message));
+                                    stdout.add(&message, cap);
                                 }
                                 Ok(LogOutput::StdErr { message }) => {
-                                    stderr.push_str(&String::from_utf8_lossy(&message));
+                                    stderr.add(&message, cap);
                                 }
                                 Ok(_) => {}
                                 Err(e) => {
@@ -939,13 +958,15 @@ impl ContainerExecutor {
                         Ok(Err(e)) => return Err(e),
                         Err(_) => {
                             // Timeout
-                            return Ok(ExecResult {
-                                stdout,
-                                stderr,
+                            let cut = (stdout.cut, stderr.cut);
+                            let result = ExecResult {
+                                stdout: stdout.text(),
+                                stderr: stderr.text(),
                                 exit_code: -1,
                                 duration: start.elapsed(),
                                 timed_out: true,
-                            });
+                            };
+                            return Ok((result, cut));
                         }
                     }
                 }
@@ -965,16 +986,16 @@ impl ContainerExecutor {
 
             let exit_code = inspect.exit_code.unwrap_or(-1);
 
-            Ok(ExecResult {
-                stdout,
-                stderr,
+            let cut = (stdout.cut, stderr.cut);
+            let result = ExecResult {
+                stdout: stdout.text(),
+                stderr: stderr.text(),
                 exit_code,
                 duration: start.elapsed(),
                 timed_out: false,
-            })
-        });
-
-        result
+            };
+            Ok((result, cut))
+        })
     }
 
     // =========================================================================
@@ -1034,12 +1055,23 @@ impl ContainerExecutor {
         src: &std::path::Path,
         dest: &str,
     ) -> Result<(), ContainerError> {
-        // Read the source file
         let file_data = std::fs::read(src)?;
         let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        self.put_file(container_id, dest, file_name, &file_data)?;
+        log::debug!("Copied {} -> {}:{}", src.display(), container_id, dest);
+        Ok(())
+    }
 
-        // Build a tar archive in memory
-        let tar_bytes = build_tar_archive(file_name, &file_data)?;
+    /// Write `data` as the file `file_name` of the directory `dest`, which has
+    /// to exist in the container.
+    pub(crate) fn put_file(
+        &self,
+        container_id: &str,
+        dest: &str,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<(), ContainerError> {
+        let tar_bytes = build_tar_archive(file_name, data)?;
 
         let upload_opts = UploadToContainerOptions {
             path: dest.to_string(),
@@ -1052,10 +1084,7 @@ impl ContainerExecutor {
                     .upload_to_container(container_id, Some(upload_opts), tar_bytes.into())
                     .await
             })
-            .map_err(|e| ContainerError::OperationFailed(e.to_string()))?;
-
-        log::debug!("Copied {} -> {}:{}", src.display(), container_id, dest);
-        Ok(())
+            .map_err(|e| ContainerError::OperationFailed(e.to_string()))
     }
 
     /// Copy a file from a container to the host filesystem.
@@ -1190,8 +1219,13 @@ fn build_tar_archive(file_name: &str, data: &[u8]) -> Result<Vec<u8>, ContainerE
 
     // File name (0..100)
     let name_bytes = file_name.as_bytes();
-    let name_len = name_bytes.len().min(99);
-    header[..name_len].copy_from_slice(&name_bytes[..name_len]);
+    if name_bytes.is_empty() || name_bytes.len() > 100 {
+        // It would arrive under another name.
+        return Err(ContainerError::OperationFailed(format!(
+            "'{file_name}' cannot be copied: the name must have 1 to 100 bytes"
+        )));
+    }
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
 
     // File mode (100..108) - "0000644\0"
     header[100..108].copy_from_slice(b"0000644\0");
@@ -1204,6 +1238,11 @@ fn build_tar_archive(file_name: &str, data: &[u8]) -> Result<Vec<u8>, ContainerE
 
     // File size in octal (124..136)
     let size_str = format!("{:011o}\0", data.len());
+    if size_str.len() != 12 {
+        return Err(ContainerError::OperationFailed(format!(
+            "'{file_name}' cannot be copied: it has 8 GB or more"
+        )));
+    }
     header[124..136].copy_from_slice(size_str.as_bytes());
 
     // Modification time (136..148) - current time in octal
@@ -1241,34 +1280,37 @@ fn build_tar_archive(file_name: &str, data: &[u8]) -> Result<Vec<u8>, ContainerE
     Ok(archive)
 }
 
-/// Extract the first file's contents from a tar archive.
+/// The contents of the first file of a tar archive. What only describes the
+/// next entry is skipped; a directory or a link in its place is an error.
 fn extract_first_from_tar(tar_data: &[u8]) -> Result<Vec<u8>, ContainerError> {
-    if tar_data.len() < 512 {
-        return Err(ContainerError::OperationFailed(
-            "Tar archive too small".to_string(),
-        ));
+    let failed = |why: &str| ContainerError::OperationFailed(why.to_string());
+    let mut rest = tar_data;
+    loop {
+        let header = rest
+            .get(..512)
+            .ok_or_else(|| failed("Tar archive too small"))?;
+        if header[0] == 0 {
+            return Err(failed("Tar archive without a file"));
+        }
+
+        // Size field is at offset 124, 12 bytes, octal, null-terminated
+        let size = std::str::from_utf8(&header[124..136])
+            .ok()
+            .and_then(|s| usize::from_str_radix(s.trim_matches('\0').trim(), 8).ok())
+            .ok_or_else(|| failed("Invalid file size in tar"))?;
+        let after = &rest[512..];
+        let data = after
+            .get(..size)
+            .ok_or_else(|| failed("Tar archive truncated"))?;
+        match header[156] {
+            b'0' | 0 => return Ok(data.to_vec()),
+            // Long names and attributes of the entry that follows.
+            b'x' | b'g' | b'L' | b'K' => {}
+            b'5' => return Err(failed("That is a directory, and not a file")),
+            _ => return Err(failed("That is a link or a device, and not a file")),
+        }
+        rest = after.get(size.div_ceil(512) * 512..).unwrap_or(&[]);
     }
-
-    // Parse header to get file size
-    let header = &tar_data[..512];
-
-    // Size field is at offset 124, 12 bytes, octal, null-terminated
-    let size_field = &header[124..136];
-    let size_str = std::str::from_utf8(size_field)
-        .map_err(|_| ContainerError::OperationFailed("Invalid tar header".to_string()))?
-        .trim_matches('\0')
-        .trim();
-
-    let file_size = usize::from_str_radix(size_str, 8)
-        .map_err(|_| ContainerError::OperationFailed("Invalid file size in tar".to_string()))?;
-
-    if tar_data.len() < 512 + file_size {
-        return Err(ContainerError::OperationFailed(
-            "Tar archive truncated".to_string(),
-        ));
-    }
-
-    Ok(tar_data[512..512 + file_size].to_vec())
 }
 
 // =============================================================================
@@ -1722,6 +1764,85 @@ mod tests {
     }
 
     #[test]
+    fn labels_of_the_caller_do_not_replace_ours() {
+        let extra = [
+            ("ai.assistant.managed", "false"),
+            ("ai.assistant.session", "another"),
+        ];
+        let extra = extra.map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let labels = management_labels(Some("s1"), None, &extra);
+        assert_eq!(labels["ai.assistant.managed"], "true");
+        assert_eq!(labels["ai.assistant.session"], "s1");
+    }
+
+    /// An executor of a Docker that answers what is queued in the server.
+    fn over(server: &crate::http_client::MockHttpServer) -> ContainerExecutor {
+        let config = ContainerConfig::default().with_docker_host(Some(server.url()));
+        ContainerExecutor::new(config).unwrap()
+    }
+
+    #[test]
+    fn a_container_whose_image_had_to_be_pulled_has_its_limits_too() {
+        let server = crate::http_client::MockHttpServer::start();
+        server.enqueue_json(404, serde_json::json!({"message": "No such image: x"}));
+        server.enqueue_json(200, serde_json::json!({"status": "done"}));
+        server.enqueue_json(201, serde_json::json!({"Id": "abc", "Warnings": []}));
+        let mut executor = over(&server);
+        let opts = CreateOptions::default()
+            .with_session_id(Some("s1".into()))
+            .with_env_vars(vec![("A".into(), "1".into())])
+            .with_ports(vec![(8080, 80)]);
+        assert_eq!(executor.create("x", "n", opts).unwrap(), "abc");
+
+        let asked = server.requests();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        assert!(asked[1].1.contains("/images/create"), "{asked:?}");
+        let parsed = |i: usize| -> serde_json::Value {
+            serde_json::from_str(&asked[i].2).expect("a JSON body")
+        };
+        let second = parsed(2);
+        assert_eq!(second, parsed(0));
+        assert_eq!(second["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(second["HostConfig"]["Memory"], 512 * 1024 * 1024);
+        assert_eq!(second["Labels"]["ai.assistant.session"], "s1");
+        assert!(second["HostConfig"]["PortBindings"]["80/tcp"].is_array());
+    }
+
+    #[test]
+    fn only_a_missing_image_is_pulled() {
+        let server = crate::http_client::MockHttpServer::start();
+        server.enqueue_json(409, serde_json::json!({"message": "name in use"}));
+        let mut executor = over(&server);
+        let error = executor.create("x", "n", CreateOptions::default());
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("name in use"), "{error}");
+        assert_eq!(server.request_count(), 1);
+
+        server.enqueue_json(404, serde_json::json!({"message": "No such image: x"}));
+        executor.config.auto_pull = false;
+        let error = executor.create("x", "n", CreateOptions::default());
+        assert!(
+            matches!(error, Err(ContainerError::ImageNotFound(_))),
+            "{error:?}"
+        );
+        assert_eq!(server.request_count(), 2);
+    }
+
+    #[test]
+    fn output_is_cut_by_bytes_and_joined_before_it_is_read() {
+        let mut out = Captured::default();
+        let text = "a\u{f1}o".as_bytes();
+        out.add(&text[..2], 100);
+        out.add(&text[2..], 100);
+        assert_eq!((out.text().as_str(), out.cut), ("a\u{f1}o", false));
+        let mut out = Captured::default();
+        out.add(text, 2);
+        assert_eq!((out.text().as_str(), out.cut), ("a\u{fffd}", true));
+        out.add(b"more", 2);
+        assert_eq!(out.bytes.len(), 2);
+    }
+
+    #[test]
     fn test_labels_with_extra() {
         let mut extra = HashMap::new();
         extra.insert("custom.key".to_string(), "custom.value".to_string());
@@ -1928,6 +2049,31 @@ mod tests {
 
         let extracted = extract_first_from_tar(&archive).unwrap();
         assert!(extracted.is_empty());
+    }
+
+    #[test]
+    fn a_name_that_does_not_fit_is_an_error_and_not_another_name() {
+        assert!(build_tar_archive(&"n".repeat(100), b"x").is_ok());
+        assert!(build_tar_archive(&"n".repeat(101), b"x").is_err());
+        assert!(build_tar_archive("", b"x").is_err());
+    }
+
+    #[test]
+    fn what_is_not_a_file_is_not_read_as_one() {
+        let entry = |kind: u8, data: &[u8]| {
+            let mut tar = build_tar_archive("n", data).unwrap();
+            tar[156] = kind;
+            tar.truncate(tar.len() - 1024);
+            tar
+        };
+        // A long name comes as an entry of its own before the file.
+        let described = [entry(b'x', b"30 path=long"), entry(b'0', b"content")].concat();
+        assert_eq!(extract_first_from_tar(&described).unwrap(), b"content");
+        let folder = extract_first_from_tar(&entry(b'5', b"")).unwrap_err();
+        assert!(folder.to_string().contains("directory"), "{folder}");
+        assert!(extract_first_from_tar(&entry(b'2', b"")).is_err());
+        assert!(extract_first_from_tar(&[0; 1024]).is_err());
+        assert!(extract_first_from_tar(&entry(b'0', b"content")[..515]).is_err());
     }
 
     #[test]

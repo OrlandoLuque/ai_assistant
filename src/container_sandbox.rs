@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::code_sandbox::{CodeSandbox, ExecutionResult, Language, SandboxConfig};
+use crate::code_sandbox::{sanitize_env, CodeSandbox, ExecutionResult, Language, SandboxConfig};
 use crate::container_executor::{
     ContainerConfig, ContainerError, ContainerExecutor, CreateOptions,
 };
@@ -45,11 +45,14 @@ fn language_key(lang: &Language) -> String {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ContainerSandboxConfig {
-    /// Base sandbox config (timeout, output limits, etc.)
+    /// Base sandbox config (timeout, output limits, etc.). `work_dir` is a
+    /// directory of the container, and `env_vars` go through the same filter
+    /// of secrets as in [`CodeSandbox`].
     pub sandbox_config: SandboxConfig,
     /// Docker images per language (keyed by language debug name, lowercase)
     pub images: HashMap<String, String>,
-    /// Reuse containers across executions (faster but less isolated)
+    /// Reuse containers across executions (faster but less isolated). One whose
+    /// code ran out of time is not reused, because that code goes on running.
     pub reuse_containers: bool,
     /// Shared folder for input/output files
     pub shared_folder_path: Option<std::path::PathBuf>,
@@ -118,11 +121,20 @@ impl fmt::Debug for ContainerSandbox {
 impl ContainerSandbox {
     /// Create a new ContainerSandbox.
     pub fn new(config: ContainerSandboxConfig) -> Result<Self, ContainerError> {
-        let mut executor = ContainerExecutor::new(ContainerConfig::default())?;
-        let shared_folder = config
-            .shared_folder_path
-            .as_ref()
-            .and_then(|p| SharedFolder::new(p).ok());
+        Self::with_executor(ContainerExecutor::new(ContainerConfig::default())?, config)
+    }
+
+    fn with_executor(
+        mut executor: ContainerExecutor,
+        config: ContainerSandboxConfig,
+    ) -> Result<Self, ContainerError> {
+        let shared_folder =
+            match &config.shared_folder_path {
+                Some(path) => Some(SharedFolder::new(path).map_err(|e| {
+                    ContainerError::IoError(std::io::Error::other(format!("{e:#}")))
+                })?),
+                None => None,
+            };
         if let Some(ref folder) = shared_folder {
             // The caller named this folder to share it; nothing else is mounted.
             executor.allow_bind_mount(folder.host_path());
@@ -138,6 +150,9 @@ impl ContainerSandbox {
     /// Execute code in a Docker container.
     /// Returns the same ExecutionResult as CodeSandbox for compatibility.
     pub fn execute(&mut self, language: &Language, code: &str) -> ExecutionResult {
+        if let Some(refusal) = self.config.sandbox_config.refusal(code) {
+            return refusal;
+        }
         match self.execute_inner(language, code) {
             Ok(result) => result,
             Err(e) => ExecutionResult {
@@ -164,71 +179,71 @@ impl ContainerSandbox {
             .cloned()
             .unwrap_or_else(|| "ubuntu:24.04".into());
 
-        let container_id = if self.config.reuse_containers {
-            if let Some(id) = self.warm_containers.get(&key) {
-                id.clone()
-            } else {
+        let file = format!("sandbox_code.{}", language.extension());
+        // Taken out of the ready ones: it goes back if it ends up well.
+        let ready = self.warm_containers.remove(&key);
+        let container_id = match ready {
+            Some(id) if self.put_code(&id, &file, code).is_ok() => id,
+            // There was none, or it is no longer there: they last an hour.
+            gone => {
+                if let Some(id) = gone {
+                    self.discard(&id);
+                }
                 let id = self.create_sandbox_container(language, &image)?;
-                self.warm_containers.insert(key.clone(), id.clone());
+                if let Err(e) = self.put_code(&id, &file, code) {
+                    self.discard(&id);
+                    return Err(e);
+                }
                 id
             }
-        } else {
-            self.create_sandbox_container(language, &image)?
         };
 
-        // Write code to a temp file inside the container via exec
-        let ext = language.extension();
-        let filename = format!("/tmp/sandbox_code.{}", ext);
-
-        // Write code to the container safely by hex-encoding to avoid shell injection.
-        // The hex string contains only [0-9a-f] characters, making it impossible to
-        // break out of the shell command.
-        let hex: String = code
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect();
-        let write_cmd = format!("printf '%s' '{}' | xxd -r -p > {}", hex, filename);
-        let _ = self.executor.exec(
+        let sandbox = &self.config.sandbox_config;
+        let interpreter = sandbox.interpreter_for(language);
+        let path = format!("/tmp/{file}");
+        let ran = self.executor.exec_up_to(
             &container_id,
-            &["sh", "-c", &write_cmd],
-            Duration::from_secs(5),
-        )?;
+            &[&interpreter, &path],
+            sandbox.timeout,
+            sandbox.max_output_bytes,
+        );
+        let capture_stderr = sandbox.capture_stderr;
 
-        // Execute the code
-        let interpreter = language.interpreter();
-        let result = self.executor.exec(
-            &container_id,
-            &[interpreter, &filename],
-            self.config.sandbox_config.timeout,
-        )?;
-
-        let mut stdout = result.stdout;
-        let mut truncated = false;
-        if stdout.len() > self.config.sandbox_config.max_output_bytes {
-            stdout.truncate(self.config.sandbox_config.max_output_bytes);
-            truncated = true;
+        let reusable = matches!(&ran, Ok((result, _)) if !result.timed_out);
+        if self.config.reuse_containers && reusable {
+            self.warm_containers.insert(key, container_id);
+        } else {
+            self.discard(&container_id);
         }
 
-        let mut stderr = result.stderr;
-        if stderr.len() > self.config.sandbox_config.max_output_bytes {
-            stderr.truncate(self.config.sandbox_config.max_output_bytes);
-        }
-
-        // Cleanup if not reusing
-        if !self.config.reuse_containers {
-            let _ = self.executor.stop(&container_id, 5);
-            let _ = self.executor.remove(&container_id, true);
-        }
-
+        let (result, (out_cut, err_cut)) = ran?;
         Ok(ExecutionResult {
-            stdout,
-            stderr,
+            stdout: result.stdout,
+            stderr: if capture_stderr {
+                result.stderr
+            } else {
+                String::new()
+            },
             exit_code: result.exit_code as i32,
             duration: result.duration,
             timed_out: result.timed_out,
-            truncated,
+            truncated: out_cut || (capture_stderr && err_cut),
         })
+    }
+
+    /// Leaves the code in the container, by Docker's own copy. Until V656 it was
+    /// `xxd` inside the container, which the default images do not have: an
+    /// empty file was run, and that ends well.
+    fn put_code(&self, container_id: &str, file: &str, code: &str) -> Result<(), ContainerError> {
+        self.executor
+            .put_file(container_id, "/tmp", file, code.as_bytes())
+    }
+
+    /// Kills and removes a container, with whatever runs in it.
+    fn discard(&mut self, container_id: &str) {
+        if let Err(e) = self.executor.remove(container_id, true) {
+            log::warn!("The sandbox container {container_id} was not removed: {e}");
+        }
     }
 
     fn create_sandbox_container(
@@ -260,8 +275,18 @@ impl ContainerSandbox {
         // Keep container running with a sleep command
         opts.cmd = Some(vec!["sleep".into(), "3600".into()]);
 
+        let sandbox = &self.config.sandbox_config;
+        opts.env_vars = sanitize_env(&sandbox.env_vars).into_iter().collect();
+        opts.working_dir = sandbox
+            .work_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned());
+
         let id = self.executor.create(image, &name, opts)?;
-        self.executor.start(&id)?;
+        if let Err(e) = self.executor.start(&id) {
+            self.discard(&id);
+            return Err(e);
+        }
         Ok(id)
     }
 
@@ -277,9 +302,8 @@ impl ContainerSandbox {
 
     /// Clean up all warm containers.
     pub fn cleanup(&mut self) {
-        for (_, id) in self.warm_containers.drain() {
-            let _ = self.executor.stop(&id, 5);
-            let _ = self.executor.remove(&id, true);
+        for (_, id) in std::mem::take(&mut self.warm_containers) {
+            self.discard(&id);
         }
     }
 }
@@ -320,18 +344,24 @@ impl ExecutionBackend {
     }
 
     /// Auto-detect with custom configs.
+    ///
+    /// The fallback does not isolate anything, and it is logged as a warning:
+    /// [`is_container`](Self::is_container) tells them apart, and
+    /// [`container`](Self::container) does not fall back.
     pub fn auto_with_config(
         container_config: ContainerSandboxConfig,
         process_config: SandboxConfig,
     ) -> Self {
-        if ContainerExecutor::is_docker_available() {
+        let why = if ContainerExecutor::is_docker_available() {
             match ContainerSandbox::new(container_config) {
-                Ok(sandbox) => ExecutionBackend::Container(Box::new(sandbox)),
-                Err(_) => ExecutionBackend::Process(CodeSandbox::with_config(process_config)),
+                Ok(sandbox) => return ExecutionBackend::Container(Box::new(sandbox)),
+                Err(e) => e.to_string(),
             }
         } else {
-            ExecutionBackend::Process(CodeSandbox::with_config(process_config))
-        }
+            "Docker does not answer".to_string()
+        };
+        log::warn!("Code will run WITHOUT isolation, in a process of this machine: {why}");
+        ExecutionBackend::Process(CodeSandbox::with_config(process_config))
     }
 
     /// Force container backend.
@@ -377,8 +407,8 @@ impl ExecutionBackend {
 // Container name format helper (exposed for testing)
 // ============================================================================
 
-/// Build a sandbox container name from a language and timestamp.
-/// Format: `ai_sandbox_{abbrev}_{timestamp_ms}`
+/// Build a sandbox container name that no other one of this process has.
+/// Format: `ai_sandbox_{abbrev}_{pid}_{nanoseconds}_{count}`
 pub fn sandbox_container_name(language: &Language) -> String {
     let lang_abbrev = match language {
         Language::Python => "py",
@@ -733,6 +763,146 @@ impl SandboxSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::MockHttpServer;
+
+    /// A sandbox of a Docker that answers what is queued in the server.
+    fn over(server: &MockHttpServer, config: ContainerSandboxConfig) -> ContainerSandbox {
+        let docker = ContainerConfig::default().with_docker_host(Some(server.url()));
+        ContainerSandbox::with_executor(ContainerExecutor::new(docker).unwrap(), config).unwrap()
+    }
+
+    fn created(server: &MockHttpServer, id: &str) {
+        server.enqueue_json(201, serde_json::json!({"Id": id, "Warnings": []}));
+        server.enqueue_text(204, "");
+    }
+
+    fn failure(server: &MockHttpServer) {
+        server.enqueue_json(500, serde_json::json!({"message": "it broke"}));
+    }
+
+    /// What was asked of Docker, without the version and the options.
+    fn asked(server: &MockHttpServer) -> Vec<String> {
+        let short = |path: &str| {
+            let path = path.split('?').next().unwrap_or_default();
+            path[path.find("/containers").unwrap_or(0)..].to_string()
+        };
+        let requests = server.requests();
+        let said = requests
+            .iter()
+            .map(|(method, path, _)| format!("{method} {}", short(path)));
+        said.collect()
+    }
+
+    #[test]
+    fn code_that_did_not_arrive_is_not_run_and_the_container_goes() {
+        let server = MockHttpServer::start();
+        created(&server, "one");
+        failure(&server);
+        server.enqueue_text(204, "");
+        let mut sandbox = over(&server, ContainerSandboxConfig::default());
+        let result = sandbox.execute(&Language::Python, "print('hello')");
+        assert!(!result.success());
+        assert!(result.stderr.contains("it broke"), "{}", result.stderr);
+        assert_eq!(
+            asked(&server),
+            [
+                "POST /containers/create",
+                "POST /containers/one/start",
+                "PUT /containers/one/archive",
+                "DELETE /containers/one",
+            ]
+        );
+        let (_, path, body) = &server.requests()[2];
+        assert!(path.contains("tmp"), "{path}");
+        assert!(body.contains("sandbox_code.py") && body.contains("print('hello')"));
+    }
+
+    #[test]
+    fn a_ready_container_that_is_gone_is_replaced() {
+        let server = MockHttpServer::start();
+        failure(&server); // The copy to the one that was ready
+        server.enqueue_text(204, "");
+        created(&server, "new");
+        server.enqueue_text(200, "");
+        failure(&server); // The run
+        server.enqueue_text(204, "");
+        let mut sandbox = over(&server, ContainerSandboxConfig::default());
+        sandbox
+            .warm_containers
+            .insert("python".into(), "old".into());
+        let result = sandbox.execute(&Language::Python, "print(1)");
+        assert!(result.stderr.contains("it broke"), "{}", result.stderr);
+        assert_eq!(
+            asked(&server),
+            [
+                "PUT /containers/old/archive",
+                "DELETE /containers/old",
+                "POST /containers/create",
+                "POST /containers/new/start",
+                "PUT /containers/new/archive",
+                "POST /containers/new/exec",
+                "DELETE /containers/new",
+            ]
+        );
+        assert!(sandbox.warm_containers.is_empty());
+    }
+
+    #[test]
+    fn a_container_that_does_not_start_is_not_left_behind() {
+        let server = MockHttpServer::start();
+        server.enqueue_json(201, serde_json::json!({"Id": "one", "Warnings": []}));
+        failure(&server);
+        server.enqueue_text(204, "");
+        let mut sandbox = over(&server, ContainerSandboxConfig::default());
+        assert!(!sandbox.execute(&Language::Bash, "true").success());
+        assert_eq!(asked(&server)[2], "DELETE /containers/one");
+    }
+
+    #[test]
+    fn the_base_configuration_reaches_the_container() {
+        let server = MockHttpServer::start();
+        created(&server, "one");
+        server.enqueue_text(200, "");
+        failure(&server);
+        server.enqueue_text(204, "");
+        let vars = [("MODE", "test"), ("OPENAI_API_KEY", "s3cret")];
+        let vars = vars.map(|(k, v)| (k.to_string(), v.to_string()));
+        let base = SandboxConfig::default()
+            .with_env_vars(vars.into())
+            .with_work_dir(Some("/srv".into()))
+            .with_interpreters([("python".to_string(), "pypy3".to_string())].into());
+        let config = ContainerSandboxConfig::default().with_sandbox_config(base);
+        let mut sandbox = over(&server, config);
+
+        let refused = sandbox.execute(&Language::Bash, "rm -rf / --no-preserve-root");
+        assert!(refused.stderr.contains("blocked"), "{}", refused.stderr);
+        assert_eq!(server.request_count(), 0);
+
+        sandbox.execute(&Language::Python, "print(1)");
+        let requests = server.requests();
+        let body = |i: usize| -> serde_json::Value {
+            serde_json::from_str(&requests[i].2).expect("a JSON body")
+        };
+        assert_eq!(body(0)["Env"], serde_json::json!(["MODE=test"]));
+        assert_eq!(body(0)["WorkingDir"], "/srv");
+        let run = serde_json::json!(["pypy3", "/tmp/sandbox_code.py"]);
+        assert_eq!(body(3)["Cmd"], run);
+    }
+
+    #[test]
+    fn a_shared_folder_that_cannot_be_made_is_an_error() {
+        let file = std::env::temp_dir().join(format!(
+            "ai_shared_{}",
+            crate::unique_name::tag_at(crate::unique_name::now_nanos())
+        ));
+        std::fs::write(&file, "a file").unwrap();
+        let config =
+            ContainerSandboxConfig::default().with_shared_folder_path(Some(file.join("inside")));
+        let docker = ContainerConfig::default().with_docker_host(Some("127.0.0.1:1".into()));
+        let made = ContainerSandbox::with_executor(ContainerExecutor::new(docker).unwrap(), config);
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(made, Err(ContainerError::IoError(_))));
+    }
 
     // -- ContainerSandboxConfig tests --
 
@@ -936,9 +1106,8 @@ mod tests {
         let name_sh = sandbox_container_name(&Language::Bash);
         assert!(name_sh.starts_with("ai_sandbox_sh_"));
 
-        // Verify the suffix is a number (timestamp)
-        let suffix = name_py.strip_prefix("ai_sandbox_py_").unwrap();
-        assert!(suffix.parse::<u128>().is_ok());
+        // Two made in the same instant are two names
+        assert_ne!(name_py, sandbox_container_name(&Language::Python));
     }
 
     // -- Process backend execution --

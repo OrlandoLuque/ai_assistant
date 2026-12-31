@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v540 (2026-12-31) - V656: un contenedor cuya imagen habia que descargar arrancaba sin limites (0.2.623)
+
+Se volvia a crear con la configuracion por defecto: sin memoria maxima y con red.
+
+### Que cambia
+
+- Se crea con la suya. El codigo llega entero o es un error, y un contenedor que no arranca no se queda ahi.
+
+### Lo que NO es
+
+Contra un doble del API de Docker: aqui no hay Docker.
+
+**Verificacion:** 10 mutaciones (`container_isolation`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v539 (2026-12-31) - V655: un limite de peticiones dejaba de limitar pasado el primer minuto (0.2.622)
 
 El de varios nodos y el de Redis contaban desde el principio o no volvian a contar.

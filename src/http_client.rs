@@ -1347,6 +1347,11 @@ impl MockHttpServer {
     pub fn request_count(&self) -> usize {
         self.requests.lock().unwrap().len()
     }
+
+    /// Every request received, in order: (method, path, body).
+    pub fn requests(&self) -> Vec<(String, String, String)> {
+        self.requests.lock().unwrap().clone()
+    }
 }
 
 // ============================================================================
