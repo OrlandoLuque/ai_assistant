@@ -127,10 +127,13 @@ impl EmbeddingProvider for LocalTfIdfEmbedding {
 // ============================================================================
 
 /// Embedding provider using the Ollama `/api/embed` endpoint.
+///
+/// `dimensions` is what the model is known to give, or 768 for one that is not
+/// known, until its first answer: from then on, what it gave.
 pub struct OllamaEmbeddings {
     base_url: String,
     model: String,
-    dimensions: usize,
+    dimensions: std::sync::atomic::AtomicUsize,
     client: Arc<dyn HttpClient>,
 }
 
@@ -138,7 +141,7 @@ impl OllamaEmbeddings {
     /// Create a new Ollama embedding provider.
     pub fn new(base_url: &str, model: &str) -> Self {
         // Infer dimensions based on known models, default to 768
-        let dimensions = match model {
+        let dimensions = match model.split(':').next().unwrap_or(model) {
             "nomic-embed-text" => 768,
             "mxbai-embed-large" => 1024,
             "all-minilm" => 384,
@@ -147,7 +150,7 @@ impl OllamaEmbeddings {
         Self {
             base_url: base_url.to_string(),
             model: model.to_string(),
-            dimensions,
+            dimensions: dimensions.into(),
             client: Arc::new(UreqClient),
         }
     }
@@ -157,7 +160,7 @@ impl OllamaEmbeddings {
         Self {
             base_url: "http://localhost:11434".to_string(),
             model: "nomic-embed-text".to_string(),
-            dimensions: 768,
+            dimensions: 768.into(),
             client: Arc::new(UreqClient),
         }
     }
@@ -185,7 +188,7 @@ impl EmbeddingProvider for OllamaEmbeddings {
     }
 
     fn dimensions(&self) -> usize {
-        self.dimensions
+        self.dimensions.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn max_tokens(&self) -> usize {
@@ -207,7 +210,12 @@ impl EmbeddingProvider for OllamaEmbeddings {
             .get("embeddings")
             .and_then(|e| e.as_array())
             .ok_or_else(|| anyhow::anyhow!("Ollama response missing 'embeddings' field"))?;
-        vectors(embeddings.iter(), texts.len(), "Ollama")
+        let found = vectors(embeddings.iter(), texts.len(), "Ollama")?;
+        if let Some(first) = found.first() {
+            let given = std::sync::atomic::Ordering::Relaxed;
+            self.dimensions.store(first.len(), given);
+        }
+        Ok(found)
     }
 }
 
@@ -571,6 +579,17 @@ mod tests {
         let hf = HuggingFaceEmbeddings::default_model("k").with_http_client(served);
         let texts = ["a", "b"];
         [ollama.embed(&texts), openai.embed(&texts), hf.embed(&texts)]
+    }
+
+    #[test]
+    fn the_dimensions_are_those_of_the_answer() {
+        let served = Arc::new(CannedHttpClient::new(200, r#"{"embeddings":[[1,2,3]]}"#));
+        let unknown = OllamaEmbeddings::new("http://o.test", "mine").with_http_client(served);
+        assert_eq!(unknown.dimensions(), 768);
+        unknown.embed(&["a"]).unwrap();
+        assert_eq!(unknown.dimensions(), 3);
+        let tagged = OllamaEmbeddings::new("http://o.test", "mxbai-embed-large:latest");
+        assert_eq!(tagged.dimensions(), 1024);
     }
 
     #[test]

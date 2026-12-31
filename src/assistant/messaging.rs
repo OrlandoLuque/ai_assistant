@@ -41,14 +41,23 @@ impl AiAssistant {
     /// one place.
     ///
     /// [`build_default_provider`]: Self::build_default_provider
+    #[cfg(any(feature = "constrained-decoding", feature = "hitl"))]
     pub(crate) fn resolve_provider(&self) -> std::sync::Arc<dyn crate::llm_provider::LlmProvider> {
         self.resolve_provider_for(&self.config)
     }
 
+    /// A whole answer, apart from what the model wrote while it thought.
+    fn without_thinking(&self, text: &str) -> crate::adaptive_thinking::ThinkingParseResult {
+        let strip = self.adaptive_thinking.strip_thinking_from_response;
+        let mut parser = ThinkingTagParser::new(strip);
+        parser.process_chunk(text);
+        parser.finalize();
+        parser.result()
+    }
+
     /// Like [`resolve_provider`](Self::resolve_provider) but builds the default
-    /// chain from an explicit `base` config. Used by the `*_with_notes` streaming
-    /// paths, whose config is adjusted by adaptive thinking rather than being
-    /// `self.config`.
+    /// chain from an explicit `base` config. Used where adaptive
+    /// thinking has adjusted the config, which is then not `self.config`.
     pub(crate) fn resolve_provider_for(
         &self,
         base: &crate::config::AiConfig,
@@ -277,8 +286,9 @@ impl AiAssistant {
 
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
+        let (system_prompt, config) = self.apply_adaptive_thinking(&user_message, system_prompt);
 
-        if let Err(e) = self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt) {
+        if let Err(e) = self.hold_to_budget(&config, &conversation, &system_prompt) {
             let _ = tx.send(AiResponse::Error(e.to_string()));
             return;
         }
@@ -286,7 +296,7 @@ impl AiAssistant {
         // Hexagonal port (F5): the resolved provider is either the injected custom
         // one or the default config-dispatch fallback chain (which records the
         // winning provider through `ProviderFallback::record_winner`).
-        let provider = self.resolve_provider();
+        let provider = self.resolve_provider_for(&config);
 
         thread::spawn(move || {
             if let Err(e) = provider.generate_streaming(&conversation, &system_prompt, &tx) {
@@ -677,6 +687,7 @@ impl AiAssistant {
 
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
+        let (system_prompt, config) = self.apply_adaptive_thinking(&user_message, system_prompt);
 
         // In FreshContext mode, only send the current message
         let fresh_conv: Vec<ChatMessage>;
@@ -693,15 +704,24 @@ impl AiAssistant {
         };
 
         let conversation = conversation.to_vec();
-        self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
+        self.hold_to_budget(&config, &conversation, &system_prompt)?;
 
         // Route generation through the resolved provider (F5): an injected custom
         // provider if present, otherwise the config-dispatch fallback chain, which
         // records the winning provider's display name through `ProviderFallback`.
         let response = self
-            .resolve_provider()
+            .resolve_provider_for(&config)
             .generate(&conversation, &system_prompt)?;
         self.settle_cost(&response);
+        let response = match self.thinking_parser.take() {
+            Some(_) => {
+                let parsed = self.without_thinking(&response);
+                let visible = parsed.visible_response.clone();
+                self.last_thinking_result = Some(parsed);
+                visible
+            }
+            None => response,
+        };
 
         self.conversation.push(ChatMessage::assistant(&response));
         self.extract_preferences_from_response(&response);
@@ -828,8 +848,9 @@ impl AiAssistant {
 
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
+        let (system_prompt, config) = self.apply_adaptive_thinking(user_message, system_prompt);
 
-        if let Err(e) = self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt) {
+        if let Err(e) = self.hold_to_budget(&config, &conversation, &system_prompt) {
             let _ = tx.send(AiResponse::Error(e.to_string()));
             return cancel_token;
         }
@@ -837,7 +858,7 @@ impl AiAssistant {
         let token = cancel_token.clone();
         // Hexagonal port (F5): the resolved provider (injected or the default
         // config-dispatch fallback chain) drives cancellable streaming.
-        let provider = self.resolve_provider();
+        let provider = self.resolve_provider_for(&config);
 
         thread::spawn(move || {
             if let Err(e) =
@@ -1015,12 +1036,7 @@ impl AiAssistant {
                             if self.thinking_parser.is_some() {
                                 // From the start: `text` is the whole answer, and the
                                 // parser of the chunks has already read most of it.
-                                let mut parser = ThinkingTagParser::new(
-                                    self.adaptive_thinking.strip_thinking_from_response,
-                                );
-                                parser.process_chunk(&text);
-                                parser.finalize();
-                                let parse_result = parser.result();
+                                let parse_result = self.without_thinking(&text);
                                 self.current_response = parse_result.visible_response.clone();
                                 self.last_thinking_result = Some(parse_result);
                             } else {

@@ -313,11 +313,23 @@ impl ProviderPlugin for GeminiProvider {
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
-        Ok(Self::parse_model_list(&self.ask(
-            "models",
-            None,
-            "list of models",
-        )?))
+        let mut models = Vec::new();
+        let mut path = "models?pageSize=1000".to_string();
+        // A limit, so that a server that always says there is another page does not
+        // keep this here for ever.
+        for _ in 0..50 {
+            let page = self.ask(&path, None, "list of models")?;
+            models.extend(Self::parse_model_list(&page));
+            let next = page.get("nextPageToken").and_then(|token| token.as_str());
+            match next.filter(|token| !token.is_empty()) {
+                Some(token) => {
+                    let token = urlencoding::encode(token);
+                    path = format!("models?pageSize=1000&pageToken={token}");
+                }
+                None => return Ok(models),
+            }
+        }
+        anyhow::bail!("Gemini's list of models does not end")
     }
 
     fn generate(
@@ -422,6 +434,28 @@ impl ProviderPlugin for GeminiProvider {
 mod tests {
     use super::*;
     use crate::http_client::{CannedHttpClient, FailingHttpClient, MockHttpServer};
+
+    #[test]
+    fn the_models_of_every_page_are_listed() {
+        let page = |name: &str, next: &str| {
+            let models = serde_json::json!([{ "name": format!("models/{name}") }]);
+            let page = serde_json::json!({ "models": models, "nextPageToken": next });
+            (200, page.to_string().into_bytes())
+        };
+        let served = Arc::new(CannedHttpClient::sequence(vec![
+            page("a", "p&2"),
+            page("b", ""),
+        ]));
+        let gemini = GeminiProvider::new("k").with_http_client(served.clone());
+        let names: Vec<_> = gemini
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(served.seen().url.ends_with("&pageToken=p%262"));
+    }
 
     #[test]
     fn a_list_that_did_not_come_is_an_error_and_not_a_list() {

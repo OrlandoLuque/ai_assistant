@@ -1,0 +1,49 @@
+# Todos los envios aplican el pensamiento adaptativo; Gemini da todas sus paginas y Ollama sus dimensiones.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/every_way_thinks.toml
+
+features = "full"
+filter = "every_way_of_asking"
+
+[[mutation]]
+id = "M1"
+file = "src/assistant/messaging.rs"
+invariant = "generate_sync quita lo pensado"
+before = '''        let response = match self.thinking_parser.take() {
+            Some(_) => {'''
+after = '''        let response = match self.thinking_parser.take() {
+            Some(_) if !self.is_generating => response,
+            Some(_) => {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/messaging.rs"
+invariant = "y usa la temperatura de la pregunta"
+before = '''            .resolve_provider_for(&config)
+            .generate('''
+after = '''            .resolve_provider_for(&self.config)
+            .generate('''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/gemini_provider.rs"
+invariant = "hay mas de una pagina"
+before = '''                Some(token) => {
+                    let token = urlencoding'''
+after = '''                Some(_) => return Ok(models),
+                #[allow(unreachable_patterns)]
+                Some(token) => {
+                    let token = urlencoding'''
+occurrences = 1
+filter = "the_models_of_every_page"
+
+[[mutation]]
+id = "M4"
+file = "src/embedding_providers.rs"
+invariant = "las dimensiones son las de la respuesta"
+before = '''            self.dimensions.store(first.len(), given);'''
+after = '''            let _ = (first, given);'''
+occurrences = 1
+filter = "the_dimensions_are_those"

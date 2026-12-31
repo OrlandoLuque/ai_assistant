@@ -10,9 +10,9 @@ id = "M1"
 file = "src/assistant/messaging.rs"
 filter = "a_streamed_answer_with_thinking"
 invariant = "el texto final se lee una vez"
-before = '''                                parser.process_chunk(&text);
-                                parser.finalize();'''
-after = '''                                parser.process_chunk(&text);
-                                parser.process_chunk(&text);
-                                parser.finalize();'''
+before = '''        parser.process_chunk(text);
+        parser.finalize();'''
+after = '''        parser.process_chunk(text);
+        parser.process_chunk(text);
+        parser.finalize();'''
 occurrences = 1

@@ -4288,6 +4288,33 @@ ws ::= " "*"#;
         assert!(ai.conversation[0].has_images());
     }
 
+    #[test]
+    fn every_way_of_asking_thinks_as_the_question_needs() {
+        let think = "<think>hidden</think>seen";
+        let ask: [fn(&mut AiAssistant, String); 3] = [
+            |ai, q| ai.send_message(q, ""),
+            |ai, q| drop(ai.send_message_cancellable(q, "")),
+            |ai, q| drop(ai.generate_sync(q, "")),
+        ];
+        for (n, ask) in ask.into_iter().enumerate() {
+            let (mut ai, server) = with_answers(&[think]);
+            ai.enable_adaptive_thinking();
+            ai.config.temperature = 0.123;
+            let hard = "Analyze the trade-offs between microservices and monolith";
+            ask(&mut ai, hard.to_string());
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while ai.is_generating && std::time::Instant::now() < until {
+                if ai.poll_response().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            let (_, _, sent) = server.last_request().unwrap();
+            assert!(sent.contains("REASONING INSTRUCTIONS"), "{n}: {sent}");
+            assert!(!sent.contains("0.123"), "{n}: {sent}");
+            assert_eq!(ai.conversation.last().unwrap().content, "seen", "{n}");
+        }
+    }
+
     /// An assistant whose model is a local server with these answers queued.
     fn with_answers(answers: &[&str]) -> (AiAssistant, crate::http_client::MockHttpServer) {
         let server = crate::http_client::MockHttpServer::start();

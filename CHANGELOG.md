@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v592 (2026-12-31) - V708: el pensamiento adaptativo solo funcionaba en los envios con notas (0.2.675)
+
+`send_message`, los cancelables y `generate_sync` lo aplican tambien, y la guia ya lo decia.
+
+### Que cambia
+
+- `generate_sync` quita ademas lo que el modelo escribe entre `<think>`.
+- Gemini lista los modelos de todas sus paginas, y no solo los de la primera.
+- `OllamaEmbeddings` declaraba 768 dimensiones para cualquier modelo que no conociera. Tras la primera respuesta declara las que ha dado.
+
+**Verificacion:** 4 mutaciones (`every_way_thinks`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v591 (2026-12-31) - V707: ocho cosas que se declaraban y no se hacian (0.2.674)
 
 `KeepaliveManager::start` solo ponia un indicador. Ahora un hilo vigila y vuelve a conectar.
