@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v489 (2026-12-31) - V605: MapReduce daba por bueno un resultado al que le faltaban trozos (0.2.572)
+
+Un trozo que ningun par devolvia desaparecia, y la suma salia con aspecto de completa. Y
+ningun nodo de la red llegaba a repartir trabajo: los mensajes existian y nadie los mandaba.
+
+### Que cambia
+
+- `execute_with_mapped` recibe lo ya hecho por identificador de trozo y **hace aqui lo que
+  falte**.
+- `NetworkNode::run_map_reduce` reparte entre los pares conectados. Lo que uno rechaza, o no
+  contesta en `message_timeout`, se hace en local.
+- Un par sin el trabajo registrado, o cuya funcion falla, contesta `TaskRefused` y no un
+  resultado vacio, que se leia como «nada que emitir».
+- Ejecutar un trabajo dos veces ya no cuenta doble.
+
+Probado con nodos en la misma maquina, no entre varias.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v488 (2026-12-31) - V604: un recuerdo que dos reglas leian se guardaba dos veces (0.2.571)
 
 Varias reglas de `MemoryExtractor` leen la misma frase, y cada una sacaba el mismo hecho.

@@ -5327,7 +5327,8 @@ registry.register_map("word-count", Arc::new(|chunk: &DataChunk| {
 
 // On the remote node, register the SAME function under the SAME job_id
 // The coordinator sends MapTask { job_id: "word-count", chunk_id, data }
-// The code that receives it there makes this call with its own registry
+// `network.set_map_workers(registry)` makes the node there answer with it, and
+// this is the call it makes
 let chunk = DataChunk::new("chunk_0", b"Hello world hello".to_vec());
 let outputs = registry.execute_map("word-count", &chunk).ok_or("job not registered")?;
 assert_eq!(outputs.len(), 3);
@@ -5342,6 +5343,7 @@ assert!(registry.execute_map("another-job", &chunk).is_none());
 #[rustfmt::skip]
 fn the_guides_163_distributed_mapreduce_v50_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::{DataChunk, MapOutput, MapReduceBuilder};
+use std::collections::HashMap;
 
 // A job carries its own map and reduce functions; this one is built in, with id
 // "word_count". The remote workers must have registered the same map function
@@ -5362,16 +5364,17 @@ let local_count = job.local_chunk_count(total_workers); // 2 of the 4 chunks
 let remote = job.remote_chunks(0, total_workers); // the chunks for remote peer 0
 println!("{} chunks stay here, {} go to peer 0", local_count, remote.len());
 
-// Send remote chunks as MapTask messages via network...
-// Stand-in for what comes back: one Vec<MapOutput> per chunk the peer mapped.
-let peer_map_results: Vec<Vec<MapOutput>> = vec![
+// Send the remote chunks over your network...
+// Stand-in for what comes back: the output of each chunk, by its id. The peer
+// answered for one of its two chunks.
+let mapped = HashMap::from([(
+    "chunk_2".to_string(),
     vec![MapOutput::from_string("rust", "1"), MapOutput::from_string("world", "1")],
-    vec![MapOutput::from_string("hello", "1"), MapOutput::from_string("again", "1")],
-];
+)]);
 
-// Map the local chunks, merge the remote results, reduce. A chunk whose peer
-// never answered is simply missing: map it here before calling this.
-let results = job.execute_distributed_with_results(local_count, peer_map_results)?;
+// Map here what is not in `mapped`, merge, reduce
+let results = job.execute_with_mapped(mapped)?;
+assert_eq!(results.len(), 4); // hello, world, rust, again
     #[allow(unreachable_code)]
     Ok(())
 }

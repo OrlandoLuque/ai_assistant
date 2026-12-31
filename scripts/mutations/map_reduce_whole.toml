@@ -1,0 +1,43 @@
+# Un trozo que nadie devuelve se hace aqui.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/map_reduce_whole.toml
+
+features = "full,distributed-network"
+filter = "distributed::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed.rs"
+filter = "distributed::tests"
+invariant = "lo que falta se hace aqui"
+before = '''                ready.unwrap_or_else(|| (map_fn)(chunk))'''
+after = '''                ready.unwrap_or_default()'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed.rs"
+filter = "distributed::tests"
+invariant = "ejecutar dos veces no cuenta doble"
+before = '''            map_outputs.clear();
+            for outputs in all_outputs {'''
+after = '''            for outputs in all_outputs {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/distributed.rs"
+filter = "distributed::tests"
+invariant = "con menos resultados que trozos no se adivina"
+before = '''        let mapped = if remote.len() == peer_map_results.len() {'''
+after = '''        let mapped = if !peer_map_results.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_network.rs"
+filter = "distributed_network::tests::a_job_is_shared_with_the_peer_that_has_it_registered"
+invariant = "lo que hace el par se usa"
+before = '''                mapped.extend(answered.join().unwrap_or_default());'''
+after = '''                let _ = answered.join();'''
+occurrences = 1

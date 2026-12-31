@@ -1370,24 +1370,53 @@ impl MapReduceJob {
 
     /// Execute the MapReduce job with parallel map and reduce phases via rayon.
     pub fn execute(&mut self) -> Result<Vec<ReduceOutput>, String> {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.execute_with_mapped(HashMap::new())
+    }
+
+    /// Execute the job when some of its chunks are already mapped, by other
+    /// nodes or beforehand. `mapped` goes from the id of the chunk to its output;
+    /// **every chunk that is not there is mapped here**, so a peer that never
+    /// answered costs time and not data. What is there for a chunk the job does
+    /// not have is left out.
+    ///
+    /// Two chunks with the same id are an error when `mapped` has anything: there
+    /// would be no telling which one an output belongs to.
+    pub fn execute_with_mapped(
+        &mut self,
+        mut mapped: HashMap<String, Vec<MapOutput>>,
+    ) -> Result<Vec<ReduceOutput>, String> {
         use rayon::prelude::*;
 
         self.started_at = Some(Instant::now());
-        self.cancelled.store(false, Ordering::SeqCst);
+        if !mapped.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            if let Some(twice) = self.input_chunks.iter().find(|c| !seen.insert(&c.id)) {
+                let error = format!("two chunks have the id '{}'", twice.id);
+                self.status = JobStatus::Failed(error.clone());
+                return Err(error);
+            }
+        }
 
-        // Phase 1: Parallel Map
+        // Phase 1: Parallel Map of what nobody has mapped
         self.status = JobStatus::Mapping;
+        let ready: Vec<Option<Vec<MapOutput>>> = self
+            .input_chunks
+            .iter()
+            .map(|chunk| mapped.remove(&chunk.id))
+            .collect();
         let map_fn = &self.map_fn;
         let cancelled = &self.cancelled;
         let all_outputs: Vec<Vec<MapOutput>> = self
             .input_chunks
             .par_iter()
-            .map(|chunk| {
+            .zip(ready)
+            .map(|(chunk, ready)| {
                 // Check cancellation before each chunk
                 if cancelled.load(Ordering::SeqCst) {
                     return Vec::new();
                 }
-                (map_fn)(chunk)
+                ready.unwrap_or_else(|| (map_fn)(chunk))
             })
             .collect();
 
@@ -1399,6 +1428,8 @@ impl MapReduceJob {
         // Merge map outputs into grouped structure (sequential — fast, just inserts)
         {
             let mut map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
+            // What an earlier execution left would be counted twice.
+            map_outputs.clear();
             for outputs in all_outputs {
                 for output in outputs {
                     map_outputs
@@ -1504,6 +1535,7 @@ impl MapReduceJob {
 /// register the same map/reduce functions under the same `job_id`. When a
 /// `MapTask` arrives from the network, the registry looks up the function
 /// by `job_id` and executes it locally on the received data.
+#[derive(Clone)]
 pub struct MapWorkerRegistry {
     map_fns: HashMap<String, MapFn>,
     reduce_fns: HashMap<String, ReduceFn>,
@@ -1565,105 +1597,41 @@ impl Default for MapWorkerRegistry {
 }
 
 impl MapReduceJob {
-    /// Distribute chunks across local node + remote peers.
+    /// Execute the job with what the peers mapped, one entry for each chunk after
+    /// the first `local_chunk_count`, in the order of the chunks.
     ///
-    /// The local node is ALWAYS included as a worker — it processes its share
-    /// with rayon while remote peers process theirs via `NodeMessage::MapTask`.
-    ///
-    /// If `peer_map_results` is empty (no peers responded), all chunks are
-    /// processed locally as fallback.
-    ///
-    /// # Arguments
-    /// * `peer_map_results` — pre-collected map results from remote peers,
-    ///   keyed by chunk_id. The caller is responsible for sending MapTasks
-    ///   to peers and collecting MapResults (via NetworkNode).
-    /// * `local_chunk_count` — how many of the first input_chunks to process locally.
-    ///   The rest are assumed handled by peers.
+    /// The entries carry no chunk id. If there is not exactly one for each of
+    /// those chunks there is no telling which is missing, so none is used and all
+    /// the chunks are mapped here. [`execute_with_mapped`](Self::execute_with_mapped)
+    /// takes them by id and only repeats what is missing.
     pub fn execute_distributed_with_results(
         &mut self,
         local_chunk_count: usize,
         peer_map_results: Vec<Vec<MapOutput>>,
     ) -> Result<Vec<ReduceOutput>, String> {
+        let local = local_chunk_count.min(self.input_chunks.len());
+        let remote = &self.input_chunks[local..];
+        let mapped = if remote.len() == peer_map_results.len() {
+            remote
+                .iter()
+                .map(|chunk| chunk.id.clone())
+                .zip(peer_map_results)
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        self.execute_with_mapped(mapped)
+    }
+
+    /// Map the first `count` chunks here, by chunk id.
+    #[cfg(feature = "distributed-network")]
+    pub(crate) fn map_first(&self, count: usize) -> HashMap<String, Vec<MapOutput>> {
         use rayon::prelude::*;
-
-        self.started_at = Some(Instant::now());
-
-        // Phase 1: Local map (our share of chunks)
-        self.status = JobStatus::Mapping;
-        let local_count = local_chunk_count.min(self.input_chunks.len());
-        let local_chunks = &self.input_chunks[..local_count];
-
-        let map_fn = &self.map_fn;
-        let local_outputs: Vec<Vec<MapOutput>> = local_chunks
+        self.input_chunks[..count.min(self.input_chunks.len())]
             .par_iter()
-            .map(|chunk| (map_fn)(chunk))
-            .collect();
-
-        // Phase 2: Merge local + remote map outputs
-        {
-            let mut map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
-
-            // Local outputs
-            for outputs in &local_outputs {
-                for output in outputs {
-                    map_outputs
-                        .entry(output.key.clone())
-                        .or_insert_with(Vec::new)
-                        .push(output.value.clone());
-                }
-            }
-
-            // Remote peer outputs
-            for outputs in &peer_map_results {
-                for output in outputs {
-                    map_outputs
-                        .entry(output.key.clone())
-                        .or_insert_with(Vec::new)
-                        .push(output.value.clone());
-                }
-            }
-        }
-
-        let total_mapped = local_count + peer_map_results.len();
-        *self.mapped_chunks.lock().unwrap_or_else(|e| e.into_inner()) = total_mapped;
-
-        // Phase 3: Shuffle (already grouped by key)
-        self.status = JobStatus::Shuffling;
-
-        // Optional combiner
-        if self.config.use_combiner {
-            if let Some(ref combine_fn) = self.combine_fn {
-                let mut map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
-                for (key, values) in map_outputs.iter_mut() {
-                    if values.len() > 1 {
-                        let combined = (combine_fn)(key, values.clone());
-                        *values = vec![combined];
-                    }
-                }
-            }
-        }
-
-        // Phase 4: Reduce (always local — coordinator aggregates)
-        self.status = JobStatus::Reducing;
-        let map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
-        let reduce_fn = &self.reduce_fn;
-
-        let entries: Vec<(&String, &Vec<Vec<u8>>)> = map_outputs.iter().collect();
-        let results: Vec<ReduceOutput> = entries
-            .par_iter()
-            .map(|(key, values)| (reduce_fn)(key, (*values).clone()))
-            .collect();
-
-        *self.reduced_keys.lock().unwrap_or_else(|e| e.into_inner()) = results.len();
-
-        self.status = JobStatus::Completed;
-        self.completed_at = Some(Instant::now());
-        *self
-            .reduce_outputs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = results.clone();
-
-        Ok(results)
+            .take_any_while(|_| !self.is_cancelled())
+            .map(|chunk| (chunk.id.clone(), (self.map_fn)(chunk)))
+            .collect()
     }
 
     /// Calculate how many chunks the local node should process given total workers.
@@ -2080,6 +2048,9 @@ pub enum NodeMessage {
         key: String,
         value: Vec<u8>,
     },
+    /// The node cannot do a map or reduce task: nobody registered the job there,
+    /// or its function failed. An empty result would read as «nothing to emit».
+    TaskRefused { job_id: String, reason: String },
 
     // --- Task Cancellation ---
     /// Cancel all in-flight tasks for a given job. Workers should stop processing
@@ -3000,5 +2971,86 @@ mod tests {
 
         let total = u64::from_le_bytes(results[0].value[..8].try_into().unwrap());
         assert_eq!(total, 10); // 3 + 2 + 5 = 10
+    }
+
+    /// Four chunks of one, two, three and four bytes, and the ids they map here.
+    fn bytes_job() -> (MapReduceJob, Arc<Mutex<Vec<String>>>) {
+        let mapped_here = Arc::new(Mutex::new(Vec::new()));
+        let log = mapped_here.clone();
+        let mut job = MapReduceJob::new(
+            "bytes",
+            Arc::new(move |chunk: &DataChunk| {
+                log.lock().unwrap().push(chunk.id.clone());
+                vec![MapOutput::from_string(
+                    "bytes",
+                    chunk.data.len().to_string(),
+                )]
+            }),
+            Arc::new(|key: &str, values: Vec<Vec<u8>>| {
+                let total: usize = values
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).parse::<usize>().unwrap())
+                    .sum();
+                ReduceOutput::from_string(key, total.to_string())
+            }),
+        );
+        for n in 1..=4 {
+            job.add_input(DataChunk::new(format!("c{n}"), vec![0; n]));
+        }
+        (job, mapped_here)
+    }
+
+    fn total(results: Vec<ReduceOutput>) -> String {
+        assert_eq!(results.len(), 1);
+        String::from_utf8_lossy(&results[0].value).to_string()
+    }
+
+    #[test]
+    fn a_chunk_no_peer_returned_is_mapped_here() {
+        let (mut job, mapped_here) = bytes_job();
+        let from_a_peer = HashMap::from([
+            ("c3".to_string(), vec![MapOutput::from_string("bytes", "3")]),
+            (
+                "not of this job".to_string(),
+                vec![MapOutput::from_string("bytes", "99")],
+            ),
+        ]);
+        assert_eq!(total(job.execute_with_mapped(from_a_peer).unwrap()), "10");
+        let mut here = mapped_here.lock().unwrap().clone();
+        here.sort();
+        assert_eq!(here, ["c1", "c2", "c4"], "c3 is not repeated");
+    }
+
+    #[test]
+    fn fewer_results_than_chunks_do_not_lose_data_in_silence() {
+        // Two remote chunks and one result: it cannot be known whose it is.
+        let (mut job, _) = bytes_job();
+        let one = vec![vec![MapOutput::from_string("bytes", "4")]];
+        assert_eq!(
+            total(job.execute_distributed_with_results(2, one).unwrap()),
+            "10"
+        );
+        let (mut job, _) = bytes_job();
+        assert_eq!(
+            total(job.execute_distributed_with_results(2, vec![]).unwrap()),
+            "10"
+        );
+    }
+
+    #[test]
+    fn executing_a_job_twice_does_not_count_twice() {
+        let (mut job, _) = bytes_job();
+        assert_eq!(total(job.execute().unwrap()), "10");
+        assert_eq!(total(job.execute().unwrap()), "10");
+    }
+
+    #[test]
+    fn results_by_id_need_ids_that_are_not_repeated() {
+        let (mut job, _) = bytes_job();
+        job.add_input(DataChunk::new("c3", vec![0; 5]));
+        let mapped = HashMap::from([("c3".to_string(), Vec::new())]);
+        assert!(job.execute_with_mapped(mapped).unwrap_err().contains("c3"));
+        // Without results from outside there is nothing to confuse.
+        assert_eq!(total(job.execute().unwrap()), "15");
     }
 }

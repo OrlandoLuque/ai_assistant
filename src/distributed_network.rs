@@ -28,7 +28,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::consistent_hash::ConsistentHashRing;
-use crate::distributed::{NodeId, NodeMessage};
+use crate::distributed::{
+    DataChunk, MapOutput, MapReduceJob, MapWorkerRegistry, NodeId, NodeMessage, ReduceOutput,
+};
 use crate::failure_detector::{HeartbeatConfig, HeartbeatManager, NodeStatus};
 use crate::merkle_sync::{AntiEntropySync, MerkleTree};
 use crate::node_security::{constant_time_eq, CertificateManager, JoinToken, NodeIdentity};
@@ -327,6 +329,10 @@ impl EventSender {
     }
 }
 
+/// The jobs a node does for its peers. A task keeps the ones there were when it
+/// started, so registering more never waits for it.
+type SharedWorkers = Arc<RwLock<Arc<MapWorkerRegistry>>>;
+
 /// Internal commands sent to the async event loop.
 enum NetworkCommand {
     /// Connect to a peer at the given address.
@@ -440,6 +446,8 @@ pub struct NetworkNode {
     merkle: Arc<RwLock<AntiEntropySync>>,
     /// Shared join tokens for validating incoming connections.
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
+    /// The jobs this node maps and reduces for its peers.
+    map_workers: SharedWorkers,
     /// When the node was started.
     started_at: Instant,
     /// Total messages sent counter.
@@ -711,6 +719,8 @@ impl NetworkNode {
             dropped: dropped_events.clone(),
         };
 
+        let map_workers = SharedWorkers::default();
+
         // Start event loop
         let event_loop = EventLoop {
             node_id,
@@ -722,6 +732,7 @@ impl NetworkNode {
             heartbeat_mgr: heartbeat_mgr.clone(),
             merkle: merkle.clone(),
             join_tokens: join_tokens.clone(),
+            map_workers: map_workers.clone(),
             connections: HashMap::new(),
             config: config.clone(),
             messages_sent: messages_sent.clone(),
@@ -760,6 +771,7 @@ impl NetworkNode {
             heartbeat_mgr,
             merkle,
             join_tokens,
+            map_workers,
             started_at: Instant::now(),
             messages_sent,
             messages_received,
@@ -776,6 +788,77 @@ impl NetworkNode {
     /// Get the local address the QUIC endpoint is bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The map and reduce functions this node runs when a peer asks. Until it is
+    /// called every task is answered with [`NodeMessage::TaskRefused`].
+    pub fn set_map_workers(&self, workers: MapWorkerRegistry) {
+        *self.map_workers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(workers);
+    }
+
+    /// Run a job on this node and the peers it is connected to.
+    ///
+    /// Each peer maps its share if the job is registered there under the same id
+    /// ([`set_map_workers`](Self::set_map_workers)). What a peer refuses, or does
+    /// not answer within `message_timeout`, is mapped here: the result is always
+    /// of all the chunks. The reduce phase is done here.
+    pub fn run_map_reduce(&self, job: &mut MapReduceJob) -> Result<Vec<ReduceOutput>, String> {
+        let peers: Vec<NodeId> = {
+            let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            peers.keys().copied().collect()
+        };
+        let workers = peers.len() + 1;
+        let shared: &MapReduceJob = job;
+        let mapped = std::thread::scope(|scope| {
+            let asked: Vec<_> = peers
+                .iter()
+                .enumerate()
+                .map(|(i, peer)| {
+                    let chunks = shared.remote_chunks(i, workers);
+                    scope.spawn(move || self.map_on_peer(peer, &shared.id, chunks))
+                })
+                .collect();
+            let mut mapped = shared.map_first(shared.local_chunk_count(workers));
+            for answered in asked {
+                mapped.extend(answered.join().unwrap_or_default());
+            }
+            mapped
+        });
+        job.execute_with_mapped(mapped)
+    }
+
+    /// The chunks a peer has mapped. After the first it does not do, it is not
+    /// asked for the rest.
+    fn map_on_peer(
+        &self,
+        peer: &NodeId,
+        job_id: &str,
+        chunks: Vec<&DataChunk>,
+    ) -> HashMap<String, Vec<MapOutput>> {
+        let mut mapped = HashMap::new();
+        for chunk in chunks {
+            let task = NodeMessage::MapTask {
+                job_id: job_id.to_string(),
+                chunk_id: chunk.id.clone(),
+                data: chunk.data.clone(),
+            };
+            let why = match self.request(peer, task) {
+                Ok(NodeMessage::MapResult { outputs, .. }) => {
+                    let outputs = outputs
+                        .into_iter()
+                        .map(|(key, value)| MapOutput::new(key, value))
+                        .collect();
+                    mapped.insert(chunk.id.clone(), outputs);
+                    continue;
+                }
+                Ok(NodeMessage::TaskRefused { reason, .. }) => reason,
+                Ok(_) => "it answered something else".to_string(),
+                Err(e) => e,
+            };
+            log::warn!("peer {peer} does not map for job {job_id}, this node will: {why}");
+            break;
+        }
+        mapped
     }
 
     /// Connect to a peer at the given address.
@@ -1059,11 +1142,49 @@ struct Link {
     peers: Arc<RwLock<HashMap<NodeId, PeerState>>>,
     storage: Arc<RwLock<MeshStore>>,
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
+    map_workers: SharedWorkers,
     config_join_token: Option<String>,
     messages_received: Arc<std::sync::atomic::AtomicU64>,
     message_timeout: Duration,
     event_tx: EventSender,
     link_tx: mpsc::Sender<LinkEvent>,
+}
+
+/// Do a map or reduce task with the jobs registered in this node.
+fn run_task(workers: &MapWorkerRegistry, task: &NodeMessage) -> NodeMessage {
+    let (job_id, done) = match task {
+        NodeMessage::MapTask {
+            job_id,
+            chunk_id,
+            data,
+        } => {
+            let chunk = DataChunk::new(chunk_id.clone(), data.clone());
+            let result = workers.execute_map(job_id, &chunk);
+            let done = result.map(|outputs| NodeMessage::MapResult {
+                job_id: job_id.clone(),
+                outputs: outputs.into_iter().map(|o| (o.key, o.value)).collect(),
+            });
+            (job_id.clone(), done)
+        }
+        NodeMessage::ReduceTask {
+            job_id,
+            key,
+            values,
+        } => {
+            let result = workers.execute_reduce(job_id, key, values.clone());
+            let done = result.map(|output| NodeMessage::ReduceResult {
+                job_id: job_id.clone(),
+                key: output.key,
+                value: output.value,
+            });
+            (job_id.clone(), done)
+        }
+        _ => (String::new(), None),
+    };
+    done.unwrap_or_else(|| NodeMessage::TaskRefused {
+        reason: format!("no function is registered here for job '{job_id}'"),
+        job_id,
+    })
 }
 
 /// The async event loop that runs in the background tokio runtime.
@@ -1077,6 +1198,7 @@ struct EventLoop {
     heartbeat_mgr: Arc<RwLock<HeartbeatManager>>,
     merkle: Arc<RwLock<AntiEntropySync>>,
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
+    map_workers: SharedWorkers,
     connections: HashMap<NodeId, quinn::Connection>,
     config: NetworkConfig,
     messages_sent: Arc<std::sync::atomic::AtomicU64>,
@@ -1097,6 +1219,7 @@ impl EventLoop {
             peers: self.peers.clone(),
             storage: self.storage.clone(),
             join_tokens: self.join_tokens.clone(),
+            map_workers: self.map_workers.clone(),
             config_join_token: self.config.join_token.clone(),
             messages_received: self.messages_received.clone(),
             message_timeout: self.config.message_timeout,
@@ -1600,20 +1723,15 @@ impl EventLoop {
             NodeMessage::PeerExchangeResponse { .. } => None, // Handled at caller level
 
             // --- MapReduce ---
-            NodeMessage::MapTask { job_id, .. } => {
-                // MapReduce tasks are forwarded as events for the application layer
-                // to handle. Return an empty result to acknowledge receipt.
-                Some(NodeMessage::MapResult {
+            // `Link::listen` runs them, with the jobs registered in this node.
+            NodeMessage::MapTask { job_id, .. } | NodeMessage::ReduceTask { job_id, .. } => {
+                Some(NodeMessage::TaskRefused {
                     job_id: job_id.clone(),
-                    outputs: Vec::new(),
+                    reason: "tasks are not run here".to_string(),
                 })
             }
+            NodeMessage::TaskRefused { .. } => None,
             NodeMessage::MapResult { .. } => None,
-            NodeMessage::ReduceTask { job_id, key, .. } => Some(NodeMessage::ReduceResult {
-                job_id: job_id.clone(),
-                key: key.clone(),
-                value: Vec::new(),
-            }),
             NodeMessage::ReduceResult { .. } => None,
 
             // --- Task Cancellation ---
@@ -2557,6 +2675,26 @@ impl Link {
                 }
             }
 
+            if let NodeMessage::MapTask { job_id, .. } | NodeMessage::ReduceTask { job_id, .. } =
+                &msg
+            {
+                // On its own: a long one must not keep a ping waiting.
+                let workers =
+                    Arc::clone(&self.map_workers.read().unwrap_or_else(|e| e.into_inner()));
+                let (task, job_id) = (msg.clone(), job_id.clone());
+                tokio::spawn(async move {
+                    let done = tokio::task::spawn_blocking(move || run_task(&workers, &task));
+                    let reply = done.await.unwrap_or_else(|_| NodeMessage::TaskRefused {
+                        job_id,
+                        reason: "the function of the job failed".to_string(),
+                    });
+                    let _ = EventLoop::write_message(&mut send, &reply).await;
+                });
+                self.event_tx
+                    .emit(NetworkEvent::MessageReceived(peer_id, msg));
+                continue;
+            }
+
             let response = EventLoop::process_message(
                 &msg,
                 self.node_id,
@@ -3307,6 +3445,85 @@ mod tests {
         });
     }
 
+    /// A job that counts bytes, its function registered for a peer, and how many
+    /// chunks have been mapped here and there.
+    fn bytes_job(
+        fails: bool,
+    ) -> (
+        MapReduceJob,
+        MapWorkerRegistry,
+        Arc<[std::sync::atomic::AtomicUsize; 2]>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let emit = |chunk: &DataChunk| {
+            vec![MapOutput::from_string(
+                "bytes",
+                chunk.data.len().to_string(),
+            )]
+        };
+        let seen = Arc::new([const { std::sync::atomic::AtomicUsize::new(0) }; 2]);
+        let here = seen.clone();
+        let mut job = MapReduceJob::new(
+            "bytes",
+            Arc::new(move |chunk: &DataChunk| {
+                here[0].fetch_add(1, SeqCst);
+                emit(chunk)
+            }),
+            Arc::new(|key: &str, values: Vec<Vec<u8>>| {
+                let sum: usize = values
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v).parse::<usize>().unwrap())
+                    .sum();
+                ReduceOutput::from_string(key, sum.to_string())
+            }),
+        );
+        for n in 1..=6 {
+            job.add_input(DataChunk::new(format!("c{n}"), vec![0; n]));
+        }
+        let there = seen.clone();
+        let mut workers = MapWorkerRegistry::new();
+        workers.register_map(
+            "bytes",
+            Arc::new(move |chunk: &DataChunk| {
+                there[1].fetch_add(1, SeqCst);
+                assert!(!fails, "this worker is broken on purpose");
+                emit(chunk)
+            }),
+        );
+        (job, workers, seen)
+    }
+
+    #[test]
+    fn a_job_is_shared_with_the_peer_that_has_it_registered() {
+        let ([a, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let (mut job, workers, seen) = bytes_job(false);
+        b.set_map_workers(workers);
+        a.connect(b.local_addr()).unwrap();
+        let results = a.run_map_reduce(&mut job).unwrap();
+        assert_eq!(results[0].value, b"21");
+        let [here, there] = [0, 1].map(|i| seen[i].load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!((here, there), (3, 3), "each chunk once");
+    }
+
+    #[test]
+    fn what_a_peer_does_not_map_is_mapped_here() {
+        // One peer has nothing registered and the function of the other fails.
+        let ([a, idle, broken], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        let (mut job, workers, seen) = bytes_job(true);
+        broken.set_map_workers(workers);
+        a.connect(idle.local_addr()).unwrap();
+        a.connect(broken.local_addr()).unwrap();
+        let results = a.run_map_reduce(&mut job).unwrap();
+        assert_eq!(results[0].value, b"21");
+        assert_eq!(
+            seen[1].load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "after failing one it is not asked for the other"
+        );
+        // And the nodes are still there.
+        assert_eq!(a.peer_count(), 2);
+    }
+
     #[test]
     fn a_join_token_opens_the_door_and_nothing_else_does() {
         let ([door, right, wrong, none], _dirs) = a_cluster([
@@ -4041,10 +4258,10 @@ mod tests {
         let resp =
             EventLoop::process_message(&msg, node_id, node_id, &storage, &peers, &tokens, &None);
         match resp {
-            Some(NodeMessage::MapResult { job_id, .. }) => {
+            Some(NodeMessage::TaskRefused { job_id, .. }) => {
                 assert_eq!(job_id, "job1");
             }
-            _ => panic!("Expected MapResult"),
+            _ => panic!("Expected TaskRefused"),
         }
     }
 

@@ -12058,7 +12058,7 @@ cargo test --features "full,distributed-agents" --lib distributed_harden
 
 ## 163. Distributed MapReduce (V50)
 
-The pieces to spread a MapReduce job across nodes: how many chunks each one gets, a registry of map functions by name, and a reduce step that merges what the peers sent back. **Moving the work is yours**: a `NetworkNode` answers a `MapTask` message with an empty result unless your application handles it with its own registry.
+The pieces to spread a MapReduce job across nodes: how many chunks each one gets, a registry of map functions by name, and a reduce step that merges what the peers sent back. `NetworkNode::run_map_reduce` puts them together: it sends each connected peer its share, maps its own, and maps here whatever a peer refuses or does not answer. With your own transport, `execute_with_mapped` does the same with the results you collected.
 
 ### The Problem: Closures Can't Cross the Network
 
@@ -12083,7 +12083,8 @@ registry.register_map("word-count", Arc::new(|chunk: &DataChunk| {
 
 // On the remote node, register the SAME function under the SAME job_id
 // The coordinator sends MapTask { job_id: "word-count", chunk_id, data }
-// The code that receives it there makes this call with its own registry
+// `network.set_map_workers(registry)` makes the node there answer with it, and
+// this is the call it makes
 let chunk = DataChunk::new("chunk_0", b"Hello world hello".to_vec());
 let outputs = registry.execute_map("word-count", &chunk).ok_or("job not registered")?;
 assert_eq!(outputs.len(), 3);
@@ -12093,10 +12094,11 @@ assert!(registry.execute_map("another-job", &chunk).is_none());
 
 ### Distributed Execution
 
-`execute_distributed_with_results()` splits work between local and remote nodes:
+With the nodes connected, `network.run_map_reduce(&mut job)?` is all of it. By hand, with another transport:
 
 ```rust
 use ai_assistant::{DataChunk, MapOutput, MapReduceBuilder};
+use std::collections::HashMap;
 
 // A job carries its own map and reduce functions; this one is built in, with id
 // "word_count". The remote workers must have registered the same map function
@@ -12117,22 +12119,24 @@ let local_count = job.local_chunk_count(total_workers); // 2 of the 4 chunks
 let remote = job.remote_chunks(0, total_workers); // the chunks for remote peer 0
 println!("{} chunks stay here, {} go to peer 0", local_count, remote.len());
 
-// Send remote chunks as MapTask messages via network...
-// Stand-in for what comes back: one Vec<MapOutput> per chunk the peer mapped.
-let peer_map_results: Vec<Vec<MapOutput>> = vec![
+// Send the remote chunks over your network...
+// Stand-in for what comes back: the output of each chunk, by its id. The peer
+// answered for one of its two chunks.
+let mapped = HashMap::from([(
+    "chunk_2".to_string(),
     vec![MapOutput::from_string("rust", "1"), MapOutput::from_string("world", "1")],
-    vec![MapOutput::from_string("hello", "1"), MapOutput::from_string("again", "1")],
-];
+)]);
 
-// Map the local chunks, merge the remote results, reduce. A chunk whose peer
-// never answered is simply missing: map it here before calling this.
-let results = job.execute_distributed_with_results(local_count, peer_map_results)?;
+// Map here what is not in `mapped`, merge, reduce
+let results = job.execute_with_mapped(mapped)?;
+assert_eq!(results.len(), 4); // hello, world, rust, again
 ```
 
 ### Fallback Behavior
 
-- **No peers available**: pass `job.local_chunk_count(1)`, which is every chunk, and all of them are processed locally with rayon (identical to `execute()`). The function does not do this for you: it maps only the first `local_chunk_count` chunks, whatever `peer_map_results` holds
-- **Peer timeout**: not handled. A chunk whose peer never answered is missing from the result, without an error; map it locally before calling
+- **No peers available**: every chunk is processed locally with rayon, the same as `execute()`
+- **A peer that does not answer in time, has not registered the job, or whose function fails**: its chunks are mapped here. A node without the job answers `TaskRefused`, not an empty result
+- **Results without ids**: `execute_distributed_with_results` takes them in the order of the chunks. If there is not one for each remote chunk, it maps them all here
 - **Self always works**: Local node always processes its share, even with remote peers
 
 ### Testing
