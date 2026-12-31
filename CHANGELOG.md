@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v565 (2026-12-31) - V681: `ai_proxy` no hacia caso de `bind`, de los pesos ni de donde guardar lo gastado (0.2.648)
+
+Se leian de la configuracion y se olvidaban.
+
+### Que cambia
+
+- Escucha donde dice `bind`, reparte segun el peso y guarda lo gastado.
+- `on_middleware_error` decide que pasa si un filtro falla.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v564 (2026-12-31) - V680: `ai_proxy --enable-pii-redaction` bloqueaba en vez de tachar (0.2.647)
 
 Ademas, activar la entrada o la salida activaba las dos, cinco campos de la configuracion no hacian nada, y una peticion con `stream: true` se saltaba los filtros de entrada, el presupuesto y la cache.

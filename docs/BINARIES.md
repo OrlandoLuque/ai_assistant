@@ -236,10 +236,9 @@ CLI flags (all optional, all override the config file):
 - `--health-interval <SECS>` — override health check cadence
 - `--audit-log <PATH>` — enable audit log at path
 - `--audit-max-files <N>` — rotation count
-- `--enable-pii-redaction` — turn the PII block on, input and output (the name is old:
-  it does not redact)
+- `--enable-pii-redaction` — put a mark in place of the personal data of each request
 - `--disable-cache` — force cache off
-- `--cost-snapshot <PATH>` — cost dashboard snapshot path
+- `--cost-snapshot <PATH>` — where what has been spent in the month is kept between starts
 - `--dry-run` — validate config and exit
 - `--api-key <KEY>` — prefer the `AI_PROXY_API_KEY` env var, so that the key does not
   show in the process list
@@ -254,11 +253,12 @@ Response headers:
 
 - `X-Request-Id` — UUID v4 echoed on every response
 - `X-Cache: HIT|MISS` — cache status (chat answers that are not streamed)
-- `X-Reason` — set on 429 (`budget-exceeded`, `rate_limit`) and 503
-  (`output-blocked`, `middleware-error`)
+- `X-Reason` — set on 403 (`input_guard`), 429 (`budget_exceeded`, `rate_limit`) and 503
+  (`output_guard`)
 
-Streamed chat (`stream: true`) only goes through the output guards, as the answer flows:
-the input guards, the budget and the cache are skipped. Embeddings go through unchanged.
+Chats, completions and embeddings go through the filters and the budget, streamed or not.
+While there is any of them, a `POST` to another route is refused with a 403, unless
+`allow_unfiltered_routes = true`.
 
 ### GUIs
 

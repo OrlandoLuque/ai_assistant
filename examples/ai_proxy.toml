@@ -11,7 +11,8 @@
 # [server] — listener + basic options
 # ---------------------------------------------------------------------------
 [server]
-# Bind address, host:port. Default: 0.0.0.0:8080
+# Address and port to listen on. If it is not given, 127.0.0.1:8080: only this
+# machine. 0.0.0.0 is the whole network, so set an API key.
 bind = "0.0.0.0:8080"
 
 # Seconds between upstream health checks. Default: 30
@@ -25,8 +26,8 @@ health_check_interval_secs = 10
 # ---------------------------------------------------------------------------
 # [[backends]] — upstream ai_assistant_server nodes
 # ---------------------------------------------------------------------------
-# At least one backend is required. `weight` is accepted but IGNORED in V78;
-# load balancing is plain round-robin. Weighted RR is tracked for V80.
+# At least one backend is required. `weight` is its share when the requests are
+# dealt in turns: one with 2 gets twice as many as one with 1.
 [[backends]]
 addr = "10.0.0.1:8090"
 weight = 1
@@ -76,7 +77,9 @@ enable_attack_filter = true
 
 # --- Budget enforcement (uses V75 CostDashboard) ---
 enable_budget = false
-# cost_snapshot_path = "/var/lib/ai_proxy/cost_snapshot.json"
+# What has been spent this month is kept here, so that a restart does not give
+# the budget back. Without it, each start begins at zero.
+# cost_snapshot_path = "/var/lib/ai_proxy/spent.json"
 monthly_budget_usd = 1000.0
 per_request_limit_usd = 0.50
 # With a budget, a model with no known price is refused. Give prices in USD per
@@ -98,9 +101,7 @@ path = "/var/log/ai_proxy/audit.jsonl"
 max_files = 10
 max_bytes_per_file = 10_485_760   # 10 MiB
 
-# What to do when a middleware returns a non-panic error (e.g. malformed
-# body, pipeline lock poisoned). "block" returns 503; "pass" forwards the
-# request unchecked (NOT recommended). Default: "block".
+# A filter that fails refuses the request; there is no other choice.
 on_middleware_error = "block"
 
 # ---------------------------------------------------------------------------

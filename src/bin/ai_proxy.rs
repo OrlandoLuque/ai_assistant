@@ -583,6 +583,7 @@ fn inject_streaming_disabled(resp: &mut Response, reason: &'static str) {
 
 struct Backend {
     addr: String,
+    weight: u32,
     healthy: AtomicBool,
     /// V149 F4: models declared by config (`[[backends]].models`).
     /// Static — never mutated after construction.
@@ -603,6 +604,7 @@ impl Backend {
     fn new(addr: String) -> Self {
         Self {
             addr,
+            weight: 1,
             healthy: AtomicBool::new(true),
             static_models: Vec::new(),
             advertised_models: parking_lot::RwLock::new(Vec::new()),
@@ -616,12 +618,19 @@ impl Backend {
     fn with_models(addr: String, static_models: Vec<String>) -> Self {
         Self {
             addr,
+            weight: 1,
             healthy: AtomicBool::new(true),
             static_models,
             advertised_models: parking_lot::RwLock::new(Vec::new()),
             model_poll_failures: AtomicU32::new(0),
             poll_tick_skip: AtomicU32::new(0),
         }
+    }
+
+    /// Its share of the requests: see [`BackendSection::weight`].
+    fn weighing(mut self, weight: u32) -> Self {
+        self.weight = weight.max(1);
+        self
     }
 
     /// V149 F4: returns true if this backend declares (statically or
@@ -861,10 +870,7 @@ fn pick_by_policy(state: &ProxyState, model_hint: Option<&str>) -> Result<usize,
                 // No model hint — fall back to round-robin so non-chat
                 // endpoints still work.
                 None => Ok(pick_healthy_backend(state)),
-                Some(c) => {
-                    let n = state.next_index.fetch_add(1, Ordering::Relaxed);
-                    Ok(c[n % c.len()])
-                }
+                Some(c) => Ok(pick_in_turn(state, &c).unwrap_or(c[0])),
             }
         }
         RoutingPolicy::ModelAwareLocalFirst => {
@@ -1090,8 +1096,8 @@ struct RoutingSection {
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ServerSection {
-    /// Bind address, e.g. `"0.0.0.0:8080"`. Only the port is used today;
-    /// the listening host is still hard-coded (see `main()`).
+    /// Address and port to listen on. `127.0.0.1:8080` if it is not given, that
+    /// is, only this machine; `0.0.0.0:8080` is for the whole network.
     #[serde(default)]
     bind: Option<String>,
     #[serde(default)]
@@ -1106,10 +1112,10 @@ struct ServerSection {
 #[serde(deny_unknown_fields)]
 struct BackendSection {
     addr: String,
-    /// Weight is accepted but ignored in V78 (plain round-robin). Weighted
-    /// round-robin is tracked for V80.
+    /// Its share of the requests when they are dealt in turns: one with 2 gets
+    /// twice as many as one with 1. `local_first` and `model_aware_local_first`
+    /// go by the order of the file and not by this.
     #[serde(default = "default_backend_weight")]
-    #[allow(dead_code)]
     weight: u32,
     /// V149 F4: statically-declared model ids advertised by this
     /// backend. Useful when the backend doesn't speak `/v1/models`
@@ -1204,7 +1210,7 @@ struct ModelPrice {
 
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)] // Fields consumed by WS-4 (audit log writer).
+#[cfg_attr(not(feature = "security"), allow(dead_code))]
 struct AuditSection {
     #[serde(default)]
     enabled: bool,
@@ -1214,6 +1220,7 @@ struct AuditSection {
     max_files: Option<u32>,
     #[serde(default)]
     max_bytes_per_file: Option<u64>,
+    /// Only `block`: a filter that fails refuses the request.
     #[serde(default)]
     on_middleware_error: Option<String>,
 }
@@ -1269,6 +1276,7 @@ fn load_config(path: &Path) -> Result<ProxyConfig, String> {
 ///   built-in defaults → config file → `AI_PROXY_API_KEY` env var → CLI flags
 #[derive(Debug)]
 struct Effective {
+    host: String,
     port: u16,
     backend_addrs: Vec<String>,
     /// V149 F4: optional per-backend static model list, parallel to
@@ -1276,6 +1284,8 @@ struct Effective {
     /// backend declared no static models; it can still advertise
     /// dynamically via `/v1/models` polling.
     backend_models: Vec<Option<Vec<String>>>,
+    /// Their weights, parallel to `backend_addrs` too.
+    backend_weights: Vec<u32>,
     health_interval: u64,
     api_key: Option<String>,
     /// Consumed by WS-2/WS-3/WS-5 in follow-up workstreams.
@@ -1299,9 +1309,11 @@ struct Effective {
 /// Returns an error if the final backend list is empty.
 fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effective, String> {
     // Built-in defaults (used when neither CLI nor file specifies a value).
+    let mut host = "127.0.0.1".to_string();
     let mut port: u16 = 8080;
     let mut backend_addrs: Vec<String> = Vec::new();
     let mut backend_models: Vec<Option<Vec<String>>> = Vec::new();
+    let mut backend_weights: Vec<u32> = Vec::new();
     let mut health_interval: u64 = 30;
     let mut api_key: Option<String> = None;
     let mut middleware = MiddlewareSection::default();
@@ -1313,17 +1325,12 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     if let Some(cfg) = file {
         // Server section
         if let Some(bind) = cfg.server.bind.as_ref() {
-            // Extract trailing :PORT. Host is ignored (we still bind 127.0.0.1).
-            if let Some(p) = bind.rsplit(':').next() {
-                match p.parse::<u16>() {
-                    Ok(n) => port = n,
-                    Err(_) => {
-                        return Err(format!(
-                            "Invalid [server].bind port in config file: '{}'",
-                            bind
-                        ));
-                    }
-                }
+            let (address, number) = bind.rsplit_once(':').unwrap_or(("", bind));
+            port = number
+                .parse()
+                .map_err(|_| format!("Invalid [server].bind port in config file: '{bind}'"))?;
+            if !address.is_empty() {
+                host = address.to_string();
             }
         }
         if let Some(hi) = cfg.server.health_check_interval_secs {
@@ -1346,6 +1353,13 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
             if !b.addr.is_empty() {
                 backend_addrs.push(b.addr.clone());
                 backend_models.push(b.models.clone());
+                if b.weight == 0 {
+                    return Err(format!(
+                        "[[backends]] {}: weight 0 would send it nothing; take it out instead",
+                        b.addr
+                    ));
+                }
+                backend_weights.push(b.weight);
             }
         }
 
@@ -1377,6 +1391,7 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
         // the parallel models vector must be reset to match the new
         // length (CLI cannot declare static models — that's TOML-only).
         backend_models = vec![None; backend_addrs.len()];
+        backend_weights = vec![1; backend_addrs.len()];
     }
     if let Some(hi) = cli.health_interval {
         health_interval = hi;
@@ -1422,6 +1437,16 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     }
 
     // What cannot be done is said now, and not to the first client.
+    if let Some(other) = audit
+        .on_middleware_error
+        .as_deref()
+        .filter(|v| *v != "block")
+    {
+        return Err(format!(
+            "[audit].on_middleware_error is «{other}», and it can only be block: \
+             a filter that fails refuses the request"
+        ));
+    }
     if middleware.rate_limit_rpm == Some(0) || middleware.rate_limit_burst == Some(0) {
         return Err(
             "[middleware].rate_limit_rpm and rate_limit_burst cannot be 0: nothing would go through"
@@ -1435,6 +1460,7 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     if backend_models.len() != backend_addrs.len() {
         backend_models.resize(backend_addrs.len(), None);
     }
+    backend_weights.resize(backend_addrs.len(), 1);
 
     // V149 F4: resolve routing policy. CLI > config > default.
     let policy_str = cli
@@ -1447,9 +1473,11 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     };
 
     Ok(Effective {
+        host,
         port,
         backend_addrs,
         backend_models,
+        backend_weights,
         health_interval,
         api_key,
         middleware,
@@ -1949,11 +1977,14 @@ mod audit {
 #[allow(dead_code)] // All items consumed by WS-2 (request path wiring).
 mod budget {
     use ai_assistant::cost_integration::{
-        CostAwareConfig, CostDecision, CostMiddleware, DefaultCostMiddleware,
+        CostAwareConfig, CostDashboardSnapshot, CostDecision, CostMiddleware,
+        DefaultCostMiddleware, RequestCostEntry, RequestType,
     };
     use ai_assistant::ModelPricing;
     use parking_lot::Mutex;
-    use std::path::{Path, PathBuf};
+    use serde::{Deserialize, Serialize};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     /// Result of calling [`BudgetGate::pre_request`].
@@ -1983,15 +2014,67 @@ mod budget {
     pub(super) struct BudgetGate {
         inner: Mutex<DefaultCostMiddleware>,
         snapshot_path: Option<PathBuf>,
+        spent: Mutex<Spent>,
+        unsaved: AtomicBool,
+    }
+
+    /// What has been spent in a month, as it is kept in
+    /// `[middleware].cost_snapshot_path`: a restart does not give the budget back.
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub(super) struct Spent {
+        /// `YYYY-MM`, in UTC.
+        pub month: String,
+        pub usd: f64,
+    }
+
+    fn this_month() -> String {
+        chrono::Utc::now().format("%Y-%m").to_string()
     }
 
     impl BudgetGate {
+        /// A gate that goes on from what `snapshot_path` says was spent this
+        /// month. A file that cannot be read is an error, and not zero.
         pub fn new(
             config: CostAwareConfig,
             prices: &std::collections::BTreeMap<String, super::ModelPrice>,
             snapshot_path: Option<PathBuf>,
-        ) -> Self {
-            let mut middleware = DefaultCostMiddleware::new(config);
+        ) -> Result<Self, String> {
+            let mut spent = match &snapshot_path {
+                Some(path) if path.exists() => {
+                    let said = |why: String| format!("cost snapshot '{}': {why}", path.display());
+                    let text = std::fs::read_to_string(path).map_err(|e| said(e.to_string()))?;
+                    let spent: Spent =
+                        serde_json::from_str(&text).map_err(|e| said(e.to_string()))?;
+                    if !spent.usd.is_finite() || spent.usd < 0.0 {
+                        return Err(said(format!("{} is not an amount", spent.usd)));
+                    }
+                    spent
+                }
+                _ => Spent::default(),
+            };
+            if spent.month != this_month() {
+                spent = Spent {
+                    month: this_month(),
+                    usd: 0.0,
+                };
+            }
+            let mut middleware = DefaultCostMiddleware::new(config.clone());
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            middleware.dashboard_mut().restore(CostDashboardSnapshot {
+                schema_version: 1,
+                entries: vec![RequestCostEntry {
+                    timestamp: now.clone(),
+                    model: "before this start".to_string(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_usd: spent.usd,
+                    request_type: RequestType::Chat,
+                    priced: true,
+                }],
+                session_start: now,
+                budget_config: Some(config),
+            });
             for (model, price) in prices {
                 let price = ModelPricing::new(model, price.input, price.output);
                 if model == "*" {
@@ -2000,10 +2083,15 @@ mod budget {
                     middleware.dashboard_mut().add_pricing(price);
                 }
             }
-            Self {
+            let gate = Self {
                 inner: Mutex::new(middleware),
                 snapshot_path,
-            }
+                spent: Mutex::new(spent),
+                unsaved: AtomicBool::new(true),
+            };
+            // If it cannot be written, better to know it now.
+            gate.save()?;
+            Ok(gate)
         }
 
         /// Estimated wait on budget — `Allow` for green, `Warn` for soft, `Block` for hard.
@@ -2015,14 +2103,39 @@ mod budget {
         /// Record an actual response's token usage. Idempotent per request.
         pub fn post_response(&self, model: &str, input_tokens: usize, output_tokens: usize) {
             let mut guard = self.inner.lock();
-            let _entry = guard.post_response(model, input_tokens, output_tokens);
+            let entry = guard.post_response(model, input_tokens, output_tokens);
+            let month = entry.timestamp.get(..7).unwrap_or_default();
+            let mut spent = self.spent.lock();
+            if spent.month != month {
+                *spent = Spent {
+                    month: month.to_string(),
+                    usd: 0.0,
+                };
+            }
+            spent.usd += entry.cost_usd;
+            self.unsaved.store(true, Ordering::Release);
         }
 
-        /// Return the optional snapshot path for diagnostics. WS-5 intentionally
-        /// does NOT auto-load or auto-flush snapshots — that's wired in WS-2
-        /// (restore at startup + periodic 60s flush task).
-        pub fn snapshot_path(&self) -> Option<&Path> {
-            self.snapshot_path.as_deref()
+        /// Write what has been spent, if there is where and it has changed.
+        pub fn save(&self) -> Result<(), String> {
+            let Some(path) = &self.snapshot_path else {
+                return Ok(());
+            };
+            if !self.unsaved.swap(false, Ordering::AcqRel) {
+                return Ok(());
+            }
+            let spent = self.spent.lock().clone();
+            let mut beside = path.clone().into_os_string();
+            beside.push(".new");
+            // Beside and then in its place, so that a cut does not leave half.
+            let written = serde_json::to_vec(&spent)
+                .map_err(std::io::Error::from)
+                .and_then(|json| std::fs::write(&beside, json))
+                .and_then(|()| std::fs::rename(&beside, path));
+            written.map_err(|e| {
+                self.unsaved.store(true, Ordering::Release);
+                format!("cost snapshot '{}': {e}", path.display())
+            })
         }
     }
 
@@ -2047,16 +2160,15 @@ mod budget {
     }
 
     /// Construct an `Arc<BudgetGate>` from the merged config, or `None` if
-    /// budgeting is disabled. Exposed as a free function so the call site in
-    /// `main()` is a single line.
-    pub(super) fn build_gate(m: &super::MiddlewareSection) -> Option<Arc<BudgetGate>> {
-        let config = config_from_middleware(m)?;
+    /// budgeting is disabled.
+    pub(super) fn build_gate(
+        m: &super::MiddlewareSection,
+    ) -> Result<Option<Arc<BudgetGate>>, String> {
+        let Some(config) = config_from_middleware(m) else {
+            return Ok(None);
+        };
         let snap_path = m.cost_snapshot_path.as_ref().map(PathBuf::from);
-        Some(Arc::new(BudgetGate::new(
-            config,
-            &m.model_prices,
-            snap_path,
-        )))
+        BudgetGate::new(config, &m.model_prices, snap_path).map(|gate| Some(Arc::new(gate)))
     }
 }
 
@@ -2108,6 +2220,7 @@ fn main() -> ExitCode {
     };
 
     let port = effective.port;
+    let addr = format!("{}:{port}", effective.host);
     let health_interval = effective.health_interval;
     let backend_addrs = effective.backend_addrs.clone();
     // V159: TLS is on only when BOTH cert and key are resolved.
@@ -2116,7 +2229,7 @@ fn main() -> ExitCode {
 
     if cli.dry_run {
         println!("AI Proxy Configuration:");
-        println!("  port: {}", port);
+        println!("  listen: {addr}");
         println!("  backends: {:?}", backend_addrs);
         println!("  health-interval: {}s", health_interval);
         println!(
@@ -2155,8 +2268,9 @@ fn main() -> ExitCode {
     let backends: Vec<Backend> = backend_addrs
         .iter()
         .zip(effective.backend_models.iter())
-        .map(|(addr, models)| {
-            Backend::with_models(addr.clone(), models.clone().unwrap_or_default())
+        .zip(effective.backend_weights.iter())
+        .map(|((addr, models), weight)| {
+            Backend::with_models(addr.clone(), models.clone().unwrap_or_default()).weighing(*weight)
         })
         .collect();
 
@@ -2236,10 +2350,17 @@ fn main() -> ExitCode {
 
     eprintln!("AI Proxy v{}", env!("CARGO_PKG_VERSION"));
     eprintln!(
-        "Listening on: {}://0.0.0.0:{}",
+        "Listening on: {}://{}",
         if tls_paths.is_some() { "https" } else { "http" },
-        port
+        addr
     );
+    let only_here = ["127.0.0.1", "localhost", "[::1]"].contains(&effective.host.as_str());
+    if !only_here && state.api_key.is_none() {
+        eprintln!(
+            "warning: other machines can reach this address, and there is no API key: \
+             set AI_PROXY_API_KEY"
+        );
+    }
     eprintln!("Backends: {}", backend_addrs.join(", "));
     eprintln!("Health check interval: {}s", health_interval);
 
@@ -2254,6 +2375,8 @@ fn main() -> ExitCode {
         // middleware is turned on in the effective config, run the full
         // guardrail gateway. Otherwise fall back to the V77 plain router
         // (routing, load balancing, health checks, session affinity only).
+        #[cfg(feature = "security")]
+        let mut spending = None;
         #[cfg(feature = "security")]
         let app: Router = if any_middleware_enabled(&effective.middleware, &effective.audit) {
             match build_gateway_context(
@@ -2274,6 +2397,17 @@ fn main() -> ExitCode {
                         effective.middleware.enable_cache,
                         effective.audit.enabled,
                     );
+                    spending = ctx.budget.clone();
+                    if let Some(gate) = ctx.budget.clone() {
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(SAVE_SPENT_EVERY).await;
+                                if let Err(e) = gate.save() {
+                                    eprintln!("warning: {e}");
+                                }
+                            }
+                        });
+                    }
                     build_gateway_router(ctx)
                 }
                 Err(e) => {
@@ -2287,8 +2421,6 @@ fn main() -> ExitCode {
 
         #[cfg(not(feature = "security"))]
         let app = build_proxy_router(state);
-
-        let addr = format!("127.0.0.1:{}", port);
 
         // V159: serve HTTPS when a TLS cert+key pair is configured,
         // otherwise plain HTTP. TLS requires the `server-axum-tls` feature.
@@ -2367,6 +2499,10 @@ fn main() -> ExitCode {
                 eprintln!("Proxy error: {}", e);
                 std::process::exit(1);
             }
+        }
+        #[cfg(feature = "security")]
+        if let Some(Err(e)) = spending.map(|gate: Arc<budget::BudgetGate>| gate.save()) {
+            eprintln!("warning: {e}");
         }
     });
 
@@ -2852,6 +2988,9 @@ struct GatewayContext {
     middleware_cfg: Arc<MiddlewareSection>,
 }
 
+/// How often what has been spent is written: what a cut can lose.
+#[cfg(feature = "security")]
+const SAVE_SPENT_EVERY: Duration = Duration::from_secs(5);
 /// Header name used for the echoed request ID.
 #[cfg(feature = "security")]
 const X_REQUEST_ID: &str = "x-request-id";
@@ -2894,7 +3033,7 @@ fn build_gateway_context(
         None
     };
 
-    let budget_gate = budget::build_gate(m);
+    let budget_gate = budget::build_gate(m)?;
 
     let audit_writer = if audit_cfg.enabled {
         let path = audit_cfg
@@ -4059,21 +4198,46 @@ fn write_audit(
 // Backend selection
 // ============================================================================
 
+/// The next healthy backend, each one as many times as it weighs.
 fn pick_healthy_backend(state: &ProxyState) -> usize {
-    let len = state.backends.len();
-    for _ in 0..len {
-        let idx = state.next_index.fetch_add(1, Ordering::Relaxed) % len;
-        if state.backends[idx].healthy.load(Ordering::Relaxed) {
-            return idx;
-        }
-    }
+    let healthy: Vec<usize> = (0..state.backends.len())
+        .filter(|&idx| state.backends[idx].healthy.load(Ordering::Relaxed))
+        .collect();
     // All unhealthy — return first anyway (handler will check)
-    0
+    pick_in_turn(state, &healthy).unwrap_or(0)
+}
+
+/// Whose turn it is among `candidates`, each one as many times as it weighs.
+fn pick_in_turn(state: &ProxyState, candidates: &[usize]) -> Option<usize> {
+    let weight = |idx: usize| state.backends[idx].weight as usize;
+    let total: usize = candidates.iter().map(|&idx| weight(idx)).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut turn = state.next_index.fetch_add(1, Ordering::Relaxed) % total;
+    candidates.iter().copied().find(|&idx| {
+        let is_it = turn < weight(idx);
+        turn = turn.saturating_sub(weight(idx));
+        is_it
+    })
 }
 
 // ============================================================================
 // Health check loop
 // ============================================================================
+
+/// Whether the server at `addr` is up: it says so in `/health`, or, if it has no
+/// such route (Ollama does not), it lists its models.
+async fn is_healthy(client: &reqwest::Client, addr: &str) -> bool {
+    for path in ["health", "v1/models"] {
+        match client.get(format!("http://{addr}/{path}")).send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {}
+            Ok(resp) => return resp.status().is_success(),
+            Err(_) => return false,
+        }
+    }
+    false
+}
 
 async fn health_check_loop(state: ProxyState, interval: Duration) {
     let client = reqwest::Client::builder()
@@ -4085,11 +4249,7 @@ async fn health_check_loop(state: ProxyState, interval: Duration) {
         tokio::time::sleep(interval).await;
 
         for backend in state.backends.iter() {
-            let url = format!("http://{}/health", backend.addr);
-            let healthy = match client.get(&url).send().await {
-                Ok(resp) => resp.status().is_success(),
-                Err(_) => false,
-            };
+            let healthy = is_healthy(&client, &backend.addr).await;
             let was_healthy = backend.healthy.swap(healthy, Ordering::Relaxed);
             if was_healthy != healthy {
                 if healthy {
@@ -4104,7 +4264,7 @@ async fn health_check_loop(state: ProxyState, interval: Duration) {
             }
             // V149 F4: piggyback `/v1/models` polling. Per plan,
             // non-2xx from `/v1/models` does NOT mark the backend
-            // unhealthy — only the `/health` failure above does.
+            // unhealthy — only `is_healthy` above does.
             if state.model_polling_enabled {
                 let prev = backend.known_models();
                 poll_backend_models(&client, backend).await;
@@ -5293,7 +5453,7 @@ mod tests {
     fn test_budget_disabled_returns_none() {
         use super::budget::build_gate;
         let m = MiddlewareSection::default(); // enable_budget = false
-        assert!(build_gate(&m).is_none());
+        assert!(build_gate(&m).unwrap().is_none());
     }
 
     #[cfg(feature = "security")]
@@ -5304,7 +5464,7 @@ mod tests {
         m.enable_budget = true;
         m.monthly_budget_usd = Some(1000.0);
         m.per_request_limit_usd = Some(100.0);
-        let gate = build_gate(&m).expect("gate should be built");
+        let gate = build_gate(&m).unwrap().expect("gate should be built");
         match gate.pre_request("gpt-3.5-turbo", 100) {
             BudgetCheck::Allow | BudgetCheck::Warn(_) => {}
             BudgetCheck::Block(r) => panic!("expected allow, got Block({r})"),
@@ -5317,7 +5477,7 @@ mod tests {
         use super::budget::{build_gate, BudgetCheck};
         let gate = |toml: &str| {
             let m: MiddlewareSection = toml::from_str(toml).expect("valid section");
-            build_gate(&m).expect("gate should be built")
+            build_gate(&m).unwrap().expect("gate should be built")
         };
         let limits = "enable_budget = true\nper_request_limit_usd = 1.0\n";
         let check = gate(limits).pre_request("house-model", 100);
@@ -5336,6 +5496,63 @@ mod tests {
         assert!(matches!(check, BudgetCheck::Allow), "{check:?}");
         let check = rest.pre_request("any-other", 1_000_000);
         assert!(matches!(check, BudgetCheck::Block(_)), "{check:?}");
+    }
+
+    #[cfg(feature = "security")]
+    #[test]
+    fn a_restart_does_not_give_the_budget_back() {
+        use super::budget::{build_gate, BudgetCheck, Spent};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spent.json");
+        let mut m: MiddlewareSection = toml::from_str(
+            "enable_budget = true\nmonthly_budget_usd = 1.0\n\
+             [model_prices]\n\"m\" = { input = 0.0, output = 1.0 }\n",
+        )
+        .unwrap();
+        m.cost_snapshot_path = Some(path.to_string_lossy().into_owned());
+        let gate = || build_gate(&m).map(|gate| gate.unwrap());
+
+        let first = gate().unwrap();
+        first.post_response("m", 0, 900_000);
+        first.save().unwrap();
+        let second = gate().unwrap();
+        assert!(!matches!(second.pre_request("m", 1), BudgetCheck::Block(_)));
+        second.post_response("m", 0, 200_000);
+        second.save().unwrap();
+        let check = gate().unwrap().pre_request("m", 1);
+        assert!(matches!(check, BudgetCheck::Block(_)), "{check:?}");
+
+        // Another month starts at zero, and a file that is not one is said.
+        let old = Spent {
+            month: "2020-01".into(),
+            usd: 99.0,
+        };
+        std::fs::write(&path, serde_json::to_string(&old).unwrap()).unwrap();
+        let check = gate().unwrap().pre_request("m", 1);
+        assert!(matches!(check, BudgetCheck::Allow), "{check:?}");
+        std::fs::write(&path, "{").unwrap();
+        assert!(gate().err().unwrap().contains("spent.json"));
+    }
+
+    #[test]
+    fn what_the_file_says_of_the_address_and_the_weights_is_used_or_refused() {
+        let merged = |toml: &str| {
+            let file: ProxyConfig = toml::from_str(toml).expect("valid file");
+            merge_cli_and_config(&CliArgs::default(), Some(file))
+        };
+        let two = "[[backends]]\naddr = \"a:1\"\nweight = 2\n[[backends]]\naddr = \"b:1\"\n";
+        let given = merged(&format!("[server]\nbind = \"0.0.0.0:9000\"\n{two}")).unwrap();
+        assert_eq!((given.host.as_str(), given.port), ("0.0.0.0", 9000));
+        assert_eq!(given.backend_weights, [2, 1]);
+        assert_eq!(
+            merged(two).unwrap().host,
+            "127.0.0.1",
+            "only here if not said"
+        );
+        let none = merged("[[backends]]\naddr = \"a:1\"\nweight = 0\n");
+        assert!(none.err().unwrap().contains("weight"));
+        let pass = merged(&format!("{two}[audit]\non_middleware_error = \"pass\"\n"));
+        assert!(pass.err().unwrap().contains("on_middleware_error"));
     }
 
     #[cfg(feature = "security")]
@@ -7905,6 +8122,55 @@ mod tests {
                 }
                 assert_eq!(counter.load(StdOrdering::SeqCst), 2);
             });
+        }
+
+        #[test]
+        fn a_server_with_no_health_route_is_up_if_it_lists_its_models() {
+            rt().block_on(async {
+                for (health, models, up) in [
+                    (200, 500, true),
+                    (503, 200, false),
+                    (404, 200, true),
+                    (404, 404, false),
+                ] {
+                    let answer = |status: u16| {
+                        axum::routing::get(
+                            move || async move { StatusCode::from_u16(status).unwrap() },
+                        )
+                    };
+                    let app = axum::Router::new()
+                        .route("/health", answer(health))
+                        .route("/v1/models", answer(models));
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap().to_string();
+                    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+                    let said = is_healthy(&reqwest::Client::new(), &addr).await;
+                    assert_eq!(said, up, "/health {health}, /v1/models {models}");
+                    server.abort();
+                }
+            });
+        }
+
+        #[test]
+        fn each_backend_gets_as_many_requests_as_it_weighs() {
+            let backends = || {
+                vec![
+                    Backend::new("a:1".to_string()).weighing(3),
+                    Backend::new("b:1".to_string()),
+                    Backend::new("c:1".to_string()).weighing(2),
+                ]
+            };
+            let state = make_state_full(backends(), None, RoutingPolicy::RoundRobin);
+            let dealt = |state: &ProxyState| {
+                let mut got = [0; 3];
+                for _ in 0..60 {
+                    got[pick_healthy_backend(state)] += 1;
+                }
+                got
+            };
+            assert_eq!(dealt(&state), [30, 10, 20]);
+            state.backends[0].healthy.store(false, Ordering::Relaxed);
+            assert_eq!(dealt(&state), [0, 20, 40]);
         }
 
         #[test]

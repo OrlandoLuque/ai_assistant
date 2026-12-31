@@ -51,6 +51,7 @@ SPEC FORMAT (TOML)
     # scripts/mutations/<module>.toml
     features = "tabular"          # cargo --features for every mutation here
     filter   = "tabular"          # cargo test filter (keeps runs short)
+    bin      = "ai_proxy"         # optional: the tests of a binary, not the library's
 
     [[mutation]]
     id      = "M1"
@@ -205,6 +206,7 @@ class Mutation:
     invariant: str
     features: str
     filter: str
+    bin: str
     occurrences: int | None
     note: str
     expect: str
@@ -248,6 +250,7 @@ def load_spec(spec_path: Path) -> list[Mutation]:
                 invariant=raw["invariant"],
                 features=raw.get("features", features),
                 filter=raw.get("filter", default_filter),
+                bin=raw.get("bin", data.get("bin", "")),
                 occurrences=raw.get("occurrences"),
                 note=note,
                 expect=expect,
@@ -261,11 +264,14 @@ def load_spec(spec_path: Path) -> list[Mutation]:
 # ---------------------------------------------------------------------------
 # Running one mutation at one site
 # ---------------------------------------------------------------------------
+def test_command(features: str, filter: str, bin: str) -> list[str]:
+    target = ["--bin", bin] if bin else ["--lib"]
+    return ["cargo", "test", "--features", features, *target, *([filter] if filter else [])]
+
+
 def run_tests(mutation: Mutation) -> tuple[bool, list[str], str]:
     """Returns (compiled, failing test names, raw output)."""
-    cmd = ["cargo", "test", "--features", mutation.features, "--lib"]
-    if mutation.filter:
-        cmd.append(mutation.filter)
+    cmd = test_command(mutation.features, mutation.filter, mutation.bin)
     # Said, not left to the machine: on Windows the default is cp1252, one byte
     # it has no character for ends the reader thread, and `stdout` is then None.
     proc = subprocess.run(
@@ -620,6 +626,14 @@ def self_test() -> int:
             ok = got == expected_rc
             failures += 0 if ok else 1
             print(f"  {'ok ' if ok else 'FAIL'} exit {got} (wanted {expected_rc}) -- {label}")
+
+    for args, wanted in [
+        (("full", "rag", ""), "cargo test --features full --lib rag"),
+        (("full", "", "ai_proxy"), "cargo test --features full --bin ai_proxy"),
+    ]:
+        got = " ".join(test_command(*args))
+        failures += 0 if got == wanted else 1
+        print(f"  {'ok ' if got == wanted else 'FAIL'} {got}")
 
     # The matcher itself, on bytes, because the bug it guards against lives in
     # `apply_one` and NOT in `--dry-run`.
