@@ -628,7 +628,7 @@ pub fn generate_ollama_streaming_with(
 /// when `max_tokens` or the server's own `--n-predict` cuts the reply. Read
 /// so a caller can say the answer was cut instead of showing half a sentence
 /// as if it were the whole thing.
-fn openai_cut_at_limit(chunk: &serde_json::Value) -> bool {
+pub(crate) fn openai_cut_at_limit(chunk: &serde_json::Value) -> bool {
     chunk
         .get("choices")
         .and_then(|c| c.get(0))

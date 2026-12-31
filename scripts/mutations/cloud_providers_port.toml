@@ -1,0 +1,35 @@
+# Los proveedores en la nube detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/cloud_providers_port.toml
+
+features = "full"
+filter = "cloud_providers::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/cloud_providers.rs"
+invariant = "la negativa llega con lo que dice"
+before = '''    let response = client.send(request)?;
+    response.error_for_status()?;
+'''
+after = '''    let response = client.send(request)?;
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/cloud_providers.rs"
+invariant = "un error a mitad del flujo no es una respuesta"
+before = '''.get("error").filter(|error| !error.is_null())'''
+after = '''.get("failure").filter(|error| !error.is_null())'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/cloud_providers.rs"
+invariant = "una respuesta cortada se dice"
+before = '''    if cut {
+'''
+after = '''    if false {
+'''
+occurrences = 1

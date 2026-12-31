@@ -7,8 +7,17 @@
 //! Gated behind the `cloud-providers` feature flag.
 
 use crate::config::{AiConfig, AiProvider};
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use crate::messages::ChatMessage;
 use anyhow::{Context, Result};
+use std::time::Duration;
+
+/// The JSON of a 2xx, or an error with what the provider says.
+fn ask(client: &dyn HttpClient, request: &HttpRequest) -> Result<serde_json::Value> {
+    let response = client.send(request)?;
+    response.error_for_status()?;
+    response.json()
+}
 
 // ============================================================================
 // API Key Resolution
@@ -83,18 +92,10 @@ pub fn generate_openai_cloud(
     });
     crate::providers::apply_openai_options(&mut body, config);
 
-    let mut response = ureq::post(&url)
-        .header("Authorization", &format!("Bearer {}", api_key))
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("OpenAI API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse OpenAI response")?;
+    let request = HttpRequest::post_json(&url, &body)?
+        .header("Authorization", format!("Bearer {}", api_key))
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("OpenAI API request failed")?;
 
     json.get("choices")
         .and_then(|c| c.as_array())
@@ -112,18 +113,10 @@ pub fn fetch_openai_cloud_models(config: &AiConfig) -> Result<Vec<String>> {
     let base_url = config.get_base_url();
     let url = format!("{}/v1/models", base_url);
 
-    let mut response = ureq::get(&url)
-        .header("Authorization", &format!("Bearer {}", api_key))
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(10)))
-        .build()
-        .call()
-        .context("Failed to fetch OpenAI models")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse models response")?;
+    let request = HttpRequest::get(&url)
+        .header("Authorization", format!("Bearer {}", api_key))
+        .timeout(Duration::from_secs(10));
+    let json = ask(&UreqClient, &request).context("Failed to fetch OpenAI models")?;
 
     let models = json
         .get("data")
@@ -185,20 +178,11 @@ pub fn generate_anthropic_cloud(
         body["system"] = serde_json::json!(system_prompt);
     }
 
-    let mut response = ureq::post(&url)
+    let request = HttpRequest::post_json(&url, &body)?
         .header("x-api-key", &api_key)
         .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("Anthropic API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse Anthropic response")?;
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("Anthropic API request failed")?;
 
     // Anthropic response format: {"content": [{"type": "text", "text": "..."}]}
     json.get("content")
@@ -292,19 +276,10 @@ pub fn generate_gemini_cloud(
         });
     }
 
-    let mut response = ureq::post(&url)
-        .header("content-type", "application/json")
+    let request = HttpRequest::post_json(&url, &body)?
         .header("x-goog-api-key", &api_key)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("Gemini API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse Gemini response")?;
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("Gemini API request failed")?;
 
     // Gemini response: {"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
     json.get("candidates")
@@ -386,19 +361,10 @@ pub fn generate_azure_openai_cloud(
     });
     crate::providers::apply_openai_options(&mut body, config);
 
-    let mut response = ureq::post(&url)
+    let request = HttpRequest::post_json(&url, &body)?
         .header("api-key", &api_key)
-        .header("Content-Type", "application/json")
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("Azure OpenAI API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse Azure OpenAI response")?;
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("Azure OpenAI API request failed")?;
 
     json.get("choices")
         .and_then(|c| c.as_array())
@@ -452,16 +418,22 @@ pub fn generate_azure_openai_streaming(
     });
     crate::providers::apply_openai_options(&mut body, config);
 
-    let response = ureq::post(&url)
+    // As the other streams: what is watched is the silence, not how long it takes.
+    let request = HttpRequest::post_json(&url, &body)?
         .header("api-key", &api_key)
-        .header("Content-Type", "application/json")
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(300)))
-        .build()
-        .send_json(&body)
+        .long_lived(
+            config.stream_timeouts.total(),
+            config.stream_timeouts.stall(),
+        );
+    let mut response = UreqClient
+        .send_streaming(&request)
+        .context("Azure OpenAI streaming request failed")?;
+    response
+        .error_for_status()
         .context("Azure OpenAI streaming request failed")?;
 
-    let reader = std::io::BufReader::new(response.into_body().into_reader());
+    let reader = std::io::BufReader::new(response.body);
+    let mut cut = false;
     let mut full_response = String::new();
 
     use std::io::BufRead;
@@ -479,6 +451,11 @@ pub fn generate_azure_openai_streaming(
         };
 
         if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(json_str) {
+            // What had arrived is not the answer.
+            if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
+                anyhow::bail!("Azure OpenAI stopped in the middle of the answer: {error}");
+            }
+            cut |= crate::providers::openai_cut_at_limit(&chunk);
             if let Some(content) = chunk
                 .get("choices")
                 .and_then(|c| c.get(0))
@@ -504,6 +481,9 @@ pub fn generate_azure_openai_streaming(
         }
     }
 
+    if cut {
+        let _ = tx.send(crate::messages::AiResponse::CutAtLimit);
+    }
     let _ = tx.send(crate::messages::AiResponse::Complete(full_response));
     Ok(())
 }
@@ -662,18 +642,10 @@ pub fn generate_openai_cloud_with_images(
     });
     crate::providers::apply_openai_options(&mut body, config);
 
-    let mut response = ureq::post(&url)
-        .header("Authorization", &format!("Bearer {}", api_key))
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("OpenAI vision API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse OpenAI response")?;
+    let request = HttpRequest::post_json(&url, &body)?
+        .header("Authorization", format!("Bearer {}", api_key))
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("OpenAI vision API request failed")?;
 
     json.get("choices")
         .and_then(|c| c.as_array())
@@ -727,20 +699,11 @@ pub fn generate_anthropic_cloud_with_images(
         body["system"] = serde_json::json!(system_parts.join("\n\n"));
     }
 
-    let mut response = ureq::post(&url)
+    let request = HttpRequest::post_json(&url, &body)?
         .header("x-api-key", &api_key)
         .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("Anthropic vision API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse Anthropic response")?;
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("Anthropic vision API request failed")?;
 
     json.get("content")
         .and_then(|c| c.as_array())
@@ -810,19 +773,10 @@ pub fn generate_gemini_cloud_with_images(
         });
     }
 
-    let mut response = ureq::post(&url)
-        .header("content-type", "application/json")
+    let request = HttpRequest::post_json(&url, &body)?
         .header("x-goog-api-key", &api_key)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(120)))
-        .build()
-        .send_json(&body)
-        .context("Gemini vision API request failed")?;
-
-    let json: serde_json::Value = response
-        .body_mut()
-        .read_json()
-        .context("Failed to parse Gemini response")?;
+        .timeout(Duration::from_secs(120));
+    let json = ask(&UreqClient, &request).context("Gemini vision API request failed")?;
 
     json.get("candidates")
         .and_then(|c| c.as_array())
@@ -882,6 +836,63 @@ pub fn generate_cloud_response_with_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_from_the_cloud_keeps_what_it_says() {
+        use crate::http_client::CannedHttpClient;
+        let request = HttpRequest::get("https://api.test/v1/models");
+        let refusing = CannedHttpClient::new(400, "max_tokens is too large");
+        let error = ask(&refusing, &request).unwrap_err().to_string();
+        assert!(error.contains("max_tokens is too large"), "{error}");
+        let fine = CannedHttpClient::new(200, r#"{"data":[]}"#);
+        assert!(ask(&fine, &request).unwrap()["data"].is_array());
+    }
+
+    #[test]
+    fn an_azure_stream_that_fails_or_is_cut_says_so() {
+        use crate::messages::AiResponse;
+        let server = crate::http_client::MockHttpServer::start();
+        let config = AiConfig {
+            provider: AiProvider::AzureOpenAI {
+                endpoint: server.url(),
+                deployment: "d".to_string(),
+            },
+            api_key: "k".to_string(),
+            ..Default::default()
+        };
+        let stream = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done = generate_azure_openai_streaming(&config, &[], "s", &tx);
+            drop(tx);
+            (done, rx.iter().collect::<Vec<_>>())
+        };
+        let half = r#"data: {"choices":[{"delta":{"content":"half"},"finish_reason":null}]}"#;
+
+        server.enqueue_text(
+            200,
+            &format!("{half}\n\ndata: {{\"error\":{{\"message\":\"overloaded\"}}}}\n\n"),
+        );
+        let (done, heard) = stream();
+        assert!(done.unwrap_err().to_string().contains("overloaded"));
+        assert!(!heard
+            .iter()
+            .any(|said| matches!(said, AiResponse::Complete(_))));
+
+        let end = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        server.enqueue_text(200, &format!("{half}\n\n{end}\n\ndata: [DONE]\n\n"));
+        let (done, heard) = stream();
+        done.unwrap();
+        assert!(heard
+            .iter()
+            .any(|said| matches!(said, AiResponse::CutAtLimit)));
+        assert!(matches!(heard.last(), Some(AiResponse::Complete(all)) if all == "half"));
+        let head = server.last_request_head().unwrap().to_ascii_lowercase();
+        assert!(head.contains("api-key: k"), "{head}");
+
+        server.enqueue_text(401, "wrong key");
+        let error = format!("{:#}", stream().0.unwrap_err());
+        assert!(error.contains("wrong key"), "{error}");
+    }
 
     #[test]
     fn test_resolve_api_key_from_config() {
