@@ -10,7 +10,7 @@ A comprehensive Rust library for LLM integration — local and cloud. 19 provide
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
 ![Tests](https://img.shields.io/badge/tests-9400-brightgreen)
 ![LOC](https://img.shields.io/badge/LOC-591K-blue)
-![Gates](https://img.shields.io/badge/CI%20gates-18-blue)
+![Gates](https://img.shields.io/badge/CI%20gates-19-blue)
 
 > **Status: not production-validated. Single author. Use at your own risk.**
 >
@@ -19,7 +19,7 @@ A comprehensive Rust library for LLM integration — local and cloud. 19 provide
 > the honest answer to "is this any good?" is a measurement and not an adjective:
 >
 > - **9,400 tests** (`cargo test --features "$FEATURES_STD" --lib` — the set
->   [`ci.yml`](.github/workflows/ci.yml) defines and runs), and **18 automated gates** in CI —
+>   [`ci.yml`](.github/workflows/ci.yml) defines and runs), and **19 automated gates** in CI —
 >   not just compile-and-test. They enforce that the documentation does not lie: every
 >   `ai_cli` command shown in the docs is accepted by the binary, every `use` in a Markdown
 >   code fence resolves, every Rust block of the guide that can stand alone compiles (and the

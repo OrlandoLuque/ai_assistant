@@ -438,6 +438,11 @@ jobs:
         run: python3 scripts/check_duplicate_types.py --self-test
       - name: Run duplicate-type ratchet
         run: python3 scripts/check_duplicate_types.py
+      # Every capability of docs/CAPABILITIES.md names a test, and it is there.
+      - name: Self-test the capability-test gate
+        run: python3 scripts/check_capability_tests.py --self-test
+      - name: Every capability names its test
+        run: python3 scripts/check_capability_tests.py
       # A setting that nothing reads compiles, and changes nothing.
       - name: Self-test the config-field gate
         run: python3 scripts/check_config_fields.py --self-test

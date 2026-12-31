@@ -139,6 +139,11 @@ Documentation drifts silently, so some of it is enforced:
   their reason, and the list only gets shorter. It goes by the name of the field, so one
   whose name something else reads passes.
 
+- `scripts/check_capability_tests.py` — every row of [`CAPABILITIES.md`](CAPABILITIES.md)
+  names the test that proves it, or says `none:` and why. The test has to exist and not be
+  ignored, and the four counts at the end of the page have to be the real ones. It does not
+  check that the test proves the row. `--missing` lists the capabilities with no test.
+
 - `scripts/check_guide_examples.py` — compiles every ```rust block of [`GUIDE.md`](GUIDE.md)
   against the crate, each as the body of a function in a generated crate under `target/`.
   The blocks that cannot compile alone are exempt **by name** in
@@ -168,7 +173,7 @@ Documentation drifts silently, so some of it is enforced:
   which is the half that stops the next one: V247 already did this sweep once and closed
   over 58 of ~290 types.
 
-All eighteen run in CI **here**, with one caveat stated rather than left to be inferred:
+All nineteen run in CI **here**, with one caveat stated rather than left to be inferred:
 `check_website_numbers.py` runs here only as `--self-test`, because the comparison it performs
 needs the website checked out beside this tree; that comparison still runs in the website
 repository's CI. "A job here runs it" and "the website is checked from here" are two different

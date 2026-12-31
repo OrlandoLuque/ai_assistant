@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v552 (2026-12-31) - V668: el inventario de capacidades no decia que prueba demuestra cada una (0.2.635)
+
+Una fila podia decir «hecho» sin que nada lo comprobara.
+
+### Que cambia
+
+- Cada fila nombra su prueba o dice que no la tiene. Una puerta exige que exista y que no este ignorada, y que las cuatro cifras de la pagina sean las del codigo.
+- Se anaden los subsistemas que se han revisado en este trabajo.
+
+### Lo que NO es
+
+La puerta no sabe si la prueba demuestra lo que dice la fila: eso lo leyo quien la escribio.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v551 (2026-12-31) - V667: un campo de configuracion que nadie lee podia entrar sin que nadie lo notara (0.2.634)
 
 Es la clase de defecto que mas ha salido. A mano no se acaba.
