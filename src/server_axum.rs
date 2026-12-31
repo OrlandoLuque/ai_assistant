@@ -832,6 +832,8 @@ pub struct OpenAIChatRequest {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub stream: bool,
+    #[serde(flatten)]
+    pub sampling: crate::server::AskedSampling,
 }
 
 /// A single message in the OpenAI chat format.
@@ -1562,8 +1564,21 @@ async fn openai_completions_handler(
                     &system_prompt,
                 );
                 terms.temperature = Some(profile.temperature);
-                terms.top_p = Some(profile.top_p);
                 terms.max_tokens = profile.max_tokens;
+                terms.sampling = crate::server::AskedSampling {
+                    top_p: Some(profile.top_p),
+                    top_k: profile.top_k,
+                    repeat_penalty: Some(profile.repetition_penalty),
+                    seed: None,
+                    stop: profile.stop_sequences.clone(),
+                };
+                // Every profile has these two, and not every service in the
+                // cloud takes them: there they would be an error nobody asked for
+                let provider = vmodel.base_provider.as_ref();
+                if provider.is_some_and(crate::AiProvider::is_cloud) {
+                    terms.sampling.top_k = None;
+                    terms.sampling.repeat_penalty = None;
+                }
             }
             terms.model = Some(vmodel.base_model);
             terms.provider = vmodel.base_provider;
@@ -1582,6 +1597,19 @@ async fn openai_completions_handler(
     if let Some(limit) = oai_req.max_tokens {
         terms.max_tokens = u32::try_from(limit).ok();
     }
+    let asked = oai_req.sampling;
+    let ours = std::mem::take(&mut terms.sampling);
+    terms.sampling = crate::server::AskedSampling {
+        top_p: asked.top_p.or(ours.top_p),
+        top_k: asked.top_k.or(ours.top_k),
+        repeat_penalty: asked.repeat_penalty.or(ours.repeat_penalty),
+        seed: asked.seed.or(ours.seed),
+        stop: if asked.stop.is_empty() {
+            ours.stop
+        } else {
+            asked.stop
+        },
+    };
 
     // -- RAG enrichment + Generate response --
     let assistant = state.assistant.clone();
@@ -1871,7 +1899,7 @@ struct Terms {
     provider: Option<crate::config::AiProvider>,
     model: Option<String>,
     temperature: Option<f32>,
-    top_p: Option<f32>,
+    sampling: crate::server::AskedSampling,
     max_tokens: Option<u32>,
 }
 
@@ -1882,7 +1910,7 @@ impl Terms {
         config.provider = self.provider.unwrap_or_else(|| config.provider.clone());
         config.selected_model = self.model.unwrap_or_else(|| config.selected_model.clone());
         config.temperature = self.temperature.unwrap_or(config.temperature);
-        config.top_p = self.top_p.or(config.top_p);
+        self.sampling.put(config);
         config.max_reply_tokens = self.max_tokens.or(config.max_reply_tokens);
     }
 }
@@ -3350,6 +3378,7 @@ mod tests {
             provider: Some(crate::AiProvider::LMStudio),
             temperature: Some(1.5),
             max_tokens: Some(7),
+            sampling: serde_json::from_str(r#"{"top_k": 5, "stop": ["END"]}"#).unwrap(),
             ..Terms::default()
         };
         let theirs = vec![crate::ChatMessage::user("theirs")];
@@ -3367,6 +3396,10 @@ mod tests {
         );
         // What the request does not say is what the server has.
         assert_eq!(config.top_p, Some(0.3));
+        assert_eq!(
+            (config.top_k, config.stop_sequences),
+            (Some(5), vec!["END".to_string()])
+        );
         assert_eq!(ai.conversation[0].content, "mine");
         assert_eq!(ai.config.selected_model, "house");
         assert!(!ai.adaptive_thinking.enabled);

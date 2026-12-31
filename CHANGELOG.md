@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v644 (2026-12-31) - V760: los servidores no hacian caso a `top_p`, `top_k`, `stop` ni `seed` del cliente (0.2.727)
+
+Los leian de la peticion y contestaban con los suyos. De un modelo virtual tampoco llegaban `top_k`, la penalizacion ni las paradas.
+
+### Que cambia
+
+- Las dos rutas de OpenAI y las de Ollama los aplican a esa peticion y a ninguna mas.
+- Con un valor de otro tipo la peticion es un error 400.
+- De un modelo virtual van tambien, salvo `top_k` y la penalizacion en un servicio de la nube, que no todos aceptan.
+
+### Lo que NO es
+
+Medido con un `llama-server` y un modelo de 1,1B en CPU: respeta `top_k`, `stop`, `repeat_penalty` y la gramatica de V685. Dos peticiones iguales con la misma `seed` dieron respuestas distintas, y la documentacion no promete que sean iguales.
+
+**Verificacion:** 3 mutaciones (`asked_for_by_the_client`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v643 (2026-12-31) - V759: las ultimas variantes de un prompt no salian nunca (0.2.726)
 
 El numero al azar no pasaba de 0,24, y ni el maximo de variantes ni generar otras se aplicaban.

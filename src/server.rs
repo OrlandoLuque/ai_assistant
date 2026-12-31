@@ -1335,6 +1335,49 @@ struct ErrorResponse {
 // OpenAI-compatible API request types
 // ============================================================================
 
+/// What a request says of how to choose each word, besides the temperature. The
+/// names are those that OpenAI and the options of Ollama share; `top_k` and
+/// `repeat_penalty` are only of the second, and are taken in both.
+///
+/// Until V760 the servers took these without a word and did nothing with them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AskedSampling {
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub repeat_penalty: Option<f32>,
+    pub seed: Option<u64>,
+    /// One text or a list of them.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub stop: Vec<String>,
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Texts {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::<Texts>::deserialize(from)? {
+        None => Vec::new(),
+        Some(Texts::One(text)) => vec![text],
+        Some(Texts::Many(texts)) => texts,
+    })
+}
+
+impl AskedSampling {
+    /// What the request does not say stays as the server has it.
+    pub(crate) fn put(self, config: &mut crate::AiConfig) {
+        config.top_p = self.top_p.or(config.top_p);
+        config.top_k = self.top_k.or(config.top_k);
+        config.repeat_penalty = self.repeat_penalty.or(config.repeat_penalty);
+        config.seed = self.seed.or(config.seed);
+        if !self.stop.is_empty() {
+            config.stop_sequences = self.stop;
+        }
+    }
+}
+
 /// OpenAI-compatible chat completion request.
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)] // fields deserialized for API compatibility
@@ -1348,6 +1391,8 @@ struct OpenAIChatRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(flatten)]
+    sampling: AskedSampling,
 }
 
 /// A single message in the OpenAI chat format.
@@ -3889,6 +3934,7 @@ fn openai_answer(
         if let Some(limit) = oai_req.max_tokens {
             ass.config.max_reply_tokens = u32::try_from(limit).ok();
         }
+        oai_req.sampling.clone().put(&mut ass.config);
         let knowledge = apply_enrichment(ass, &config.enrichment, &user_message);
         let model = ass.config.selected_model.clone();
         let answer = if let Some(live) = live {
@@ -4144,6 +4190,11 @@ fn ollama_generate_blocking(
     if let Some(e) = refused_request(config, &prompt, history.iter().map(|m| m.content.as_str())) {
         return Err(failed(("400 Bad Request".to_string(), e)));
     }
+    let sampling = match request.get("options").filter(|options| !options.is_null()) {
+        Some(options) => AskedSampling::deserialize(options)
+            .map_err(|e| failed(("400 Bad Request".to_string(), format!("options: {e}"))))?,
+        None => AskedSampling::default(),
+    };
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
     let (answer, model) = ass.apart(history, |ass| {
         if let Some(model) = request["model"].as_str().filter(|m| !m.is_empty()) {
@@ -4156,6 +4207,7 @@ fn ollama_generate_blocking(
         if let Some(limit) = request["options"]["num_predict"].as_i64() {
             ass.config.max_reply_tokens = u32::try_from(limit).ok();
         }
+        sampling.put(&mut ass.config);
         ass.send_message_with_notes(prompt, "", system, "");
         (wait_for_the_answer(ass), ass.config.selected_model.clone())
     });
@@ -7124,10 +7176,12 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             {"role": "assistant", "content": "hello Ana"},
             {"role": "user", "content": "who am I?"}]"#;
         let openai = format!(
-            r#"{{"model": "asked", "temperature": 1.5, "max_tokens": 7, "messages": {messages}}}"#
+            r#"{{"model": "asked", "temperature": 1.5, "max_tokens": 7, "top_p": 0.5, "seed": 3,
+                "stop": "END", "messages": {messages}}}"#
         );
         let ollama = format!(
-            r#"{{"model": "asked", "options": {{"temperature": 1.5, "num_predict": 7}},
+            r#"{{"model": "asked", "options": {{"temperature": 1.5, "num_predict": 7,
+                "top_p": 0.5, "seed": 3, "stop": ["END"]}},
                 "messages": {messages}}}"#
         );
         let other = r#"{"messages": [{"role": "user", "content": "and me?"}]}"#;
@@ -7150,12 +7204,19 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             assert_eq!(asked[0]["model"], "asked");
             assert_eq!(asked[0]["options"]["temperature"], 1.5);
             assert_eq!(asked[0]["options"]["num_predict"], 7);
+            assert_eq!(asked[0]["options"]["top_p"], 0.5);
+            assert_eq!(asked[0]["options"]["seed"], 3);
+            assert_eq!(asked[0]["options"]["stop"], serde_json::json!(["END"]));
+            assert!(asked[1]["options"].get("stop").is_none());
             // The next client knows nothing of Ana, nor has her settings.
             assert_eq!(said(1), ["and me?"], "{path}");
             assert_eq!(asked[1]["model"], "house");
             assert_eq!(asked[1]["options"]["temperature"], 0.5);
         }
         assert!(server.assistant.lock().unwrap().conversation.is_empty());
+        let wrong =
+            r#"{"options": {"top_p": "a lot"}, "messages": [{"role": "user", "content": "x"}]}"#;
+        assert!(post(&server, "/api/chat", wrong).contains("400 Bad Request"));
         let mut end = TcpStream::connect(url.trim_start_matches("http://")).unwrap();
         end.write_all(b"POST / HTTP/1.1\r\nContent-Length: 3\r\n\r\nend")
             .unwrap();

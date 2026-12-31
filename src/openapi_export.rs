@@ -1399,6 +1399,16 @@ pub fn generate_server_api_spec() -> serde_json::Value {
                         },
                         "temperature": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
                         "max_tokens": { "type": "integer" },
+                        "top_p": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                        "top_k": { "type": "integer", "minimum": 0 },
+                        "repeat_penalty": { "type": "number" },
+                        "seed": { "type": "integer", "minimum": 0 },
+                        "stop": {
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ]
+                        },
                         "stream": { "type": "boolean", "default": false }
                     },
                     "required": ["messages"]

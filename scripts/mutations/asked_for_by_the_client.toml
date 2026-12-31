@@ -1,0 +1,36 @@
+# Lo que el cliente pide llega al modelo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/asked_for_by_the_client.toml
+
+features = "full,server-axum"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "en la ruta de OpenAI"
+before = '''        oai_req.sampling.clone().put(&mut ass.config);
+'''
+after = ''''''
+occurrences = 1
+filter = "each_request_is_answered"
+
+[[mutation]]
+id = "M2"
+file = "src/server.rs"
+invariant = "en la de Ollama"
+before = '''        sampling.put(&mut ass.config);
+'''
+after = ''''''
+occurrences = 1
+filter = "each_request_is_answered"
+
+[[mutation]]
+id = "M3"
+file = "src/server_axum.rs"
+invariant = "y en axum"
+before = '''        self.sampling.put(config);
+'''
+after = ''''''
+occurrences = 1
+filter = "a_request_leaves"
