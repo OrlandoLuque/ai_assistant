@@ -1,0 +1,37 @@
+# Un WAV se lee a su frecuencia y con sus canales.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_wav_says_its_rate.toml
+
+features = "full,audio"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/speech.rs"
+invariant = "la frecuencia"
+before = '''let step = f64::from(rate) / 16_000.0;'''
+after = '''let step = 1.0 + 0.0 * f64::from(rate);'''
+occurrences = 1
+filter = "a_wav_is_read"
+
+[[mutation]]
+id = "M2"
+file = "src/speech.rs"
+invariant = "los canales"
+before = '''usize::from(channels))));
+            }
+            _ => {}'''
+after = '''1 + 0 * usize::from(channels))));
+            }
+            _ => {}'''
+occurrences = 1
+filter = "a_wav_is_read"
+
+[[mutation]]
+id = "M3"
+file = "src/speech.rs"
+invariant = "solo 16 bits"
+before = '''let Some((1 | 0xFFFE, channels, rate, 16)) = format'''
+after = '''let Some((1 | 0xFFFE, channels, rate, _)) = format'''
+occurrences = 1
+filter = "a_wav_is_read"

@@ -814,15 +814,9 @@ impl SpeechProvider for PiperTtsProvider {
             .read_to_end(&mut audio)
             .context("Failed to read Piper TTS audio response")?;
 
-        // WAV header is 44 bytes; estimate duration from PCM data size
-        // Assuming 16-bit mono at 22050 Hz (Piper default)
-        let sample_rate = 22050u32;
-        let data_size = if audio.len() > 44 {
-            audio.len() - 44
-        } else {
-            0
-        };
-        let duration_secs = data_size as f64 / (sample_rate as f64 * 2.0);
+        // Each voice has its own rate, and the WAV says it
+        let (sample_rate, duration_secs) =
+            wav_facts(&audio).context("Piper did not answer with a WAV")?;
 
         Ok(SynthesisResult {
             audio,
@@ -963,15 +957,9 @@ impl SpeechProvider for CoquiTtsProvider {
             .read_to_end(&mut audio)
             .context("Failed to read Coqui TTS audio response")?;
 
-        // WAV header is 44 bytes; estimate duration from PCM data size
-        // Assuming 16-bit mono at 22050 Hz (Coqui default)
-        let sample_rate = 22050u32;
-        let data_size = if audio.len() > 44 {
-            audio.len() - 44
-        } else {
-            0
-        };
-        let duration_secs = data_size as f64 / (sample_rate as f64 * 2.0);
+        // Each voice has its own rate, and the WAV says it
+        let (sample_rate, duration_secs) =
+            wav_facts(&audio).context("Coqui did not answer with a WAV")?;
 
         Ok(SynthesisResult {
             audio,
@@ -1100,50 +1088,16 @@ impl WhisperLocalProvider {
         self
     }
 
-    /// Convert raw audio bytes to f32 PCM samples normalized to [-1.0, 1.0].
+    /// The samples that Whisper takes: one channel at 16 kHz, from -1 to 1. A WAV
+    /// is converted from what it says that it is; PCM has to come like that.
     fn audio_to_f32_pcm(audio: &[u8], format: AudioFormat) -> Result<Vec<f32>> {
         match format {
             AudioFormat::Wav => {
-                // Validate RIFF/WAVE header
-                if audio.len() < 44 {
-                    anyhow::bail!("WAV file too short (less than 44 bytes)");
-                }
-                if &audio[0..4] != b"RIFF" || &audio[8..12] != b"WAVE" {
-                    anyhow::bail!("Invalid WAV header (missing RIFF/WAVE markers)");
-                }
-
-                // Find the "data" subchunk by scanning for the marker
-                let mut data_offset = None;
-                for i in 12..audio.len().saturating_sub(8) {
-                    if &audio[i..i + 4] == b"data" {
-                        data_offset = Some(i + 8); // skip "data" + 4-byte size
-                        break;
-                    }
-                }
-                let offset =
-                    data_offset.ok_or_else(|| anyhow::anyhow!("WAV data subchunk not found"))?;
-
-                let pcm_data = &audio[offset..];
-                let samples: Vec<f32> = pcm_data
-                    .chunks_exact(2)
-                    .map(|chunk| {
-                        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-                        sample as f32 / 32768.0
-                    })
-                    .collect();
-                Ok(samples)
+                let (rate, samples) = samples_of_wav(audio)?;
+                Ok(at_16_khz(&samples, rate))
             }
-            AudioFormat::Pcm => {
-                // Raw 16-bit little-endian PCM
-                let samples: Vec<f32> = audio
-                    .chunks_exact(2)
-                    .map(|chunk| {
-                        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
-                        sample as f32 / 32768.0
-                    })
-                    .collect();
-                Ok(samples)
-            }
+            // Raw 16-bit little-endian PCM has nothing that says its rate
+            AudioFormat::Pcm => Ok(samples_of_pcm16(audio, 1)),
             _ => anyhow::bail!(
                 "WhisperLocalProvider only supports WAV and PCM formats, got {:?}",
                 format
@@ -1767,6 +1721,79 @@ fn wav_of_pcm16(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     wav.extend_from_slice(&size.to_le_bytes());
     wav.extend_from_slice(pcm);
     wav
+}
+
+/// The samples of 16-bit PCM, from -1 to 1, with its channels mixed into one.
+#[cfg(any(test, feature = "whisper-local"))]
+fn samples_of_pcm16(pcm: &[u8], channels: usize) -> Vec<f32> {
+    let channels = channels.max(1);
+    let of = |pair: &[u8; 2]| f32::from(i16::from_le_bytes(*pair)) / 32768.0;
+    pcm.chunks_exact(2 * channels)
+        .map(|frame| frame.as_chunks::<2>().0.iter().map(of).sum::<f32>() / channels as f32)
+        .collect()
+}
+
+/// The sample rate of a 16-bit WAV and its samples, as one channel.
+#[cfg(any(test, feature = "whisper-local"))]
+fn samples_of_wav(audio: &[u8]) -> Result<(u32, Vec<f32>)> {
+    if audio.get(..4) != Some(b"RIFF") || audio.get(8..12) != Some(b"WAVE") {
+        anyhow::bail!("Invalid WAV header (missing RIFF/WAVE markers)");
+    }
+    let mut format = None;
+    let mut rest = &audio[12..];
+    while let (Some(name), Some(size)) = (rest.get(..4), rest.get(4..8)) {
+        let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+        // A WAV that is being written says a size that it does not have yet
+        let body = &rest[8..rest.len().min(8usize.saturating_add(size))];
+        match name {
+            b"fmt " if body.len() >= 16 => {
+                let short = |at: usize| u16::from_le_bytes([body[at], body[at + 1]]);
+                let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                format = Some((short(0), short(2), rate, short(14)));
+            }
+            b"data" => {
+                // 0xFFFE is the long header of the same PCM
+                let Some((1 | 0xFFFE, channels, rate, 16)) = format else {
+                    anyhow::bail!("Only 16-bit PCM WAV files are read, and this one is not");
+                };
+                if channels == 0 || rate == 0 {
+                    anyhow::bail!("Invalid WAV header ({channels} channels at {rate} Hz)");
+                }
+                return Ok((rate, samples_of_pcm16(body, usize::from(channels))));
+            }
+            _ => {}
+        }
+        // Chunks start at an even byte
+        rest = rest.get(8 + size + size % 2..).unwrap_or_default();
+    }
+    anyhow::bail!("WAV data subchunk not found")
+}
+
+/// `samples` as they would be at 16 kHz.
+#[cfg(any(test, feature = "whisper-local"))]
+fn at_16_khz(samples: &[f32], rate: u32) -> Vec<f32> {
+    if rate == 16_000 || samples.is_empty() {
+        return samples.to_vec();
+    }
+    let step = f64::from(rate) / 16_000.0;
+    let count = (samples.len() as f64 / step) as usize;
+    (0..count)
+        .map(|n| {
+            // Going down, the mean of what each new sample stands for: what does
+            // not fit in the new rate would come back as noise.
+            let from = n as f64 * step;
+            let first = from as usize;
+            let last = ((from + step) as usize).clamp(first + 1, samples.len());
+            if step > 1.0 {
+                let window = &samples[first..last];
+                window.iter().sum::<f32>() / window.len() as f32
+            } else {
+                let next = samples[(first + 1).min(samples.len() - 1)];
+                let part = (from - first as f64) as f32;
+                samples[first] * (1.0 - part) + next * part
+            }
+        })
+        .collect()
 }
 
 /// The sample rate and the seconds of a WAV file with the usual header.
@@ -3613,5 +3640,33 @@ mod tests {
         let fast = SynthesisOptions::default().with_speed(1.5);
         let refused = coqui.synthesize("hola", &fast).unwrap_err().to_string();
         assert!(refused.contains("no speed"), "{refused}");
+    }
+
+    #[test]
+    fn a_wav_is_read_at_its_own_rate_and_with_its_channels() {
+        // One second at 48 kHz: the left channel at a half, the right one silent.
+        let mut stereo = Vec::new();
+        for _ in 0..48_000 {
+            stereo.extend_from_slice(&16_384i16.to_le_bytes());
+            stereo.extend_from_slice(&0i16.to_le_bytes());
+        }
+        let mut wav = wav_of_pcm16(&stereo, 48_000);
+        wav[22] = 2;
+        // A chunk before the data, with an odd size and the word inside.
+        let extra = [&b"LIST"[..], &5u32.to_le_bytes(), b"data!", b"\0"].concat();
+        wav.splice(36..36, extra);
+        let (rate, samples) = samples_of_wav(&wav).unwrap();
+        assert_eq!((rate, samples.len()), (48_000, 48_000));
+        assert_eq!(samples[7], 0.25);
+        let slower = at_16_khz(&samples, rate);
+        assert_eq!(slower.len(), 16_000);
+        assert!(slower.iter().all(|s| (s - 0.25).abs() < 1e-6));
+        assert_eq!(at_16_khz(&[0.0, 1.0], 8_000), [0.0, 0.5, 1.0, 1.0]);
+
+        // 8 bits read as 16 is noise.
+        let mut bytes = wav_of_pcm16(&[0; 8], 16_000);
+        bytes[34] = 8;
+        assert!(samples_of_wav(&bytes).is_err());
+        assert!(samples_of_wav(b"RIFF").is_err());
     }
 }

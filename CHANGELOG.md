@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v619 (2026-12-31) - V735: un WAV se leia como si fuera de 16 kHz y de un canal (0.2.702)
+
+Whisper recibia a otra velocidad el audio de 22 o 48 kHz, y Piper y Coqui daban una duracion supuesta.
+
+### Que cambia
+
+- La frecuencia, los canales y la duracion son los que dice el fichero.
+- Si Piper o Coqui no contestan un WAV, es un error.
+
+**Verificacion:** 3 mutaciones (`a_wav_says_its_rate`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v618 (2026-12-31) - V734: `/v1/chat/completions` con `stream: true` esperaba a tener la respuesta entera (0.2.701)
 
 El cliente veia los trozos todos juntos al final.
