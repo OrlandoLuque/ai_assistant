@@ -1,0 +1,24 @@
+# Una cadena sigue por donde dice el paso.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_step_that_says_where_to_go.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/prompt_chaining.rs"
+invariant = "el paso que falla va donde dice"
+before = '''if config.continue_on_error || step.next_on_failure.is_some() {'''
+after = '''if config.continue_on_error {'''
+occurrences = 1
+filter = "a_step_that_fails"
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_chaining.rs"
+invariant = "una condicion sin registrar es un fallo"
+before = '''(Err(why), _) => Err(why),'''
+after = '''(Err(_), _) => generate(&key.4, model),'''
+occurrences = 1
+filter = "a_step_that_fails"

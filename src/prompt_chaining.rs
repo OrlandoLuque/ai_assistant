@@ -25,7 +25,7 @@ pub struct ChainConfig {
     pub step_timeout: Duration,
     /// Total chain timeout
     pub chain_timeout: Duration,
-    /// Continue on step errors
+    /// Go on to the next step when one fails and it does not say where to go
     pub continue_on_error: bool,
     /// Keep the answers of a chain that fails, so that running it again with the same
     /// executor goes on from there. They are forgotten when it ends well.
@@ -67,7 +67,8 @@ pub struct ChainStep {
     pub condition: Option<StepCondition>,
     /// Next step on success (None = next in sequence)
     pub next_on_success: Option<String>,
-    /// Next step on failure (None = abort)
+    /// Next step on failure (None = abort, or the next in sequence with
+    /// [`ChainConfig::continue_on_error`])
     pub next_on_failure: Option<String>,
     /// Image attachments injected with this step's prompt. Empty by
     /// default. Vision-aware callers populate this so that image-capable
@@ -118,7 +119,7 @@ pub enum StepCondition {
     VarMatches(String, String),
     /// Variable exists
     VarExists(String),
-    /// Custom condition function name
+    /// The name of a condition given with [`ChainExecutor::register_condition`]
     Custom(String),
     /// All conditions must pass
     All(Vec<StepCondition>),
@@ -128,31 +129,51 @@ pub enum StepCondition {
     Not(Box<StepCondition>),
 }
 
+type Conditions = HashMap<String, Box<dyn Fn(&HashMap<String, String>) -> bool + Send + Sync>>;
+
 impl StepCondition {
-    /// Evaluate the condition
+    /// Evaluate the condition. One that cannot be evaluated, as a
+    /// [`Custom`](Self::Custom) here or a pattern that is wrong, is not met.
     pub fn evaluate(&self, vars: &HashMap<String, String>) -> bool {
-        match self {
-            StepCondition::VarEquals(name, value) => {
-                vars.get(name).map(|v| v == value).unwrap_or(false)
-            }
+        self.holds(vars, &Conditions::new()).unwrap_or(false)
+    }
+
+    fn holds(&self, vars: &HashMap<String, String>, own: &Conditions) -> Result<bool, String> {
+        Ok(match self {
+            StepCondition::VarEquals(name, value) => vars.get(name).is_some_and(|v| v == value),
             StepCondition::VarContains(name, value) => {
-                vars.get(name).map(|v| v.contains(value)).unwrap_or(false)
+                vars.get(name).is_some_and(|v| v.contains(value))
             }
             StepCondition::VarMatches(name, pattern) => {
-                if let Some(value) = vars.get(name) {
-                    regex::Regex::new(pattern)
-                        .map(|re| re.is_match(value))
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
+                let pattern = regex::Regex::new(pattern)
+                    .map_err(|e| format!("the pattern of the condition is wrong: {e}"))?;
+                vars.get(name).is_some_and(|v| pattern.is_match(v))
             }
             StepCondition::VarExists(name) => vars.contains_key(name),
-            StepCondition::Custom(_) => true, // Custom must be implemented externally
-            StepCondition::All(conditions) => conditions.iter().all(|c| c.evaluate(vars)),
-            StepCondition::Any(conditions) => conditions.iter().any(|c| c.evaluate(vars)),
-            StepCondition::Not(condition) => !condition.evaluate(vars),
-        }
+            StepCondition::Custom(name) => {
+                let condition = own
+                    .get(name)
+                    .ok_or_else(|| format!("nobody has registered the condition `{name}`"))?;
+                condition(vars)
+            }
+            StepCondition::All(conditions) => {
+                for condition in conditions {
+                    if !condition.holds(vars, own)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            StepCondition::Any(conditions) => {
+                for condition in conditions {
+                    if condition.holds(vars, own)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            StepCondition::Not(condition) => !condition.holds(vars, own)?,
+        })
     }
 }
 
@@ -244,6 +265,7 @@ pub struct ChainExecutor {
     config: ChainConfig,
     /// Custom extractors
     custom_extractors: HashMap<String, Box<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    custom_conditions: Conditions,
     /// The answers of the chains that failed.
     kept: Mutex<HashMap<StepKey, String>>,
 }
@@ -257,6 +279,7 @@ impl ChainExecutor {
         Self {
             config,
             custom_extractors: HashMap::new(),
+            custom_conditions: Conditions::new(),
             kept: Mutex::new(HashMap::new()),
         }
     }
@@ -267,6 +290,15 @@ impl ChainExecutor {
         F: Fn(&str) -> Option<String> + Send + Sync + 'static,
     {
         self.custom_extractors.insert(name.into(), Box::new(f));
+    }
+
+    /// Register the condition that [`StepCondition::Custom`] names. It is given the
+    /// variables. A step with a condition that nobody has registered fails.
+    pub fn register_condition<F>(&mut self, name: impl Into<String>, f: F)
+    where
+        F: Fn(&HashMap<String, String>) -> bool + Send + Sync + 'static,
+    {
+        self.custom_conditions.insert(name.into(), Box::new(f));
     }
 
     /// Execute a prompt chain
@@ -305,28 +337,41 @@ impl ChainExecutor {
             // Find the step
             let step = match chain.steps.iter().find(|s| s.name == step_name) {
                 Some(s) => s,
-                None => break,
+                None => {
+                    success = false;
+                    step_results.push(StepResult {
+                        step_name: step_name.to_string(),
+                        success: false,
+                        response: None,
+                        error: Some(format!("the chain has no step `{step_name}`")),
+                        extracted_vars: HashMap::new(),
+                        duration: Duration::ZERO,
+                        skipped: false,
+                    });
+                    break;
+                }
             };
 
             // Check condition
-            if let Some(ref condition) = step.condition {
-                if !condition.evaluate(&vars) {
-                    steps_skipped += 1;
-                    step_results.push(StepResult {
-                        step_name: step.name.clone(),
-                        success: true,
-                        response: None,
-                        error: None,
-                        extracted_vars: HashMap::new(),
-                        duration: Duration::ZERO,
-                        skipped: true,
-                    });
+            let holds = match &step.condition {
+                Some(condition) => condition.holds(&vars, &self.custom_conditions),
+                None => Ok(true),
+            };
+            if holds == Ok(false) {
+                steps_skipped += 1;
+                step_results.push(StepResult {
+                    step_name: step.name.clone(),
+                    success: true,
+                    response: None,
+                    error: None,
+                    extracted_vars: HashMap::new(),
+                    duration: Duration::ZERO,
+                    skipped: true,
+                });
 
-                    // Move to next step in sequence
-                    current_step =
-                        self.get_next_step(chain, step_name, true, &step.next_on_success);
-                    continue;
-                }
+                // Move to next step in sequence
+                current_step = Self::get_next_step(chain, step_name, &step.next_on_success);
+                continue;
             }
 
             // Interpolate prompt
@@ -341,9 +386,10 @@ impl ChainExecutor {
             let key = (chain.name.clone(), name, time, model.clone(), prompt);
             let kept = self.kept().get(&key).cloned();
             let step_start = Instant::now();
-            let result = match kept.filter(|_| config.cache_intermediates) {
-                Some(response) => Ok(response),
-                None => generate(&key.4, model),
+            let result = match (holds, kept.filter(|_| config.cache_intermediates)) {
+                (Err(why), _) => Err(why),
+                (Ok(_), Some(response)) => Ok(response),
+                (Ok(_), None) => generate(&key.4, model),
             };
             let duration = step_start.elapsed();
             let result = if duration > config.step_timeout {
@@ -375,8 +421,7 @@ impl ChainExecutor {
                         skipped: false,
                     });
 
-                    current_step =
-                        self.get_next_step(chain, step_name, true, &step.next_on_success);
+                    current_step = Self::get_next_step(chain, step_name, &step.next_on_success);
                 }
                 Err(e) => {
                     step_results.push(StepResult {
@@ -389,9 +434,8 @@ impl ChainExecutor {
                         skipped: false,
                     });
 
-                    if config.continue_on_error {
-                        current_step =
-                            self.get_next_step(chain, step_name, false, &step.next_on_failure);
+                    if config.continue_on_error || step.next_on_failure.is_some() {
+                        current_step = Self::get_next_step(chain, step_name, &step.next_on_failure);
                     } else {
                         success = false;
                         break;
@@ -420,19 +464,13 @@ impl ChainExecutor {
     }
 
     fn get_next_step<'a>(
-        &self,
         chain: &'a PromptChain,
         current: &str,
-        _success: bool,
-        explicit_next: &Option<String>,
+        explicit_next: &'a Option<String>,
     ) -> Option<&'a str> {
         // Use explicit next if specified
-        if let Some(ref next) = explicit_next {
-            return chain
-                .steps
-                .iter()
-                .find(|s| &s.name == next)
-                .map(|s| s.name.as_str());
+        if let Some(next) = explicit_next {
+            return Some(next);
         }
 
         // Otherwise, go to next in sequence
@@ -875,5 +913,57 @@ mod tests {
             Ok(String::new())
         });
         assert!(!result.success && result.steps_executed == 1);
+    }
+
+    #[test]
+    fn a_step_that_fails_goes_where_it_says_and_an_unknown_name_is_an_error() {
+        let chain = |change: &dyn Fn(&mut PromptChain)| {
+            let mut chain = ChainBuilder::new("c", "m")
+                .step("one", "first")
+                .step("two", "second")
+                .step("plan b", "third")
+                .build();
+            change(&mut chain);
+            chain
+        };
+        let run = |executor: &ChainExecutor, chain: &PromptChain| {
+            let result = executor.execute(chain, |prompt, _| match prompt {
+                "first" => Err("down".to_string()),
+                other => Ok(other.to_string()),
+            });
+            let went: Vec<String> = result
+                .step_results
+                .iter()
+                .filter(|s| !s.skipped)
+                .map(|s| s.step_name.clone())
+                .collect();
+            (result.success, went)
+        };
+        let plain = ChainExecutor::default();
+        assert_eq!(run(&plain, &chain(&|_| ())), (false, vec!["one".into()]));
+        let other = chain(&|c| c.steps[0].next_on_failure = Some("plan b".into()));
+        assert_eq!(
+            run(&plain, &other),
+            (true, vec!["one".into(), "plan b".into()])
+        );
+        let nowhere = chain(&|c| c.steps[0].next_on_failure = Some("plan z".into()));
+        let (success, went) = run(&plain, &nowhere);
+        assert!(!success && went.last().is_some_and(|w| w == "plan z"));
+
+        // A condition of its own: nobody has it, it says no, it says yes
+        let mine = StepCondition::Custom("mine".into());
+        let asks = chain(&|c| {
+            c.steps.remove(0);
+            c.steps[0].condition = Some(mine.clone());
+        });
+        assert_eq!(run(&plain, &asks), (false, vec!["two".into()]));
+        assert!(!mine.evaluate(&HashMap::new()));
+        assert!(!StepCondition::Not(Box::new(mine.clone())).evaluate(&HashMap::new()));
+        for (says, steps) in [(false, 1), (true, 2)] {
+            let mut executor = ChainExecutor::default();
+            executor.register_condition("mine", move |_| says);
+            let (success, went) = run(&executor, &asks);
+            assert!(success && went.len() == steps, "{went:?}");
+        }
     }
 }
