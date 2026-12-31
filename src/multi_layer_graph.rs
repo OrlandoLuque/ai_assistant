@@ -1922,8 +1922,8 @@ impl MultiLayerGraph {
     // =========================================================================
 
     /// Compute the diff between this graph and another graph.
-    /// Compares session entities (for the given session_id), internet entries,
-    /// user beliefs, and custom layers.
+    /// Compares session entities (for the given session_id), internet entries
+    /// and custom layers. The beliefs of the user are not compared.
     pub fn diff(&self, other: &MultiLayerGraph, session_id: Option<&str>) -> GraphDiff {
         let mut diff = GraphDiff::empty();
 
@@ -2027,9 +2027,8 @@ impl MultiLayerGraph {
     pub fn apply_diff(&mut self, diff: &GraphDiff, session_id: &str, strategy: &MergeStrategy) {
         match strategy {
             MergeStrategy::Union => {
-                // Add all added entities and relations, remove all removed
+                // What either side has stays
                 self.apply_additions(diff, session_id);
-                self.apply_removals(diff, session_id);
             }
             MergeStrategy::Theirs => {
                 // Accept all changes from the diff
@@ -3336,7 +3335,7 @@ mod tests {
         let names: Vec<&str> = session.entities.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"Keep"));
         assert!(names.contains(&"Added"));
-        assert!(!names.contains(&"Remove"));
+        assert!(names.contains(&"Remove"), "a union takes nothing away");
     }
 
     #[test]
@@ -3433,9 +3432,9 @@ mod tests {
             .push(("A".to_string(), "rel".to_string(), "B".to_string()));
 
         g1.apply_diff(&diff, "s1", &MergeStrategy::Union);
-
-        let session = g1.session_graphs.get("s1").expect("exists");
-        assert!(session.relations.is_empty());
+        assert_eq!(g1.session_graphs["s1"].relations.len(), 1);
+        g1.apply_diff(&diff, "s1", &MergeStrategy::Theirs);
+        assert!(g1.session_graphs["s1"].relations.is_empty());
     }
 
     // =========================================================================

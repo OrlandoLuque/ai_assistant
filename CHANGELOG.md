@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v608 (2026-12-31) - V724: unir dos grafos borraba lo que no estaba en los dos (0.2.691)
+
+`Union` hacia lo mismo que quedarse con el otro.
+
+### Que cambia
+
+- `Union` solo anade.
+- Un nodo que calla antes de su sexto latido deja de figurar como vivo.
+
+**Verificacion:** 2 mutaciones (`merge_and_silence`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v607 (2026-12-31) - V723: cambiar el tono de la voz la cortaba (0.2.690)
 
 Al subirlo, cada trozo acababa en silencio; y el reductor de ruido apagaba lo que venia detras de las primeras palabras.

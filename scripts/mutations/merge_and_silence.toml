@@ -1,0 +1,28 @@
+# Unir no quita, y el que calla pronto tambien se nota.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/merge_and_silence.toml
+
+features = "full,distributed-network"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/multi_layer_graph.rs"
+invariant = "unir no quita"
+before = '''                // What either side has stays
+                self.apply_additions(diff, session_id);
+'''
+after = '''                self.apply_additions(diff, session_id);
+                self.apply_removals(diff, session_id);
+'''
+occurrences = 1
+filter = "test_apply_diff_remove_relation"
+
+[[mutation]]
+id = "M2"
+file = "src/failure_detector.rs"
+invariant = "pocos latidos y silencio"
+before = '''            return if elapsed > patience {'''
+after = '''            return if elapsed > patience && false {'''
+occurrences = 1
+filter = "a_node_that_stops"

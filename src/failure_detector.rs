@@ -100,8 +100,9 @@ impl PhiAccrualDetector {
 
     /// Compute the current phi (suspicion) value.
     ///
-    /// Returns 0.0 if no heartbeats have been recorded or if there aren't
-    /// enough samples for a reliable computation. Returns a very high value
+    /// Returns 0.0 if no heartbeats have been recorded. Without enough samples for
+    /// a reliable computation it is 0.0 too, until ten times the usual interval
+    /// goes by in silence (a minute, with only one heartbeat). Returns a very high value
     /// if the elapsed time far exceeds the expected interval.
     ///
     /// The formula: `phi = -log10(1 - CDF_normal(elapsed, mean, std_dev))`
@@ -111,11 +112,20 @@ impl PhiAccrualDetector {
             None => return 0.0,
         };
 
+        let elapsed = last.elapsed().as_secs_f64();
         if self.intervals.len() < self.min_samples {
-            return 0.0;
+            // One that stops before it has been seen enough times stops all the same
+            let patience = match self.intervals.len() {
+                0 => 60.0,
+                _ => (self.mean() * 10.0).max(0.2),
+            };
+            return if elapsed > patience {
+                self.phi_threshold + 1.0
+            } else {
+                0.0
+            };
         }
 
-        let elapsed = last.elapsed().as_secs_f64();
         let mean = self.mean();
         let std_dev = self.std_dev();
 
@@ -860,5 +870,16 @@ mod tests {
 
         // Unknown node returns None
         assert!(mgr.classify_failure(&unknown).is_none());
+    }
+
+    #[test]
+    fn a_node_that_stops_after_a_few_heartbeats_is_suspected() {
+        let mut detector = PhiAccrualDetector::new(8.0);
+        detector.heartbeat();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        detector.heartbeat();
+        assert_eq!(detector.phi(), 0.0);
+        detector.last_heartbeat = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        assert!(detector.phi() > 8.0);
     }
 }
