@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v643 (2026-12-31) - V759: las ultimas variantes de un prompt no salian nunca (0.2.726)
+
+El numero al azar no pasaba de 0,24, y ni el maximo de variantes ni generar otras se aplicaban.
+
+### Que cambia
+
+- El azar cubre todas.
+- Una variante que no cabe espera, y entra cuando se retira otra.
+- Una configuracion medida bastantes veces no se mide mas.
+
+**Verificacion:** 4 mutaciones (`room_for_a_variant`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v642 (2026-12-31) - V758: `backend_type` decia que casa abrir y siempre se abria Home Assistant (0.2.725)
 
 La configuracion lo leia y nadie lo miraba.

@@ -1,0 +1,42 @@
+# Las variantes activas y las muestras son las que se dicen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/room_for_a_variant.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/prompt_optimizer.rs"
+invariant = "las que caben"
+before = '''if self.active_variants().len() >= self.config.max_active_variants {'''
+after = '''if false {'''
+occurrences = 1
+filter = "only_as_many_variants"
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_optimizer.rs"
+invariant = "entra la que espera"
+before = '''        if room && !self.waiting.is_empty() {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "only_as_many_variants"
+
+[[mutation]]
+id = "M3"
+file = "src/prompt_optimizer.rs"
+invariant = "las mas cortas, si se dice"
+before = '''if !self.config.auto_generate {'''
+after = '''if false {'''
+occurrences = 1
+filter = "a_shorter_variant"
+
+[[mutation]]
+id = "M4"
+file = "src/config_optimizer.rs"
+invariant = "lo medido no se repite"
+before = '''scores.is_empty() || scores.len() < self.config.samples_before_cache'''
+after = '''true'''
+occurrences = 1
+filter = "a_configuration_is_measured"

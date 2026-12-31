@@ -134,9 +134,11 @@ pub struct OptimizerConfig {
     pub exploration_rate: f64,
     /// Auto-deactivate variants below this success rate
     pub min_success_rate: f64,
-    /// Maximum active variants
+    /// Maximum active variants. One that is added when there are as many waits, and
+    /// takes the place of the first that is deactivated.
     pub max_active_variants: usize,
-    /// Enable automatic variant generation
+    /// With each variant that is added, add what [`PromptShortener`] makes of it, if
+    /// it is shorter
     pub auto_generate: bool,
 }
 
@@ -158,6 +160,8 @@ pub struct PromptOptimizer {
     variants: HashMap<String, PromptVariant>,
     groups: HashMap<String, Vec<String>>, // Group name -> variant IDs
     feedback_history: Vec<FeedbackEntry>,
+    /// Those that will be active when there is room, first the one that came first
+    waiting: Vec<String>,
 }
 
 impl PromptOptimizer {
@@ -168,24 +172,56 @@ impl PromptOptimizer {
             variants: HashMap::new(),
             groups: HashMap::new(),
             feedback_history: Vec::new(),
+            waiting: Vec::new(),
         }
     }
 
     /// Add a variant
     pub fn add_variant(&mut self, name: &str, template: &str) -> String {
-        let variant = PromptVariant::new(name, template);
+        let id = self.put(name, template);
+        self.put_shorter(name, template);
+        id
+    }
+
+    fn put(&mut self, name: &str, template: &str) -> String {
+        let mut variant = PromptVariant::new(name, template);
         let id = variant.id.clone();
+        if self.active_variants().len() >= self.config.max_active_variants {
+            variant.active = false;
+            self.waiting.push(id.clone());
+        }
         self.variants.insert(id.clone(), variant);
         id
     }
 
+    /// The variant that is generated from this one, if there is one.
+    fn put_shorter(&mut self, name: &str, template: &str) -> Option<String> {
+        if !self.config.auto_generate {
+            return None;
+        }
+        let shorter = PromptShortener::new().shorten(template);
+        (shorter.len() < template.trim().len())
+            .then(|| self.put(&format!("{name} (short)"), &shorter))
+    }
+
+    /// Activate the first that waits, if there is room.
+    fn let_in(&mut self) {
+        let room = self.active_variants().len() < self.config.max_active_variants;
+        if room && !self.waiting.is_empty() {
+            let id = self.waiting.remove(0);
+            if let Some(variant) = self.variants.get_mut(&id) {
+                variant.active = true;
+            }
+        }
+    }
+
     /// Add variant to a group
     pub fn add_to_group(&mut self, group: &str, name: &str, template: &str) -> String {
-        let id = self.add_variant(name, template);
-        self.groups
-            .entry(group.to_string())
-            .or_default()
-            .push(id.clone());
+        let id = self.put(name, template);
+        let shorter = self.put_shorter(name, template);
+        let group = self.groups.entry(group.to_string()).or_default();
+        group.push(id.clone());
+        group.extend(shorter);
         id
     }
 
@@ -309,19 +345,23 @@ impl PromptOptimizer {
                 && variant.success_rate() < self.config.min_success_rate
             {
                 variant.active = false;
+                self.let_in();
             }
         }
     }
 
     /// Deactivate a variant
     pub fn deactivate(&mut self, variant_id: &str) {
+        self.waiting.retain(|id| id != variant_id);
         if let Some(variant) = self.variants.get_mut(variant_id) {
             variant.active = false;
         }
+        self.let_in();
     }
 
-    /// Reactivate a variant
+    /// Reactivate a variant, whether there is room or not
     pub fn reactivate(&mut self, variant_id: &str) {
+        self.waiting.retain(|id| id != variant_id);
         if let Some(variant) = self.variants.get_mut(variant_id) {
             variant.active = true;
         }
@@ -535,14 +575,10 @@ pub struct VariantReport {
     pub active: bool,
 }
 
-/// Simple random float (0-1) without external deps
+/// A random number from 0 to 1. It came from the nanoseconds of the clock divided
+/// by `u32::MAX`, which never goes over 0.24: the last variants were never picked.
 fn rand_float() -> f64 {
-    use std::time::SystemTime;
-    let seed = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    (seed as f64 / u32::MAX as f64).fract()
+    uuid::Uuid::new_v4().as_u128() as f64 / u128::MAX as f64
 }
 
 /// Prompt shortener for token efficiency
@@ -630,6 +666,58 @@ mod tests {
         let variant = PromptVariant::new("test", "Hello {query}");
         assert_eq!(variant.name, "test");
         assert_eq!(variant.apply_query("world"), "Hello world");
+    }
+
+    #[test]
+    fn only_as_many_variants_as_the_configuration_says_are_active() {
+        let mut optimizer = PromptOptimizer::new(OptimizerConfig {
+            max_active_variants: 2,
+            min_uses_for_selection: 1,
+            ..Default::default()
+        });
+        let ids = ["a", "b", "c", "d"].map(|name| optimizer.add_variant(name, "{query}"));
+        let active = |optimizer: &PromptOptimizer| {
+            let on = |id: &String| optimizer.get_variant(id).unwrap().active;
+            ids.iter().map(on).collect::<Vec<_>>()
+        };
+        assert_eq!(active(&optimizer), [true, true, false, false]);
+        optimizer.record_feedback(&ids[0], Feedback::negative());
+        assert_eq!(active(&optimizer), [false, true, true, false]);
+        optimizer.deactivate(&ids[3]);
+        optimizer.deactivate(&ids[1]);
+        assert_eq!(active(&optimizer), [false, false, true, false]);
+    }
+
+    #[test]
+    fn a_shorter_variant_is_generated_if_the_configuration_says_so() {
+        let names = |auto_generate| {
+            let config = OptimizerConfig {
+                auto_generate,
+                ..Default::default()
+            };
+            let mut optimizer = PromptOptimizer::new(config);
+            optimizer.add_to_group("g", "long", "Say it in order to help: {query}");
+            optimizer.add_to_group("g", "terse", "Say: {query}");
+            let of = |id: &String| {
+                let variant = optimizer.get_variant(id).unwrap();
+                (variant.name.clone(), variant.template.clone())
+            };
+            optimizer.groups["g"].iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(names(false).len(), 2);
+        let all = names(true);
+        assert_eq!(all.len(), 3);
+        let short = (
+            "long (short)".to_string(),
+            "Say it to help: {query}".to_string(),
+        );
+        assert_eq!(all[1], short);
+    }
+
+    #[test]
+    fn any_variant_can_be_picked() {
+        let highest = (0..200).map(|_| rand_float()).fold(0.0, f64::max);
+        assert!(highest > 0.5 && highest <= 1.0, "{highest}");
     }
 
     #[test]

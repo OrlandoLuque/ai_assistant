@@ -72,7 +72,7 @@ pub enum OptimizationPhase {
 }
 
 /// A single typed configuration value.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ConfigValue {
     Bool(bool),
     Float(f64),
@@ -108,15 +108,18 @@ pub struct OptimizerConfig {
     pub decay_factor: f64,
     /// Maximum total evaluations before stopping.
     pub max_evaluations: usize,
-    /// Maximum LLM calls per optimization round (budget guard).
+    /// The most LLM calls that you want in a round. The optimizer does not see the
+    /// calls of your `benchmark_fn`: it is for that function to read, as the one
+    /// below, which nothing here can apply either because it cannot be stopped.
     pub max_llm_calls_per_round: usize,
-    /// Per-benchmark timeout in seconds.
+    /// How long a benchmark may take, in seconds.
     pub benchmark_timeout_secs: u64,
     /// Sliding window size for recent observations.
     pub sliding_window_size: usize,
     /// Number of top features to keep after ablation.
     pub ablation_top_k: usize,
-    /// Minimum samples before caching a configuration score.
+    /// A configuration that was measured this many times is not measured again: its
+    /// score is the mean of them. With another version of the code it starts over.
     pub samples_before_cache: usize,
     /// Optimization goal that drives the reward function.
     pub goal: OptimizationGoal,
@@ -472,6 +475,8 @@ pub struct ConfigOptimizer {
     important_features: Vec<String>,
     #[serde(default = "ConfigOptimizer::discover_features")]
     features: Vec<(String, ConfigValue)>,
+    #[serde(default)]
+    samples: Vec<(ConfigPoint, Vec<f64>)>,
 }
 
 fn score_or_none<'de, D: serde::Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
@@ -494,7 +499,25 @@ impl ConfigOptimizer {
             best_score: f64::NEG_INFINITY,
             important_features: Vec::new(),
             features: Self::discover_features(),
+            samples: Vec::new(),
         }
+    }
+
+    /// The score of `point`: measured, or the mean of its samples if there are
+    /// enough.
+    fn score_of(&mut self, point: &ConfigPoint, measure: &dyn Fn(&ConfigPoint) -> f64) -> f64 {
+        let at = self.samples.iter().position(|(known, _)| known == point);
+        let at = at.unwrap_or_else(|| {
+            self.samples.push((point.clone(), Vec::new()));
+            self.samples.len() - 1
+        });
+        let scores = &mut self.samples[at].1;
+        if scores.is_empty() || scores.len() < self.config.samples_before_cache {
+            let score = measure(point);
+            scores.push(score);
+            return score;
+        }
+        scores.iter().sum::<f64>() / scores.len() as f64
     }
 
     /// Look only at these parameters, given with their usual value: the ones
@@ -560,7 +583,7 @@ impl ConfigOptimizer {
         benchmark_fn: &dyn Fn(&ConfigPoint) -> f64,
     ) -> AblationResult {
         // Evaluate baseline
-        let baseline_score = benchmark_fn(baseline);
+        let baseline_score = self.score_of(baseline, benchmark_fn);
 
         // Create a modified config with the feature disabled
         let mut disabled = baseline.clone();
@@ -574,7 +597,7 @@ impl ConfigOptimizer {
             disabled.insert(feature.to_string(), disabled_val);
         }
 
-        let disabled_score = benchmark_fn(&disabled);
+        let disabled_score = self.score_of(&disabled, benchmark_fn);
         let impact = baseline_score - disabled_score;
 
         let rank = self.ablation_results.len() + 1;
@@ -669,7 +692,7 @@ impl ConfigOptimizer {
             .suggest_next(&self.important_features, self.best_score);
 
         // Evaluate
-        let score = benchmark_fn(&candidate);
+        let score = self.score_of(&candidate, benchmark_fn);
 
         // Record in surrogate
         self.surrogate.add_observation(candidate.clone(), score);
@@ -762,7 +785,7 @@ impl ConfigOptimizer {
             }
         }
 
-        let score = benchmark_fn(&candidate);
+        let score = self.score_of(&candidate, benchmark_fn);
 
         // Update best
         if score > self.best_score {
@@ -893,6 +916,7 @@ impl ConfigOptimizer {
                 *score *= decay;
             }
 
+            self.samples.clear();
             self.code_version = current;
         }
     }
@@ -1853,5 +1877,28 @@ mod tests {
 
         // Sliding window returns only the last 5
         assert_eq!(optimizer.evaluations().len(), 5);
+    }
+
+    #[test]
+    fn a_configuration_is_measured_as_many_times_as_it_says() {
+        let calls = |samples_before_cache| {
+            let config = OptimizerConfig::default().with_samples_before_cache(samples_before_cache);
+            let mut optimizer = ConfigOptimizer::new(config);
+            let calls = std::cell::Cell::new(0.0);
+            let measure = |_: &ConfigPoint| {
+                calls.set(calls.get() + 1.0);
+                calls.get()
+            };
+            let point = ConfigPoint::new();
+            let scores = [0; 4].map(|_| optimizer.score_of(&point, &measure));
+            let other = [("a".to_string(), ConfigValue::Bool(true))].into();
+            optimizer.score_of(&other, &measure);
+            optimizer.code_version = "another".to_string();
+            optimizer.check_version_change();
+            assert!(optimizer.samples.is_empty());
+            (scores, calls.get())
+        };
+        assert_eq!(calls(2), ([1.0, 2.0, 1.5, 1.5], 3.0));
+        assert_eq!(calls(9), ([1.0, 2.0, 3.0, 4.0], 5.0));
     }
 }
