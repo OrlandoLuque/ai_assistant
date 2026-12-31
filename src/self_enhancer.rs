@@ -28,6 +28,8 @@ impl SelfChatEnhancer {
 }
 
 impl LlmEnhancer for SelfChatEnhancer {
+    /// `max_tokens` is not applied: a model that reasons would spend it before it
+    /// answers. The limit is `max_reply_tokens`, in the configuration.
     fn generate(&self, prompt: &str, _max_tokens: usize) -> Result<String, String> {
         // Depend on the LlmProvider port via the phase-3 factory (Ollama ->
         // OllamaAdapter, others -> ConfigLlmProvider) — not a whole AiAssistant:

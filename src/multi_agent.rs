@@ -303,6 +303,11 @@ impl AgentOrchestrator {
                 .tasks
                 .get(task_id)
                 .ok_or(OrchestrationError::TaskNotFound)?;
+            // One that failed can be tried again. One that is being done, or is
+            // done, has an agent already
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Failed) {
+                return Err(OrchestrationError::InvalidState);
+            }
             task.dependencies.clone()
         };
 
@@ -771,13 +776,27 @@ impl MultiAgentSession {
         }
     }
 
-    /// Add an autonomous agent to the session.
-    pub fn add_agent(&mut self, mut agent: AutonomousAgent, role: AgentRole) {
+    /// Add an autonomous agent to the session. For
+    /// [`BestFit`](OrchestrationStrategy::BestFit) to choose it by what it knows how
+    /// to do, use [`add_agent_with_capabilities`](Self::add_agent_with_capabilities).
+    pub fn add_agent(&mut self, agent: AutonomousAgent, role: AgentRole) {
+        self.add_agent_with_capabilities(agent, role, &[]);
+    }
+
+    /// Add an autonomous agent and the words that say what it does: `BestFit` gives a
+    /// task to the agent that has more of them in the description of the task.
+    pub fn add_agent_with_capabilities(
+        &mut self,
+        mut agent: AutonomousAgent,
+        role: AgentRole,
+        capabilities: &[&str],
+    ) {
         if self.attended {
             agent.ask_through(&self.interaction);
         }
         let name = agent.config().name.clone();
-        let multi_agent = Agent::new(&name, &name, role);
+        let mut multi_agent = Agent::new(&name, &name, role);
+        multi_agent.capabilities = capabilities.iter().map(|c| c.to_string()).collect();
         self.orchestrator.register_agent(multi_agent);
         self.agents.insert(name, agent);
     }
@@ -2308,8 +2327,9 @@ impl PatternRunner {
         self
     }
 
-    /// Have `llm` answer for the agents, with at most `max_tokens` per turn
-    /// (V544): [`with_responder`](Self::with_responder) with an
+    /// Have `llm` answer for the agents (V544), asking it for at most `max_tokens`
+    /// per turn, if it takes a limit ([`SelfChatEnhancer`](crate::self_enhancer::SelfChatEnhancer)
+    /// does not): [`with_responder`](Self::with_responder) with an
     /// [`LlmPatternResponder`].
     pub fn with_llm(
         self,
@@ -2611,7 +2631,13 @@ impl PatternRunner {
             self.transcript.last().map(|m| m.content.clone())
         };
 
-        let terminated_by = if round >= self.config.max_rounds {
+        let the_judge_decides = matches!(
+            self.config.termination_condition,
+            Some(TerminationCondition::JudgeDecision)
+        ) && self.config.judge_agent_id.is_some();
+        let terminated_by = if the_judge_decides {
+            "judge_decision".to_string()
+        } else if round >= self.config.max_rounds {
             "max_rounds".to_string()
         } else {
             "termination_condition".to_string()
@@ -3491,6 +3517,18 @@ mod tests {
 
         let messages = orchestrator.get_messages_for("agent2");
         assert_eq!(messages[0].correlation_id.as_ref().unwrap(), correlation_id);
+    }
+
+    #[test]
+    fn a_task_that_somebody_is_doing_is_not_given_to_another() {
+        let mut orch = AgentOrchestrator::new(OrchestrationStrategy::Sequential);
+        for id in ["a1", "a2"] {
+            orch.register_agent(Agent::new(id, id, AgentRole::Executor));
+        }
+        orch.add_task(AgentTask::new("t1", "one"));
+        orch.assign_task("t1", "a1").unwrap();
+        let again = orch.assign_task("t1", "a2");
+        assert_eq!(again, Err(OrchestrationError::InvalidState));
     }
 
     #[test]
@@ -4428,6 +4466,18 @@ mod tests {
     }
 
     #[test]
+    fn a_debate_that_a_judge_decides_says_so() {
+        let config = PatternConfig::new()
+            .with_max_rounds(1)
+            .with_termination(TerminationCondition::JudgeDecision)
+            .with_judge("judge");
+        let mut runner = simulated_runner(ConversationPattern::Debate, config);
+        runner.add_agent(PatternAgent::new("d1", "Pro", "debater", "Argue for."));
+        let result = runner.run("Topic").unwrap();
+        assert_eq!(result.terminated_by, "judge_decision");
+    }
+
+    #[test]
     fn test_debate_without_judge() {
         let config = PatternConfig::new().with_max_rounds(1);
         let mut runner = simulated_runner(ConversationPattern::Debate, config);
@@ -5015,6 +5065,16 @@ mod tests {
                     format!("{me}: {}", messages.last().map_or("", |m| &m.content))
                 });
             AutonomousAgentBuilder::new(name, model).build()
+        }
+
+        #[test]
+        fn the_agent_that_knows_how_gets_the_task() {
+            let mut session = MultiAgentSession::new("s", OrchestrationStrategy::BestFit, None);
+            for (name, knows) in [("anna", "paint"), ("zoe", "solder")] {
+                session.add_agent_with_capabilities(echoing(name), AgentRole::Executor, &[knows]);
+            }
+            session.add_task(AgentTask::new("t", "Solder the board"));
+            assert_eq!(session.run_tasks()[0].1, Ok("zoe: Solder the board".into()));
         }
 
         #[test]

@@ -290,9 +290,16 @@ impl TaskBoard {
     }
 
     /// Execute a command on the board.
+    ///
+    /// Only what was done goes to the history: `undo_last` does not undo a command
+    /// that failed.
     pub fn execute_command(&mut self, cmd: BoardCommand) -> Result<(), String> {
-        self.command_history.push((cmd.clone(), now_millis()));
+        self.apply(cmd.clone())?;
+        self.command_history.push((cmd, now_millis()));
+        Ok(())
+    }
 
+    fn apply(&mut self, cmd: BoardCommand) -> Result<(), String> {
         match cmd {
             BoardCommand::AddTask {
                 title,
@@ -854,6 +861,25 @@ mod tests {
             })
             .unwrap();
         board
+    }
+
+    #[test]
+    fn a_command_that_fails_is_not_undone() {
+        let mut board = TaskBoard::new("b");
+        board
+            .execute_command(BoardCommand::AddTask {
+                title: "one".into(),
+                description: String::new(),
+                priority: StepPriority::Medium,
+            })
+            .unwrap();
+        board
+            .execute_command(BoardCommand::RemoveTask {
+                id: "no-such".into(),
+            })
+            .unwrap_err();
+        board.undo_last().unwrap();
+        assert!(board.plan().steps.is_empty());
     }
 
     #[test]

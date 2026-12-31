@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v598 (2026-12-31) - V714: dos agentes podian recibir la misma tarea (0.2.681)
+
+`assign_task` no miraba si ya la hacia alguien.
+
+### Que cambia
+
+- Solo se asigna una tarea pendiente o fallida.
+- `MultiAgentSession::add_agent_with_capabilities`: sin capacidades, `BestFit` no tenia con que elegir.
+- Un debate que decide el juez dice `judge_decision`, y deshacer en el tablero no toca una orden que fallo.
+- `should_review_now` no se dispara antes de empezar.
+
+**Verificacion:** 3 mutaciones (`who_does_what`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v597 (2026-12-31) - V713: el RAG correctivo media que la busqueda no servia y seguia con ella (0.2.680)
 
 La nota se apuntaba y nada mas.

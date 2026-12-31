@@ -284,7 +284,7 @@ pub struct ChatMessage {
 }
 
 impl ChatMessage {
-    /// Creates a new message with an auto-generated id (`msg-{timestamp}`) and
+    /// Creates a new message with an auto-generated id (`msg-{uuid}`) and
     /// the current Unix timestamp in seconds.
     pub fn new(role: &str, content: &str) -> Self {
         let ts = SystemTime::now()
@@ -292,7 +292,7 @@ impl ChatMessage {
             .unwrap_or_default()
             .as_secs();
         Self {
-            id: format!("msg-{}", ts),
+            id: format!("msg-{}", uuid::Uuid::new_v4()),
             role: role.to_string(),
             content: content.to_string(),
             timestamp: ts,

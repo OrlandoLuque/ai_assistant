@@ -1343,14 +1343,19 @@ impl AutonomousAgent {
         &self.methodology
     }
 
-    /// Check whether a review is triggered at the current iteration state.
+    /// Check whether a review is triggered at the current iteration state. Before
+    /// [`run`](Self::run) no time has gone by.
     pub fn should_review_now(
         &self,
         milestone_completed: bool,
         tool_failed: bool,
         user_interrupted: bool,
     ) -> bool {
-        let elapsed_secs = (now_millis().saturating_sub(self.start_time)) / 1000;
+        // Before `run` there is no start to count from
+        let elapsed_secs = match self.start_time {
+            0 => 0,
+            start => now_millis().saturating_sub(start) / 1000,
+        };
         self.methodology.should_review(
             self.iteration,
             milestone_completed,

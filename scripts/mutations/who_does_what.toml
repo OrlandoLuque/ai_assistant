@@ -1,0 +1,37 @@
+# Cada tarea la hace uno, y el tablero cuenta lo que paso.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/who_does_what.toml
+
+features = "full,autonomous"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+invariant = "una tarea en marcha no se da a otro"
+before = '''                return Err(OrchestrationError::InvalidState);
+            }
+            task.dependencies'''
+after = '''                let _ = OrchestrationError::InvalidState;
+            }
+            task.dependencies'''
+occurrences = 1
+filter = "a_task_that_somebody"
+
+[[mutation]]
+id = "M2"
+file = "src/multi_agent.rs"
+invariant = "el que sabe"
+before = '''        multi_agent.capabilities = capabilities.iter().map(|c| c.to_string()).collect();'''
+after = '''        let _ = (&mut multi_agent, capabilities);'''
+occurrences = 1
+filter = "the_agent_that_knows"
+
+[[mutation]]
+id = "M3"
+file = "src/multi_agent.rs"
+invariant = "lo decidio el juez"
+before = '''        let terminated_by = if the_judge_decides {'''
+after = '''        let terminated_by = if the_judge_decides && false {'''
+occurrences = 1
+filter = "a_debate_that_a_judge"
