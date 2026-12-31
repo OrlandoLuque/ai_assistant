@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v580 (2026-12-31) - V696: tres guias arrancaban un cluster que no se podia formar (0.2.663)
+
+Los ejemplos no compartian la CA.
+
+### Que cambia
+
+- Las guias dicen lo mismo que `ai_cluster_node`, y el concepto de WebRTC, lo que hace.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v579 (2026-12-31) - V695: la seccion `[research]` de la configuracion no la leia nadie (0.2.662)
 
 Ni sus fuentes, ni sus limites, ni sus claves.

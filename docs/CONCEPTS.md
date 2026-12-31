@@ -3096,7 +3096,7 @@ A plan rarely survives the first contact with reality. When a step fails there a
 
 WebRTC joins two machines directly to speak with little delay: they agree on the format (SDP), look for a way between them (ICE) and send the sound (RTP).
 
-**In this crate**: it is simulated. The agreement is invented and no sound travels; it is there to try the shape of a program, not to speak.
+**In this crate**: `WebRtcTransport` keeps the agreement, the candidates and the state, and has no ICE, DTLS or RTP of its own. `connect_over` takes the media stack that carries the sound; `connect` alone is an error.
 
 **Feature flag**: `webrtc`
 

@@ -11135,11 +11135,12 @@ For horizontal scaling, deploy multiple nodes connected via QUIC mesh with CRDT-
 cargo build --release --features "full,server-cluster" --bin ai_cluster_node
 
 # Start seed node
-./target/release/ai_cluster_node --node-id node1 --port 8091 --quic-port 9091
+./target/release/ai_cluster_node --node-id node1 --port 8091 --quic-port 9091 \
+  --ca-dir ./ca --join-token "cluster-secret"
 
-# Join cluster
+# Join cluster. The two nodes need the same CA
 ./target/release/ai_cluster_node --node-id node2 --port 8092 --quic-port 9092 \
-  --bootstrap-peers "127.0.0.1:9091" --join-token "cluster-secret"
+  --ca-dir ./ca --join-token "cluster-secret" --bootstrap-peers "127.0.0.1:9091"
 ```
 
 ### Docker Compose Cluster

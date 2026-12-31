@@ -190,14 +190,15 @@ alive. They do not share documents or split a search, and their counters are not
 **Commands.**
 
 ```bash
-# First node
+# First node: it makes the CA of the cluster in ./ca
 cargo run --bin ai_cluster_node --features "full,server-cluster" -- \
-    --node-id node1 --port 8091 --quic-port 9001
+    --node-id node1 --host 0.0.0.0 --port 8091 --quic-port 9001 \
+    --ca-dir ./ca --join-token <TOKEN>
 
-# The others
+# The others, with ca.der and ca_key.der of the first copied to their ./ca
 cargo run --bin ai_cluster_node --features "full,server-cluster" -- \
-    --node-id node2 --port 8092 --quic-port 9002 \
-    --bootstrap-peers 192.168.1.10:9001 --join-token <TOKEN>
+    --node-id node2 --host 0.0.0.0 --port 8092 --quic-port 9002 \
+    --ca-dir ./ca --join-token <TOKEN> --bootstrap-peers 192.168.1.10:9001
 ```
 
 **Required features.** `full`, `server-cluster`.

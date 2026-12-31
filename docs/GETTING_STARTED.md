@@ -630,16 +630,13 @@ Load `.kpkg` files in the CLI or GUI for context-aware conversations.
 Run multiple nodes that synchronize via QUIC mesh networking with CRDTs. For advanced users who want distributed AI deployments.
 
 ```bash
-# Start the first node (seed)
-ai_cluster_node --node-id node1 --port 8091 --quic-port 9001
+# Start the first node (seed). It makes the CA of the cluster in ./ca
+ai_cluster_node --node-id node1 --host 0.0.0.0 --port 8091 --quic-port 9001 \
+  --ca-dir ./ca --join-token <TOKEN>
 
-# Start a second node and join the cluster
-ai_cluster_node --node-id node2 --port 8092 --quic-port 9002 \
-  --bootstrap-peers 192.168.1.10:9001
-
-# With join token for authentication
-ai_cluster_node --node-id node3 --port 8093 --quic-port 9003 \
-  --bootstrap-peers 192.168.1.10:9001 --join-token <TOKEN>
+# Start a second node, with ca.der and ca_key.der of the first copied to its ./ca
+ai_cluster_node --node-id node2 --host 0.0.0.0 --port 8092 --quic-port 9002 \
+  --ca-dir ./ca --join-token <TOKEN> --bootstrap-peers 192.168.1.10:9001
 ```
 
 Each node runs a full HTTP server + QUIC mesh. State syncs automatically via CRDTs.
