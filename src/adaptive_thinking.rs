@@ -261,7 +261,8 @@ pub struct AdaptiveThinkingConfig {
     /// Whether to suggest a RAG tier based on depth.
     pub adjust_rag_tier: bool,
 
-    /// Priority rule when adaptive RAG tier conflicts with explicit user tier.
+    /// Priority rule when adaptive RAG tier conflicts with explicit user tier, for
+    /// `rag_tiers::tier_for_thinking`.
     pub rag_tier_priority: RagTierPriority,
 
     /// Whether to adjust max_tokens based on depth.

@@ -1984,8 +1984,9 @@ pub use rag_advanced::{
 
 #[cfg(feature = "rag")]
 pub use rag_tiers::{
-    auto_select_tier, HybridWeights, QueryComplexity, RagFeatures, RagRequirement, RagStats,
-    RagTier, RagTierConfig, RagTierDefinition, RagTierStore, TierSelectionHints, UserPreference,
+    auto_select_tier, tier_for_thinking, HybridWeights, QueryComplexity, RagFeatures,
+    RagRequirement, RagStats, RagTier, RagTierConfig, RagTierDefinition, RagTierStore,
+    TierSelectionHints, UserPreference,
 };
 
 // Knowledge graph exports - use module path to avoid naming conflicts

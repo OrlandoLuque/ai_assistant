@@ -52,7 +52,7 @@ pub struct ConventionsConfig {
     /// Whether to require a trust prompt on first load of an unknown
     /// project root. Default true.
     pub require_trust_prompt: bool,
-    /// When to emit the merge notice to stderr / log.
+    /// When the log says that two files were put together.
     pub merge_notice: MergeNotice,
 }
 
@@ -366,6 +366,15 @@ pub fn load_project_conventions(
     let (content, merge_summary) = match (claude_text, agents_text) {
         (Some(c), Some(a)) => {
             let (merged, summary) = merge_conventions(&c, &a);
+            if tells_of_merge(config.merge_notice, &canonical_root) {
+                log::info!(
+                    "[conventions] CLAUDE.md and AGENTS.md of {} put together: {} sections of \
+                     the first one replace the same of the second, {} are only in the second",
+                    canonical_root.display(),
+                    summary.claude_overrides,
+                    summary.agents_unique
+                );
+            }
             (merged, Some(summary))
         }
         (Some(c), None) => (c, None),
@@ -379,6 +388,19 @@ pub fn load_project_conventions(
         merge_summary,
         trust_status,
     }))
+}
+
+/// Whether this merge has to be said. `First` keeps the roots it was asked for.
+fn tells_of_merge(notice: MergeNotice, root: &Path) -> bool {
+    static TOLD: std::sync::Mutex<BTreeSet<PathBuf>> = std::sync::Mutex::new(BTreeSet::new());
+    match notice {
+        MergeNotice::Always => true,
+        MergeNotice::Never => false,
+        MergeNotice::First => {
+            let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+            told.insert(root.to_path_buf())
+        }
+    }
 }
 
 // ============================================================================
@@ -935,6 +957,15 @@ mod tests {
         assert_eq!(res.sources.len(), 1);
         assert!(matches!(res.sources[0], ConventionSource::AgentsMd(_)));
         assert!(res.merge_summary.is_none());
+    }
+
+    #[test]
+    fn a_merge_is_told_once_always_or_never() {
+        let root = Path::new("a_merge_is_told_once_always_or_never");
+        let told = |notice| [0; 2].map(|_| tells_of_merge(notice, root));
+        assert_eq!(told(MergeNotice::Never), [false, false]);
+        assert_eq!(told(MergeNotice::First), [true, false]);
+        assert_eq!(told(MergeNotice::Always), [true, true]);
     }
 
     #[test]

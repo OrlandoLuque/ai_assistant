@@ -524,6 +524,8 @@ pub struct PromptBreederConfig {
     pub eval_cache: EvalCacheMode,
     pub checkpoint: CheckpointPolicy,
     pub safety_filter: SafetyFilter,
+    /// How a call of the model of [`with_llm`](crate::prompt_breeder::PromptBreeder::with_llm)
+    /// that failed is made again.
     pub retry_policy: RetryPolicy,
     pub max_prompt_tokens: usize,
 

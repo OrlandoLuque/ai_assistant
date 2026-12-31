@@ -1053,7 +1053,9 @@ impl DatasetConverter {
     }
 }
 
-/// LoRA adapter configuration
+/// LoRA adapter configuration.
+///
+/// Nothing here trains an adapter: [`Self::to_peft`] gives it to what does.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct LoraConfig {
@@ -1157,6 +1159,33 @@ impl LoraConfig {
     /// Create config for Mistral-style models
     pub fn for_mistral() -> Self {
         Self::for_llama() // Same architecture
+    }
+
+    /// This configuration as the `adapter_config.json` of Hugging Face's PEFT, for
+    /// adapters of `base_model`.
+    pub fn to_peft(&self, base_model: &str) -> serde_json::Value {
+        let bias = match self.bias {
+            LoraBias::None => "none",
+            LoraBias::All => "all",
+            LoraBias::LoraOnly => "lora_only",
+        };
+        let task_type = match self.task_type {
+            LoraTaskType::CausalLM => "CAUSAL_LM",
+            LoraTaskType::Seq2Seq => "SEQ_2_SEQ_LM",
+            LoraTaskType::SequenceClassification => "SEQ_CLS",
+            LoraTaskType::TokenClassification => "TOKEN_CLS",
+            LoraTaskType::QuestionAnswering => "QUESTION_ANS",
+        };
+        serde_json::json!({
+            "peft_type": "LORA",
+            "base_model_name_or_path": base_model,
+            "r": self.rank,
+            "lora_alpha": self.alpha,
+            "lora_dropout": self.dropout,
+            "target_modules": self.target_modules,
+            "bias": bias,
+            "task_type": task_type,
+        })
     }
 
     /// Calculate trainable parameters
@@ -1826,5 +1855,23 @@ mod tests {
         assert_ne!(original, shuffled);
         // But same elements
         assert_eq!(dataset.len(), 10);
+    }
+
+    #[test]
+    fn a_lora_is_written_as_peft_reads_it() {
+        let config = LoraConfig::for_gpt()
+            .with_dropout(0.25)
+            .with_bias(LoraBias::LoraOnly);
+        let peft = config.to_peft("gpt2");
+        assert_eq!(peft["base_model_name_or_path"], "gpt2");
+        assert_eq!(
+            (&peft["r"], &peft["lora_dropout"]),
+            (&8.into(), &0.25.into())
+        );
+        assert_eq!(
+            (&peft["bias"], &peft["task_type"]),
+            (&"lora_only".into(), &"CAUSAL_LM".into())
+        );
+        assert_eq!(peft["target_modules"][0], "c_attn");
     }
 }

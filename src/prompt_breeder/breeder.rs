@@ -21,7 +21,7 @@ use super::fitness::{crowding_distance, pareto_ranks, FitnessEvaluator, FitnessS
 use super::ledger::{
     safety_filter_kind, AbortReason, BreederEvent, BreederLedger, BreederLedgerError, RejectReason,
 };
-use super::llm::{CostEstimator, LlmClient, TokenUsage};
+use super::llm::{CostEstimator, LlmClient, RetryingLlmClient, TokenUsage};
 use super::operators::{apply_operator, MutationContext};
 use super::population::{LineageDag, Population, Unit};
 use super::rng::BreederRng;
@@ -132,8 +132,11 @@ impl PromptBreeder {
         })
     }
 
+    /// The model that rewrites the prompts. A call that fails is made again as the
+    /// `retry_policy` of the configuration says; the budget counts it once.
     pub fn with_llm(mut self, llm: Arc<dyn LlmClient>) -> Self {
-        self.llm = Some(llm);
+        let policy = self.config.retry_policy.clone();
+        self.llm = Some(Arc::new(RetryingLlmClient::new(llm, policy)));
         self
     }
 
@@ -1488,6 +1491,7 @@ mod tests {
         ];
         c.operator_scheduler = OperatorScheduler::Uniform;
         c.crossover_strategy = CrossoverStrategy::None;
+        c.retry_policy.max_retries = 0;
         c
     }
 
@@ -1527,6 +1531,26 @@ mod tests {
         // and the expected answer is "hello".
         let best = out.best_unit.unwrap();
         assert!(best.fitness_value() >= 0.99);
+    }
+
+    #[test]
+    fn a_failed_call_is_made_again_as_the_policy_says() {
+        use crate::prompt_breeder::config::{Backoff, RetryPolicy};
+        let calls = |max_retries| {
+            let mut c = cfg();
+            c.retry_policy = RetryPolicy {
+                max_retries,
+                backoff: Backoff::Fixed { ms: 0 },
+            };
+            let model = MockLlmClient::returning("hello").with_failure(FailMode::Always(0));
+            let model = Arc::new(model);
+            let br = PromptBreeder::new(c, Arc::new(ContainsEvaluator::default()), mock_dataset())
+                .unwrap()
+                .with_llm(model.clone());
+            assert!(br.llm.unwrap().complete("x").is_err());
+            model.call_count()
+        };
+        assert_eq!((calls(0), calls(2)), (1, 3));
     }
 
     #[test]

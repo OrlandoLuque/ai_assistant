@@ -1909,6 +1909,52 @@ pub enum QueryComplexity {
     Reasoning,
 }
 
+/// The tier for a question that adaptive thinking looked at.
+///
+/// `strategy` says how complex the question is, and `hints` the rest: what there
+/// is and what is preferred. `chosen` is the tier the user set, if they did, and
+/// `rag_tier_priority` decides between the two. With `adjust_rag_tier` off, the
+/// question does not count.
+pub fn tier_for_thinking(
+    config: &crate::adaptive_thinking::AdaptiveThinkingConfig,
+    strategy: &crate::adaptive_thinking::ThinkingStrategy,
+    hints: &TierSelectionHints,
+    chosen: Option<RagTier>,
+) -> RagTier {
+    use crate::adaptive_thinking::RagTierPriority;
+    if !config.adjust_rag_tier {
+        return chosen.unwrap_or_else(|| auto_select_tier(hints));
+    }
+    let query_complexity = match strategy.rag_complexity_hint.as_str() {
+        "simple" => QueryComplexity::Simple,
+        "complex" => QueryComplexity::Complex,
+        "reasoning" => QueryComplexity::Reasoning,
+        _ => QueryComplexity::Standard,
+    };
+    let suggested = auto_select_tier(&TierSelectionHints {
+        query_complexity,
+        ..hints.clone()
+    });
+    // How much each one does. What a custom one does is not known: the user knows.
+    let rank = |tier| match tier {
+        RagTier::Disabled => 0,
+        RagTier::Fast => 1,
+        RagTier::Semantic => 2,
+        RagTier::Enhanced => 3,
+        RagTier::Thorough => 4,
+        RagTier::Agentic => 5,
+        RagTier::Graph => 6,
+        RagTier::Full => 7,
+        RagTier::Custom => 8,
+    };
+    match (config.rag_tier_priority, chosen) {
+        (_, None) | (RagTierPriority::Adaptive, _) => suggested,
+        (RagTierPriority::Explicit, Some(chosen)) => chosen,
+        (RagTierPriority::Highest, Some(chosen)) if rank(chosen) >= rank(suggested) => chosen,
+        (RagTierPriority::Highest, Some(_)) => suggested,
+    }
+}
+
 /// Auto-select appropriate tier based on hints
 pub fn auto_select_tier(hints: &TierSelectionHints) -> RagTier {
     // Start with preference-based baseline
@@ -3404,5 +3450,33 @@ mod flags_that_govern_nothing {
             ghosts.is_empty(),
             "the baseline names fields that do not exist: {ghosts:?}"
         );
+    }
+
+    #[test]
+    fn who_decides_the_tier_is_what_the_priority_says() {
+        use super::{tier_for_thinking, RagTier, TierSelectionHints};
+        use crate::adaptive_thinking::{AdaptiveThinkingConfig, QueryClassifier, RagTierPriority};
+        let config = AdaptiveThinkingConfig::default().with_enabled(true);
+        let mut strategy = QueryClassifier::new(config.clone()).classify("hi");
+        let hints = TierSelectionHints {
+            has_embeddings: true,
+            ..Default::default()
+        };
+        let mut tier = |priority, hint: &str, chosen| {
+            strategy.rag_complexity_hint = hint.to_string();
+            let config = config.clone().with_rag_tier_priority(priority);
+            tier_for_thinking(&config, &strategy, &hints, chosen)
+        };
+        let (fast, full) = (Some(RagTier::Fast), Some(RagTier::Full));
+        use RagTierPriority::*;
+        assert_eq!(tier(Adaptive, "complex", fast), RagTier::Enhanced);
+        assert_eq!(tier(Adaptive, "reasoning", full), RagTier::Thorough);
+        assert_eq!(tier(Explicit, "complex", fast), RagTier::Fast);
+        assert_eq!(tier(Explicit, "standard", None), RagTier::Semantic);
+        assert_eq!(tier(Highest, "complex", fast), RagTier::Enhanced);
+        assert_eq!(tier(Highest, "complex", full), RagTier::Full);
+        let off = config.clone().with_adjust_rag_tier(false);
+        let ignored = tier_for_thinking(&off, &strategy, &hints, None);
+        assert_eq!(ignored, RagTier::Semantic);
     }
 }

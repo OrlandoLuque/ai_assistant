@@ -43,7 +43,10 @@ pub type EmbeddingVec = Vec<f32>;
 /// Sparse embedding (index -> weight)
 pub type SparseEmbedding = HashMap<u32, f32>;
 
-/// Pooling strategy for token embeddings
+/// Pooling strategy for token embeddings.
+///
+/// Most services pool on their own. This is for one that answers with a vector for
+/// each token, as llama-server does at `/embedding` with `--pooling none`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PoolingStrategy {
@@ -53,7 +56,8 @@ pub enum PoolingStrategy {
     Cls,
     /// Max pooling across dimensions
     Max,
-    /// Weighted mean by attention
+    /// Mean where each token weighs its position: the last ones, which have seen
+    /// more of the text, count more
     WeightedMean,
     /// Last token embedding
     LastToken,
@@ -63,6 +67,37 @@ impl Default for PoolingStrategy {
     fn default() -> Self {
         Self::Mean
     }
+}
+
+/// The vector in `value`: itself, or the one that the vectors of its tokens give.
+fn one_vector(value: &serde_json::Value, pooling: PoolingStrategy) -> Option<EmbeddingVec> {
+    if let Some(vector) = numbers(value) {
+        return Some(vector);
+    }
+    let tokens = value.as_array()?.iter().map(numbers);
+    let tokens: Vec<EmbeddingVec> = tokens.collect::<Option<_>>()?;
+    let first = tokens.first()?;
+    if tokens.iter().any(|token| token.len() != first.len()) {
+        return None;
+    }
+    let mean = |weight: fn(usize) -> f32| -> EmbeddingVec {
+        let total: f32 = (0..tokens.len()).map(weight).sum();
+        let of = |dim: usize| -> f32 {
+            let each = tokens.iter().enumerate();
+            each.map(|(i, token)| token[dim] * weight(i)).sum::<f32>() / total
+        };
+        (0..first.len()).map(of).collect()
+    };
+    Some(match pooling {
+        PoolingStrategy::Mean => mean(|_| 1.0),
+        PoolingStrategy::WeightedMean => mean(|i| (i + 1) as f32),
+        PoolingStrategy::Cls => first.clone(),
+        PoolingStrategy::LastToken => tokens.last()?.clone(),
+        PoolingStrategy::Max => {
+            let most = |dim: usize| tokens.iter().map(|t| t[dim]).fold(f32::MIN, f32::max);
+            (0..first.len()).map(most).collect()
+        }
+    })
 }
 
 /// Dense embedding model configuration
@@ -75,7 +110,7 @@ pub struct DenseEmbeddingConfig {
     pub dimension: usize,
     /// Maximum sequence length
     pub max_seq_length: usize,
-    /// Pooling strategy
+    /// How to make one vector, if the service gives one for each token
     pub pooling: PoolingStrategy,
     /// Whether to normalize embeddings
     pub normalize: bool,
@@ -313,15 +348,15 @@ impl DenseEmbedder {
         let body = serde_json::json!({"model": self.config.model_id, "input": texts});
         let answer = ask(self.client.as_ref(), url, self.api_key.as_deref(), &body)?;
 
-        // OpenAI's shape, a single vector, or a plain list of them.
-        let found: Option<Vec<EmbeddingVec>> = if let Some(data) = answer["data"].as_array() {
-            data.iter()
-                .map(|item| numbers(&item["embedding"]))
-                .collect()
+        // OpenAI's shape, llama-server's own, a single vector, or a plain list.
+        let read = |vector: &serde_json::Value| one_vector(vector, self.config.pooling);
+        let data = answer["data"].as_array().or_else(|| answer.as_array());
+        let found: Option<Vec<EmbeddingVec>> = if let Some(data) = data {
+            data.iter().map(|item| read(&item["embedding"])).collect()
         } else if let Some(embeddings) = answer["embeddings"].as_array() {
-            embeddings.iter().map(numbers).collect()
+            embeddings.iter().map(read).collect()
         } else {
-            numbers(&answer["embedding"]).map(|only| vec![only])
+            read(&answer["embedding"]).map(|only| vec![only])
         };
         let found = found
             .ok_or_else(|| EmbeddingError::ParseError("Unknown response format".to_string()))?;
@@ -1134,6 +1169,26 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use crate::http_client::CannedHttpClient;
+
+    #[test]
+    fn the_vectors_of_the_tokens_are_made_one() {
+        let answer = r#"[{"index":0,"embedding":[[1.0,8.0],[4.0,2.0]]}]"#;
+        let with = |pooling| {
+            let config = DenseEmbeddingConfig::default()
+                .with_normalize(false)
+                .with_pooling(pooling);
+            let served = Arc::new(CannedHttpClient::new(200, answer));
+            let embedder = DenseEmbedder::new(config)
+                .with_api_url("http://localhost:8080/embedding")
+                .with_http_client(served);
+            embedder.embed("a text").unwrap()
+        };
+        assert_eq!(with(PoolingStrategy::Mean), [2.5, 5.0]);
+        assert_eq!(with(PoolingStrategy::WeightedMean), [3.0, 4.0]);
+        assert_eq!(with(PoolingStrategy::Max), [4.0, 8.0]);
+        assert_eq!(with(PoolingStrategy::Cls), [1.0, 8.0]);
+        assert_eq!(with(PoolingStrategy::LastToken), [4.0, 2.0]);
+    }
 
     #[test]
     fn a_score_is_what_the_model_said_or_an_error() {

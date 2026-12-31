@@ -174,11 +174,15 @@ pub struct WorkflowProtocol {
 }
 
 /// Configuration for a single workflow phase.
+///
+/// The loop of this crate does not split its work in phases. A program that does
+/// asks [`AgentMethodology::should_run_phase`] and
+/// [`AgentMethodology::phase_time_left`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseConfig {
     /// Whether this phase is enabled.
     pub enabled: bool,
-    /// Whether this phase is mandatory (cannot be skipped).
+    /// Whether this phase is mandatory: it runs even if it is not enabled.
     pub mandatory: bool,
     /// Maximum time allowed for this phase (seconds, 0 = unlimited).
     pub max_duration_secs: u64,
@@ -437,15 +441,30 @@ impl AgentMethodology {
 
     /// Check if a specific workflow phase should run.
     pub fn should_run_phase(&self, phase: WorkflowPhase) -> bool {
-        let config = match phase {
+        let config = self.phase(phase);
+        config.enabled || config.mandatory
+    }
+
+    /// What is left of the time of a phase that has taken `spent`, or `None` if it
+    /// has no limit.
+    pub fn phase_time_left(
+        &self,
+        phase: WorkflowPhase,
+        spent: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        let limit = self.phase(phase).max_duration_secs;
+        (limit > 0).then(|| std::time::Duration::from_secs(limit).saturating_sub(spent))
+    }
+
+    fn phase(&self, phase: WorkflowPhase) -> &PhaseConfig {
+        match phase {
             WorkflowPhase::Analyze => &self.workflow.analyze,
             WorkflowPhase::Plan => &self.workflow.plan,
             WorkflowPhase::Validate => &self.workflow.validate,
             WorkflowPhase::Execute => &self.workflow.execute,
             WorkflowPhase::Review => &self.workflow.review,
             WorkflowPhase::Conclude => &self.workflow.conclude,
-        };
-        config.enabled
+        }
     }
 
     /// Check if a review should be triggered based on current state.
@@ -881,5 +900,21 @@ mod tests {
             sha256: "0".repeat(64),
         });
         assert_eq!(step.images.len(), 1);
+    }
+
+    #[test]
+    fn a_mandatory_phase_runs_and_a_limit_runs_out() {
+        use std::time::Duration;
+        let mut m = AgentMethodology::fast();
+        assert!(!m.should_run_phase(WorkflowPhase::Plan));
+        m.workflow.plan.mandatory = true;
+        assert!(m.should_run_phase(WorkflowPhase::Plan));
+        let left = |m: &AgentMethodology, spent| {
+            m.phase_time_left(WorkflowPhase::Plan, Duration::from_secs(spent))
+        };
+        assert_eq!(left(&m, 5), None);
+        m.workflow.plan.max_duration_secs = 8;
+        assert_eq!(left(&m, 5), Some(Duration::from_secs(3)));
+        assert_eq!(left(&m, 9), Some(Duration::ZERO));
     }
 }

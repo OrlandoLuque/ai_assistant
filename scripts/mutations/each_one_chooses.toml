@@ -1,0 +1,52 @@
+# Lo que cada opcion elige.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/each_one_chooses.toml
+
+features = "full,prompt-breeder"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/document_parsing/ocr_pipeline.rs"
+invariant = "la linea mas segura"
+before = '''Some(same) if same.confidence >= line.confidence => continue,'''
+after = '''Some(_) if true => continue,'''
+occurrences = 1
+filter = "what_two_backends"
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_breeder/breeder.rs"
+invariant = "se reintenta"
+before = '''self.llm = Some(Arc::new(RetryingLlmClient::new(llm, policy)));'''
+after = '''let _ = policy;
+        self.llm = Some(llm);'''
+occurrences = 1
+filter = "a_failed_call"
+
+[[mutation]]
+id = "M3"
+file = "src/rag_tiers.rs"
+invariant = "el mas alto"
+before = '''if rank(chosen) >= rank(suggested) => chosen,'''
+after = '''if rank(chosen) > 8 => chosen,'''
+occurrences = 1
+filter = "who_decides_the_tier"
+
+[[mutation]]
+id = "M4"
+file = "src/agent_methodology.rs"
+invariant = "la obligatoria corre"
+before = '''config.enabled || config.mandatory'''
+after = '''config.enabled'''
+occurrences = 1
+filter = "a_mandatory_phase"
+
+[[mutation]]
+id = "M5"
+file = "src/neural_embeddings.rs"
+invariant = "la posicion pesa"
+before = '''mean(|i| (i + 1) as f32)'''
+after = '''mean(|_| 1.0)'''
+occurrences = 1
+filter = "the_vectors_of_the_tokens"

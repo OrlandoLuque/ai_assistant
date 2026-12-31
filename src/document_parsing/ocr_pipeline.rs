@@ -247,7 +247,11 @@ impl OcrBackend for TesseractOcrBackend {
 pub struct OcrPipelineConfig {
     /// Minimum acceptable confidence for a result to be considered valid.
     pub min_confidence: f32,
-    /// Whether to merge results from multiple backends (reserved for future use).
+    /// Whether to put together what several backends read: each line from the one
+    /// that was surest of it, and the lines that only one of them saw.
+    ///
+    /// Two lines are the same one if they are nearer than half of the smallest gap
+    /// between the lines of a result.
     pub merge_results: bool,
     /// Name of the preferred backend that should be tried first.
     pub preferred_backend: Option<String>,
@@ -267,6 +271,38 @@ impl Default for OcrPipelineConfig {
             preferred_backend: None,
         }
     }
+}
+
+/// `best` with the lines of `others`: see [`OcrPipelineConfig::merge_results`].
+fn together(mut best: OcrResult, others: &[OcrResult], height: usize) -> OcrResult {
+    let smallest_gap = |result: &OcrResult| {
+        let mut rows: Vec<usize> = result.lines.iter().map(|l| l.y_position).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows.windows(2).map(|pair| pair[1] - pair[0]).min()
+    };
+    let gaps = others.iter().chain([&best]).filter_map(smallest_gap);
+    let near = gaps.min().unwrap_or(height) / 2;
+    let found = others.iter().flat_map(|other| &other.lines);
+    let mut changed = false;
+    for line in found.filter(|line| !line.text.trim().is_empty()) {
+        let distance = |l: &OcrLine| l.y_position.abs_diff(line.y_position);
+        let same = best.lines.iter_mut().min_by_key(|l| distance(l));
+        match same.filter(|l| distance(l) <= near) {
+            Some(same) if same.confidence >= line.confidence => continue,
+            Some(same) => *same = line.clone(),
+            None => best.lines.push(line.clone()),
+        }
+        changed = true;
+    }
+    if changed {
+        best.lines.sort_by_key(|line| line.y_position);
+        let texts: Vec<&str> = best.lines.iter().map(|l| l.text.as_str()).collect();
+        best.full_text = texts.join("\n");
+        let sum: f32 = best.lines.iter().map(|l| l.confidence).sum();
+        best.average_confidence = sum / best.lines.len() as f32;
+    }
+    best
 }
 
 /// A pipeline that dispatches OCR work to one or more [`OcrBackend`]s and
@@ -294,7 +330,8 @@ impl OcrPipeline {
     /// Run all backends against a single image and return the best result.
     ///
     /// If `preferred_backend` is set, that backend is tried first. The result
-    /// with the highest `average_confidence` that meets `min_confidence` wins.
+    /// with the highest `average_confidence` that meets `min_confidence` wins, and
+    /// with `merge_results` the others that meet it complete it.
     ///
     /// **If no result meets the threshold, an empty result is returned** — not
     /// the best of a bad lot. This sentence used to promise the opposite and the
@@ -322,6 +359,7 @@ impl OcrPipeline {
         }
 
         let mut best: Option<OcrResult> = None;
+        let mut others = Vec::new();
         for idx in indices {
             let result = self.backends[idx].recognize(data, width, height);
             // `min_confidence` was documented as a filter here and never applied,
@@ -337,8 +375,13 @@ impl OcrPipeline {
                 None => true,
             };
             if dominated {
-                best = Some(result);
+                others.extend(best.replace(result));
+            } else {
+                others.push(result);
             }
+        }
+        if self.config.merge_results {
+            best = best.map(|best| together(best, &others, height));
         }
 
         best.unwrap_or(OcrResult {
@@ -450,5 +493,28 @@ mod honest_output_tests {
         assert!((read.lines[0].confidence - 0.8).abs() < 0.001);
         assert_eq!(read.lines[1].y_position, 30);
         assert_eq!(parse_tsv("").average_confidence, 0.0);
+    }
+
+    #[test]
+    fn what_two_backends_read_is_put_together() {
+        let read = |lines: &[(&str, f32, usize)]| OcrResult {
+            lines: lines
+                .iter()
+                .map(|(text, confidence, y_position)| OcrLine {
+                    text: text.to_string(),
+                    confidence: *confidence,
+                    y_position: *y_position,
+                })
+                .collect(),
+            full_text: "as it was".to_string(),
+            average_confidence: 0.5,
+        };
+        let best = || read(&[("Total", 0.9, 10), ("l2 eur", 0.4, 50)]);
+        let other = read(&[("T0tal", 0.6, 12), ("12 eur", 0.8, 48), ("Thanks", 0.7, 90)]);
+        let both = together(best(), &[other], 100);
+        assert_eq!(both.full_text, "Total\n12 eur\nThanks");
+        assert!((both.average_confidence - 0.8).abs() < 1e-6);
+        let worse = read(&[("T0tal", 0.6, 12)]);
+        assert_eq!(together(best(), &[worse], 100).full_text, "as it was");
     }
 }

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v641 (2026-12-31) - V757: siete opciones que elegian algo no elegian nada (0.2.724)
+
+`merge_results`, `retry_policy`, `rag_tier_priority`, `mandatory`, `merge_notice`, `bias` y `pooling`.
+
+### Que cambia
+
+- El OCR junta lo que leyeron varios motores.
+- Una llamada fallida de PromptBreeder se repite como dice su politica.
+- `tier_for_thinking` decide entre el nivel del usuario y el que pide la pregunta.
+- `LoraConfig::to_peft` escribe el fichero que lee PEFT.
+
+**Verificacion:** 5 mutaciones (`each_one_chooses`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v640 (2026-12-31) - V756: dos personas podian empezar a hablar a la vez (0.2.723)
 
 El aviso previo y su espera estaban en la configuracion del protocolo y no los hacia nadie.
