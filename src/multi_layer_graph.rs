@@ -1183,6 +1183,13 @@ impl Default for LayerConfig {
 }
 
 impl LayerConfig {
+    /// The defaults for `layer`, with the priority it has without settings.
+    /// [`default`](Self::default) does not know the layer and gives it none: a
+    /// layer configured with it weighs nothing in what is found.
+    pub fn for_layer(layer: &GraphLayer) -> Self {
+        Self::new(layer.priority())
+    }
+
     /// Create a new layer configuration with defaults
     pub fn new(priority: u8) -> Self {
         Self {
@@ -1819,6 +1826,20 @@ impl MultiLayerGraph {
         }
     }
 
+    /// [`resolve_conflict`](Self::resolve_conflict) with the `conflict_policy` of
+    /// the layer's settings, or [`ConflictPolicy::LastWriteWins`] if it has none.
+    pub fn resolve_as_configured(
+        &self,
+        entity_name: &str,
+        layer: &GraphLayer,
+    ) -> Option<LayeredEntity> {
+        let policy = match self.layer_configs.get(layer) {
+            Some(config) => &config.conflict_policy,
+            None => &ConflictPolicy::LastWriteWins,
+        };
+        self.resolve_conflict(entity_name, layer, policy)
+    }
+
     /// All the entries that a layer has for an entity, the oldest first: with
     /// more than one, there is something to resolve.
     pub fn conflict_candidates(&self, entity_name: &str, layer: &GraphLayer) -> Vec<LayeredEntity> {
@@ -2321,6 +2342,35 @@ mod tests {
         assert_eq!(config.sync_policy, SyncPolicy::Shared);
         assert_eq!(config.conflict_policy, ConflictPolicy::LastWriteWins);
         assert!(config.max_entities.is_none());
+    }
+
+    #[test]
+    fn a_layer_keeps_its_weight_and_its_policy() {
+        let mut graph = MultiLayerGraph::new();
+        for layer in [GraphLayer::Knowledge, GraphLayer::User, GraphLayer::Session] {
+            assert_eq!(LayerConfig::for_layer(&layer).priority, layer.priority());
+        }
+        let layer = GraphLayer::Session;
+        for (session, timestamp) in [("s1", 1000), ("s2", 2000)] {
+            graph
+                .get_or_create_session(session)
+                .entities
+                .push(LayeredEntity {
+                    name: "Ship".to_string(),
+                    entity_type: "Vehicle".to_string(),
+                    layer: layer.clone(),
+                    confidence: ConfidenceLevel::Inferred,
+                    source: session.to_string(),
+                    timestamp,
+                    ttl_seconds: None,
+                });
+        }
+        let newest = graph.resolve_as_configured("Ship", &layer).unwrap();
+        assert_eq!(newest.source, "s2");
+        let mut config = LayerConfig::for_layer(&layer);
+        config.conflict_policy = ConflictPolicy::Manual;
+        graph.configure_layer(layer.clone(), config);
+        assert!(graph.resolve_as_configured("Ship", &layer).is_none());
     }
 
     #[test]

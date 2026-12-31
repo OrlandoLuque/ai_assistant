@@ -516,6 +516,26 @@ impl StoredValue {
         }
     }
 
+    /// The message that gives this value to another node, with the time it has
+    /// left if it expires. Until V697 the copies of a value that expires did not.
+    fn replica_of(&self, key: &str) -> NodeMessage {
+        let (key, value, version) = (key.to_string(), self.data.clone(), self.version);
+        match self.expires_at {
+            Some(at) => NodeMessage::ReplicateFor {
+                key,
+                value,
+                version,
+                // Rounded up: a copy may last a moment more, and never forever.
+                ttl_secs: at.saturating_duration_since(Instant::now()).as_secs() + 1,
+            },
+            None => NodeMessage::Replicate {
+                key,
+                value,
+                version,
+            },
+        }
+    }
+
     /// Attribute this value to `owner` for the per-peer quota.
     fn owned_by(mut self, owner: NodeId) -> Self {
         self.owner = owner;
@@ -1636,7 +1656,20 @@ impl EventLoop {
                 key,
                 value,
                 version,
+            }
+            | NodeMessage::ReplicateFor {
+                key,
+                value,
+                version,
+                ..
             } => {
+                let expires_at = match msg {
+                    NodeMessage::ReplicateFor { ttl_secs, .. } => {
+                        // A time too long to count is one that does not come.
+                        Instant::now().checked_add(Duration::from_secs(*ttl_secs))
+                    }
+                    _ => None,
+                };
                 let mut storage_w = storage.write().unwrap_or_else(|e| e.into_inner());
                 let should_update = storage_w
                     .get(key)
@@ -1650,7 +1683,7 @@ impl EventLoop {
                         StoredValue {
                             data: value.clone(),
                             version: *version,
-                            expires_at: None,
+                            expires_at,
                             owner: sender,
                         },
                     );
@@ -1700,7 +1733,9 @@ impl EventLoop {
                 let mut entries = Vec::new();
                 for key in diff_keys {
                     if let Some(v) = storage_r.get(key) {
-                        if !v.is_expired() {
+                        // The message has no place for when it expires: what
+                        // expires goes by replication.
+                        if v.expires_at.is_none() {
                             entries.push((key.clone(), v.data.clone()));
                         }
                     }
@@ -1944,8 +1979,8 @@ impl EventLoop {
         event_tx: &EventSender,
     ) -> Result<(), String> {
         // Store locally (our own write — LOCAL_OWNER, quota-exempt).
-        let stored = StoredValue::new(value.clone(), ttl);
-        let version = stored.version;
+        let stored = StoredValue::new(value, ttl);
+        let msg = stored.replica_of(key);
         {
             let mut storage = self.storage.write().unwrap_or_else(|e| e.into_inner());
             storage.put(key.to_string(), stored);
@@ -1965,15 +2000,9 @@ impl EventLoop {
                 continue;
             }
 
-            let msg = NodeMessage::Replicate {
-                key: key.to_string(),
-                value: value.clone(),
-                version,
-            };
-
             match self.config.replication.write_mode {
                 WriteMode::Synchronous => {
-                    match self.request_from_peer(&replica_node, msg).await {
+                    match self.request_from_peer(&replica_node, msg.clone()).await {
                         Ok(NodeMessage::ReplicateAck { success: true, .. }) => {
                             replicated_count += 1;
                         }
@@ -2279,7 +2308,7 @@ impl EventLoop {
                             let mut entries = Vec::new();
                             for key in &diff_keys {
                                 if let Some(v) = storage_r.get(key) {
-                                    if !v.is_expired() {
+                                    if v.expires_at.is_none() {
                                         entries.push((key.clone(), v.data.clone()));
                                     }
                                 }
@@ -2361,16 +2390,16 @@ impl EventLoop {
         }
 
         // Get keys that might need replication
-        let keys_and_versions: Vec<(String, Vec<u8>, u64)> = {
+        let keys_and_values: Vec<(String, StoredValue)> = {
             let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
             storage
                 .iter()
                 .filter(|(_, v)| !v.is_expired())
-                .map(|(k, v)| (k.clone(), v.data.clone(), v.version))
+                .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         };
 
-        for (key, value, version) in keys_and_versions {
+        for (key, value) in keys_and_values {
             let replica_nodes = {
                 let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
                 ring.get_nodes(&key, min_copies)
@@ -2390,11 +2419,7 @@ impl EventLoop {
                     continue;
                 }
 
-                let msg = NodeMessage::Replicate {
-                    key: key.clone(),
-                    value: value.clone(),
-                    version,
-                };
+                let msg = value.replica_of(&key);
 
                 if self.connections.contains_key(&node_id) {
                     if self.send_to_peer(&node_id, &msg).await.is_ok() {
@@ -2403,7 +2428,7 @@ impl EventLoop {
                         // Send failed — queue for later delivery
                         self.handoff_queue.enqueue(HintedHandoff {
                             key: key.clone(),
-                            value: value.clone(),
+                            value: value.data.clone(),
                             target_node: node_id.0.to_vec(),
                             created_at: 0, // auto-set by enqueue
                             attempts: 0,
@@ -2414,7 +2439,7 @@ impl EventLoop {
                     // Node not connected — queue for when it reconnects
                     self.handoff_queue.enqueue(HintedHandoff {
                         key: key.clone(),
-                        value: value.clone(),
+                        value: value.data.clone(),
                         target_node: node_id.0.to_vec(),
                         created_at: 0,
                         attempts: 0,
@@ -2435,12 +2460,17 @@ impl EventLoop {
     async fn drain_handoffs_for_peer(&mut self, peer_id: &NodeId) {
         let pending = self.handoff_queue.drain_for_node(&peer_id.0);
         for handoff in pending {
-            let msg = NodeMessage::Replicate {
-                key: handoff.key,
-                value: handoff.value,
-                version: 1,
+            // What there is now, with its version: until V697 it went with
+            // version 1, so a node that had an older value kept it. What has been
+            // deleted or has expired since then is not sent.
+            let msg = {
+                let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
+                let stored = storage.get(&handoff.key).filter(|v| !v.is_expired());
+                stored.map(|stored| stored.replica_of(&handoff.key))
             };
-            let _ = self.send_to_peer(peer_id, &msg).await;
+            if let Some(msg) = msg {
+                let _ = self.send_to_peer(peer_id, &msg).await;
+            }
         }
     }
 
@@ -4220,6 +4250,43 @@ mod tests {
             storage.read().unwrap().get("rep_key").unwrap().data,
             b"rep_val"
         );
+    }
+
+    #[test]
+    fn a_copy_expires_when_the_value_does() {
+        let storage = Arc::new(RwLock::new(MeshStore::default()));
+        let peers = Arc::new(RwLock::new(HashMap::new()));
+        let tokens = Arc::new(RwLock::new(Vec::new()));
+        let node = NodeId::from_string("server");
+        let ask = |msg: &NodeMessage| {
+            EventLoop::process_message(msg, node, node, &storage, &peers, &tokens, &None)
+        };
+        let forever = StoredValue::new(b"a".to_vec(), None);
+        let brief = StoredValue::new(b"b".to_vec(), Some(Duration::from_secs(60)));
+        for (key, value) in [("forever", &forever), ("brief", &brief)] {
+            let bytes = bincode::serialize(&value.replica_of(key)).unwrap();
+            let answer = ask(&bincode::deserialize(&bytes).unwrap());
+            assert!(matches!(
+                answer,
+                Some(NodeMessage::ReplicateAck { success: true, .. })
+            ));
+        }
+        {
+            let storage = storage.read().unwrap();
+            assert!(storage.get("forever").unwrap().expires_at.is_none());
+            let copy = storage.get("brief").unwrap();
+            assert_eq!(copy.version, brief.version);
+            let left = copy.expires_at.unwrap() - Instant::now();
+            assert!(left > Duration::from_secs(55) && left <= Duration::from_secs(61));
+        }
+        // The sync has no place for the time, so it does not make it last.
+        let keys = vec!["forever".to_string(), "brief".to_string()];
+        let answer = ask(&NodeMessage::SyncResponse { diff_keys: keys });
+        let Some(NodeMessage::SyncData { entries }) = answer else {
+            panic!("no data");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "forever");
     }
 
     #[test]

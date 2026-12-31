@@ -1,0 +1,44 @@
+# Una copia caduca con su valor, y una capa del grafo usa sus ajustes.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/copies_and_layers.toml
+
+features = "full,distributed-network"
+filter = "a_copy_expires"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_network.rs"
+invariant = "la copia caduca"
+before = '''                        Instant::now().checked_add(Duration::from_secs(*ttl_secs))'''
+after = '''                        Instant::now().checked_add(Duration::from_secs(*ttl_secs)).filter(|_| false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_network.rs"
+invariant = "lo que caduca no va por la sincronizacion"
+before = '''// expires goes by replication.
+                        if v.expires_at.is_none() {'''
+after = '''// expires goes by replication.
+                        if !v.is_expired() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/multi_layer_graph.rs"
+invariant = "la politica de la capa se aplica"
+before = '''            Some(config) => &config.conflict_policy,'''
+after = '''            Some(_) => &ConflictPolicy::LastWriteWins,'''
+occurrences = 1
+filter = "a_layer_keeps"
+features = "full"
+
+[[mutation]]
+id = "M4"
+file = "src/multi_layer_graph.rs"
+invariant = "la prioridad es la de la capa"
+before = '''        Self::new(layer.priority())'''
+after = '''        Self::new(layer.priority().min(0))'''
+occurrences = 1
+filter = "a_layer_keeps"
+features = "full"

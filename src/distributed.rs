@@ -2111,6 +2111,14 @@ pub enum NodeMessage {
         value: Option<(Vec<u8>, u64)>,
         request_id: u64,
     },
+    /// [`Replicate`](Self::Replicate) for a value that expires, with the seconds
+    /// it has left. It has its own message so that the others stay as they were.
+    ReplicateFor {
+        key: String,
+        value: Vec<u8>,
+        version: u64,
+        ttl_secs: u64,
+    },
 }
 
 // =============================================================================

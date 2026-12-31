@@ -2422,7 +2422,7 @@ Two sources can disagree about the same thing. The one who decides can take the 
 
 `resolve_conflict` takes the policy each time you call it: `LastWriteWins`, `HighestConfidence`, `Merge` (one entity with the sources of all) or `Manual`. A question of health or money deserves a person: compare the candidates before choosing.
 
-**In this crate**: `Manual` chooses nobody: with several candidates it gives `None`, and `conflict_candidates` gives them all, so that you can ask. The policy written in the settings of a layer is not read yet.
+**In this crate**: `Manual` chooses nobody: with several candidates it gives `None`, and `conflict_candidates` gives them all, so that you can ask. `resolve_as_configured` uses the policy written in the settings of the layer.
 
 **Feature flag**: `rag`
 

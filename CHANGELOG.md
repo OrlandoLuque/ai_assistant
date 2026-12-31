@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v581 (2026-12-31) - V697: la copia de un valor que caduca no caducaba nunca (0.2.664)
+
+El mensaje que la llevaba a otro nodo no decia cuanto le quedaba, y lo que se guardaba para un nodo caido se le daba despues con la version 1, que pierde contra cualquiera.
+
+### Que cambia
+
+- Una copia lleva el tiempo que le queda, y lo pendiente se manda con su version de ahora. Lo que se ha borrado entre tanto no se manda.
+- Lo que caduca no va por la sincronizacion, que no tiene donde decirlo.
+- `LayerConfig::for_layer` conserva la prioridad de la capa, y `resolve_as_configured` usa su politica.
+
+### Lo que NO es
+
+`HallucinationType` tiene ocho clases y el detector da cuatro: ahora se dice cuales.
+
+**Verificacion:** 4 mutaciones (`copies_and_layers`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v580 (2026-12-31) - V696: tres guias arrancaban un cluster que no se podia formar (0.2.663)
 
 Los ejemplos no compartian la CA.

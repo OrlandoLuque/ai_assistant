@@ -41,7 +41,12 @@ impl Default for HallucinationConfig {
     }
 }
 
-/// Types of potential hallucinations
+/// Types of potential hallucinations.
+///
+/// [`HallucinationDetector`] reports four of them: `Contradiction`,
+/// `UnsupportedClaim`, `FabricatedQuote` and `IncorrectStatistic`. The other four
+/// need to know the facts and are for a detector of yours, such as one that asks
+/// a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum HallucinationType {
