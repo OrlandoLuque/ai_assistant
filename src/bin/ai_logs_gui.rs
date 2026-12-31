@@ -120,7 +120,8 @@ impl eframe::App for LogViewerApp {
                 ui.heading("Traces");
                 ui.separator();
 
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let traces_snapshot: Vec<(String, usize, usize)> = self
                         .traces
                         .iter()
@@ -131,7 +132,7 @@ impl eframe::App for LogViewerApp {
                         let selected = self.selected_trace.as_deref() == Some(trace_id.as_str());
                         let label = format!(
                             "{}\n  entries: {} | nodes: {}",
-                            truncate_str(trace_id, 32),
+                            truncate_str(trace_id, 36),
                             entry_count,
                             node_count,
                         );
@@ -359,9 +360,9 @@ impl LogViewerApp {
 /// The colour of a level, readable on a light window and on a dark one.
 fn level_color(ui: &egui::Ui, level: LogLevel) -> egui::Color32 {
     match level {
-        LogLevel::Error => ui.visuals().error_fg_color,
-        LogLevel::Warn => ui.visuals().warn_fg_color,
-        LogLevel::Debug | LogLevel::Trace => ui.visuals().weak_text_color(),
+        LogLevel::Error => window::bad(ui),
+        LogLevel::Warn => window::warn(ui),
+        LogLevel::Debug | LogLevel::Trace => window::quiet(ui),
         _ => ui.visuals().text_color(),
     }
 }

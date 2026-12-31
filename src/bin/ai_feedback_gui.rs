@@ -301,7 +301,7 @@ fn render_sinks(ui: &mut egui::Ui, sinks: &BTreeMap<String, SinkStats>) {
                     ui.label(name);
                     ui.label(s.dispatched.to_string());
                     if s.failed > 0 {
-                        ui.colored_label(window::WARN, s.failed.to_string());
+                        ui.colored_label(window::warn(ui), s.failed.to_string());
                     } else {
                         ui.label(s.failed.to_string());
                     }

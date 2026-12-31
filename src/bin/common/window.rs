@@ -4,9 +4,29 @@
 use eframe::egui;
 use std::time::{Duration, Instant};
 
-pub const GOOD: egui::Color32 = egui::Color32::from_rgb(90, 200, 120);
-pub const BAD: egui::Color32 = egui::Color32::from_rgb(235, 100, 100);
-pub const WARN: egui::Color32 = egui::Color32::from_rgb(230, 180, 60);
+/// One colour for a dark window and another for a light one: the window takes the
+/// theme of the system, and a green that reads on black does not read on white.
+fn by_theme(ui: &egui::Ui, dark: [u8; 3], light: [u8; 3]) -> egui::Color32 {
+    let [r, g, b] = if ui.visuals().dark_mode { dark } else { light };
+    egui::Color32::from_rgb(r, g, b)
+}
+
+pub fn good(ui: &egui::Ui) -> egui::Color32 {
+    by_theme(ui, [90, 200, 120], [20, 115, 50])
+}
+
+pub fn bad(ui: &egui::Ui) -> egui::Color32 {
+    by_theme(ui, [235, 100, 100], [185, 30, 30])
+}
+
+pub fn warn(ui: &egui::Ui) -> egui::Color32 {
+    by_theme(ui, [230, 180, 60], [140, 85, 0])
+}
+
+/// For what matters less, still readable.
+pub fn quiet(ui: &egui::Ui) -> egui::Color32 {
+    by_theme(ui, [150, 150, 150], [105, 105, 105])
+}
 
 /// How many rows the long lists draw.
 pub const MOST_ROWS: usize = 500;
@@ -90,8 +110,8 @@ impl Refresh {
 /// What a chain of hashes says, in words and with its colour.
 pub fn chain(ui: &mut egui::Ui, events: usize, broken: Option<&str>) {
     match broken {
-        Some(why) => ui.colored_label(BAD, format!("Chain BROKEN: {why}")),
+        Some(why) => ui.colored_label(bad(ui), format!("Chain BROKEN: {why}")),
         None if events == 0 => ui.label("The ledger is empty."),
-        None => ui.colored_label(GOOD, format!("Chain OK: {events} events")),
+        None => ui.colored_label(good(ui), format!("Chain OK: {events} events")),
     };
 }

@@ -65,7 +65,8 @@ impl eframe::App for RecipesAuditApp {
             .show(ctx, |ui| {
                 ui.heading(format!("Recipes ({})", self.registry.len()));
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let names = self.registry.names();
                     for name in names {
                         let selected = self.selected.as_deref() == Some(name.as_str());
@@ -77,7 +78,7 @@ impl eframe::App for RecipesAuditApp {
                 if !self.registry.load_errors.is_empty() {
                     ui.separator();
                     ui.colored_label(
-                        window::WARN,
+                        window::warn(ui),
                         format!("Files with errors: {}", self.registry.load_errors.len()),
                     );
                     egui::ScrollArea::vertical()
@@ -85,7 +86,13 @@ impl eframe::App for RecipesAuditApp {
                         .max_height(120.0)
                         .show(ui, |ui| {
                             for (p, e) in &self.registry.load_errors {
-                                ui.label(format!("{}: {}", p.display(), e));
+                                let path = p.display().to_string();
+                                // Most of the errors already say which file.
+                                if e.contains(&path) {
+                                    ui.label(e);
+                                } else {
+                                    ui.label(format!("{path}: {e}"));
+                                }
                             }
                         });
                 }
@@ -153,7 +160,7 @@ impl RecipesAuditApp {
         ui.label(format!("Total steps: {}", step_total));
         ui.colored_label(
             if shell_count > 0 {
-                window::WARN
+                window::warn(ui)
             } else {
                 ui.visuals().text_color()
             },
@@ -168,11 +175,11 @@ impl RecipesAuditApp {
                 if let StepKind::Recipe { recipe, .. } = &s.kind {
                     any_edges = true;
                     let exists = self.registry.get(recipe).is_some();
-                    let lbl = format!("{} → {}", name, recipe);
+                    let lbl = format!("{} calls {}", name, recipe);
                     if exists {
                         ui.label(lbl);
                     } else {
-                        ui.colored_label(window::BAD, format!("{} (MISSING)", lbl));
+                        ui.colored_label(window::bad(ui), format!("{} (MISSING)", lbl));
                     }
                 }
             }
@@ -205,8 +212,8 @@ impl RecipesAuditApp {
 
         ui.separator();
         match validate_recipe(r, cfg) {
-            Ok(()) => ui.colored_label(window::GOOD, "Schema valid"),
-            Err(e) => ui.colored_label(window::BAD, format!("Not valid: {}", e)),
+            Ok(()) => ui.colored_label(window::good(ui), "Schema valid"),
+            Err(e) => ui.colored_label(window::bad(ui), format!("Not valid: {}", e)),
         };
 
         ui.separator();
@@ -251,7 +258,7 @@ impl RecipesAuditApp {
                     StepKind::Shell { command } => ("shell", short(command)),
                 };
                 let color = if kind == "shell" {
-                    window::WARN
+                    window::warn(ui)
                 } else {
                     ui.visuals().text_color()
                 };

@@ -76,7 +76,8 @@ impl eframe::App for AuditApp {
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.heading("Log files");
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let mut clicked = None;
                     for f in &self.files {
                         let label = f.file_name().unwrap_or_default().to_string_lossy();
@@ -96,7 +97,7 @@ impl eframe::App for AuditApp {
                 return;
             }
             if let Some(problem) = &self.problem {
-                ui.colored_label(window::BAD, problem);
+                ui.colored_label(window::bad(ui), problem);
                 ui.separator();
             }
             if self.records.is_empty() {
@@ -177,18 +178,18 @@ impl AuditApp {
             ui.label(format!("{} (<{:.1})", tps_breach, SLO_MIN_TPS));
             ui.end_row();
             if legacy > 0 {
-                ui.label("pre-V334 records");
-                ui.label(format!("{legacy} (no generation rate: not evaluated)"));
+                ui.label("without generation rate");
+                ui.label(format!("{legacy} (older records, not evaluated)"));
                 ui.end_row();
             }
             let any_breach = load_breach + first_breach + tps_breach > 0;
             ui.label("Status");
             if any_breach {
-                ui.colored_label(window::BAD, "BREACH");
+                ui.colored_label(window::bad(ui), "BREACH");
             } else if self.problem.is_some() {
-                ui.colored_label(window::WARN, "OK in what could be read");
+                ui.colored_label(window::warn(ui), "OK in what could be read");
             } else {
-                ui.colored_label(window::GOOD, "OK");
+                ui.colored_label(window::good(ui), "OK");
             }
             ui.end_row();
         });
@@ -215,7 +216,7 @@ impl AuditApp {
                         && r.generated_tokens > 0
                         && r.generation_tokens_per_sec < SLO_MIN_TPS;
                     let normal = ui.style().visuals.text_color();
-                    let red = window::BAD;
+                    let red = window::bad(ui);
 
                     ui.label(&r.backend);
                     ui.colored_label(

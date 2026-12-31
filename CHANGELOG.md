@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v665 (2026-12-31) - V781: las ventanas pintaban cuadros vacios donde debia haber simbolos (0.2.748)
+
+La letra de egui no tiene `✓`, `✗` ni otros quince, y los colores de los auditores no se leian con el tema claro. Una prueba de los widgets llevaba fallando desde V324 porque ningun trabajo del CI las ejecutaba.
+
+### Que cambia
+
+- Todos los simbolos estan en la letra, y una prueba lo comprueba en cada ventana.
+- Los colores siguen el tema, las listas usan todo el ancho y los ficheros que no se pueden leer se ven.
+- El CI ejecuta las pruebas de los widgets.
+
+**Verificacion:** El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v664 (2026-12-31) - V780: `ai_virtual_mic` calculaba los efectos y no los hacia sonar (0.2.747)
 
 Passthrough, Transform y Direct tiraban el resultado. El agente leia un MP3 como si fueran muestras, inventaba lo que habias dicho si no habia quien transcribiera, y callaba todos los errores.

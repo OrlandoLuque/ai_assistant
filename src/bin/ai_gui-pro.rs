@@ -282,14 +282,14 @@ impl ModelCategory {
     fn icon(&self) -> &'static str {
         match self {
             Self::Chat => "\u{1f4ac}",          // speech bubble
-            Self::Creative => "\u{270d}",       // writing hand
+            Self::Creative => "\u{270f}",       // pencil
             Self::Code => "\u{1f4bb}",          // laptop
-            Self::Math => "\u{1f9ee}",          // abacus
+            Self::Math => "\u{2797}",           // division sign
             Self::Vision => "\u{1f441}",        // eye
             Self::Multilingual => "\u{1f310}",  // globe
             Self::Embedding => "\u{1f50d}",     // magnifying glass
             Self::SmallFast => "\u{26a1}",      // lightning
-            Self::LargePowerful => "\u{1f9e0}", // brain
+            Self::LargePowerful => "\u{1f4aa}", // flexed arm
         }
     }
 
@@ -1815,7 +1815,7 @@ impl AiGuiApp {
                         Self::render_provider_card(
                             ui,
                             card_width,
-                            "\u{1f999}", // llama emoji
+                            "\u{1f42b}", // a camel: the font has no llama
                             "Ollama",
                             "Lightweight CLI tool for running LLMs locally. \
                              The fastest way to get started.",
@@ -2894,7 +2894,7 @@ impl AiGuiApp {
                         let is_expanded =
                             self.panels.expanded_categories.contains(&(cat_idx as u8));
                         ui.horizontal(|ui| {
-                            let arrow = if is_expanded { "\u{25BC}" } else { "\u{25B6}" }; // down / right triangle
+                            let arrow = if is_expanded { "\u{23F7}" } else { "\u{25B6}" }; // down / right triangle
                             if ui
                                 .selectable_label(false, format!("{} {}", arrow, cat.label()))
                                 .clicked()
@@ -4451,7 +4451,7 @@ impl AiGuiApp {
                     let mut remove_bp = None;
                     for (i, bp) in self.panels.devtools_breakpoints.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.colored_label(Color32::from_rgb(255, 100, 100), "\u{25cf}"); // red dot
+                            ui.colored_label(Color32::from_rgb(255, 100, 100), "\u{23fa}"); // red dot
                             ui.label(bp);
                             if ui.small_button("X").clicked() {
                                 remove_bp = Some(i);
@@ -4564,7 +4564,7 @@ impl AiGuiApp {
                                 "offline" => Color32::from_rgb(200, 100, 100),
                                 _ => Color32::from_rgb(200, 200, 100),
                             };
-                            ui.colored_label(color, "\u{25cf}");
+                            ui.colored_label(color, "\u{23fa}");
                             ui.label(format!("{} — {}", id, addr));
                             ui.colored_label(Color32::from_gray(120), status);
                         });
@@ -5375,7 +5375,7 @@ impl eframe::App for AiGuiApp {
             if let Ok(info) = rx.try_recv() {
                 self.toasts.push((
                     format!(
-                        "Update available: v{} \u{2192} v{} — {}",
+                        "Update available: v{} to v{} — {}",
                         info.current, info.latest, info.url
                     ),
                     false,

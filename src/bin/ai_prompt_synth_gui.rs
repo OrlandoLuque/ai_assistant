@@ -307,7 +307,8 @@ impl eframe::App for SynthApp {
                     rep.show(ui);
                 }
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let keys: Vec<String> = self.clusters.keys().cloned().collect();
                     for key in keys {
                         let c = match self.clusters.get(&key) {
@@ -316,7 +317,7 @@ impl eframe::App for SynthApp {
                         };
                         let active = c.arms.iter().filter(|(_, a)| !a.retired).count();
                         let label = format!(
-                            "cluster {}: arms {}, selections {}",
+                            "{}: active arms {}, selections {}",
                             c.cluster, active, c.selections
                         );
                         let selected = self.selected_cluster.as_deref() == Some(key.as_str());
@@ -362,7 +363,7 @@ fn render_overview(ui: &mut egui::Ui, totals: &Totals, report: Option<&LedgerRep
 }
 
 fn render_cluster(ui: &mut egui::Ui, c: &ClusterView) {
-    ui.heading(format!("Cluster {}", c.cluster));
+    ui.heading(format!("Cluster: {}", c.cluster));
     ui.label(format!(
         "Arms: {} | Selections: {} | Rewards: {}",
         c.arms.len(),
@@ -392,9 +393,9 @@ fn render_cluster(ui: &mut egui::Ui, c: &ClusterView) {
                     ui.label(a.samples.to_string());
                     ui.label(format!("{:.3}", a.mean_reward()));
                     if a.retired {
-                        ui.colored_label(window::WARN, "retired");
+                        ui.colored_label(window::warn(ui), "retired");
                     } else {
-                        ui.colored_label(window::GOOD, "active");
+                        ui.colored_label(window::good(ui), "active");
                     }
                     ui.end_row();
                 }
@@ -423,12 +424,14 @@ fn draw_sparkline(ui: &mut egui::Ui, values: &[f32]) {
     let height: f32 = 48.0;
     let (rect, _resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, egui::Color32::from_rgb(20, 20, 28));
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
     if values.len() < 2 {
         return;
     }
+    // Inside the edges, so that a line of zeros or of ones is seen whole.
+    let rect = rect.shrink(3.0);
     let n = values.len();
-    let stroke = egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(120, 220, 160));
+    let stroke = egui::Stroke::new(1.5_f32, window::good(ui));
     for i in 1..n {
         let x0 = rect.left() + (i as f32 - 1.0) / (n as f32 - 1.0) * rect.width();
         let x1 = rect.left() + i as f32 / (n as f32 - 1.0) * rect.width();

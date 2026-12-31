@@ -164,7 +164,8 @@ impl eframe::App for ReviewApp {
             .show(ctx, |ui| {
                 ui.heading("Queue");
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let mut clicked = None;
                     for (i, rec) in self.items.iter().enumerate() {
                         let label = format!(

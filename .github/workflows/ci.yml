@@ -272,6 +272,8 @@ jobs:
           # Cache propia: este trabajo compila el arbol de egui/eframe, que los
           # demas no tocan. Compartir clave haria que se desalojaran entre si.
           key: clippy-gui
+      - name: Test the widgets, which no other job compiles
+        run: cargo test --features gui,gui-pro --lib widgets
       - name: Lint ai_gui and ai_gui-pro
         run: cargo clippy --features gui,gui-pro --bin ai_gui --bin ai_gui-pro -- -D warnings
       # Las ventanas de los auditores no las compilaba ningun trabajo.

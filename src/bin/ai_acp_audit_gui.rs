@@ -73,7 +73,8 @@ impl eframe::App for AuditApp {
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.heading("Log files");
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     let mut clicked = None;
                     for f in &self.files {
                         let label = f.file_name().unwrap_or_default().to_string_lossy();
@@ -93,7 +94,7 @@ impl eframe::App for AuditApp {
                 return;
             }
             if let Some(problem) = &self.problem {
-                ui.colored_label(window::BAD, problem);
+                ui.colored_label(window::bad(ui), problem);
                 ui.separator();
             }
             if self.records.is_empty() {
@@ -192,11 +193,11 @@ impl AuditApp {
             let any_breach = h_breach > 0 || p_breach > 0 || fc_breach > 0;
             ui.label("Status");
             if any_breach {
-                ui.colored_label(window::BAD, "BREACH");
+                ui.colored_label(window::bad(ui), "BREACH");
             } else if self.problem.is_some() {
-                ui.colored_label(window::WARN, "OK in what could be read");
+                ui.colored_label(window::warn(ui), "OK in what could be read");
             } else {
-                ui.colored_label(window::GOOD, "OK");
+                ui.colored_label(window::good(ui), "OK");
             }
             ui.end_row();
         });
@@ -220,7 +221,7 @@ impl AuditApp {
                         _ => false,
                     };
                     let color = if breach {
-                        window::BAD
+                        window::bad(ui)
                     } else {
                         ui.style().visuals.text_color()
                     };

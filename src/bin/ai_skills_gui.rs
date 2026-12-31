@@ -235,7 +235,7 @@ impl eframe::App for SkillsApp {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let done = window::path_field(ui, "Skills dir:", &mut self.skills_dir, 320.0);
-                if ui.button("Refresh").clicked() || done {
+                if ui.button("Reload").clicked() || done {
                     self.reload();
                 }
                 self.refresh.checkbox(ui);
@@ -254,7 +254,8 @@ impl eframe::App for SkillsApp {
             .show(ctx, |ui| {
                 ui.heading("Skills");
                 ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     for (i, s) in self.skills.iter().enumerate() {
                         let label = format!(
                             "{} {} {}",
@@ -267,6 +268,9 @@ impl eframe::App for SkillsApp {
                             self.selected = Some(i);
                         }
                     }
+                    for why in &self.unread {
+                        ui.colored_label(window::bad(ui), why);
+                    }
                 });
             });
 
@@ -275,9 +279,6 @@ impl eframe::App for SkillsApp {
                 egui::ScrollArea::both().show(ui, |ui| render_detail(ui, s));
             } else {
                 ui.heading("Skill Forge Auditor");
-                for why in &self.unread {
-                    ui.colored_label(window::BAD, why);
-                }
                 ui.label("Select a skill from the left panel to inspect.");
                 ui.separator();
                 if let Some(rep) = &self.ledger_report {
@@ -291,6 +292,7 @@ impl eframe::App for SkillsApp {
 
 fn render_detail(ui: &mut egui::Ui, s: &LoadedSkill) {
     ui.heading(s.def.id.as_str());
+    ui.label(&s.def.description);
     ui.label(format!("File: {}", s.path.display()));
     ui.separator();
     egui::Grid::new("skill_grid").num_columns(2).show(ui, |ui| {
@@ -300,22 +302,21 @@ fn render_detail(ui: &mut egui::Ui, s: &LoadedSkill) {
         kv(ui, "Tenant", &s.def.tenant);
         kv(ui, "Shared xtenant", &s.def.shared_cross_tenant.to_string());
         kv(ui, "Capabilities", &s.def.capabilities.len().to_string());
-        kv(ui, "Description", &s.def.description);
         kv(ui, "Content hash", &s.def.content_hash_hex);
     });
     ui.separator();
     if s.content_ok {
-        ui.colored_label(window::GOOD, "Content hash: OK");
+        ui.colored_label(window::good(ui), "Content hash: OK");
     } else {
-        ui.colored_label(window::BAD, "Content hash: MISMATCH");
+        ui.colored_label(window::bad(ui), "Content hash: MISMATCH");
         ui.label(format!("  expected: {}", s.content_expected));
         ui.label(format!("  stored:   {}", s.def.content_hash_hex));
     }
     if let Some(ok) = s.wasm_ok {
         if ok {
-            ui.colored_label(window::GOOD, "WASM blake3: OK");
+            ui.colored_label(window::good(ui), "WASM blake3: OK");
         } else {
-            ui.colored_label(window::BAD, "WASM blake3: MISMATCH");
+            ui.colored_label(window::bad(ui), "WASM blake3: MISMATCH");
             if let Some(h) = &s.wasm_expected {
                 ui.label(format!("  expected: {h}"));
             }

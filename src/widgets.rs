@@ -52,7 +52,7 @@ pub fn chat_message(ui: &mut Ui, msg: &ChatMessage, colors: &ChatColors, max_wid
     } else if is_user {
         ("👤", "You")
     } else {
-        ("🤖", "Assistant")
+        ("💡", "Assistant")
     };
 
     if is_user {
@@ -647,7 +647,7 @@ pub fn connection_status(ui: &mut Ui, is_fetching: bool, model_count: usize) {
         );
     } else {
         ui.label(
-            RichText::new(format!("🟢 {} models", model_count))
+            RichText::new(format!("✔ {} models", model_count))
                 .color(Color32::LIGHT_GREEN)
                 .size(11.0),
         );
@@ -959,7 +959,7 @@ pub fn rag_status_panel(ui: &mut Ui, status: &RagStatus) {
             if status.knowledge_enabled {
                 ui.label(
                     RichText::new(format!(
-                        "✓ {} chunks ({} tokens)",
+                        "✔ {} chunks ({} tokens)",
                         status.knowledge_chunks, status.knowledge_tokens
                     ))
                     .color(Color32::LIGHT_GREEN)
@@ -975,7 +975,7 @@ pub fn rag_status_panel(ui: &mut Ui, status: &RagStatus) {
             if status.conversation_enabled {
                 ui.label(
                     RichText::new(format!(
-                        "✓ {} archived ({} tokens)",
+                        "✔ {} archived ({} tokens)",
                         status.archived_messages, status.archived_tokens
                     ))
                     .color(Color32::LIGHT_GREEN)
@@ -2348,7 +2348,7 @@ pub fn retrieved_chunks_panel(ui: &mut Ui, chunks: &[RetrievedChunkInfo], title:
     .show(ui, |ui| {
         for chunk in chunks {
             ui.horizontal(|ui| {
-                let icon = if chunk.used { "✓" } else { "○" };
+                let icon = if chunk.used { "✔" } else { "○" };
                 let color = if chunk.used {
                     Color32::LIGHT_GREEN
                 } else {
@@ -2461,7 +2461,7 @@ pub fn provider_config_panel(
                         }
                         ProviderStatus::Connected => {
                             ui.label(
-                                RichText::new(format!("🟢 {} models", provider.model_count))
+                                RichText::new(format!("✔ {} models", provider.model_count))
                                     .color(Color32::LIGHT_GREEN)
                                     .size(10.0),
                             );
@@ -2721,9 +2721,9 @@ pub fn test_results_panel(ui: &mut Ui, results: &TestSuiteResults) {
 #[cfg(feature = "analytics")]
 fn test_case_result_row(ui: &mut Ui, result: &TestCaseResult) {
     let (icon, color) = if result.passed {
-        ("✓", Color32::LIGHT_GREEN)
+        ("✔", Color32::LIGHT_GREEN)
     } else {
-        ("✗", Color32::from_rgb(255, 100, 100))
+        ("✖", Color32::from_rgb(255, 100, 100))
     };
 
     egui::CollapsingHeader::new(
@@ -2783,9 +2783,9 @@ use crate::analysis::{Sentiment, SentimentAnalysis, SessionSummary};
 pub fn sentiment_badge(ui: &mut Ui, sentiment: &Sentiment) {
     let (icon, color, label) = match sentiment {
         Sentiment::VeryPositive => ("😄", Color32::from_rgb(100, 220, 100), "Very Positive"),
-        Sentiment::Positive => ("🙂", Color32::from_rgb(150, 200, 100), "Positive"),
+        Sentiment::Positive => ("☺", Color32::from_rgb(150, 200, 100), "Positive"),
         Sentiment::Neutral => ("😐", Color32::GRAY, "Neutral"),
-        Sentiment::Negative => ("🙁", Color32::from_rgb(220, 150, 100), "Negative"),
+        Sentiment::Negative => ("☹", Color32::from_rgb(220, 150, 100), "Negative"),
         Sentiment::VeryNegative => ("😞", Color32::from_rgb(220, 100, 100), "Very Negative"),
     };
 
@@ -3179,7 +3179,7 @@ fn audit_event_style(event_type: &AuditEventType) -> (&'static str, Color32) {
         AuditEventType::DocumentIndexed => ("📚", Color32::LIGHT_BLUE),
         AuditEventType::DocumentDeleted => ("📚", Color32::YELLOW),
         AuditEventType::RateLimitHit => ("🚫", Color32::from_rgb(255, 150, 100)),
-        AuditEventType::InputSanitized => ("🧹", Color32::GRAY),
+        AuditEventType::InputSanitized => ("🚿", Color32::GRAY),
         AuditEventType::ConfigChanged => ("⚙", Color32::GRAY),
         AuditEventType::Error => ("❌", Color32::from_rgb(255, 100, 100)),
         // Image-related events were added later; render them with a neutral
@@ -3387,9 +3387,9 @@ pub fn tool_call_bubble(ui: &mut Ui, call: &ToolCall, result: Option<&ToolResult
             if let Some(res) = result {
                 ui.add_space(4.0);
                 let (icon, color) = if res.success {
-                    ("✓", Color32::LIGHT_GREEN)
+                    ("✔", Color32::LIGHT_GREEN)
                 } else {
-                    ("✗", Color32::from_rgb(255, 100, 100))
+                    ("✖", Color32::from_rgb(255, 100, 100))
                 };
 
                 ui.horizontal(|ui| {
@@ -4462,7 +4462,7 @@ pub fn rag_tier_radio_list(
 
         ui.horizontal(|ui| {
             // Radio indicator
-            let indicator = if is_selected { "◉" } else { "○" };
+            let indicator = if is_selected { "⏺" } else { "○" };
             let indicator_color = if is_selected {
                 colors.for_tier(*tier)
             } else {
@@ -4909,8 +4909,8 @@ pub struct CuratedModelPickerResponse {
 #[cfg(feature = "rag")]
 /// Render a vertical picker listing curated models for a given
 /// provider. Each entry shows name, params, size, quantization, and —
-/// when set — a `requirements` banner (e.g. "needs PrismML-Eng fork"
-/// for 1-bit Bonsai).
+/// when set — a `requirements` banner (e.g. which
+/// engine can load it).
 ///
 /// Returns `CuratedModelPickerResponse { selected: true, model_id:
 /// Some(...) }` the frame the user clicks **Use this model**.
@@ -5019,19 +5019,14 @@ mod v102_picker_tests {
     }
 
     #[test]
-    fn picker_flags_prismml_requirement_on_bonsai() {
+    fn picker_says_what_runs_a_one_bit_model() {
         let ms = suggested_models_for(&AiProvider::LlamaCpp);
         let bonsai_q1 = ms
             .iter()
             .find(|m| m.id.contains("Bonsai") && m.quantization.contains("Q1_0"))
             .expect("Bonsai Q1_0 entry");
-        assert!(
-            bonsai_q1
-                .requirements
-                .map(|r| r.to_lowercase().contains("prism"))
-                .unwrap_or(false),
-            "Bonsai Q1_0 must flag PrismML fork requirement"
-        );
+        // Which engine it is belongs to the catalogue, and `curated_models` checks it.
+        assert!(bonsai_q1.requirements.is_some_and(|r| !r.is_empty()));
     }
 
     #[test]
@@ -5116,5 +5111,71 @@ mod chat_input_attachments_tests {
         assert_eq!(sub.text, "what is this?");
         assert_eq!(sub.images.len(), 1);
         assert_eq!(sub.images[0].media_type, "image/png");
+    }
+}
+
+#[cfg(test)]
+mod symbol_tests {
+    /// The characters out of ASCII in the code of `line`, written or escaped. What
+    /// follows `//` after a space is a comment, not something a window shows.
+    fn symbols(line: &str) -> Vec<char> {
+        let code = match line.trim_start().starts_with("//") {
+            true => "",
+            // A range of characters is something to look for, not to show.
+            false if line.contains("..=") => "",
+            false => line.split(" // ").next().unwrap_or(""),
+        };
+        let escaped = code.split("\\u{").skip(1).filter_map(|rest| {
+            let digits = rest.split('}').next()?;
+            char::from_u32(u32::from_str_radix(digits, 16).ok()?)
+        });
+        let written = code.chars().filter(|c| !c.is_ascii());
+        // The variation selector is not drawn.
+        written
+            .chain(escaped)
+            .filter(|c| *c != '\u{fe0f}')
+            .collect()
+    }
+
+    /// egui draws an empty box for a character its font does not have, and nothing
+    /// else says so.
+    #[test]
+    fn every_symbol_of_the_windows_is_in_their_font() {
+        assert_eq!(symbols("let a = \"\\u{2714} é\"; // ✗"), ['é', '✔']);
+
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src.join("widgets.rs")];
+        for dir in ["bin", "bin/common"] {
+            files.extend(
+                std::fs::read_dir(src.join(dir))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.is_file()),
+            );
+        }
+        let mut windows = 0;
+        let mut missing = Vec::new();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for file in &files {
+                let text = std::fs::read_to_string(file).unwrap();
+                if !text.contains("egui") {
+                    continue;
+                }
+                windows += 1;
+                for (n, line) in text.lines().enumerate() {
+                    for c in symbols(line) {
+                        let font = egui::FontId::default();
+                        if !ctx.fonts(|fonts| fonts.has_glyph(&font, c)) {
+                            missing.push(format!("{}:{} {c}", file.display(), n + 1));
+                        }
+                    }
+                }
+            }
+        });
+        assert!(windows > 10, "only {windows} windows were read");
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 }

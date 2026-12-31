@@ -11,8 +11,7 @@
 //!
 //! It changes nothing. Restoring, archiving and deciding on a proposal are
 //! `ai_cli procedures <restore|archive|accept|reject>`, and the window shows
-//! the command for the thing you are looking at. Per memory rule
-//! `feedback_auditable_subsystems`.
+//! the command for the thing you are looking at.
 
 use ai_assistant::advanced_memory::{
     HistoryEntry, HistoryEvent, ProceduralStore, Procedure, ProposalStatus, ALL_MODELS,
@@ -20,13 +19,11 @@ use ai_assistant::advanced_memory::{
 use eframe::egui;
 use std::path::PathBuf;
 
+#[path = "common/window.rs"]
+mod window;
+
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ai_procedures — Procedures Auditor")
-            .with_inner_size([1100.0, 720.0]),
-        ..Default::default()
-    };
+    let options = window::options("ai_procedures: Procedures Auditor", [1100.0, 720.0]);
     eframe::run_native(
         "ai_procedures_gui",
         options,
@@ -73,15 +70,15 @@ impl Default for ProceduresAuditApp {
 
 /// Where `p` stands for `model`, in words and with the colour that goes
 /// with them. Never colour alone.
-fn state_of(p: &Procedure, model: &str) -> (&'static str, egui::Color32) {
+fn state_of(ui: &egui::Ui, p: &Procedure, model: &str) -> (&'static str, egui::Color32) {
     if p.is_archived_for(Some(model)) {
-        ("archived", egui::Color32::from_rgb(220, 90, 90))
+        ("archived", window::bad(ui))
     } else if p.is_on_trial_for(Some(model)) {
-        ("on trial", egui::Color32::from_rgb(230, 180, 60))
+        ("on trial", window::warn(ui))
     } else if p.is_offered_for(Some(model)) {
-        ("offered", egui::Color32::from_rgb(90, 190, 110))
+        ("offered", window::good(ui))
     } else {
-        ("not offered", egui::Color32::from_rgb(220, 90, 90))
+        ("not offered", window::bad(ui))
     }
 }
 
@@ -189,7 +186,8 @@ impl eframe::App for ProceduresAuditApp {
                 ));
                 ui.separator();
                 let mut clicked = None;
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+                list.show(ui, |ui| {
                     for p in store.all() {
                         let pending = p
                             .proposals
@@ -303,7 +301,7 @@ impl ProceduresAuditApp {
             ui.label("No outcomes yet: it is offered on its initial confidence.");
         }
         for m in &models {
-            let (state, colour) = state_of(p, m);
+            let (state, colour) = state_of(ui, p, m);
             let st = p.standing(Some(m));
             ui.horizontal(|ui| {
                 state_dot(ui, colour);
@@ -393,7 +391,7 @@ impl ProceduresAuditApp {
         ));
         if self.unreadable_history_lines > 0 {
             ui.colored_label(
-                egui::Color32::YELLOW,
+                window::warn(ui),
                 format!(
                     "{} line(s) of the history file could not be read",
                     self.unreadable_history_lines

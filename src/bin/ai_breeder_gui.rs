@@ -1,4 +1,4 @@
-//! `ai_breeder_gui` — PromptBreeder V97 auditor GUI (egui/eframe).
+//! `ai_breeder_gui` — PromptBreeder auditor GUI (egui/eframe).
 //!
 //! Desktop companion to `ai_breeder`. Loads a checkpoint file and an optional
 //! ledger JSONL file, displays run summary, population table, lineage DAG
@@ -22,7 +22,7 @@ mod window;
 fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ai_breeder_gui",
-        window::options("ai_breeder: PromptBreeder V97 Auditor", [1240.0, 820.0]),
+        window::options("ai_breeder: PromptBreeder Auditor", [1240.0, 820.0]),
         Box::new(|_cc| Box::new(BreederApp::default())),
     )
 }
@@ -412,7 +412,7 @@ impl eframe::App for BreederApp {
 
 impl BreederApp {
     fn render_overview(&self, ui: &mut egui::Ui) {
-        ui.heading("PromptBreeder V97 Auditor");
+        ui.heading("PromptBreeder Auditor");
         ui.separator();
         let Some(c) = &self.checkpoint else {
             ui.label("(no checkpoint loaded)");
@@ -513,7 +513,7 @@ impl BreederApp {
         };
         let edges: usize = c.lineage.parents.values().map(|v| v.len()).sum();
         ui.label(format!("Nodes: {}", c.lineage.parents.len()));
-        ui.label(format!("Edges (parent→child): {}", edges));
+        ui.label(format!("Edges (parent to child): {}", edges));
         ui.separator();
         if self.op_counts.is_empty() {
             ui.label("(no mutation-born units)");

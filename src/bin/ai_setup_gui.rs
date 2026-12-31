@@ -56,8 +56,8 @@ impl Tab {
             Self::Config => "\u{1f4dd}",   // memo
             Self::Nodes => "\u{1f5a5}",    // desktop computer
             Self::Docker => "\u{1f4e6}",   // package
-            Self::Models => "\u{1f9e0}",   // brain
-            Self::Hardware => "\u{1f9ee}", // abacus — host probe + recommender
+            Self::Models => "\u{1f393}",   // graduation cap
+            Self::Hardware => "\u{1f527}", // wrench
             Self::Backup => "\u{1f4be}",   // floppy disk
         }
     }
@@ -935,13 +935,13 @@ impl SetupGuiApp {
                         // Status icon
                         if p.installed {
                             ui.label(
-                                RichText::new("\u{2713}")
+                                RichText::new("\u{2714}")
                                     .color(Color32::from_rgb(80, 220, 80))
                                     .strong(),
                             );
                         } else {
                             ui.label(
-                                RichText::new("\u{2717}")
+                                RichText::new("\u{2716}")
                                     .color(Color32::from_rgb(255, 80, 80))
                                     .strong(),
                             );
@@ -1113,7 +1113,7 @@ impl SetupGuiApp {
                 );
                 for err in &self.validation_errors.clone() {
                     ui.label(
-                        RichText::new(format!("\u{2717} {}", err))
+                        RichText::new(format!("\u{2716} {}", err))
                             .color(Color32::from_rgb(255, 120, 120)),
                     );
                 }
@@ -1514,13 +1514,13 @@ impl SetupGuiApp {
         match self.docker_available {
             Some(true) => {
                 ui.label(
-                    RichText::new("\u{2713} Docker is available")
+                    RichText::new("\u{2714} Docker is available")
                         .color(Color32::from_rgb(80, 220, 80)),
                 );
             }
             Some(false) => {
                 ui.label(
-                    RichText::new("\u{2717} Docker is not available")
+                    RichText::new("\u{2716} Docker is not available")
                         .color(Color32::from_rgb(255, 80, 80)),
                 );
                 ui.label("Install Docker to use these features.");
