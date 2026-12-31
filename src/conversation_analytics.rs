@@ -10,22 +10,23 @@
 //! - **Quality metrics**: Track response quality over time
 //! - **User insights**: Understand user behavior
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime};
 
 /// Configuration for analytics
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct AnalyticsConfig {
-    /// Enable detailed tracking
+    /// Keep each event. Without it there are only the totals.
     pub detailed_tracking: bool,
     /// Track user patterns
     pub track_patterns: bool,
-    /// Track quality metrics
+    /// Keep the ratings of the feedback
     pub track_quality: bool,
     /// Maximum events to store
     pub max_events: usize,
-    /// Aggregation interval
+    /// How long each of the intervals of [`ConversationAnalytics::messages_by_interval`]
+    /// is. Seconds are the smallest unit.
     pub aggregation_interval: Duration,
 }
 
@@ -123,6 +124,10 @@ pub struct ConversationAnalytics {
     aggregated: AggregatedStats,
     /// Pattern tracker
     patterns: PatternTracker,
+    /// Answers that said how long they took
+    timed: u32,
+    /// Messages by the number of their interval since 1970
+    by_interval: BTreeMap<u64, usize>,
 }
 
 /// Aggregated statistics
@@ -138,13 +143,13 @@ pub struct AggregatedStats {
     pub total_errors: usize,
     /// Average response time
     pub avg_response_time: Duration,
-    /// Average conversation length
+    /// Average tokens of a conversation
     pub avg_conversation_length: f64,
     /// Messages per conversation
     pub avg_messages_per_conversation: f64,
     /// Model usage
     pub model_usage: HashMap<String, usize>,
-    /// Hourly message counts
+    /// Messages in each hour of the day, in UTC
     pub hourly_messages: HashMap<u8, usize>,
     /// Error rate
     pub error_rate: f64,
@@ -171,6 +176,8 @@ impl ConversationAnalytics {
             events: Vec::new(),
             aggregated: AggregatedStats::default(),
             patterns: PatternTracker::default(),
+            timed: 0,
+            by_interval: BTreeMap::new(),
         }
     }
 
@@ -180,12 +187,12 @@ impl ConversationAnalytics {
         self.update_aggregated(&event);
 
         // Update patterns
-        if self.config.track_patterns {
-            self.update_patterns(&event);
-        }
+        self.update_patterns(&event);
 
         // Store event
-        self.events.push(event);
+        if self.config.detailed_tracking {
+            self.events.push(event);
+        }
 
         // Trim if over limit
         while self.events.len() > self.config.max_events {
@@ -290,14 +297,21 @@ impl ConversationAnalytics {
             }
             EventType::MessageSent | EventType::ResponseReceived => {
                 self.aggregated.total_messages += 1;
+                let since_1970 = event.timestamp.duration_since(SystemTime::UNIX_EPOCH);
+                let second = since_1970.map_or(0, |d| d.as_secs());
+                let hour = (second / 3600 % 24) as u8;
+                *self.aggregated.hourly_messages.entry(hour).or_insert(0) += 1;
+                let interval = second / self.interval_seconds();
+                *self.by_interval.entry(interval).or_insert(0) += 1;
 
                 if let Some(EventValue::Int(tokens)) = event.data.get("tokens") {
                     self.aggregated.total_tokens += *tokens as u64;
                 }
 
                 if let Some(EventValue::Duration(rt)) = event.data.get("response_time") {
-                    // Update average response time (simplified)
-                    let n = self.aggregated.total_messages as u32;
+                    // Of the messages that say it: the ones of the user do not
+                    self.timed += 1;
+                    let n = self.timed;
                     self.aggregated.avg_response_time =
                         (self.aggregated.avg_response_time * (n - 1) + *rt) / n;
                 }
@@ -322,21 +336,37 @@ impl ConversationAnalytics {
         if self.aggregated.total_conversations > 0 {
             self.aggregated.avg_messages_per_conversation =
                 self.aggregated.total_messages as f64 / self.aggregated.total_conversations as f64;
+            self.aggregated.avg_conversation_length =
+                self.aggregated.total_tokens as f64 / self.aggregated.total_conversations as f64;
         }
     }
 
     fn update_patterns(&mut self, event: &AnalyticsEvent) {
-        if event.event_type == EventType::MessageSent {
+        if self.config.track_patterns && event.event_type == EventType::MessageSent {
             if let Some(EventValue::Int(len)) = event.data.get("message_length") {
                 self.patterns.query_lengths.push(*len as usize);
             }
         }
 
-        if event.event_type == EventType::Feedback {
+        if self.config.track_quality && event.event_type == EventType::Feedback {
             if let Some(EventValue::Float(rating)) = event.data.get("rating") {
                 self.patterns.satisfaction_scores.push(*rating);
             }
         }
+    }
+
+    fn interval_seconds(&self) -> u64 {
+        self.config.aggregation_interval.as_secs().max(1)
+    }
+
+    /// When each interval that has messages starts, and how many it has, in order.
+    pub fn messages_by_interval(&self) -> Vec<(SystemTime, usize)> {
+        let size = self.interval_seconds();
+        let start = |n: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(n * size);
+        self.by_interval
+            .iter()
+            .map(|(n, m)| (start(*n), *m))
+            .collect()
     }
 
     /// Get aggregated stats
@@ -413,6 +443,8 @@ impl ConversationAnalytics {
         self.events.clear();
         self.aggregated = AggregatedStats::default();
         self.patterns = PatternTracker::default();
+        self.timed = 0;
+        self.by_interval.clear();
     }
 }
 
@@ -486,6 +518,11 @@ impl AnalyticsConfigBuilder {
 
     pub fn max_events(mut self, max: usize) -> Self {
         self.config.max_events = max;
+        self
+    }
+
+    pub fn aggregation_interval(mut self, interval: Duration) -> Self {
+        self.config.aggregation_interval = interval;
         self
     }
 
@@ -632,5 +669,53 @@ mod tests {
         assert_eq!(*analytics.stats().model_usage.get("claude").unwrap(), 1);
         let report = analytics.report();
         assert!(!report.top_models.is_empty());
+    }
+
+    #[test]
+    fn the_analytics_keep_what_they_are_told_to() {
+        let at = |second: u64, millis: Option<u64>| {
+            let time = millis.map(|m| {
+                let value = EventValue::Duration(Duration::from_millis(m));
+                ("response_time".to_string(), value)
+            });
+            AnalyticsEvent {
+                event_type: EventType::ResponseReceived,
+                timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(second),
+                session_id: None,
+                user_id: None,
+                model: None,
+                data: time.into_iter().collect(),
+            }
+        };
+        let config = AnalyticsConfigBuilder::new()
+            .detailed_tracking(false)
+            .track_quality(false)
+            .aggregation_interval(Duration::from_secs(60))
+            .build();
+        let mut analytics = ConversationAnalytics::new(config);
+        for (second, millis) in [(0, None), (59, Some(100)), (60, None), (7200, Some(300))] {
+            analytics.track(at(second, millis));
+        }
+        analytics.track_feedback("s", 5.0, None);
+        assert_eq!(analytics.report().events_tracked, 0);
+        for ask in [false, true] {
+            let config = AnalyticsConfigBuilder::new().track_patterns(ask).build();
+            let mut analytics = ConversationAnalytics::new(config);
+            let mut sent = at(0, None);
+            sent.event_type = EventType::MessageSent;
+            let long = ("message_length".to_string(), EventValue::Int(7));
+            sent.data.extend([long]);
+            analytics.track(sent);
+            assert_eq!(analytics.patterns().query_lengths.len(), usize::from(ask));
+        }
+        assert_eq!(analytics.report().avg_satisfaction, None);
+        assert_eq!(
+            analytics.stats().avg_response_time,
+            Duration::from_millis(200)
+        );
+        assert_eq!(analytics.stats().hourly_messages.get(&2), Some(&1));
+        let start = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let expected = vec![(start(0), 2), (start(60), 1), (start(7200), 1)];
+        assert_eq!(analytics.messages_by_interval(), expected);
     }
 }

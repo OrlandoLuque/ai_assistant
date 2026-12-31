@@ -1,0 +1,33 @@
+# La analitica guarda lo que se le dice y una tanda va como dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/analytics_and_batches.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/conversation_analytics.rs"
+invariant = "sin patrones"
+before = '''self.config.track_patterns && event'''
+after = '''true && event'''
+occurrences = 1
+filter = "the_analytics_keep"
+
+[[mutation]]
+id = "M2"
+file = "src/conversation_analytics.rs"
+invariant = "sin calidad"
+before = '''self.config.track_quality && event'''
+after = '''true && event'''
+occurrences = 1
+filter = "the_analytics_keep"
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_protocol/v2_batch.rs"
+invariant = "a la vez, si se dice"
+before = '''if batch.config.parallel_execution {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_requests_of_a_batch"

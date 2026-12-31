@@ -351,7 +351,7 @@ pub struct BanditConfig {
     pub prior_alpha: f64,
     /// Prior beta for new arms (default 1.0)
     pub prior_beta: f64,
-    /// Minimum pulls before an arm can be pruned
+    /// Minimum pulls before an arm can be pruned by [`BanditRouter::prune`]
     pub min_pulls_before_prune: u64,
     /// Decay factor for old observations (1.0 = no decay)
     pub decay_factor: f64,
@@ -679,6 +679,38 @@ impl BanditRouter {
                 self.global_bandit.len() < before
             }
         }
+    }
+
+    /// Take away the arms that have been tried enough, as `min_pulls_before_prune`
+    /// says, and whose average reward does not reach `min_reward`.
+    ///
+    /// The best arm always stays. Returns the ones that are gone.
+    pub fn prune(&mut self, task_type: Option<&str>, min_reward: f64) -> Vec<ArmId> {
+        let tried = self.config.min_pulls_before_prune.max(1);
+        let arms = match task_type {
+            Some(task) => self.bandits.get_mut(task),
+            None => Some(&mut self.global_bandit),
+        };
+        let Some(arms) = arms else {
+            return Vec::new();
+        };
+        let average = |arm: &BanditArm| arm.total_reward / arm.pull_count.max(1) as f64;
+        let bad = |arm: &BanditArm| arm.pull_count >= tried && average(arm) < min_reward;
+        let best = if arms.iter().all(bad) {
+            let best = arms.iter().max_by(|a, b| average(a).total_cmp(&average(b)));
+            best.map(|arm| arm.id.clone())
+        } else {
+            None
+        };
+        let mut gone = Vec::new();
+        arms.retain(|arm| {
+            let stays = !bad(arm) || best.as_ref() == Some(&arm.id);
+            if !stays {
+                gone.push(arm.id.clone());
+            }
+            stays
+        });
+        gone
     }
 
     // --- Internal: strategy implementations ---
@@ -1773,5 +1805,32 @@ mod tests {
             preferred_provider: None,
         };
         assert!(ctx.rag_active);
+    }
+
+    #[test]
+    fn only_an_arm_that_was_tried_enough_is_pruned() {
+        let arm = |id: &str, pull_count: u64, total_reward: f64| BanditArm {
+            id: id.to_string(),
+            params: BetaParams {
+                alpha: 1.0,
+                beta: 1.0,
+            },
+            pull_count,
+            total_reward,
+            last_pulled: 0,
+        };
+        let mut router = BanditRouter::new(BanditConfig::default());
+        router.global_bandit = vec![
+            arm("bad", 10, 1.0),
+            arm("new", 9, 0.0),
+            arm("good", 20, 18.0),
+        ];
+        assert_eq!(router.prune(None, 0.5), ["bad"]);
+        assert_eq!(router.all_arms(None).len(), 2);
+
+        // Never all of them
+        router.global_bandit = vec![arm("worse", 10, 1.0), arm("bad", 10, 2.0)];
+        assert_eq!(router.prune(None, 0.5), ["worse"]);
+        assert!(router.prune(Some("unknown"), 0.5).is_empty());
     }
 }
