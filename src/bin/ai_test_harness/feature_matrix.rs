@@ -67,9 +67,6 @@ const NOT_IN_CI: &[(&str, &str)] = &[
         "local-inference-llama-cpp",
         "needs libclang on the runner, same bindgen prerequisite",
     ),
-    ("gui", "brings windowing deps; not worth runner time"),
-    ("gui-pro", "as `gui`"),
-    ("egui-widgets", "as `gui`"),
     ("audio-io", "needs host audio devices"),
     ("video-io", "needs host video devices"),
     (
@@ -238,10 +235,10 @@ const UNCOVERED_BACKLOG: &[&str] = &[
 /// ejercita por si mismas», que es otra propiedad --- compilarlas en SOLITARIO
 /// --- y de esa ya se encarga esta misma categoria del harness.
 ///
-/// Las otras dos no: `code-sandbox` y `cloud-connectors` entran solo por
-/// `gui-pro`, y ese trabajo es `cargo clippy --bin`. `cloud-connectors` tiene
-/// **57 tests, diez de ellos de SSRF, que no ejecuta nadie** --- justo el
-/// agujero que motivo todo esto.
+/// Las otras dos no: `code-sandbox` y `cloud-connectors` entraban solo por
+/// `gui-pro`, cuyo trabajo era `cargo clippy --bin`: **57 tests, diez de ellos de
+/// SSRF, que no ejecutaba nadie**. Desde V782 ese trabajo ejecuta las pruebas de la
+/// biblioteca con `gui-pro`, y ya no estan aqui.
 ///
 /// O sea que «lo compila alguien» y «lo prueba alguien» son dos preguntas
 /// distintas, y responder solo la primera deja pasar regresiones de
@@ -249,17 +246,6 @@ const UNCOVERED_BACKLOG: &[&str] = &[
 /// senalar precisamente lo que habia que senalar.
 #[cfg(test)]
 const COMPILED_BUT_NOT_EXERCISED: &[(&str, &str)] = &[
-    (
-        "code-sandbox",
-        "lo enciende `gui-pro`, y ese trabajo es `cargo clippy --bin`: compila la \
-         libreria y no corre un solo test",
-    ),
-    (
-        "cloud-connectors",
-        "lo enciende `gui-pro`, y ese trabajo es `cargo clippy --bin`: sus 57 tests \
-         --- diez de ellos de SSRF, los que comprueban que apuntar S3 a \
-         169.254.169.254 se bloquea --- no se ejecutan en ningun sitio. Tarea N162",
-    ),
     (
         "skill-forge",
         "su trabajo (V454) es `cargo check --features skill-forge --lib`: compila wasmtime \

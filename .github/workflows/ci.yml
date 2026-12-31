@@ -243,7 +243,7 @@ jobs:
   clippy-gui:
     name: Clippy (GUI binaries)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     # V415 (N155). NINGUN otro trabajo compila la combinacion `gui,gui-pro`, y
     # eso no es una laguna teorica: la primera vez que se corrio este comando
     # (V409) encontro DOS CONSTANTES MUERTAS EN LA LIBRERIA -- `SHA256_K` y
@@ -272,8 +272,8 @@ jobs:
           # Cache propia: este trabajo compila el arbol de egui/eframe, que los
           # demas no tocan. Compartir clave haria que se desalojaran entre si.
           key: clippy-gui
-      - name: Test the widgets, which no other job compiles
-        run: cargo test --features gui,gui-pro --lib widgets
+      - name: Test the widgets, the sandbox and the cloud connectors, which only `gui-pro` compiles
+        run: cargo test --features gui,gui-pro --lib
       - name: Lint ai_gui and ai_gui-pro
         run: cargo clippy --features gui,gui-pro --bin ai_gui --bin ai_gui-pro -- -D warnings
       # Las ventanas de los auditores no las compilaba ningun trabajo.

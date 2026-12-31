@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v666 (2026-12-31) - V782: las pruebas de los conectores en la nube no las ejecutaba nadie (0.2.749)
+
+V781 dejo el CI en rojo: al probar los widgets con `gui-pro`, la lista de lo que se compila sin probar dejo de ser cierta, y su control lo dijo. La salida facil era borrar de ella `code-sandbox` y `cloud-connectors`, cuyas pruebas seguian sin ejecutarse porque aquel paso solo cogia las de los widgets.
+
+- El trabajo de las ventanas ejecuta ahora todas las pruebas de la biblioteca con `gui-pro`. Entran las de `cloud_connectors`, diez de ellas contra peticiones a direcciones internas, y las de `code_sandbox`.
+- Salen de las listas las cinco features que ya se prueban.
+
+**Verificacion:** 9.035 pruebas con `gui,gui-pro` y las 12 del control de cobertura de features. Medido el 2026-12-31.
+
 ## [Unreleased] - v665 (2026-12-31) - V781: las ventanas pintaban cuadros vacios donde debia haber simbolos (0.2.748)
 
 La letra de egui no tiene `✓`, `✗` ni otros quince, y los colores de los auditores no se leian con el tema claro. Una prueba de los widgets llevaba fallando desde V324 porque ningun trabajo del CI las ejecutaba.
