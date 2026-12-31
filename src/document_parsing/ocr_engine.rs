@@ -10,7 +10,8 @@
 pub struct OcrConfig {
     /// Minimum confidence threshold for character recognition (0.0 - 1.0).
     pub min_confidence: f32,
-    /// Expected character height in pixels.
+    /// Expected character height in pixels. From it come the height of the lines that
+    /// are taken for dirt (less than 3/7 of it) and the width of a space (more).
     pub char_height: usize,
     /// Binarization threshold (0-255). If None, uses Otsu's method.
     pub binarize_threshold: Option<u8>,
@@ -117,8 +118,8 @@ impl OcrEngine {
 
             let mut last_x_end = 0;
             for (x_start, x_end) in &char_ranges {
-                // Detect spaces: if gap > char_width * 0.8
-                if *x_start > last_x_end + 3 && !text.is_empty() {
+                // Detect spaces: a gap of more than 3/7 of the height
+                if *x_start > last_x_end + self.small() && !text.is_empty() {
                     text.push(' ');
                 }
 
@@ -174,19 +175,24 @@ impl OcrEngine {
         }
     }
 
+    /// 3/7 of the height of a character: 3 pixels in the templates.
+    fn small(&self) -> usize {
+        (self.config.char_height * 3 / 7).max(1)
+    }
+
     /// Binarize a grayscale image using Otsu's method or a fixed threshold.
     pub fn binarize(&self, image: &[u8], _width: usize, _height: usize) -> Vec<u8> {
         let threshold = self
             .config
             .binarize_threshold
-            .unwrap_or_else(|| self.otsu_threshold(image));
+            .unwrap_or_else(|| self.otsu_threshold(image).saturating_add(1));
         image
             .iter()
             .map(|&p| if p < threshold { 1 } else { 0 })
             .collect()
     }
 
-    /// Compute Otsu's optimal binarization threshold.
+    /// Compute Otsu's optimal binarization threshold: the brightest that is still ink.
     pub(crate) fn otsu_threshold(&self, image: &[u8]) -> u8 {
         let mut histogram = [0u32; 256];
         for &pixel in image {
@@ -259,13 +265,13 @@ impl OcrEngine {
                 start = y;
             } else if sum < threshold && in_line {
                 in_line = false;
-                if y - start >= 3 {
+                if y - start >= self.small() {
                     // minimum line height
                     lines.push((start, y));
                 }
             }
         }
-        if in_line && height - start >= 3 {
+        if in_line && height - start >= self.small() {
             lines.push((start, height));
         }
 

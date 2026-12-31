@@ -128,7 +128,8 @@ pub struct ParserConfig {
     pub extract_links: bool,
     /// Extract headings
     pub extract_headings: bool,
-    /// Parse nested JSON
+    /// When something between brackets is not JSON, look for JSON inside it, as in
+    /// `[see {"a": 1}]`
     pub parse_nested_json: bool,
 }
 
@@ -293,31 +294,28 @@ impl ResponseParser {
     fn extract_json(&self, text: &str) -> Vec<serde_json::Value> {
         let mut objects = Vec::new();
 
-        // Try to find JSON objects
-        let mut depth = 0;
-        let mut start: Option<usize> = None;
-
-        for (i, c) in text.char_indices() {
-            match c {
-                '{' | '[' => {
-                    if depth == 0 {
-                        start = Some(i);
+        let mut from = 0;
+        while let Some(start) = text[from..].find(['{', '[']).map(|at| from + at) {
+            let rest = &text[start..];
+            let mut values =
+                serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+            if let Some(Ok(value)) = values.next() {
+                from = start + values.byte_offset();
+                objects.push(value);
+            } else if self.config.parse_nested_json {
+                from = start + 1;
+            } else {
+                // After its closing bracket, if it has one
+                let mut depth = 0usize;
+                let end = rest.char_indices().find(|(_, c)| {
+                    match c {
+                        '{' | '[' => depth += 1,
+                        '}' | ']' => depth -= 1,
+                        _ => {}
                     }
-                    depth += 1;
-                }
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        if let Some(start_idx) = start {
-                            let json_str = &text[start_idx..=i];
-                            if let Ok(json) = serde_json::from_str(json_str) {
-                                objects.push(json);
-                            }
-                        }
-                        start = None;
-                    }
-                }
-                _ => {}
+                    depth == 0
+                });
+                from = start + end.map_or(1, |(at, _)| at + 1);
             }
         }
 
@@ -897,5 +895,23 @@ This is a [link](https://example.com) and some `code`.
         let parser = ResponseParser::new();
         let parsed = parser.parse("No code blocks here at all.");
         assert!(parsed.code_blocks.is_empty());
+    }
+
+    #[test]
+    fn the_json_of_a_text_is_found_whatever_is_around_it() {
+        let found = |nested: bool, text: &str| {
+            let config = ParserConfig::default().with_parse_nested_json(nested);
+            ResponseParser::with_config(config).parse(text).json_objects
+        };
+        let one = vec![serde_json::json!({"a": 1})];
+        let inside = r#"Look [see {"a": 1}] here"#;
+        assert_eq!(found(true, inside), one);
+        assert!(found(false, inside).is_empty());
+        for nested in [true, false] {
+            // A bracket inside a string, one that nobody opened, one that nobody closes
+            let text = r#"x ] {"s": "}{"} and [ then {"a": 1}"#;
+            let expected = [serde_json::json!({"s": "}{"}), one[0].clone()];
+            assert_eq!(found(nested, text), expected);
+        }
     }
 }

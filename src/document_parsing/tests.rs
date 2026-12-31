@@ -1300,3 +1300,29 @@ mod zip_tests {
         assert!(result.is_err());
     }
 }
+
+#[test]
+fn the_height_of_the_letters_says_what_is_a_space() {
+    // Two letters with 5 columns of nothing between them, and a line of 4 rows of dirt
+    let (width, height) = (25, 24);
+    let mut image = vec![255u8; width * height];
+    for (x, y) in (0..10).flat_map(|x| (0..14).map(move |y| (x, y))) {
+        image[y * width + x] = 0;
+        image[y * width + x + 15] = 0;
+    }
+    for x in 0..width {
+        for y in 18..22 {
+            image[y * width + x] = 0;
+        }
+    }
+    let read = |char_height: usize| {
+        let config = OcrConfig::default()
+            .with_char_height(char_height)
+            .with_min_confidence(0.0);
+        let result =
+            OcrEngine::with_default_templates(config).recognize_bitmap(&image, width, height);
+        (result.lines.len(), result.lines[0].text.contains(' '))
+    };
+    assert_eq!(read(7), (2, true));
+    assert_eq!(read(14), (1, false));
+}

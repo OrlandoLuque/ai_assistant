@@ -1,0 +1,24 @@
+# Los recuerdos iguales se juntan y el JSON se encuentra.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/join_what_is_the_same.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/memory.rs"
+invariant = "solo los bastante iguales"
+before = '''both as f32 / all as f32 >= self.config.consolidation_threshold'''
+after = '''both as f32 / all as f32 >= 0.0'''
+occurrences = 1
+filter = "a_memory_that_says"
+
+[[mutation]]
+id = "M2"
+file = "src/memory.rs"
+invariant = "si se dice"
+before = '''if self.config.auto_consolidate {'''
+after = '''if true {'''
+occurrences = 1
+filter = "a_memory_that_says"

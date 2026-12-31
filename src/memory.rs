@@ -112,11 +112,48 @@ impl MemoryEntry {
         (self.importance * decay * recall_boost).min(1.0)
     }
 
+    /// Take what another memory that says the same has.
+    fn join(&mut self, other: MemoryEntry) {
+        if words(&other.content).len() >= words(&self.content).len() {
+            self.content = other.content;
+            self.embedding = other.embedding.or(self.embedding.take());
+        }
+        self.importance = self.importance.max(other.importance);
+        self.last_accessed = self.last_accessed.max(other.last_accessed);
+        self.recall_count += other.recall_count;
+        self.source_session = other.source_session.or(self.source_session.take());
+        for tag in other.tags {
+            if !self.tags.contains(&tag) {
+                self.tags.push(tag);
+            }
+        }
+        for id in other.related {
+            if !self.related.contains(&id) {
+                self.related.push(id);
+            }
+        }
+        #[cfg(feature = "vision")]
+        self.attachments.extend(other.attachments);
+    }
+
     /// Mark as accessed
     pub fn mark_accessed(&mut self) {
         self.last_accessed = Utc::now();
         self.recall_count += 1;
     }
+}
+
+/// The words that make a sentence say the opposite, in English and Spanish.
+const NEGATIONS: [&str; 10] = [
+    "not", "no", "never", "cannot", "without", "nor", "nunca", "jamás", "tampoco", "sin",
+];
+
+/// The words of a text, each one once.
+fn words(text: &str) -> std::collections::HashSet<String> {
+    let text = text.to_lowercase().replace('’', "'");
+    let words = text.split(|c: char| !c.is_alphanumeric() && c != '\'');
+    let words = words.map(|w| w.trim_matches('\'').to_string());
+    words.filter(|w| !w.is_empty()).collect()
 }
 
 /// Type of memory
@@ -155,9 +192,11 @@ pub struct MemoryConfig {
     pub summarize_threshold: usize,
     /// Maximum memories to return in a recall
     pub max_recall_results: usize,
-    /// Enable automatic consolidation
+    /// Whether [`MemoryStore::add`] joins a memory to one of the same type that says
+    /// the same, instead of keeping both. They say the same if one has all the words
+    /// of the other, neither denies the other, and they are alike enough.
     pub auto_consolidate: bool,
-    /// Consolidation threshold (memories with similarity above this are merged)
+    /// How alike they have to be: the part of all their words that both have (0-1)
     pub consolidation_threshold: f32,
 }
 
@@ -209,8 +248,36 @@ impl MemoryStore {
         }
     }
 
-    /// Add a memory
+    /// The memory that says the same as another one.
+    fn same_as(&self, memory: &MemoryEntry) -> Option<String> {
+        let new = words(&memory.content);
+        let same = |old: &&MemoryEntry| {
+            if old.memory_type != memory.memory_type {
+                return false;
+            }
+            let old = words(&old.content);
+            let both = old.intersection(&new).count();
+            let all = old.len() + new.len() - both;
+            let denies =
+                |word: &String| word.ends_with("n't") || NEGATIONS.contains(&word.as_str());
+            all > 0
+                && both == old.len().min(new.len())
+                && both as f32 / all as f32 >= self.config.consolidation_threshold
+                && !old.symmetric_difference(&new).any(denies)
+        };
+        self.memories.values().find(same).map(|m| m.id.clone())
+    }
+
+    /// Add a memory. With `auto_consolidate`, if there is one that says the same they
+    /// are joined, and the id that comes back is of the one that was there.
     pub fn add(&mut self, memory: MemoryEntry) -> String {
+        if self.config.auto_consolidate {
+            let same = self.same_as(&memory);
+            if let Some(old) = same.and_then(|id| self.memories.get_mut(&id)) {
+                old.join(memory);
+                return old.id.clone();
+            }
+        }
         let id = memory.id.clone();
         self.memories.insert(id.clone(), memory);
 
@@ -1279,5 +1346,47 @@ mod tests {
         assert!(!wm.recent_facts.contains(&"fact_0".to_string()));
         assert!(!wm.recent_facts.contains(&"fact_1".to_string()));
         assert!(wm.recent_facts.contains(&"fact_6".to_string()));
+    }
+
+    #[test]
+    fn a_memory_that_says_the_same_is_joined() {
+        let count = |config: MemoryConfig, texts: &[&str]| {
+            let mut store = MemoryStore::new(config);
+            let ids: Vec<String> = texts
+                .iter()
+                .zip(["a", "b"])
+                .map(|(t, tag)| store.add(MemoryEntry::new(t, MemoryType::Fact).with_tag(tag)))
+                .collect();
+            if ids[0] == ids[1] {
+                let joined = store.get(&ids[0]).unwrap();
+                assert_eq!(joined.tags, ["a", "b"]);
+                let longest = texts.iter().max_by_key(|t| t.len()).unwrap();
+                assert_eq!(joined.content, *longest);
+            }
+            store.stats().total_memories
+        };
+        let on = MemoryConfig::default;
+        let base = "The user works every day with Rust in Seville";
+        let more = "The user works every day with Rust in Seville now.";
+        assert_eq!(count(on(), &[base, more]), 1);
+        assert_eq!(count(on(), &[more, base]), 1);
+        assert_eq!(count(on().with_auto_consolidate(false), &[base, more]), 2);
+        assert_eq!(
+            count(on().with_consolidation_threshold(0.95), &[base, more]),
+            2
+        );
+        // What would be lost, and what says the opposite
+        let other = "The user works every day with Java in Seville";
+        assert_eq!(
+            count(on().with_consolidation_threshold(0.5), &[base, other]),
+            2
+        );
+        let denied = "The user never works every day with Rust in Seville";
+        assert_eq!(count(on(), &[base, denied]), 2);
+        assert_eq!(count(on(), &["", ""]), 2);
+        let mut store = MemoryStore::default();
+        store.add(MemoryEntry::new(base, MemoryType::Fact));
+        store.add(MemoryEntry::new(base, MemoryType::Goal));
+        assert_eq!(store.stats().total_memories, 2);
     }
 }

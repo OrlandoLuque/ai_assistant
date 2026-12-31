@@ -1229,17 +1229,18 @@ pub type CombineFn = Arc<dyn Fn(&str, Vec<Vec<u8>>) -> Vec<u8> + Send + Sync>;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct MapReduceConfig {
-    /// Number of mapper workers
+    /// How many chunks are mapped at the same time in this machine
     pub num_mappers: usize,
-    /// Number of reducer workers
+    /// How many keys are reduced at the same time in this machine
     pub num_reducers: usize,
     /// Chunk size for splitting input
     pub chunk_size: usize,
     /// Enable local combining before shuffle
     pub use_combiner: bool,
-    /// Timeout for each task
+    /// How long a chunk or a key may take. When one takes longer the job fails; its
+    /// function cannot be stopped, and goes on until it ends.
     pub task_timeout: Duration,
-    /// Retry count for failed tasks
+    /// How many more times a function that panics is called before the job fails
     pub max_retries: u32,
 }
 
@@ -1265,6 +1266,90 @@ impl Default for MapReduceConfig {
     }
 }
 
+/// What a thread says of a task: its number and when it started, or what it gave.
+/// `None` if the job was cancelled before.
+enum TaskNews<R> {
+    Started(usize, Instant),
+    Done(usize, Option<Result<R, String>>),
+}
+
+/// Run a function over some items, in as many threads as `workers`, with the time
+/// and the attempts of the configuration. The results come in the order of the items.
+fn run_tasks<I, R, F>(
+    items: Vec<I>,
+    workers: usize,
+    config: &MapReduceConfig,
+    cancelled: &Arc<AtomicBool>,
+    task: F,
+) -> Result<Vec<R>, String>
+where
+    I: Send + 'static,
+    R: Send + 'static,
+    F: Fn(&I) -> R + Send + Sync + 'static,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.clamp(1, items.len()))
+        .build()
+        .map_err(|e| format!("the threads of the job could not start: {e}"))?;
+    let total = items.len();
+    let attempts = config.max_retries.saturating_add(1);
+    let task = Arc::new(task);
+    // Apart from `cancelled`, which is of the one who asked for the job
+    let stop = Arc::new(AtomicBool::new(false));
+    let (news, inbox) = std::sync::mpsc::channel();
+    for (i, item) in items.into_iter().enumerate() {
+        let (task, news) = (Arc::clone(&task), news.clone());
+        let (stop, cancelled) = (Arc::clone(&stop), Arc::clone(cancelled));
+        pool.spawn_fifo(move || {
+            if stop.load(Ordering::SeqCst) || cancelled.load(Ordering::SeqCst) {
+                let _ = news.send(TaskNews::Done(i, None));
+                return;
+            }
+            let _ = news.send(TaskNews::Started(i, Instant::now()));
+            let run = || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&item)));
+            let result = (0..attempts).find_map(|_| run().ok());
+            let result = result.ok_or_else(|| format!("a task panicked {attempts} times"));
+            let _ = news.send(TaskNews::Done(i, Some(result)));
+        });
+    }
+
+    let mut results: Vec<Option<R>> = (0..total).map(|_| None).collect();
+    let mut running: HashMap<usize, Instant> = HashMap::new();
+    let mut left = total;
+    let fail = |error: String| {
+        stop.store(true, Ordering::SeqCst);
+        Err(error)
+    };
+    while left > 0 {
+        let oldest = running.values().map(Instant::elapsed).max();
+        let wait = config
+            .task_timeout
+            .saturating_sub(oldest.unwrap_or_default());
+        if wait.is_zero() && oldest.is_some() {
+            return fail(format!("a task took more than {:?}", config.task_timeout));
+        }
+        match inbox.recv_timeout(wait.clamp(Duration::from_millis(1), Duration::from_secs(1))) {
+            Ok(TaskNews::Started(i, at)) => {
+                running.insert(i, at);
+            }
+            Ok(TaskNews::Done(i, result)) => {
+                running.remove(&i);
+                left -= 1;
+                match result {
+                    Some(Ok(result)) => results[i] = Some(result),
+                    Some(Err(error)) => return fail(error),
+                    None => return fail("the job was cancelled".to_string()),
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(results.into_iter().flatten().collect())
+}
+
 /// A MapReduce job
 pub struct MapReduceJob {
     pub id: String,
@@ -1275,7 +1360,7 @@ pub struct MapReduceJob {
     pub combine_fn: Option<CombineFn>,
 
     // Internal state
-    input_chunks: Vec<DataChunk>,
+    input_chunks: Vec<Arc<DataChunk>>,
     map_outputs: Arc<Mutex<HashMap<String, Vec<Vec<u8>>>>>,
     reduce_outputs: Arc<Mutex<Vec<ReduceOutput>>>,
 
@@ -1344,12 +1429,12 @@ impl MapReduceJob {
 
     /// Add input data
     pub fn add_input(&mut self, chunk: DataChunk) {
-        self.input_chunks.push(chunk);
+        self.input_chunks.push(Arc::new(chunk));
     }
 
     /// Add multiple inputs
     pub fn add_inputs(&mut self, chunks: Vec<DataChunk>) {
-        self.input_chunks.extend(chunks);
+        self.input_chunks.extend(chunks.into_iter().map(Arc::new));
     }
 
     /// Split raw data into chunks
@@ -1358,14 +1443,28 @@ impl MapReduceJob {
         let chunk_size = self.config.chunk_size.max(1);
         for (i, chunk_data) in data.chunks(chunk_size).enumerate() {
             let chunk = DataChunk::new(format!("{}_{}", chunk_prefix, i), chunk_data.to_vec());
-            self.input_chunks.push(chunk);
+            self.input_chunks.push(Arc::new(chunk));
         }
     }
 
-    /// Execute the MapReduce job with parallel map and reduce phases via rayon.
+    /// Execute the MapReduce job, with as many threads in each phase as the
+    /// configuration says.
     pub fn execute(&mut self) -> Result<Vec<ReduceOutput>, String> {
         self.cancelled.store(false, Ordering::SeqCst);
         self.execute_with_mapped(HashMap::new())
+    }
+
+    /// Map some chunks in this machine.
+    fn map_here(&self, chunks: Vec<Arc<DataChunk>>) -> Result<Vec<Vec<MapOutput>>, String> {
+        let map_fn = Arc::clone(&self.map_fn);
+        let workers = self.config.num_mappers;
+        run_tasks(
+            chunks,
+            workers,
+            &self.config,
+            &self.cancelled,
+            move |chunk| (map_fn)(chunk),
+        )
     }
 
     /// Execute the job when some of its chunks are already mapped, by other
@@ -1380,8 +1479,6 @@ impl MapReduceJob {
         &mut self,
         mut mapped: HashMap<String, Vec<MapOutput>>,
     ) -> Result<Vec<ReduceOutput>, String> {
-        use rayon::prelude::*;
-
         self.started_at = Some(Instant::now());
         if !mapped.is_empty() {
             let mut seen = std::collections::HashSet::new();
@@ -1394,29 +1491,26 @@ impl MapReduceJob {
 
         // Phase 1: Parallel Map of what nobody has mapped
         self.status = JobStatus::Mapping;
-        let ready: Vec<Option<Vec<MapOutput>>> = self
-            .input_chunks
-            .iter()
-            .map(|chunk| mapped.remove(&chunk.id))
-            .collect();
-        let map_fn = &self.map_fn;
-        let cancelled = &self.cancelled;
-        let all_outputs: Vec<Vec<MapOutput>> = self
-            .input_chunks
-            .par_iter()
-            .zip(ready)
-            .map(|(chunk, ready)| {
-                // Check cancellation before each chunk
-                if cancelled.load(Ordering::SeqCst) {
-                    return Vec::new();
-                }
-                ready.unwrap_or_else(|| (map_fn)(chunk))
-            })
-            .collect();
+        let mut all_outputs: Vec<Vec<MapOutput>> = Vec::new();
+        let mut missing = Vec::new();
+        for chunk in &self.input_chunks {
+            match mapped.remove(&chunk.id) {
+                Some(outputs) => all_outputs.push(outputs),
+                None => missing.push(Arc::clone(chunk)),
+            }
+        }
+        let here = self.map_here(missing);
 
         if self.is_cancelled() {
             self.status = JobStatus::Failed("Cancelled during map phase".into());
             return Err("Job cancelled during map phase".into());
+        }
+        match here {
+            Ok(outputs) => all_outputs.extend(outputs),
+            Err(error) => {
+                self.status = JobStatus::Failed(error.clone());
+                return Err(error);
+            }
         }
 
         // Merge map outputs into grouped structure (sequential — fast, just inserts)
@@ -1458,25 +1552,25 @@ impl MapReduceJob {
 
         // Phase 3: Parallel Reduce
         self.status = JobStatus::Reducing;
-        let map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
-        let reduce_fn = &self.reduce_fn;
-        let cancelled = &self.cancelled;
-
-        let entries: Vec<(&String, &Vec<Vec<u8>>)> = map_outputs.iter().collect();
-        let results: Vec<ReduceOutput> = entries
-            .par_iter()
-            .filter_map(|(key, values)| {
-                if cancelled.load(Ordering::SeqCst) {
-                    return None;
-                }
-                Some((reduce_fn)(key, (*values).clone()))
-            })
-            .collect();
+        let entries: Vec<(String, Vec<Vec<u8>>)> = {
+            let map_outputs = self.map_outputs.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = map_outputs.iter();
+            entries.map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let reduce_fn = Arc::clone(&self.reduce_fn);
+        let results = run_tasks(
+            entries,
+            self.config.num_reducers,
+            &self.config,
+            &self.cancelled,
+            move |(key, values)| (reduce_fn)(key, values.clone()),
+        );
 
         if self.is_cancelled() {
             self.status = JobStatus::Failed("Cancelled during reduce phase".into());
             return Err("Job cancelled during reduce phase".into());
         }
+        let results = results.inspect_err(|e| self.status = JobStatus::Failed(e.clone()))?;
 
         *self.reduced_keys.lock().unwrap_or_else(|e| e.into_inner()) = results.len();
 
@@ -1617,15 +1711,14 @@ impl MapReduceJob {
         self.execute_with_mapped(mapped)
     }
 
-    /// Map the first `count` chunks here, by chunk id.
+    /// Map the first `count` chunks here, by chunk id. Nothing if one of them cannot
+    /// be: the job maps them again, and its error is the one that counts.
     #[cfg(feature = "distributed-network")]
     pub(crate) fn map_first(&self, count: usize) -> HashMap<String, Vec<MapOutput>> {
-        use rayon::prelude::*;
-        self.input_chunks[..count.min(self.input_chunks.len())]
-            .par_iter()
-            .take_any_while(|_| !self.is_cancelled())
-            .map(|chunk| (chunk.id.clone(), (self.map_fn)(chunk)))
-            .collect()
+        let first = &self.input_chunks[..count.min(self.input_chunks.len())];
+        let outputs = self.map_here(first.to_vec()).unwrap_or_default();
+        let ids = first.iter().map(|chunk| chunk.id.clone());
+        ids.zip(outputs).collect()
     }
 
     /// Calculate how many chunks the local node should process given total workers.
@@ -1647,7 +1740,8 @@ impl MapReduceJob {
         if start >= self.input_chunks.len() {
             Vec::new()
         } else {
-            self.input_chunks[start..end].iter().collect()
+            let chunks = self.input_chunks[start..end].iter();
+            chunks.map(Arc::as_ref).collect()
         }
     }
 }
@@ -3087,5 +3181,56 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             assert_eq!(dht.add_node(other), replaced);
         }
+    }
+
+    #[test]
+    fn a_job_runs_as_its_configuration_says() {
+        use std::sync::atomic::AtomicUsize;
+        let run = |config: MapReduceConfig, map: MapFn| {
+            let reduce: ReduceFn =
+                Arc::new(|key, values| ReduceOutput::from_string(key, values.len().to_string()));
+            let mut job = MapReduceJob::new("job", map, reduce).with_config(config);
+            for i in 0..6 {
+                job.add_input(DataChunk::new(format!("c{i}"), vec![i]));
+            }
+            let result = job.execute();
+            assert_eq!(result.is_ok(), job.status == JobStatus::Completed);
+            result.map(|r| r.len())
+        };
+        for workers in [1, 3] {
+            let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let seen = Arc::clone(&most);
+            let map: MapFn = Arc::new(move |_| {
+                seen.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                now.fetch_sub(1, Ordering::SeqCst);
+                vec![MapOutput::from_string("k", "1")]
+            });
+            let config = MapReduceConfig::default().with_num_mappers(workers);
+            assert_eq!(run(config, map), Ok(1));
+            let most = most.load(Ordering::SeqCst);
+            assert!(most <= workers && (workers == 1) == (most == 1), "{most}");
+        }
+
+        // One that fails twice, and one that never ends in time
+        for (retries, works) in [(1, false), (2, true)] {
+            let calls = AtomicUsize::new(0);
+            let map: MapFn = Arc::new(move |chunk| {
+                if chunk.id == "c3" && calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                    panic!("not yet");
+                }
+                Vec::new()
+            });
+            let config = MapReduceConfig::default().with_max_retries(retries);
+            assert_eq!(run(config, map).is_ok(), works);
+        }
+        let map: MapFn = Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(500));
+            Vec::new()
+        });
+        let config = MapReduceConfig::default().with_task_timeout(Duration::from_millis(20));
+        let start = Instant::now();
+        assert!(run(config, map).unwrap_err().contains("took more than"));
+        assert!(start.elapsed() < Duration::from_millis(400));
     }
 }

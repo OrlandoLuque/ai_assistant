@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v633 (2026-12-31) - V749: los recuerdos que decian lo mismo se acumulaban (0.2.716)
+
+Y un trabajo repartido no tenia plazo ni notaba que una parte habia fallado.
+
+### Que cambia
+
+- Dos recuerdos que dicen lo mismo se juntan, si `auto_consolidate`.
+- Un trabajo falla si falla una parte o se pasa de tiempo.
+- El JSON de una respuesta se encuentra aunque lleve texto alrededor.
+- Una imagen de blanco y negro puros salia vacia: el umbral dejaba fuera el negro.
+
+**Verificacion:** 2 mutaciones (`join_what_is_the_same`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v632 (2026-12-31) - V748: el almacen no guardaba al cerrar y el vigilante no indexaba (0.2.715)
 
 `persist_on_shutdown`, `restore_on_startup` y `auto_reindex` no hacian nada.

@@ -10,8 +10,8 @@ id = "M1"
 file = "src/distributed.rs"
 filter = "distributed::tests"
 invariant = "lo que falta se hace aqui"
-before = '''                ready.unwrap_or_else(|| (map_fn)(chunk))'''
-after = '''                ready.unwrap_or_default()'''
+before = '''                None => missing.push(Arc::clone(chunk)),'''
+after = '''                None => {}'''
 occurrences = 1
 
 [[mutation]]
