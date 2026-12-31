@@ -213,7 +213,7 @@ pub struct GenerationConfig {
     #[serde(default = "default_max_history")]
     pub max_history: usize,
 
-    /// Top-p sampling parameter
+    /// Top-p sampling parameter. Becomes [`crate::config::AiConfig::top_p`].
     #[serde(default)]
     pub top_p: Option<f32>,
 
@@ -847,6 +847,7 @@ impl ConfigFile {
             api_key: self.provider.api_key.clone().unwrap_or_default(),
             max_history_messages: self.generation.max_history,
             temperature: self.generation.temperature,
+            top_p: self.generation.top_p,
             retry_config: crate::retry::RetryConfig::default(),
             mmproj_path: None,
             ollama_num_ctx: None,
@@ -919,6 +920,7 @@ impl ConfigFile {
             },
             generation: GenerationConfig {
                 temperature: config.temperature,
+                top_p: config.top_p,
                 max_history: config.max_history_messages,
                 seed: config.seed,
                 max_tokens: config.max_reply_tokens.map(|t| t as usize),
@@ -1902,11 +1904,15 @@ knowledge_enabled = true
         config.provider.provider_type = "ollama".to_string();
         config.provider.model = "phi3".to_string();
         config.generation.temperature = 0.9;
+        config.generation.top_p = Some(0.8);
 
         let ai_config = config.to_ai_config();
         assert!(matches!(ai_config.provider, AiProvider::Ollama));
         assert_eq!(ai_config.selected_model, "phi3");
         assert_eq!(ai_config.temperature, 0.9);
+        assert_eq!(ai_config.top_p, Some(0.8));
+        let back = ConfigFile::from_ai_config(&ai_config);
+        assert_eq!(back.generation.top_p, Some(0.8));
     }
 
     #[test]

@@ -3448,6 +3448,7 @@ assert!(registry.resolve("groq/llama-3.3-70b").is_none());
 // Override specific fields
 let mut custom = registry.resolve("openai/gpt-4o").ok_or("unknown model")?;
 custom.temperature = 0.2;
+custom.top_p = Some(0.9); // not sent unless it is set
 custom.max_reply_tokens = Some(1000);
     #[allow(unreachable_code)]
     Ok(())

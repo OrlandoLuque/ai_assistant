@@ -7143,8 +7143,14 @@ assert!(registry.resolve("groq/llama-3.3-70b").is_none());
 // Override specific fields
 let mut custom = registry.resolve("openai/gpt-4o").ok_or("unknown model")?;
 custom.temperature = 0.2;
+custom.top_p = Some(0.9); // not sent unless it is set
 custom.max_reply_tokens = Some(1000);
 ```
+
+Both reach every provider under the name it uses. What a model does not take is
+the exception: OpenAI's o-series and GPT-5 on, and Claude from 4.7, refuse a
+temperature, so it is not sent to them; Claude takes `top_p` or the temperature
+and not both, so with `top_p` set only that goes.
 
 **Feature flag**: none (always available)
 

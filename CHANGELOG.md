@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v516 (2026-12-31) - V632: el limite de tokens llegaba a unos proveedores y a otros no (0.2.599)
+
+Y `top_p` no se podia pedir.
+
+### Que cambia
+
+- `AiConfig::top_p` y `max_reply_tokens` llegan a cada proveedor con el nombre que usa.
+- La temperatura no se manda a los modelos que la rechazan: los de razonamiento de OpenAI y Claude desde 4.7.
+
+### Lo que NO es
+
+Contra dobles de cada API: aqui no hay claves de ninguna.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v515 (2026-12-31) - V631: las peticiones de un lote que se quedaba sin tiempo desaparecian del resultado (0.2.598)
 
 Se pedian diez y volvian siete, sin decir nada de las otras.

@@ -210,8 +210,16 @@ pub struct AiConfig {
     pub api_key: String,
     /// Maximum number of history messages to include in context
     pub max_history_messages: usize,
-    /// Temperature for generation (0.0 - 2.0)
+    /// Temperature for generation (0.0 - 2.0).
+    ///
+    /// Not sent to the cloud models that do not take one: OpenAI's o-series and
+    /// GPT-5 on, and Claude from 4.7. Nor to any Claude when `top_p` is set,
+    /// because it takes one of the two.
     pub temperature: f32,
+    /// Nucleus sampling (0.0 - 1.0), or `None` (default) to leave it to the
+    /// server. A model that does not take it answers with its own error.
+    #[serde(default)]
+    pub top_p: Option<f32>,
     /// Retry configuration for network operations.
     /// Skipped during serialization; defaults to `RetryConfig::default()` on deserialization.
     #[serde(skip)]
@@ -266,9 +274,11 @@ pub struct AiConfig {
     /// server (V529).
     ///
     /// Sent as `max_tokens` to OpenAI-compatible servers (llama.cpp's
-    /// `llama-server`, vLLM, LM Studio, text-generation-webui) and as
-    /// `num_predict` to Ollama. `None` sends nothing, which is what every
-    /// request did before V529 --- and what the server then does is its own
+    /// `llama-server`, vLLM, LM Studio, text-generation-webui) and to Claude, as
+    /// `max_completion_tokens` to OpenAI and Azure, as `maxOutputTokens` to
+    /// Gemini, as `max_length` to Kobold.cpp and as `num_predict` to Ollama.
+    /// Claude and Gemini get 4096 with `None`, and Kobold.cpp 2048. To the rest
+    /// `None` sends nothing, which is what every request did before V529 --- and what the server then does is its own
     /// default: `-1`, «no limit», on llama-server and Ollama. A model caught
     /// repeating itself then writes until its context is full.
     ///
@@ -300,6 +310,7 @@ with_setters!(AiConfig {
     with_ollama_url -> ollama_url: String,
     with_stream_timeouts -> stream_timeouts: StreamTimeouts,
     with_text_gen_webui_url -> text_gen_webui_url: String,
+    with_top_p -> top_p: Option<f32>,
     with_vllm_url -> vllm_url: String,
 });
 
@@ -386,6 +397,7 @@ impl std::fmt::Debug for AiConfig {
             )
             .field("max_history_messages", &self.max_history_messages)
             .field("temperature", &self.temperature)
+            .field("top_p", &self.top_p)
             .field(
                 "mmproj_path",
                 &self
@@ -418,6 +430,7 @@ impl Default for AiConfig {
             api_key: String::new(),
             max_history_messages: 20,
             temperature: 0.7,
+            top_p: None,
             retry_config: RetryConfig::default(),
             mmproj_path: None,
             ollama_num_ctx: None,
@@ -585,7 +598,8 @@ impl AiConfig {
     /// Validate the configuration, catching mistakes that would otherwise only
     /// surface as confusing runtime failures:
     ///
-    /// * `temperature` outside the documented `0.0..=2.0` range,
+    /// * `temperature` outside the documented `0.0..=2.0` range, or `top_p`
+    ///   outside `0.0..=1.0`,
     /// * a cloud provider selected with no API key (neither configured nor
     ///   reachable via the provider's `*_API_KEY` environment variable),
     /// * a provider that resolves to an empty base URL.
@@ -598,6 +612,13 @@ impl AiConfig {
                 field: "temperature".to_string(),
                 value: self.temperature.to_string(),
                 expected: "a value in 0.0..=2.0".to_string(),
+            }));
+        }
+        if let Some(top_p) = self.top_p.filter(|p| !(0.0..=1.0).contains(p)) {
+            return Err(AiError::Config(ConfigError::InvalidValue {
+                field: "top_p".to_string(),
+                value: top_p.to_string(),
+                expected: "a value in 0.0..=1.0".to_string(),
             }));
         }
         if self.provider.is_cloud() && self.get_api_key().is_none() {
@@ -658,6 +679,13 @@ mod tests {
         // A seed is orthogonal to temperature — reproducibility does not require
         // giving up sampling.
         assert!(cfg.with_temperature(0.5).validate().is_ok());
+    }
+
+    #[test]
+    fn test_config_validate_rejects_bad_top_p() {
+        let with = |p| AiConfig::default().with_top_p(Some(p)).validate();
+        assert!(with(1.5).is_err() && with(f32::NAN).is_err());
+        assert!(with(0.9).is_ok());
     }
 
     #[test]

@@ -214,7 +214,7 @@ impl ProviderPlugin for OllamaProvider {
             }
         });
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
+        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -250,7 +250,7 @@ impl ProviderPlugin for OllamaProvider {
             }
         });
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
+        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -319,7 +319,7 @@ impl ProviderPlugin for OllamaProvider {
         });
 
         crate::providers::apply_ollama_seed(&mut payload["options"], config);
-        crate::providers::apply_ollama_reply_limit(&mut payload["options"], config);
+        crate::providers::apply_ollama_options(&mut payload["options"], config);
 
         if !tool_schemas.is_empty() {
             payload["tools"] = Value::Array(tool_schemas);
@@ -538,7 +538,7 @@ impl ProviderPlugin for LmStudioProvider {
             "temperature": config.temperature,
             "stream": false
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -574,7 +574,7 @@ impl ProviderPlugin for LmStudioProvider {
             "temperature": config.temperature,
             "stream": true
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -745,7 +745,7 @@ impl ProviderPlugin for TextGenWebUIProvider {
             "temperature": config.temperature,
             "stream": false
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -781,7 +781,7 @@ impl ProviderPlugin for TextGenWebUIProvider {
             "temperature": config.temperature,
             "stream": true
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -1064,11 +1064,16 @@ impl ProviderPlugin for KoboldCppProvider {
         let url = format!("{}/api/v1/generate", self.base_url);
         let prompt = self.format_prompt(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "prompt": prompt,
-            "max_length": 2048,
+            "max_length": config
+                .max_reply_tokens
+                .unwrap_or(crate::providers::KOBOLD_REPLY_TOKENS),
             "temperature": config.temperature,
         });
+        if let Some(top_p) = config.top_p {
+            payload["top_p"] = serde_json::json!(top_p);
+        }
 
         let resp = send_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -1097,11 +1102,16 @@ impl ProviderPlugin for KoboldCppProvider {
         let url = format!("{}/api/extra/generate/stream", self.base_url);
         let prompt = self.format_prompt(messages, system_prompt);
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "prompt": prompt,
-            "max_length": 2048,
+            "max_length": config
+                .max_reply_tokens
+                .unwrap_or(crate::providers::KOBOLD_REPLY_TOKENS),
             "temperature": config.temperature,
         });
+        if let Some(top_p) = config.top_p {
+            payload["top_p"] = serde_json::json!(top_p);
+        }
 
         let resp = send_streaming_expecting_2xx(
             &HttpRequest::post_json(&url, &payload)?.timeout(self.timeout),
@@ -1299,7 +1309,7 @@ impl ProviderPlugin for OpenAICompatibleProvider {
             "temperature": config.temperature,
             "stream": false
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let mut req = HttpRequest::new(HttpMethod::Post, &url).timeout(self.timeout);
 
@@ -1338,7 +1348,7 @@ impl ProviderPlugin for OpenAICompatibleProvider {
             "temperature": config.temperature,
             "stream": true
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         let mut req = HttpRequest::new(HttpMethod::Post, &url).timeout(self.timeout);
 
@@ -1410,7 +1420,7 @@ impl ProviderPlugin for OpenAICompatibleProvider {
             "temperature": config.temperature,
             "stream": false
         });
-        crate::providers::apply_openai_reply_limit(&mut payload, config);
+        crate::providers::apply_openai_options(&mut payload, config);
 
         if !tool_schemas.is_empty() {
             payload["tools"] = Value::Array(tool_schemas);

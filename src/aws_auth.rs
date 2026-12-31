@@ -238,14 +238,20 @@ pub fn generate_bedrock_response_with(
     request: &BedrockRequest,
     credentials: &AwsCredentials,
 ) -> Result<String> {
-    ask_bedrock(client, request, credentials).map(|(text, _)| text)
+    let sampling = serde_json::json!({
+        "max_tokens": request.max_tokens,
+        "temperature": request.temperature,
+    });
+    ask_bedrock(client, request, sampling, credentials).map(|(text, _)| text)
 }
 
-/// The text of the answer, and whether it stopped at `max_tokens`.
+/// The text of the answer, and whether it stopped at `max_tokens`. The limit and
+/// the sampling go as `body` brings them, and not as `request` does.
 #[cfg(feature = "aws-bedrock")]
 fn ask_bedrock(
     client: &dyn crate::http_client::HttpClient,
     request: &BedrockRequest,
+    mut body: serde_json::Value,
     credentials: &AwsCredentials,
 ) -> Result<(String, bool)> {
     if !request.model_id.contains("anthropic.") || request.model_id.contains('/') {
@@ -272,12 +278,8 @@ fn ask_bedrock(
         })
         .collect();
 
-    let mut body = serde_json::json!({
-        "anthropic_version": "bedrock-2023-05-31",
-        "messages": messages,
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
-    });
+    body["anthropic_version"] = serde_json::json!("bedrock-2023-05-31");
+    body["messages"] = serde_json::json!(messages);
 
     if let Some(ref system) = request.system_prompt {
         body["system"] = serde_json::json!(system);
@@ -346,6 +348,7 @@ pub fn generate_bedrock_response(
 fn ask_bedrock(
     _client: &dyn crate::http_client::HttpClient,
     _request: &BedrockRequest,
+    _body: serde_json::Value,
     _credentials: &AwsCredentials,
 ) -> Result<(String, bool)> {
     anyhow::bail!("AWS Bedrock requires the `aws-bedrock` feature flag")
@@ -430,7 +433,7 @@ impl BedrockProvider {
                 })
                 .collect(),
             system_prompt: (!system.is_empty()).then(|| system.join("\n\n")),
-            max_tokens: BEDROCK_MAX_TOKENS,
+            max_tokens: self.config.max_reply_tokens.unwrap_or(BEDROCK_MAX_TOKENS),
             temperature: self.config.temperature,
         };
         let from_env;
@@ -444,7 +447,9 @@ impl BedrockProvider {
                 &from_env
             }
         };
-        ask_bedrock(self.client.as_ref(), &request, credentials)
+        let mut sampling = serde_json::json!({});
+        crate::providers::apply_claude_options(&mut sampling, &self.config);
+        ask_bedrock(self.client.as_ref(), &request, sampling, credentials)
     }
 }
 
@@ -851,6 +856,8 @@ mod tests {
                 region: "eu-west-1".to_string(),
             },
             selected_model: "eu.anthropic.claude-test-v1:0".to_string(),
+            top_p: Some(0.5),
+            max_reply_tokens: Some(99),
             ..Default::default()
         }
     }
@@ -898,6 +905,11 @@ mod tests {
         );
         let body: serde_json::Value =
             serde_json::from_slice(sent.body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (&body["top_p"], &body["max_tokens"]),
+            (&0.5.into(), &99.into())
+        );
+        assert_eq!(body.get("temperature"), None, "one of the two");
         // Claude has no "system" turn: it would refuse the request.
         assert_eq!(
             body["messages"],

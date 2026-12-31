@@ -414,26 +414,104 @@ fn ollama_options_with_ctx(config: &AiConfig, num_ctx: usize) -> serde_json::Val
         "num_ctx": num_ctx,
     });
     apply_ollama_seed(&mut options, config);
-    apply_ollama_reply_limit(&mut options, config);
+    apply_ollama_options(&mut options, config);
     options
 }
 
-/// Add `num_predict` to an Ollama `options` object when
-/// [`AiConfig::max_reply_tokens`] is set (V529). One rule for every Ollama
-/// path, for the same reason as [`apply_ollama_seed`].
-pub(crate) fn apply_ollama_reply_limit(options: &mut serde_json::Value, config: &AiConfig) {
-    if let (Some(limit), Some(map)) = (config.max_reply_tokens, options.as_object_mut()) {
-        map.insert("num_predict".to_string(), serde_json::json!(limit));
+/// Add to an Ollama `options` object what is only sent when it is configured:
+/// `num_predict` ([`AiConfig::max_reply_tokens`], V529) and `top_p`. One rule
+/// for every Ollama path, for the same reason as [`apply_ollama_seed`].
+pub(crate) fn apply_ollama_options(options: &mut serde_json::Value, config: &AiConfig) {
+    if let Some(limit) = config.max_reply_tokens {
+        options["num_predict"] = serde_json::json!(limit);
+    }
+    if let Some(top_p) = config.top_p {
+        options["top_p"] = serde_json::json!(top_p);
     }
 }
 
-/// Add `max_tokens` to an OpenAI-compatible request body when
-/// [`AiConfig::max_reply_tokens`] is set (V529). Omitted when unset, so the
-/// server keeps its own default --- see that field for what that default is.
-pub(crate) fn apply_openai_reply_limit(body: &mut serde_json::Value, config: &AiConfig) {
-    if let (Some(limit), Some(map)) = (config.max_reply_tokens, body.as_object_mut()) {
-        map.insert("max_tokens".to_string(), serde_json::json!(limit));
+/// Add `top_p` and the reply limit to an OpenAI-compatible request body when
+/// they are configured, so the server keeps its own default when they are not
+/// --- see [`AiConfig::max_reply_tokens`] for what that is. And take
+/// `temperature` out for a cloud model that refuses one.
+pub(crate) fn apply_openai_options(body: &mut serde_json::Value, config: &AiConfig) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(limit) = config.max_reply_tokens {
+        // The reasoning models of these two refuse the old name; the servers
+        // that copy their API may not know the new one.
+        let name = match config.provider {
+            AiProvider::OpenAI | AiProvider::AzureOpenAI { .. } => "max_completion_tokens",
+            _ => "max_tokens",
+        };
+        map.insert(name.to_string(), serde_json::json!(limit));
     }
+    if let Some(top_p) = config.top_p {
+        map.insert("top_p".to_string(), serde_json::json!(top_p));
+    }
+    if config.provider.is_cloud() && !takes_temperature(&config.selected_model) {
+        map.remove("temperature");
+    }
+}
+
+/// Put in a request for Claude its token limit, which is mandatory, and how to
+/// sample: `top_p`, or else the temperature. It does not take both.
+pub(crate) fn apply_claude_options(body: &mut serde_json::Value, config: &AiConfig) {
+    body["max_tokens"] = serde_json::json!(config.max_reply_tokens.unwrap_or(CLOUD_REPLY_TOKENS));
+    if let Some(top_p) = config.top_p {
+        body["top_p"] = serde_json::json!(top_p);
+    } else if takes_temperature(&config.selected_model) {
+        body["temperature"] = serde_json::json!(config.temperature);
+    }
+}
+
+/// The `generationConfig` of a request for Gemini.
+pub(crate) fn gemini_generation_config(config: &AiConfig) -> serde_json::Value {
+    let mut generation = serde_json::json!({
+        "temperature": config.temperature,
+        "maxOutputTokens": config.max_reply_tokens.unwrap_or(CLOUD_REPLY_TOKENS),
+    });
+    if let Some(top_p) = config.top_p {
+        generation["topP"] = serde_json::json!(top_p);
+    }
+    generation
+}
+
+/// The limit of a reply where the request always carries one.
+const CLOUD_REPLY_TOKENS: u32 = 4096;
+
+/// The same for Kobold.cpp, which writes 80 or so if it is not told.
+pub(crate) const KOBOLD_REPLY_TOKENS: u32 = 2048;
+
+/// Whether a cloud model takes a `temperature` other than its own.
+///
+/// OpenAI's o-series does not, and GPT-5 on only with some reasoning efforts;
+/// Claude does not from 4.7. They refuse the request, so it is left out. Read in
+/// the documentation of both on 2026-12-31, not measured against the services.
+fn takes_temperature(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    let numbers = |text: &str| -> Vec<u32> {
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    };
+    if let Some((_, version)) = name.split_once("claude-") {
+        return match numbers(version)[..] {
+            [0..=3, ..] | [4] => true,
+            // `claude-sonnet-4-20250514` is 4.0 with its date.
+            [4, minor, ..] => minor < 7 || minor > 1000,
+            _ => false,
+        };
+    }
+    if let Some(version) = name.strip_prefix("gpt-") {
+        return !version.starts_with(|c: char| c.is_ascii_digit())
+            || numbers(version).first().is_some_and(|n| *n < 5);
+    }
+    let o_series = name
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    !o_series
 }
 
 /// Add `seed` to an Ollama `options` object when one is configured.
@@ -625,7 +703,7 @@ pub fn generate_openai_streaming_with(
         "stream": true,
         "temperature": config.temperature
     });
-    apply_openai_reply_limit(&mut request_body, config);
+    apply_openai_options(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
     let response = retry_with_config(config.retry_config.clone(), || {
@@ -812,7 +890,7 @@ pub fn generate_openai_response_with(
         "temperature": config.temperature,
         "stream": false
     });
-    apply_openai_reply_limit(&mut request_body, config);
+    apply_openai_options(&mut request_body, config);
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -984,7 +1062,7 @@ pub fn generate_openai_compat_response_with_images_with(
         "temperature": config.temperature,
         "stream": false,
     });
-    apply_openai_reply_limit(&mut request_body, config);
+    apply_openai_options(&mut request_body, config);
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -1121,9 +1199,9 @@ pub fn generate_kobold_response_with(
 
     let request_body = serde_json::json!({
         "prompt": full_prompt,
-        "max_length": 2048,
+        "max_length": config.max_reply_tokens.unwrap_or(KOBOLD_REPLY_TOKENS),
         "temperature": config.temperature,
-        "top_p": 0.9,
+        "top_p": config.top_p.unwrap_or(0.9),
         "rep_pen": 1.1
     });
 
@@ -1548,7 +1626,7 @@ pub fn generate_openai_streaming_cancellable_with(
         "stream": true,
         "temperature": config.temperature
     });
-    apply_openai_reply_limit(&mut request_body, config);
+    apply_openai_options(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
     let response = retry_with_config(config.retry_config.clone(), || {
@@ -4827,6 +4905,93 @@ mod images_on_the_wire_tests {
                 serde_json::from_slice(&body).expect("json")
             })
             .collect()
+    }
+
+    #[test]
+    fn a_temperature_is_not_sent_to_the_models_that_refuse_it() {
+        for model in [
+            "gpt-4o",
+            "gpt-4.1-mini",
+            "gpt-oss-120b",
+            "openai/gpt-4o",
+            "olmo-2",
+            "llama-3.3-70b",
+            "claude-3-5-sonnet-20241022",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-6",
+            "us.anthropic.claude-3-haiku-20240307-v1:0",
+        ] {
+            assert!(takes_temperature(model), "{model}");
+        }
+        for model in [
+            "o1",
+            "o4-mini",
+            "openai/o3",
+            "gpt-5",
+            "gpt-5.1-mini",
+            "claude-opus-4-7",
+            "claude-opus-5-6",
+            "claude-sonnet-5",
+            "anthropic/claude-haiku-5-5",
+        ] {
+            assert!(!takes_temperature(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn each_provider_gets_top_p_and_the_limit_under_its_own_names() {
+        use serde_json::json;
+        let set = |provider: AiProvider, model: &str| {
+            let mut config = AiConfig::default().with_top_p(Some(0.5));
+            config.provider = provider;
+            config.selected_model = model.to_string();
+            config.max_reply_tokens = Some(99);
+            config
+        };
+        let openai = |config: &AiConfig| {
+            let mut body = json!({"temperature": 1.0});
+            apply_openai_options(&mut body, config);
+            body
+        };
+        let vllm = openai(&set(AiProvider::VLLM, "o1-like"));
+        assert_eq!(
+            vllm,
+            json!({"temperature": 1.0, "top_p": 0.5, "max_tokens": 99})
+        );
+        let o3 = openai(&set(AiProvider::OpenAI, "o3"));
+        assert_eq!(o3, json!({"top_p": 0.5, "max_completion_tokens": 99}));
+        let unset = AiConfig::default();
+        assert_eq!(openai(&unset), json!({"temperature": 1.0}));
+
+        let claude = |config: &AiConfig| {
+            let mut body = json!({});
+            apply_claude_options(&mut body, config);
+            body
+        };
+        let mut config = set(AiProvider::Anthropic, "claude-sonnet-4-5");
+        config.temperature = 0.25;
+        assert_eq!(claude(&config), json!({"top_p": 0.5, "max_tokens": 99}));
+        config.top_p = None;
+        assert_eq!(
+            claude(&config),
+            json!({"temperature": 0.25, "max_tokens": 99})
+        );
+        config.selected_model = "claude-opus-5-6".to_string();
+        config.max_reply_tokens = None;
+        assert_eq!(claude(&config), json!({"max_tokens": 4096}));
+
+        let mut config = set(AiProvider::Gemini, "gemini-2.5-pro");
+        config.temperature = 0.25;
+        assert_eq!(
+            gemini_generation_config(&config),
+            json!({"temperature": 0.25, "topP": 0.5, "maxOutputTokens": 99})
+        );
+        let ollama = ollama_options_with_ctx(&config, 8192);
+        assert_eq!(
+            (&ollama["top_p"], &ollama["num_predict"]),
+            (&json!(0.5), &json!(99))
+        );
+        assert!(ollama_options_with_ctx(&unset, 8192).get("top_p").is_none());
     }
 
     #[test]

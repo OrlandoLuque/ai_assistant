@@ -129,10 +129,7 @@ impl GeminiProvider {
 
         let mut body = serde_json::json!({
             "contents": contents,
-            "generationConfig": {
-                "temperature": config.temperature,
-                "maxOutputTokens": 4096
-            }
+            "generationConfig": crate::providers::gemini_generation_config(config),
         });
 
         // System instruction

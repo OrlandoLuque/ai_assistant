@@ -76,11 +76,12 @@ pub fn generate_openai_cloud(
         }));
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
         "temperature": config.temperature,
     });
+    crate::providers::apply_openai_options(&mut body, config);
 
     let mut response = ureq::post(&url)
         .header("Authorization", &format!("Bearer {}", api_key))
@@ -176,9 +177,8 @@ pub fn generate_anthropic_cloud(
     let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
-        "max_tokens": 4096,
-        "temperature": config.temperature,
     });
+    crate::providers::apply_claude_options(&mut body, config);
 
     // System prompt is a top-level field in Anthropic's API
     if !system_prompt.is_empty() {
@@ -283,10 +283,7 @@ pub fn generate_gemini_cloud(
 
     let mut body = serde_json::json!({
         "contents": contents,
-        "generationConfig": {
-            "temperature": config.temperature,
-            "maxOutputTokens": 4096
-        }
+        "generationConfig": crate::providers::gemini_generation_config(config),
     });
 
     if !system_prompt.is_empty() {
@@ -382,11 +379,12 @@ pub fn generate_azure_openai_cloud(
         }));
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
         "temperature": config.temperature,
     });
+    crate::providers::apply_openai_options(&mut body, config);
 
     let mut response = ureq::post(&url)
         .header("api-key", &api_key)
@@ -446,12 +444,13 @@ pub fn generate_azure_openai_streaming(
         }));
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
         "temperature": config.temperature,
         "stream": true,
     });
+    crate::providers::apply_openai_options(&mut body, config);
 
     let response = ureq::post(&url)
         .header("api-key", &api_key)
@@ -656,11 +655,12 @@ pub fn generate_openai_cloud_with_images(
         api_messages.push(msg.to_openai_format());
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
         "temperature": config.temperature,
     });
+    crate::providers::apply_openai_options(&mut body, config);
 
     let mut response = ureq::post(&url)
         .header("Authorization", &format!("Bearer {}", api_key))
@@ -710,9 +710,8 @@ pub fn generate_anthropic_cloud_with_images(
     let mut body = serde_json::json!({
         "model": config.selected_model,
         "messages": api_messages,
-        "max_tokens": 4096,
-        "temperature": config.temperature,
     });
+    crate::providers::apply_claude_options(&mut body, config);
 
     // Combine explicit system_prompt with any in-message system entries.
     let mut system_parts: Vec<&str> = Vec::new();
@@ -793,10 +792,7 @@ pub fn generate_gemini_cloud_with_images(
 
     let mut body = serde_json::json!({
         "contents": contents,
-        "generationConfig": {
-            "temperature": config.temperature,
-            "maxOutputTokens": 4096,
-        }
+        "generationConfig": crate::providers::gemini_generation_config(config),
     });
 
     let mut system_parts: Vec<&str> = Vec::new();
