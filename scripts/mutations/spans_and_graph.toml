@@ -1,0 +1,24 @@
+# Las trazas salen y el grafo guarda lo que se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/spans_and_graph.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/opentelemetry_integration.rs"
+invariant = "salen si se dice"
+before = '''config.export_enabled.then('''
+after = '''true.then('''
+occurrences = 1
+filter = "the_spans_go"
+
+[[mutation]]
+id = "M2"
+file = "src/knowledge_graph.rs"
+invariant = "solo las relaciones seguras"
+before = '''wanted && relation.confidence >= self.config.min_relation_confidence'''
+after = '''wanted'''
+occurrences = 1
+filter = "the_graph_keeps"

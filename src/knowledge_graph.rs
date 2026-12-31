@@ -124,16 +124,20 @@ pub struct KnowledgeGraphConfig {
     /// Enable entity alias resolution (default: true)
     pub resolve_aliases: bool,
 
-    /// Enable relation inference (default: false)
+    /// Whether indexing a document adds what follows from its relations (default:
+    /// false): if A is part of B and B is part of C, A is part of C. Only for the types
+    /// where that is true (`part_of`, `contains`, `located_in`, `is_a`, `subclass_of`),
+    /// and with the product of both confidences.
     pub infer_relations: bool,
 
-    /// Cache size for entity lookups (default: 1000)
+    /// How many names [`KnowledgeGraph`] remembers the entity of, not to look for it
+    /// again (default: 1000; 0 = none)
     pub cache_size: usize,
 
     /// Entity types to extract (empty = all)
     pub entity_types: Vec<String>,
 
-    /// Relation types to extract (empty = all)
+    /// Types of the relations that are stored (empty = all)
     pub relation_types: Vec<String>,
 }
 
@@ -1457,6 +1461,7 @@ impl KnowledgeGraph {
         // Split into chunks
         let chunks = self.chunk_text(content);
         result.chunks_processed = chunks.len();
+        let mut new_relations = Vec::new();
 
         for (position, chunk) in chunks.iter().enumerate() {
             // Add chunk to store
@@ -1481,18 +1486,19 @@ impl KnowledgeGraph {
                             entity.context.as_deref(),
                         )?;
 
-                        // Update cache
-                        self.entity_cache
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(entity.name.to_lowercase(), entity_id);
+                        self.remember(&entity.name, entity_id);
 
                         result.entities_extracted += 1;
                     }
 
                     // Store relations
                     for relation in &extraction.relations {
-                        if relation.confidence >= self.config.min_relation_confidence {
+                        let types = &self.config.relation_types;
+                        let wanted = types.is_empty()
+                            || types
+                                .iter()
+                                .any(|t| t.eq_ignore_ascii_case(&relation.relation_type));
+                        if wanted && relation.confidence >= self.config.min_relation_confidence {
                             // Find or create entities
                             let from_id = self.store.get_or_create_entity(
                                 &relation.from_entity,
@@ -1515,6 +1521,12 @@ impl KnowledgeGraph {
                             )?;
 
                             result.relations_extracted += 1;
+                            new_relations.push((
+                                from_id,
+                                to_id,
+                                relation.relation_type.clone(),
+                                relation.confidence,
+                            ));
                         }
                     }
                 }
@@ -1524,8 +1536,81 @@ impl KnowledgeGraph {
             }
         }
 
+        if self.config.infer_relations {
+            result.relations_extracted += self.infer_from(new_relations)?;
+        }
+
         result.processing_time_ms = start.elapsed().as_millis() as u64;
         Ok(result)
+    }
+
+    /// Remember the entity of a name, as long as the configuration lets.
+    fn remember(&self, name: &str, id: i64) {
+        let mut cache = self.entity_cache.write().unwrap_or_else(|e| e.into_inner());
+        let name = name.to_lowercase();
+        if self.config.cache_size == 0 {
+            return;
+        }
+        if cache.len() >= self.config.cache_size && !cache.contains_key(&name) {
+            cache.clear();
+        }
+        cache.insert(name, id);
+    }
+
+    /// The entity of a name: the one that is remembered, or the one of the store.
+    fn entity_id(&self, name: &str) -> Result<Option<i64>> {
+        let known = {
+            let cache = self.entity_cache.read().unwrap_or_else(|e| e.into_inner());
+            cache.get(&name.to_lowercase()).copied()
+        };
+        if known.is_some() {
+            return Ok(known);
+        }
+        let id = self.store.find_entity_id(name)?;
+        if let Some(id) = id {
+            self.remember(name, id);
+        }
+        Ok(id)
+    }
+
+    /// Add what follows from some relations and the ones that were there. What is
+    /// added has its own consequences, so one goes on until nothing is new.
+    fn infer_from(&self, mut new: Vec<(i64, i64, String, f32)>) -> Result<usize> {
+        const CHAINS: [&str; 5] = ["part_of", "contains", "located_in", "is_a", "subclass_of"];
+        let chains = |kind: &str| CHAINS.iter().any(|c| c.eq_ignore_ascii_case(kind));
+        new.retain(|(_, _, kind, _)| chains(kind));
+        let mut known: HashMap<String, HashMap<(i64, i64), f32>> = HashMap::new();
+        for (_, from, to, kind, confidence) in self.store.list_all_relations()? {
+            let known = known.entry(kind.to_lowercase()).or_default();
+            known.insert((from, to), confidence as f32);
+        }
+        let mut added = 0;
+        while let Some((from, to, kind, confidence)) = new.pop() {
+            let Some(known) = known.get_mut(&kind.to_lowercase()) else {
+                continue;
+            };
+            let next: Vec<(i64, i64, f32)> = known
+                .iter()
+                .filter_map(|(&(a, b), &other)| match (a == to, b == from) {
+                    (true, _) => Some((from, b, other)),
+                    (_, true) => Some((a, to, other)),
+                    _ => None,
+                })
+                .collect();
+            for (a, b, other) in next {
+                let both = confidence * other;
+                let sure = both >= self.config.min_relation_confidence;
+                if a == b || !sure || known.contains_key(&(a, b)) {
+                    continue;
+                }
+                known.insert((a, b), both);
+                let why = Some("follows from other relations");
+                self.store.add_relation(a, b, &kind, both, why, None)?;
+                new.push((a, b, kind.clone(), both));
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 
     /// Look up an entity by name (delegates to the store).
@@ -1561,7 +1646,11 @@ impl KnowledgeGraph {
         let mut entities_found = Vec::new();
 
         for name in &query_entities {
-            if let Some(entity) = self.store.get_entity_by_name(name)? {
+            let known = match self.entity_id(name)? {
+                Some(id) => self.store.get_entity(id)?,
+                None => None,
+            };
+            if let Some(entity) = known {
                 entity_ids.push(entity.id);
                 entities_found.push(entity);
             }
@@ -1576,7 +1665,7 @@ impl KnowledgeGraph {
                 .store
                 .get_relations_from(*id, self.config.max_traversal_depth)?;
             for rel in &relations {
-                if let Some(target_id) = self.store.find_entity_id(&rel.to)? {
+                if let Some(target_id) = self.entity_id(&rel.to)? {
                     related_entity_ids.insert(target_id);
                 }
             }
@@ -4448,5 +4537,66 @@ mod tests {
         let relations = infer_relations_with_llm(&entities, false, Some(&mock));
         // Should not use LLM when disabled
         assert!(relations.is_empty());
+    }
+
+    #[test]
+    fn the_graph_keeps_and_infers_what_the_configuration_says() {
+        struct Fixed;
+        impl EntityExtractor for Fixed {
+            fn extract(&self, text: &str) -> Result<ExtractionResult> {
+                let relation = |line: &str| {
+                    let words: Vec<&str> = line.split(' ').collect();
+                    ExtractedRelation {
+                        from_entity: words[0].to_string(),
+                        relation_type: words[1].to_string(),
+                        to_entity: words[2].to_string(),
+                        confidence: 0.9,
+                        evidence: None,
+                    }
+                };
+                Ok(ExtractionResult {
+                    entities: vec![],
+                    relations: text.lines().map(relation).collect(),
+                    processing_time_ms: 0,
+                })
+            }
+            fn extract_query_entities(&self, query: &str) -> Result<Vec<String>> {
+                Ok(vec![query.to_string()])
+            }
+        }
+        let text = "wheel part_of car\ncar part_of fleet\nfleet part_of firm\n\
+                    wheel likes car\ncar likes fleet";
+        let relations = |config: KnowledgeGraphConfig| {
+            let mut graph = KnowledgeGraph::in_memory(config).unwrap();
+            let indexed = graph.index_document("d", text, &Fixed).unwrap();
+            let stored = graph.store.list_all_relations().unwrap();
+            assert_eq!(indexed.relations_extracted, stored.len());
+            // Asking twice gives the same, remembered or not
+            for _ in 0..2 {
+                let found = graph.query("WHEEL", &Fixed).unwrap();
+                assert_eq!(found.entities_found.len(), 1);
+            }
+            let remembered = graph.entity_cache.read().unwrap().len();
+            assert!(remembered <= graph.config.cache_size);
+            assert_eq!(remembered == 0, graph.config.cache_size == 0);
+            stored.len()
+        };
+        let config = KnowledgeGraphConfig::default;
+        assert_eq!(relations(config()), 5);
+        // wheel-fleet, car-firm and wheel-firm
+        assert_eq!(relations(config().with_infer_relations(true)), 8);
+        // 0.9 x 0.9 is not enough
+        let strict = config()
+            .with_infer_relations(true)
+            .with_min_relation_confidence(0.85);
+        assert_eq!(relations(strict), 5);
+        let sure = config().with_min_relation_confidence(0.95);
+        let mut graph = KnowledgeGraph::in_memory(sure).unwrap();
+        let indexed = graph.index_document("d", text, &Fixed).unwrap();
+        assert_eq!(indexed.relations_extracted, 0);
+        let likes = vec!["LIKES".to_string()];
+        assert_eq!(relations(config().with_relation_types(likes)), 2);
+        assert_eq!(relations(config().with_cache_size(0)), 5);
+        assert_eq!(relations(config().with_cache_size(1)), 5);
     }
 }

@@ -324,9 +324,11 @@ impl Default for PrivacyConfig {
 pub struct OtelConfig {
     /// Service name for the tracer
     pub service_name: String,
-    /// OTLP endpoint (e.g., "http://localhost:4317")
+    /// Where the collector listens for OTLP over HTTP, without `/v1/traces` (e.g.,
+    /// "http://localhost:4318"; 4317 is the port of gRPC, which is not what is sent)
     pub endpoint: String,
-    /// Whether to export spans (requires `otel` feature)
+    /// Whether [`OtelTracer`] sends the spans to `endpoint`, in batches, apart from
+    /// keeping them in its buffer
     pub export_enabled: bool,
     /// Maximum spans to keep in local buffer
     pub max_buffer_size: usize,
@@ -341,7 +343,8 @@ pub struct OtelConfig {
     pub sampling_policy: SamplingPolicy,
     /// V124: Privacy controls for span content.
     pub privacy: PrivacyConfig,
-    /// Additional resource attributes
+    /// Attributes of the resource (your program) that go with the spans that are
+    /// sent, apart from its `service.name`
     pub resource_attributes: HashMap<String, String>,
 }
 
@@ -360,7 +363,7 @@ impl Default for OtelConfig {
     fn default() -> Self {
         Self {
             service_name: "ai_assistant".to_string(),
-            endpoint: "http://localhost:4317".to_string(),
+            endpoint: "http://localhost:4318".to_string(),
             export_enabled: false,
             max_buffer_size: 10000,
             sampling_rate: 1.0,
@@ -378,7 +381,9 @@ impl Default for OtelConfig {
 /// OpenTelemetry-compatible tracer for AI operations.
 ///
 /// Records spans for model calls, RAG queries, tool invocations, and agent steps.
-/// Without the `otel` feature, spans are recorded locally only.
+/// They stay in its buffer and, with `export_enabled`, are also sent to the
+/// collector: every 5 seconds or 512 spans, when one ends, in another thread; and what
+/// is left when the tracer goes away or [`export_now`](Self::export_now) is called.
 #[derive(Debug)]
 pub struct OtelTracer {
     config: OtelConfig,
@@ -391,18 +396,71 @@ pub struct OtelTracer {
     /// V124: monotonic counter of spans dropped by privacy size policy.
     /// Exposed via `privacy_dropped_count()` for dashboards.
     privacy_dropped: Arc<Mutex<u64>>,
+    /// What waits to be sent, if it is.
+    export: Option<Mutex<PendingExport>>,
+}
+
+#[derive(Debug)]
+struct PendingExport {
+    exporter: OtlpHttpExporter,
+    last: std::time::Instant,
+    sending: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PendingExport {
+    /// Send the batch in another thread if it is time.
+    fn send_if_due(&mut self) {
+        let interval = std::time::Duration::from_millis(self.exporter.flush_interval_ms);
+        if !self.exporter.should_flush() && self.last.elapsed() < interval {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        self.sending.retain(|thread| !thread.is_finished());
+        let mut batch = self.exporter.take_batch();
+        self.sending.push(std::thread::spawn(move || {
+            let spans = batch.batch.len();
+            if let Err(e) = batch.flush() {
+                log::warn!("{spans} spans were lost: {e}");
+            }
+        }));
+    }
 }
 
 impl OtelTracer {
     /// Create a new tracer with the given configuration.
     pub fn new(config: OtelConfig) -> Self {
+        let export = config.export_enabled.then(|| {
+            let mut exporter = OtlpHttpExporter::new(config.endpoint.trim_end_matches('/'));
+            exporter.resource = config.resource_attributes.clone();
+            let name = config.service_name.clone();
+            exporter.resource.insert("service.name".to_string(), name);
+            Mutex::new(PendingExport {
+                exporter,
+                last: std::time::Instant::now(),
+                sending: Vec::new(),
+            })
+        });
         Self {
             config,
+            export,
             spans: Arc::new(Mutex::new(Vec::new())),
             active_spans: Arc::new(Mutex::new(HashMap::new())),
             duration_history: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
             privacy_dropped: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// Send the spans that wait, and wait for the ones that are being sent. Returns
+    /// how many this call sent. It is an error if the tracer does not export.
+    pub fn export_now(&self) -> Result<usize, String> {
+        let export = self.export.as_ref();
+        let export = export.ok_or("this tracer does not export: see `export_enabled`")?;
+        let mut export = export.lock().unwrap_or_else(|e| e.into_inner());
+        for thread in std::mem::take(&mut export.sending) {
+            let _ = thread.join();
+        }
+        export.last = std::time::Instant::now();
+        export.exporter.flush()
     }
 
     /// V124: number of spans the privacy policy has dropped because
@@ -584,6 +642,11 @@ impl OtelTracer {
         if !self.should_sample_span(&span) {
             return;
         }
+        if let Some(export) = &self.export {
+            let mut export = export.lock().unwrap_or_else(|e| e.into_inner());
+            export.exporter.add_span(&span);
+            export.send_if_due();
+        }
         if let Ok(mut completed) = self.spans.lock() {
             if completed.len() >= self.config.max_buffer_size {
                 completed.remove(0);
@@ -673,6 +736,16 @@ impl OtelTracer {
     /// Get the configured endpoint.
     pub fn endpoint(&self) -> &str {
         &self.config.endpoint
+    }
+}
+
+impl Drop for OtelTracer {
+    fn drop(&mut self) {
+        if self.export.is_some() {
+            if let Err(e) = self.export_now() {
+                log::warn!("the last spans were lost: {e}");
+            }
+        }
     }
 }
 
@@ -2056,6 +2129,8 @@ pub struct OtlpHttpExporter {
     pub batch: Vec<ExportableSpan>,
     pub flush_interval_ms: u64,
     pub max_batch_size: usize,
+    /// The attributes of the program that the spans are of (`service.name`...).
+    pub resource: HashMap<String, String>,
 }
 
 impl OtlpHttpExporter {
@@ -2066,6 +2141,18 @@ impl OtlpHttpExporter {
             batch: Vec::new(),
             flush_interval_ms: 5_000,
             max_batch_size: 512,
+            resource: HashMap::new(),
+        }
+    }
+
+    /// Another exporter like this one, with its batch. This one is left without it.
+    fn take_batch(&mut self) -> Self {
+        Self {
+            endpoint: self.endpoint.clone(),
+            headers: self.headers.clone(),
+            batch: std::mem::take(&mut self.batch),
+            resource: self.resource.clone(),
+            ..*self
         }
     }
 
@@ -2120,8 +2207,12 @@ impl OtlpHttpExporter {
 
     /// Build OTLP JSON payload from current batch.
     pub fn to_otlp_json(&self) -> String {
+        let attributes = self.resource.iter().map(
+            |(key, value)| serde_json::json!({ "key": key, "value": { "stringValue": value } }),
+        );
         let payload = serde_json::json!({
             "resourceSpans": [{
+                "resource": { "attributes": attributes.collect::<Vec<_>>() },
                 "scopeSpans": [{
                     "scope": { "name": "ai_assistant" },
                     "spans": self.batch.iter().map(|s| serde_json::to_value(s).unwrap_or_default()).collect::<Vec<_>>()
@@ -2489,7 +2580,7 @@ mod tests {
     fn test_otel_config_default() {
         let config = OtelConfig::default();
         assert_eq!(config.service_name, "ai_assistant");
-        assert_eq!(config.endpoint, "http://localhost:4317");
+        assert_eq!(config.endpoint, "http://localhost:4318");
         assert!(!config.export_enabled);
         assert_eq!(config.max_buffer_size, 10000);
         assert!((config.sampling_rate - 1.0).abs() < f64::EPSILON);
@@ -2762,7 +2853,7 @@ mod tests {
         };
         let tracer = OtelTracer::new(config);
         assert_eq!(tracer.service_name(), "my_app");
-        assert_eq!(tracer.endpoint(), "http://localhost:4317");
+        assert_eq!(tracer.endpoint(), "http://localhost:4318");
     }
 
     // ========================================================================
@@ -4255,5 +4346,47 @@ mod tests {
             }
             _ => panic!("adaptive_default did not return Adaptive variant"),
         }
+    }
+
+    #[test]
+    fn the_spans_go_to_the_collector_if_the_configuration_says_so() {
+        use crate::http_client::MockHttpServer;
+        let server = MockHttpServer::start();
+        for _ in 0..3 {
+            server.enqueue_json(200, serde_json::json!({}));
+        }
+        let config = OtelConfig::default()
+            .with_endpoint(format!("{}/", server.url()))
+            .with_service_name("my program".to_string())
+            .with_resource_attributes(HashMap::from([("zone".to_string(), "north".to_string())]));
+        let quiet = OtelTracer::new(config.clone());
+        quiet.end_span(quiet.start_span("unseen"));
+        assert!(quiet.export_now().is_err());
+        drop(quiet);
+        assert!(server.last_request().is_none());
+
+        let tracer = OtelTracer::new(config.with_export_enabled(true));
+        tracer.end_span(tracer.start_span("first"));
+        assert_eq!(tracer.export_now(), Ok(1));
+        let (_, path, body) = server.last_request().unwrap();
+        assert_eq!(path, "/v1/traces");
+        for part in ["first", "my program", "service.name", "zone", "north"] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
+        assert_eq!(tracer.completed_span_count(), 1);
+
+        // What waits goes when it is time, and when the tracer goes away
+        if let Some(export) = &tracer.export {
+            export.lock().unwrap().exporter.flush_interval_ms = 0;
+        }
+        tracer.end_span(tracer.start_span("second"));
+        assert_eq!(tracer.export_now(), Ok(0));
+        assert!(server.last_request().unwrap().2.contains("second"));
+        if let Some(export) = &tracer.export {
+            export.lock().unwrap().exporter.flush_interval_ms = 60_000;
+        }
+        tracer.end_span(tracer.start_span("third"));
+        drop(tracer);
+        assert!(server.last_request().unwrap().2.contains("third"));
     }
 }

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v634 (2026-12-31) - V750: las trazas no salian de la memoria (0.2.717)
+
+`export_enabled` no mandaba nada a ningun sitio.
+
+### Que cambia
+
+- Van al recolector por OTLP/HTTP cuando hay bastantes o al pedirlo.
+- El grafo guarda solo las relaciones con la confianza pedida.
+
+### Lo que NO es
+
+El puerto por defecto pasa a 4318, que es el de OTLP sobre HTTP.
+
+**Verificacion:** 2 mutaciones (`spans_and_graph`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v633 (2026-12-31) - V749: los recuerdos que decian lo mismo se acumulaban (0.2.716)
 
 Y un trabajo repartido no tenia plazo ni notaba que una parte habia fallado.
