@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v490 (2026-12-31) - V606: el modelo que resumia una conversacion no veia lo que se quitaba (0.2.573)
+
+Al compactar, `compact_with_llm` le ensenaba los mensajes que **se quedan** y le pedia un
+resumen de los que se van.
+
+### Que cambia
+
+- Ve todos los que se quitan, en el orden en que se dijeron, de veinte en veinte, y cada
+  llamada recibe el resumen que lleva.
+- Si una falla, el resumen es el heuristico, y no uno de media conversacion.
+- `AiAssistant` usa su modelo para esto cuando `llm_enhanced` esta puesto. Antes lo ignoraba.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v489 (2026-12-31) - V605: MapReduce daba por bueno un resultado al que le faltaban trozos (0.2.572)
 
 Un trozo que ningun par devolvia desaparecia, y la suma salia con aspecto de completa. Y

@@ -5929,8 +5929,8 @@ let messages: Vec<CompactableMessage> = (0..30)
     .map(|i| CompactableMessage::new("user", &format!("Message {}", i)))
     .collect();
 
-// With LLM: the model rewrites the heuristic summary line. It is not shown the
-// messages that were removed.
+// With LLM: the model reads the messages that are removed, twenty per call, and
+// writes the summary. If a call fails, the summary is the heuristic one.
 let result = compactor.compact_with_llm(messages.clone(), Some(&MyLlm));
 
 // Without LLM: falls back to heuristic (counts + topics)

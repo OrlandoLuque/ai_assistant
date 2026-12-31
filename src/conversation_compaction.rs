@@ -111,15 +111,29 @@ impl ConversationCompactor {
 
     /// Compact a conversation
     pub fn compact(&self, messages: Vec<CompactableMessage>) -> CompactionResult {
+        self.split(messages).0
+    }
+
+    /// What stays, and the messages that go, in the order they were said.
+    fn split(
+        &self,
+        messages: Vec<CompactableMessage>,
+    ) -> (CompactionResult, Vec<CompactableMessage>) {
         if messages.len() <= self.config.target_messages {
-            return CompactionResult {
+            let untouched = CompactionResult {
                 messages,
                 summary: None,
                 removed_count: 0,
                 preserved_topics: Vec::new(),
                 preserved_entities: Vec::new(),
             };
+            return (untouched, Vec::new());
         }
+        let order: HashMap<String, usize> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
 
         let mut preserved = Vec::new();
         let mut removed = Vec::new();
@@ -183,6 +197,9 @@ impl ConversationCompactor {
             }
         }
 
+        // Those of the second pass come after the rest, whenever they were said.
+        removed.sort_by_key(|m| order.get(&m.id).copied());
+
         // Generate summary of removed messages
         let summary = self.generate_summary(&removed);
 
@@ -199,13 +216,14 @@ impl ConversationCompactor {
             .map(|(entity, _)| entity)
             .collect();
 
-        CompactionResult {
+        let result = CompactionResult {
             messages: preserved,
             summary: Some(summary),
             removed_count: removed.len(),
             preserved_topics,
             preserved_entities,
-        }
+        };
+        (result, removed)
     }
 
     fn has_unique_important_topic(
@@ -332,7 +350,8 @@ impl Default for CompactionConfigBuilder {
 impl ConversationCompactor {
     /// Build a prompt for LLM-based abstractive summarization of removed messages.
     ///
-    /// Returns None if LLM enhancement is disabled.
+    /// Returns None if LLM enhancement is disabled. With more than 20 messages it
+    /// says how many it leaves out; `compact_with_llm` never gives it more.
     pub fn build_summary_prompt(&self, removed: &[CompactableMessage]) -> Option<String> {
         if !self.config.llm_enhanced || removed.is_empty() {
             return None;
@@ -349,7 +368,7 @@ impl ConversationCompactor {
              Now summarize this:\n",
         );
 
-        for (i, msg) in removed.iter().enumerate().take(20) {
+        for (i, msg) in removed.iter().enumerate().take(SUMMARY_BATCH) {
             prompt.push_str(&format!(
                 "{}. [{}] {}\n",
                 i + 1,
@@ -358,8 +377,11 @@ impl ConversationCompactor {
             ));
         }
 
-        if removed.len() > 20 {
-            prompt.push_str(&format!("... and {} more messages.\n", removed.len() - 20));
+        if removed.len() > SUMMARY_BATCH {
+            prompt.push_str(&format!(
+                "... and {} more messages.\n",
+                removed.len() - SUMMARY_BATCH
+            ));
         }
 
         Some(prompt)
@@ -386,40 +408,52 @@ impl ConversationCompactor {
 
     /// Compact with optional LLM-enhanced summarization.
     ///
-    /// If `llm` is Some and config.llm_enhanced is true, uses LLM for abstractive
-    /// summary of removed messages. Otherwise falls back to heuristic summary.
+    /// If `llm` is Some and config.llm_enhanced is true, the model summarizes the
+    /// removed messages: it sees all of them, twenty per call, and each call after
+    /// the first also gets the summary so far. If any call fails, the summary is
+    /// the heuristic one, and not one of half the messages.
     pub fn compact_with_llm(
         &self,
         messages: Vec<CompactableMessage>,
         llm: Option<&dyn crate::llm_enhance::LlmEnhancer>,
     ) -> CompactionResult {
-        let mut result = self.compact(messages);
-
-        // If LLM available and enabled, replace heuristic summary with LLM summary
-        if let Some(enhancer) = llm {
-            if self.config.llm_enhanced && enhancer.is_available() {
-                // We need the removed messages to build prompt, but compact() doesn't
-                // return them. The summary field already has heuristic content.
-                // For LLM enhancement, we build a prompt from the heuristic summary.
-                if let Some(ref heuristic_summary) = result.summary {
-                    let prompt = format!(
-                        "Expand this conversation summary into a natural, informative paragraph \
-                         that preserves key context for future reference. Output JSON: {{\"summary\": \"...\"}}.\n\n\
-                         Input: {}",
-                        crate::llm_enhance::prompt_wrap(heuristic_summary)
-                    );
-                    if let Ok(response) = enhancer.generate(&prompt, 300) {
-                        if let Some(llm_summary) = Self::parse_summary_response(&response) {
-                            result.summary = Some(llm_summary);
-                        }
-                    }
-                }
+        let (mut result, removed) = self.split(messages);
+        if let Some(llm) = llm.filter(|llm| self.config.llm_enhanced && llm.is_available()) {
+            match self.summarize_with(llm, &removed) {
+                Ok(Some(summary)) => result.summary = Some(summary),
+                Ok(None) => {}
+                Err(e) => log::warn!("the model did not summarize the removed messages: {e}"),
             }
         }
-
         result
     }
+
+    fn summarize_with(
+        &self,
+        llm: &dyn crate::llm_enhance::LlmEnhancer,
+        removed: &[CompactableMessage],
+    ) -> Result<Option<String>, String> {
+        let mut summary: Option<String> = None;
+        for batch in removed.chunks(SUMMARY_BATCH) {
+            let Some(mut prompt) = self.build_summary_prompt(batch) else {
+                return Ok(None);
+            };
+            if let Some(so_far) = &summary {
+                prompt.push_str(&format!(
+                    "\nThey come after this, which goes in the same summary: {}\n",
+                    crate::llm_enhance::prompt_wrap(so_far)
+                ));
+            }
+            let answer = llm.generate(&prompt, 300)?;
+            let read = Self::parse_summary_response(&answer).filter(|s| !s.trim().is_empty());
+            summary = Some(read.ok_or("its answer has no summary")?);
+        }
+        Ok(summary)
+    }
 }
+
+/// How many removed messages a model is shown in one call.
+const SUMMARY_BATCH: usize = 20;
 
 #[cfg(test)]
 mod tests {
@@ -745,6 +779,59 @@ mod tests {
             "Expected LLM summary, got: {}",
             summary
         );
+    }
+
+    /// Keeps what it is asked, and answers "summary 1", "summary 2"...
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    impl crate::llm_enhance::LlmEnhancer for Recording {
+        fn generate(&self, prompt: &str, _max_tokens: usize) -> Result<String, String> {
+            let mut asked = self.0.lock().unwrap();
+            asked.push(prompt.to_string());
+            Ok(format!("{{\"summary\": \"summary {}\"}}", asked.len()))
+        }
+        fn model_name(&self) -> &str {
+            "recording"
+        }
+    }
+
+    #[test]
+    fn the_model_sees_every_message_that_is_removed_and_in_order() {
+        let config = CompactionConfig {
+            llm_enhanced: true,
+            ..Default::default()
+        };
+        let llm = Recording(std::sync::Mutex::new(Vec::new()));
+        let messages: Vec<_> = (0..70)
+            .map(|i| {
+                let mut said = CompactableMessage::new("user", &format!("<fact {i}>"));
+                // The important ones that do not fit go after the rest.
+                said.importance = if i < 30 { 0.9 } else { 0.1 };
+                said
+            })
+            .collect();
+        let result = ConversationCompactor::new(config).compact_with_llm(messages, Some(&llm));
+        let kept: Vec<&str> = result.messages.iter().map(|m| m.content.as_str()).collect();
+        let asked = llm.0.lock().unwrap().join("\n");
+        let mut last = 0;
+        for i in 0..70 {
+            let fact = format!("<fact {i}>");
+            match asked.find(&fact) {
+                Some(at) => {
+                    assert!(
+                        !kept.contains(&fact.as_str()),
+                        "{fact} stays: nothing to sum up"
+                    );
+                    assert!(at > last, "{fact} is out of order");
+                    last = at;
+                }
+                None => assert!(kept.contains(&fact.as_str()), "{fact} is lost"),
+            }
+        }
+        assert_eq!(result.removed_count, 50);
+        assert_eq!(llm.0.lock().unwrap().len(), 3, "50 messages, 20 at a time");
+        assert!(llm.0.lock().unwrap()[2].contains("summary 2"));
+        assert_eq!(result.summary.as_deref(), Some("summary 3"));
     }
 
     #[test]

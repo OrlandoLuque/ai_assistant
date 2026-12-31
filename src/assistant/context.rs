@@ -433,6 +433,8 @@ impl AiAssistant {
     /// Converts conversation messages to compactable form, runs the compactor,
     /// and replaces the conversation with the compacted result. A summary of
     /// removed messages is inserted as a system message after the first message.
+    /// With `llm_enhanced` in the configuration the summary is written by the model
+    /// in use, which is one call for every twenty messages removed.
     ///
     /// Returns the `CompactionResult` with details about what was removed.
     pub fn compact_conversation(&mut self) -> CompactionResult {
@@ -444,7 +446,17 @@ impl AiAssistant {
             .map(|m| CompactableMessage::new(&m.role, &m.content))
             .collect();
 
-        let result = compactor.compact(compactable);
+        // The model of this conversation, only if the configuration asks for it.
+        let model = self
+            .compaction_config
+            .llm_enhanced
+            .then(|| crate::self_enhancer::SelfChatEnhancer::new(self.config.clone()));
+        let result = compactor.compact_with_llm(
+            compactable,
+            model
+                .as_ref()
+                .map(|m| m as &dyn crate::llm_enhance::LlmEnhancer),
+        );
 
         // Replace conversation with compacted messages
         self.conversation = result

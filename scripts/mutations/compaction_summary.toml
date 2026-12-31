@@ -1,0 +1,24 @@
+# El modelo ve lo que se quita.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/compaction_summary.toml
+
+features = "full"
+filter = "conversation_compaction"
+
+[[mutation]]
+id = "M1"
+file = "src/conversation_compaction.rs"
+filter = "conversation_compaction"
+invariant = "en el orden en que se dijo"
+before = '''        removed.sort_by_key(|m| order.get(&m.id).copied());'''
+after = '''        let _ = &order;'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/conversation_compaction.rs"
+filter = "conversation_compaction"
+invariant = "todos, y no solo los veinte primeros"
+before = '''        for batch in removed.chunks(SUMMARY_BATCH) {'''
+after = '''        for batch in removed.chunks(SUMMARY_BATCH).take(1) {'''
+occurrences = 1

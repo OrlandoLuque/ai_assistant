@@ -13358,8 +13358,8 @@ let messages: Vec<CompactableMessage> = (0..30)
     .map(|i| CompactableMessage::new("user", &format!("Message {}", i)))
     .collect();
 
-// With LLM: the model rewrites the heuristic summary line. It is not shown the
-// messages that were removed.
+// With LLM: the model reads the messages that are removed, twenty per call, and
+// writes the summary. If a call fails, the summary is the heuristic one.
 let result = compactor.compact_with_llm(messages.clone(), Some(&MyLlm));
 
 // Without LLM: falls back to heuristic (counts + topics)
@@ -13375,7 +13375,7 @@ assert_eq!(result.summary.as_deref(), Some("Test summary"));
 
 | Module | Method | What it does with LLM |
 |--------|--------|-----------------------|
-| Conversation Compaction | `compact_with_llm()` | The model rewrites the heuristic summary line as a paragraph (it is not shown the removed messages) |
+| Conversation Compaction | `compact_with_llm()` | The model reads the removed messages, twenty per call, and summarizes them |
 | Entity Extraction | `extract_entities_with_llm()` | NER: person, org, location, date, concept |
 | Intent Classification | `classify_with_llm()` | Semantic intent + confidence |
 | Query Expansion | `expand_with_llm_enhancer()` | LLM paraphrasing for RAG queries |
