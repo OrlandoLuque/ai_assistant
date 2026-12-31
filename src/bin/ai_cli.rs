@@ -5888,7 +5888,7 @@ fn cmd_recipes_share(args: &[String]) -> ExitCode {
 
 #[cfg(feature = "advanced-memory")]
 fn cmd_procedures(args: &[String]) -> ExitCode {
-    const USAGE: &str = "Usage: ai_cli procedures <list|show|restore|archive|proposals|propose|accept|reject> --file <store.json> [options]
+    const USAGE: &str = "Usage: ai_cli procedures <list|show|restore|archive|proposals|propose|accept|reject|rate> --file <store.json> [options]
 
   list [--model M]                       every procedure and where it stands
   show <id>                              steps, versions, proposals and history
@@ -5898,6 +5898,7 @@ fn cmd_procedures(args: &[String]) -> ExitCode {
   propose <id> --step S [--step S ...] --rationale R [--by WHO]
   accept <proposal-id>                   its steps become the next version
   reject <proposal-id> --reason R
+  rate <run-id> --score S                how an agent's run went, from 0 to 1
 
 The store is the JSON file the library saves (`save_procedures`). Its history is
 the `.history.jsonl` beside it. Commands that change something save the file.";
@@ -5993,6 +5994,17 @@ the `.history.jsonl` beside it. Commands that change something save the file.";
                 .map(|()| Some(format!("{pid} rejected")))
                 .map_err(|e| e.to_string())
         }
+        "rate" => {
+            let run = need("<run-id>").map_err(|_| String::new())?;
+            let score = flag("--score").map_err(|_| String::new())?;
+            let score: f64 = score
+                .parse()
+                .map_err(|_| format!("--score is a number from 0 to 1, not '{score}'"))?;
+            store
+                .rate_run(&run, score)
+                .map(|effects| Some(format!("{run}: counted for {} procedure(s)", effects.len())))
+                .map_err(|e| e.to_string())
+        }
         other => Err(format!(
             "unknown procedures subcommand '{other}'\n\n{USAGE}"
         )),
@@ -6021,8 +6033,9 @@ the `.history.jsonl` beside it. Commands that change something save the file.";
 /// The first argument that is neither a flag nor the value of one.
 #[cfg(feature = "advanced-memory")]
 fn procedures_positional(args: &[String]) -> Option<String> {
-    const WITH_VALUE: [&str; 6] = [
+    const WITH_VALUE: [&str; 7] = [
         "--file",
+        "--score",
         "--model",
         "--reason",
         "--step",
@@ -6196,6 +6209,10 @@ fn procedures_show(
                     HistoryEvent::Ignored { reason, score, .. } => {
                         format!("ignored {score:.2}: {reason}")
                     }
+                    HistoryEvent::Used { task, fit } => {
+                        format!("used by an agent, fits {:.0} %: {task}", fit * 100.0)
+                    }
+                    HistoryEvent::Unproven { reason } => format!("not counted: {reason}"),
                     HistoryEvent::Archived { reason, .. } => format!("ARCHIVED: {reason}"),
                     HistoryEvent::Restored { reason } => format!("RESTORED: {reason}"),
                     HistoryEvent::Trial { reason } => format!("ON TRIAL: {reason}"),
@@ -6229,7 +6246,13 @@ fn procedures_show(
                 } else {
                     e.model.as_str()
                 };
-                println!("  {}  {:<24} {what}", e.at.format("%Y-%m-%d %H:%M"), about);
+                let run = e.run.as_ref().map(|run| format!(" [run {run}]"));
+                println!(
+                    "  {}  {:<24} {what}{}",
+                    e.at.format("%Y-%m-%d %H:%M"),
+                    about,
+                    run.unwrap_or_default()
+                );
             }
             if unreadable > 0 {
                 println!("  ({unreadable} line(s) of the file could not be read)");

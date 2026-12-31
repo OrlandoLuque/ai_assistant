@@ -128,6 +128,10 @@ fn describe(event: &HistoryEvent) -> String {
             context,
         } => format!("outcome {score:.2} x{weight:.2} ({source:?}) {context}"),
         HistoryEvent::Ignored { reason, score, .. } => format!("ignored {score:.2}: {reason}"),
+        HistoryEvent::Used { task, fit } => {
+            format!("used by an agent, fits {:.0} %: {task}", fit * 100.0)
+        }
+        HistoryEvent::Unproven { reason } => format!("not counted: {reason}"),
         HistoryEvent::Archived { reason, .. } => format!("ARCHIVED: {reason}"),
         HistoryEvent::Restored { reason } => format!("RESTORED: {reason}"),
         HistoryEvent::Trial { reason } => format!("ON TRIAL: {reason}"),

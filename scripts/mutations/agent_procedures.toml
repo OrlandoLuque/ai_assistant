@@ -1,0 +1,113 @@
+# El agente aprende de un procedimiento solo cuando algo demuestra como salio la tarea.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_procedures.toml
+
+features = "full"
+filter = "agent_procedures"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_procedures.rs"
+invariant = "se busca con la tarea y no con el ultimo mensaje"
+before = '''        let task = if task.is_empty() { query } else { task };'''
+after = '''        let task = if query.is_empty() { task } else { query };'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_procedures.rs"
+invariant = "quien no los tuvo en el prompt no los puntua"
+before = '''let used: &[Procedure] = if seen { &offer.used } else { &[] };'''
+after = '''let used: &[Procedure] = &offer.used;'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/agent_procedures.rs"
+invariant = "cancelar no es fallar"
+before = '''why == "Cancelled" || why == "User cancelled"'''
+after = '''why == "User cancelled"'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/agent_procedures.rs"
+invariant = "un fallo duro pesa menos"
+before = '''                let weight = HARD_FAILURE_WEIGHT;'''
+after = '''                let weight = 1.0;'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/agent_procedures.rs"
+invariant = "el verificador va antes que el error"
+before = '''        if let Some(verifier) = &self.verifier {'''
+after = '''        if let (Some(verifier), Option::None) = (&self.verifier, error) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/agent_procedures.rs"
+invariant = "lo que nada demuestra queda escrito"
+before = '''                store.log_unproven(run, why);
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/agent_procedures.rs"
+invariant = "un juez sin auditoria no entra"
+before = '''        if audit.is_trustworthy() {'''
+after = '''        if audit.cases > 0 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/agent_procedures.rs"
+invariant = "cero pruebas no demuestran nada"
+before = '''(true, 0) => Err("no test was run".to_string()),'''
+after = '''(true, 0) => Ok(Verdict::new(true, "")),'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/agent_procedures.rs"
+invariant = "el fichero que ya estaba no demuestra nada"
+before = '''            (before, now) if before == now => {'''
+after = '''            (before, now) if false && before == now => {'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/agent_procedures.rs"
+invariant = "una nota fuera de rango no es una nota"
+before = '''if (0.0..=1.0).contains(&score) =>'''
+after = '''if score >= 0.0 =>'''
+occurrences = 1
+
+[[mutation]]
+id = "M11"
+file = "src/advanced_memory/procedure_learning.rs"
+invariant = "cada fuente cuenta una vez por ejecucion"
+before = '''        if entries.iter().any(counted) {'''
+after = '''        if false && entries.iter().any(counted) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M12"
+file = "src/advanced_memory/procedure_learning.rs"
+invariant = "una ejecucion desconocida es un error"
+before = '''        if !known {
+'''
+after = '''        if false && !known {
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M13"
+file = "src/autonomous_loop.rs"
+invariant = "quien no dice nada no deja rastro"
+before = '''said.filter(|text| !text.trim().is_empty()).collect()'''
+after = '''said.collect()'''
+occurrences = 1

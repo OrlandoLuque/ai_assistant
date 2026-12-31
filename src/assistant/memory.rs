@@ -934,47 +934,8 @@ impl AiAssistant {
             }
             None => return String::new(),
         };
-        if matches.is_empty() {
-            return String::new();
-        }
-
-        let mut result = String::from(
-            "--- WORKFLOW GUIDELINES ---\n\
-             The following workflow procedures are relevant. Follow these steps where applicable.\n",
-        );
-
-        let mut token_count = crate::context::estimate_tokens(&result);
-        let mut used_ids = Vec::new();
-
-        for proc in &matches {
-            // Format this procedure
-            // The confidence for the model that will read it, not the
-            // average over every model (V541).
-            let mut section = format!(
-                "\n## {} (confidence: {:.0}%)\n",
-                proc.name,
-                proc.standing(Some(&model)).mean * 100.0
-            );
-            for (i, step) in proc.steps.iter().enumerate() {
-                section.push_str(&format!("{}. {}\n", i + 1, step));
-            }
-
-            let section_tokens = crate::context::estimate_tokens(&section);
-            if token_count + section_tokens > max_tokens {
-                break;
-            }
-
-            result.push_str(&section);
-            token_count += section_tokens;
-            used_ids.push(proc.id.clone());
-        }
-
-        if used_ids.is_empty() {
-            return String::new();
-        }
-
-        result.push_str("--- END WORKFLOW GUIDELINES ---");
-        self.procedural.active_ids = used_ids;
-        result
+        let (block, used) = crate::advanced_memory::guidelines(&matches, &model, max_tokens);
+        self.procedural.active_ids = used;
+        block
     }
 }

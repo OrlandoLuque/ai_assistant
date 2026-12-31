@@ -127,7 +127,18 @@ pub enum OutcomeSource {
     /// [`JUDGE_WEIGHT`] of an observation, and only after the judge passed
     /// [`audit_judge`] should it be trusted at all.
     Judge,
+    /// Something checked the result of an agent's task: a command, the tests,
+    /// a file, a schema. Weighs a whole observation.
+    Verifier,
+    /// An agent's task ended in an error or out of iterations, with nothing
+    /// that checked it. Only ever a failure, at [`HARD_FAILURE_WEIGHT`].
+    HardFailure,
 }
+
+/// How many observations a task that ended in an error counts as, against 1.0
+/// for one that was checked: a run can fail for reasons that have nothing to do
+/// with the procedure it was offered.
+pub const HARD_FAILURE_WEIGHT: f64 = 0.3;
 
 /// How many observations a judge's score counts as, against 1.0 for a
 /// person (V542). A model reading an answer is a weaker witness than the
@@ -152,6 +163,8 @@ pub struct ProcedureFeedback {
     pub weight: f64,
     /// An excerpt of what happened, for whoever reviews the history.
     pub context: String,
+    /// The agent's run it is about (`ProceduralStore::record_run`).
+    pub run: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
@@ -166,6 +179,7 @@ impl ProcedureFeedback {
             source: OutcomeSource::Explicit,
             weight: 1.0,
             context: String::new(),
+            run: None,
             timestamp: chrono::Utc::now(),
         }
     }
@@ -179,6 +193,7 @@ with_setters!(ProcedureFeedback {
     with_source -> source: OutcomeSource,
     with_weight -> weight: f64,
     with_context -> context: String,
+    with_run -> run: Option<String>,
 });
 
 /// Outcomes of one procedure with one model, as weighted counts. A partial
@@ -444,6 +459,9 @@ pub struct HistoryEntry {
     pub at: chrono::DateTime<chrono::Utc>,
     pub procedure_id: String,
     pub model: String,
+    /// The agent's run it is about, when it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
     pub event: HistoryEvent,
 }
 
@@ -467,6 +485,12 @@ pub enum HistoryEvent {
         source: OutcomeSource,
         context: String,
     },
+    /// An agent had it in its prompt for `task`, which it fits by `fit`, from
+    /// 0.0 to 1.0. Its outcome, if there is one, is another entry of the same
+    /// run.
+    Used { task: String, fit: f64 },
+    /// Nothing proved how that run went, so it counts for nothing.
+    Unproven { reason: String },
     /// No longer offered for this model.
     Archived {
         reason: String,
@@ -610,6 +634,7 @@ impl ProceduralStore {
                 at: feedback.timestamp,
                 procedure_id: feedback.procedure_id,
                 model,
+                run: feedback.run.clone(),
                 event: HistoryEvent::Ignored {
                     reason: "learning is frozen".to_string(),
                     score,
@@ -669,6 +694,7 @@ impl ProceduralStore {
             at: feedback.timestamp,
             procedure_id: feedback.procedure_id.clone(),
             model: model.clone(),
+            run: feedback.run.clone(),
             event: HistoryEvent::Outcome {
                 score,
                 weight: feedback.weight,
@@ -681,6 +707,7 @@ impl ProceduralStore {
                 at: feedback.timestamp,
                 procedure_id: feedback.procedure_id.clone(),
                 model: model.clone(),
+                run: feedback.run.clone(),
                 event: HistoryEvent::TrialPassed {
                     mean: now_standing.mean,
                     upper: now_standing.upper,
@@ -692,6 +719,7 @@ impl ProceduralStore {
                 at: feedback.timestamp,
                 procedure_id: feedback.procedure_id,
                 model,
+                run: feedback.run.clone(),
                 event: HistoryEvent::Archived {
                     reason,
                     mean: now_standing.mean,
@@ -729,6 +757,7 @@ impl ProceduralStore {
             at: now,
             procedure_id: id.to_string(),
             model: model.to_string(),
+            run: None,
             event: HistoryEvent::Restored {
                 reason: reason.to_string(),
             },
@@ -760,6 +789,7 @@ impl ProceduralStore {
             at: now,
             procedure_id: id.to_string(),
             model: model.to_string(),
+            run: None,
             event: HistoryEvent::Archived {
                 reason: reason.to_string(),
                 mean: st.mean,
@@ -823,6 +853,7 @@ impl ProceduralStore {
                 at: now,
                 procedure_id: id.clone(),
                 model: model.clone(),
+                run: None,
                 event: HistoryEvent::Trial {
                     reason: format!("archived {age} days ago"),
                 },
@@ -878,6 +909,7 @@ impl ProceduralStore {
             at: now,
             procedure_id: id.to_string(),
             model: by.to_string(),
+            run: None,
             event: HistoryEvent::Proposed {
                 proposal_id: proposal_id.clone(),
                 rationale: rationale.to_string(),
@@ -991,6 +1023,7 @@ impl ProceduralStore {
             at: now,
             procedure_id: id,
             model: ALL_MODELS.to_string(),
+            run: None,
             event: HistoryEvent::ProposalAccepted {
                 proposal_id: proposal_id.to_string(),
                 version: version + 1,
@@ -1021,6 +1054,7 @@ impl ProceduralStore {
             at: now,
             procedure_id: id,
             model: ALL_MODELS.to_string(),
+            run: None,
             event: HistoryEvent::ProposalRejected {
                 proposal_id: proposal_id.to_string(),
                 reason: reason.to_string(),
@@ -1045,6 +1079,113 @@ impl ProceduralStore {
             }
         }
         Ok((entries, unreadable))
+    }
+
+    /// Write down that an agent's run had these procedures in its prompt, each
+    /// with how well it fit `task`. This is what makes the run ratable by its
+    /// identifier, now or in another process if the store has a history file.
+    pub(crate) fn log_run(&mut self, run: &str, model: &str, task: &str, used: &[(String, f64)]) {
+        let task: String = task.chars().take(200).collect();
+        for (id, fit) in used {
+            self.log(HistoryEntry {
+                at: chrono::Utc::now(),
+                procedure_id: id.clone(),
+                model: model.to_string(),
+                run: Some(run.to_string()),
+                event: HistoryEvent::Used {
+                    task: task.clone(),
+                    fit: *fit,
+                },
+            });
+        }
+    }
+
+    /// Write down that nothing proved how `run` went.
+    pub(crate) fn log_unproven(&mut self, run: &str, reason: &str) {
+        for used in self.run_history(run) {
+            if matches!(used.event, HistoryEvent::Used { .. }) {
+                self.log(HistoryEntry {
+                    at: chrono::Utc::now(),
+                    event: HistoryEvent::Unproven {
+                        reason: reason.to_string(),
+                    },
+                    ..used
+                });
+            }
+        }
+    }
+
+    /// Everything written down about an agent's run, oldest first: from the
+    /// history file when there is one, and otherwise from what is in memory.
+    pub fn run_history(&self, run: &str) -> Vec<HistoryEntry> {
+        let about = |entry: &HistoryEntry| entry.run.as_deref() == Some(run);
+        let file = self.history_file().map(Self::read_history_file);
+        if let Some(Ok((entries, _))) = file {
+            return entries.into_iter().filter(about).collect();
+        }
+        let kept = self.learning.history.values().flatten();
+        let mut entries: Vec<_> = kept.filter(|e| about(e)).cloned().collect();
+        entries.sort_by_key(|entry| entry.at);
+        entries
+    }
+
+    /// Say how a finished run of an agent went, from 0.0 to 1.0: what a person
+    /// does with the identifier that
+    /// [`ProcedureKnowledgeProvider::run`](crate::agent_procedures::ProcedureKnowledgeProvider::run)
+    /// returned. Every procedure of that run gets the score for the model that
+    /// ran it, weighed by how well it fit the task.
+    ///
+    /// An error for a run this store knows nothing of, and for one that a person
+    /// already rated.
+    pub fn rate_run(&mut self, run: &str, score: f64) -> Result<Vec<RecordEffect>, AiError> {
+        self.record_run(run, score, OutcomeSource::Explicit, 1.0, "")
+    }
+
+    /// [`rate_run`](Self::rate_run) from any source, which counts once per run.
+    pub(crate) fn record_run(
+        &mut self,
+        run: &str,
+        score: f64,
+        source: OutcomeSource,
+        weight: f64,
+        detail: &str,
+    ) -> Result<Vec<RecordEffect>, AiError> {
+        let entries = self.run_history(run);
+        let counted = |entry: &HistoryEntry| matches!(&entry.event, HistoryEvent::Outcome { source: s, .. } if *s == source);
+        if entries.iter().any(counted) {
+            return Err(invalid("that run was already rated by this source"));
+        }
+        let mut effects = Vec::new();
+        let mut known = false;
+        for entry in entries {
+            let HistoryEvent::Used { task, fit } = entry.event else {
+                continue;
+            };
+            known = true;
+            // One that was removed since, or did not fit at all, has no credit.
+            if fit <= 0.0 || self.get(&entry.procedure_id).is_none() {
+                continue;
+            }
+            let context = if detail.is_empty() {
+                task
+            } else {
+                format!("{task} --- {detail}")
+            };
+            effects.push(
+                self.record(
+                    ProcedureFeedback::new(entry.procedure_id, FeedbackOutcome::Partial { score })
+                        .with_model(entry.model)
+                        .with_source(source)
+                        .with_weight(weight * fit)
+                        .with_context(context)
+                        .with_run(Some(run.to_string())),
+                )?,
+            );
+        }
+        if !known {
+            return Err(invalid("the history has no run with that identifier"));
+        }
+        Ok(effects)
     }
 
     fn procedure_mut(&mut self, id: &str) -> Result<&mut Procedure, AiError> {
@@ -1229,6 +1370,45 @@ impl ProceduralStore {
         }
         ring.push_back(entry);
     }
+}
+
+/// The `--- WORKFLOW GUIDELINES ---` block of a prompt with as many of
+/// `procedures` as fit in `max_tokens`, and the identifiers of those that did.
+/// Empty when none does. The confidence shown is the one for `model`, which is
+/// who will read it, and not the average over every model (V541).
+pub(crate) fn guidelines(
+    procedures: &[Procedure],
+    model: &str,
+    max_tokens: usize,
+) -> (String, Vec<String>) {
+    let mut block = String::from(
+        "--- WORKFLOW GUIDELINES ---\n\
+         The following workflow procedures are relevant. Follow these steps where applicable.\n",
+    );
+    let mut tokens = crate::context::estimate_tokens(&block);
+    let mut used = Vec::new();
+    for procedure in procedures {
+        let mut section = format!(
+            "\n## {} (confidence: {:.0}%)\n",
+            procedure.name,
+            procedure.standing(Some(model)).mean * 100.0
+        );
+        for (i, step) in procedure.steps.iter().enumerate() {
+            section.push_str(&format!("{}. {}\n", i + 1, step));
+        }
+        let more = crate::context::estimate_tokens(&section);
+        if tokens + more > max_tokens {
+            break;
+        }
+        block.push_str(&section);
+        tokens += more;
+        used.push(procedure.id.clone());
+    }
+    if used.is_empty() {
+        return Default::default();
+    }
+    block.push_str("--- END WORKFLOW GUIDELINES ---");
+    (block, used)
 }
 
 /// The prompt that asks a judge how well `answer` served `question`, given

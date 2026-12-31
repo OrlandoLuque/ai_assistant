@@ -1155,7 +1155,8 @@ pub use user_interaction::{
 pub use autonomous_loop::{
     AgentControl, AgentGenerator, AgentResult as AutonomousAgentResult,
     AgentState as AutonomousAgentState, AutonomousAgent, AutonomousAgentBuilder,
-    AutonomousAgentConfig, InterAgentMessage, IterationOutcome, KnowledgeProvider, SamplingParams,
+    AutonomousAgentConfig, ChainedKnowledgeProvider, InterAgentMessage, IterationOutcome,
+    KnowledgeProvider, SamplingParams,
 };
 
 // Aliased: the crate root already exports an unrelated `Suggestion` from the
@@ -2773,6 +2774,15 @@ pub use advanced_memory::{
     Procedure, ProcedureCategory, ProcedureExport, ProcedureFeedback, ProcedureImportOptions,
     ProcedureImportResult, ProcedureStatistics, RecordEffect, SemanticFact, SharedProceduralStore,
     Standing, TemporalEdge, TemporalEdgeType, TemporalGraph, TemporalQuery, TemporalQueryType,
+};
+
+#[cfg(all(feature = "advanced-memory", feature = "autonomous"))]
+pub mod agent_procedures;
+
+#[cfg(all(feature = "advanced-memory", feature = "autonomous"))]
+pub use agent_procedures::{
+    AuditedJudge, CargoTestVerifier, CommandVerifier, FileVerifier, JsonVerifier,
+    ProcedureKnowledgeProvider, RunEvidence, TaskGrading, TaskRun, TaskVerifier, Verdict,
 };
 
 #[cfg(feature = "advanced-memory")]

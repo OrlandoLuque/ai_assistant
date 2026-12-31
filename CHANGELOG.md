@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v545 (2026-12-31) - V661: el agente autonomo no aprendia nada de como le salian las tareas (0.2.628)
+
+Los procedimientos existian y ninguna ejecucion autonoma los consultaba.
+
+### Que cambia
+
+- `ProcedureKnowledgeProvider` se los ensena, y `ChainedKnowledgeProvider` los junta con otras fuentes.
+- Puntua, por este orden: el verificador de la tarea, entero; un fallo duro, solo en contra y a medias; un juez que haya pasado `audit_judge`, a medias; y si no hay con que, no puntua y queda escrito. Una persona puede puntuar despues con `ai_cli procedures rate`. Una vez por tarea.
+
+### Lo que NO es
+
+No se ha medido si con ellos hace mas tareas.
+
+**Verificacion:** 13 mutaciones (`agent_procedures`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v544 (2026-12-31) - V660: clonar una voz devolvia una voz que no se habia guardado (0.2.627)
 
 XTTS hablaba con un servidor que no admite muestras, y de ElevenLabs salian fechas y duraciones inventadas.

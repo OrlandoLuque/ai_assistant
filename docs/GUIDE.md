@@ -11932,6 +11932,68 @@ model's, and a procedure silenced by one failure is offered again.
 - **Auditing it**: `ai_cli procedures` reads a saved store and the history
   beside it, and `ai_procedures_gui` shows the same, read-only.
 
+### Procedures in the autonomous agent (V661)
+`ProcedureKnowledgeProvider` puts in the agent's prompt the procedures that apply
+to its **task**. Running the task through it is what lets them learn, because it
+is how it finds out how the task ended:
+
+```rust
+use std::sync::Arc;
+
+use ai_assistant::{
+    AutonomousAgent, CommandVerifier, LoopMessage, Procedure, ProcedureKnowledgeProvider,
+    RunEvidence, SamplingParams, SharedProceduralStore, TaskGrading,
+};
+
+let store = SharedProceduralStore::with_capacity(50);
+store.lock().add(Procedure {
+    id: "release".to_string(),
+    name: "Release".to_string(),
+    condition: "publish release version".to_string(),
+    steps: vec!["Run the tests".to_string(), "Write the changelog".to_string()],
+    ..Default::default()
+});
+
+// Stand-in for your model: here goes the call to it
+let model = Arc::new(|_: &[LoopMessage], _: &SamplingParams| "Published.".to_string());
+let procedures = Arc::new(ProcedureKnowledgeProvider::new(store.clone(), "my-server/my-model"));
+let mut agent = AutonomousAgent::builder("releaser", model)
+    .with_knowledge_provider(procedures.clone())
+    .build();
+
+// What proves that it went well: here, that a command does
+let check = CommandVerifier::new("git", ["--version"]);
+let grading = TaskGrading::new().with_verifier(check);
+let run = procedures.run(&mut agent, "Publish the release of version 2", &grading);
+assert_eq!(run.procedures, ["release"]);
+assert!(matches!(run.evidence, RunEvidence::Verifier { score, .. } if score == 1.0));
+
+// And a person can say how it went, once, with the identifier of the run
+store.lock().rate_run(&run.id, 0.5)?;
+```
+
+The first of these that has something to say is the one that counts, once per
+task and not per iteration, weighed by how well each procedure fits the task:
+
+| what proves it | counts as |
+|---|---|
+| a verifier of the task | a whole observation |
+| the run ended in an error or out of iterations, a limit or its budget | a failure, 0.3 of an observation (`HARD_FAILURE_WEIGHT`) |
+| a judge model, which an `AuditedJudge` only is after passing `audit_judge` | 0.7 of an observation |
+| nothing: no verifier, or it could not tell; a run somebody cancelled | nothing, and the history says why |
+
+A person's rating (`rate_run`, or `ai_cli procedures rate <run-id> --score 0.8`) is
+counted besides, whenever it comes.
+
+- **`CommandVerifier`**: a program that exits with 0. **`CargoTestVerifier`**: the
+  tests of a crate, and zero tests run prove nothing. **`FileVerifier`**: a file that
+  was not there when the verifier was made, or has changed since. **`JsonVerifier`**:
+  an answer that fits a `JsonSchema`. For the rest, implement `TaskVerifier`; its
+  `Err` means «I cannot tell», which is not a failure.
+- **An agent run without `run`** has the procedures in its prompt and teaches nothing.
+- **`ChainedKnowledgeProvider`** joins several providers, because an agent takes one.
+- **Not measured**: whether having procedures makes an agent do more tasks.
+
 ```bash
 ai_cli procedures list --file procedures.json
 ai_cli procedures show deploy --file procedures.json

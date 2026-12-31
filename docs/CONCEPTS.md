@@ -4076,6 +4076,8 @@ Procedural memory is the AI equivalent of "muscle memory" — learned routines t
 
 **Why this matters:** Instead of repeating instructions every time ("always run tests before committing", "use the review checklist"), the user teaches the assistant once. The assistant internalizes the workflow and applies it whenever relevant context appears. Over time, the outcomes archive procedures that don't work for a model and reinforce those that do — a self-improving behavioral loop that keeps its evidence.
 
+**In the autonomous agent** nobody reads each answer, so the outcome has to come from something that proves it: `ProcedureKnowledgeProvider::run` counts the first of a verifier of the task (a command, the tests, a file, a schema), a run that ended in an error (only as a failure, and at a third of the weight) and an audited judge. When there is none, the run counts for nothing and the history says so. A person can rate a finished run by its identifier.
+
 ## 189. Unified SQLite Persistence: One Database, Versioned Schema
 
 Rather than scattering data across JSON files, gzipped snapshots, and ad-hoc formats, `UnifiedDb` consolidates session storage and memory snapshots into a single WAL-mode SQLite database with proper schema versioning.

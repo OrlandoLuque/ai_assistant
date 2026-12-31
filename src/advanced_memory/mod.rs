@@ -34,6 +34,7 @@ pub use helpers::*;
 pub use manager::*;
 pub use persistence::*;
 pub use procedural::*;
+pub(crate) use procedure_learning::guidelines;
 pub use procedure_learning::*;
 pub use scheduler::*;
 pub use search::*;

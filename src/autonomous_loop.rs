@@ -50,6 +50,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Several sources of knowledge as one, because an agent takes a single
+/// [`KnowledgeProvider`]: what each has to say, in order, with a blank line in
+/// between. One with nothing to say leaves no trace.
+pub struct ChainedKnowledgeProvider {
+    providers: Vec<Arc<dyn KnowledgeProvider>>,
+    name: String,
+}
+
+impl ChainedKnowledgeProvider {
+    /// The providers, in the order in which they will speak.
+    pub fn new(providers: Vec<Arc<dyn KnowledgeProvider>>) -> Self {
+        let names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
+        let name = names.join(" + ");
+        Self { providers, name }
+    }
+
+    fn joined(&self, ask: impl Fn(&dyn KnowledgeProvider) -> String) -> String {
+        let said = self.providers.iter().map(|p| ask(p.as_ref()));
+        let said: Vec<String> = said.filter(|text| !text.trim().is_empty()).collect();
+        said.join("\n\n")
+    }
+}
+
+impl KnowledgeProvider for ChainedKnowledgeProvider {
+    fn enrich(&self, query: &str) -> String {
+        self.joined(|provider| provider.enrich(query))
+    }
+
+    fn enrich_for_task(&self, task: &str, query: &str) -> String {
+        self.joined(|provider| provider.enrich_for_task(task, query))
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 // ============================================================================
 // AgentState
 // ============================================================================
