@@ -719,6 +719,8 @@ The OpenAI-compatible and Ollama routes keep nothing between requests: the conve
 
 When enrichment is enabled via `ServerConfig.enrichment`, both OpenAI-compatible endpoints apply a full processing pipeline (the guardrails and the budget hold in `/chat`, `/chat/stream`, `/ws` and the Ollama endpoints too):
 
+The input guards look at everything the client sends for the model to read except the system text, which is taken as the program's own instructions: if your clients write it, do not let it through. A conversation with a message that they refuse is refused while the message is in it.
+
 ### Pipeline Flow
 
 ```

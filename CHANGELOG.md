@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v582 (2026-12-31) - V698: lo que el filtro del servidor rechazaba pasaba en un mensaje anterior (0.2.665)
+
+Solo miraba la ultima pregunta.
+
+### Que cambia
+
+- Mira tambien los mensajes anteriores y `knowledge_context`, en los dos servidores.
+- `GuardrailPipeline::check_context` lee sin contar peticiones ni medir.
+
+### Lo que NO es
+
+El texto de sistema no se mira: es del programa, y si lo escriben los clientes no hay que dejarlo pasar.
+
+**Verificacion:** 3 mutaciones (`guards_read_it_all`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v581 (2026-12-31) - V697: la copia de un valor que caduca no caducaba nunca (0.2.664)
 
 El mensaje que la llevaba a otro nodo no decia cuanto le quedaba, y lo que se guardaba para un nodo caido se le daba despues con la version 1, que pierde contra cualquiera.

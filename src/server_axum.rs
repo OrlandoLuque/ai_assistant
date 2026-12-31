@@ -1086,7 +1086,11 @@ async fn chat_handler(
     }
 
     let config = state.server_config.read().await.clone();
-    if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+    if let Some(why) = crate::server::refused_request(
+        &config,
+        &chat_req.message,
+        [chat_req.knowledge_context.as_str()],
+    ) {
         return Err(AppError::BadRequest(why));
     }
 
@@ -1162,7 +1166,11 @@ async fn chat_stream_handler(
     }
 
     let config = state.server_config.read().await.clone();
-    if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+    if let Some(why) = crate::server::refused_request(
+        &config,
+        &chat_req.message,
+        [chat_req.knowledge_context.as_str()],
+    ) {
         return Err(AppError::BadRequest(why));
     }
 
@@ -1431,21 +1439,20 @@ async fn openai_completions_handler(
     }
 
     // -- Input guardrails --
-    if config.enrichment.enable_guardrails {
-        if let Some(ref pipeline) = config.guardrail_pipeline {
-            let mut gp = pipeline.lock().unwrap_or_else(|e| e.into_inner());
-            let result = gp.check_input(&user_message);
-            drop(gp);
-            if !result.passed && config.enrichment.block_on_input_violation {
-                let guard_name = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
-                return openai_error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Request blocked by {}", guard_name),
-                    "content_policy_violation",
-                    "guardrail_blocked",
-                );
-            }
-        }
+    let history = crate::server::history_before_the_question(
+        oai_req
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str())),
+    );
+    let earlier = history.iter().map(|m| m.content.as_str());
+    if let Some(why) = crate::server::refused_request(&config, &user_message, earlier) {
+        return openai_error_response(
+            StatusCode::BAD_REQUEST,
+            &why,
+            "content_policy_violation",
+            "guardrail_blocked",
+        );
     }
 
     // -- Cost budget pre-check --
@@ -1466,12 +1473,7 @@ async fn openai_completions_handler(
     let enrichment = config.enrichment.clone();
     let mut system_prompt = system_prompt;
     let mut terms = Terms {
-        history: crate::server::history_before_the_question(
-            oai_req
-                .messages
-                .iter()
-                .map(|m| (m.role.as_str(), m.content.as_str())),
-        ),
+        history,
         ..Terms::default()
     };
     match resolution {
@@ -1955,7 +1957,11 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
                 };
 
                 let config = state.server_config.read().await.clone();
-                if let Some(why) = crate::server::refused_message(&config, &chat_req.message) {
+                if let Some(why) = crate::server::refused_request(
+                    &config,
+                    &chat_req.message,
+                    [chat_req.knowledge_context.as_str()],
+                ) {
                     let err_json = serde_json::json!({"type": "error", "error": why});
                     let _ = socket
                         .send(WsMessage::Text(err_json.to_string().into()))

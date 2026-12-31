@@ -855,10 +855,15 @@ pub(crate) fn apply_output_guardrails(
     }
 }
 
-/// Why the input guards refuse `message`, if they do. Every route that asks the
-/// model something calls it: until V691 only the OpenAI ones did, so with the
-/// guards on `/chat`, `/ws` and the two of Ollama were a way around them.
-pub(crate) fn refused_message(config: &ServerConfig, message: &str) -> Option<String> {
+/// Why the input guards do not let a request pass, or none if they do. `context`
+/// is the rest of what the client sends for the model to read: its earlier
+/// messages and its documents. Until V698 only `message` was looked at, and what
+/// was refused there passed one message earlier.
+pub(crate) fn refused_request<'a>(
+    config: &ServerConfig,
+    message: &str,
+    context: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     #[cfg(feature = "security")]
     if config.enrichment.enable_guardrails && config.enrichment.block_on_input_violation {
         let mut pipeline = config
@@ -866,13 +871,24 @@ pub(crate) fn refused_message(config: &ServerConfig, message: &str) -> Option<St
             .as_ref()?
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let result = pipeline.check_input(message);
+        let mut result = pipeline.check_input(message);
+        for text in context {
+            if !result.passed {
+                break;
+            }
+            if !text.is_empty() {
+                result = pipeline.check_context(text);
+            }
+        }
         if !result.passed {
             let guard = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
             return Some(format!("Request blocked by {guard}"));
         }
+        return None;
     }
-    let _ = (config, message);
+    #[cfg(not(feature = "security"))]
+    let _ = message;
+    let _ = (config, context);
     None
 }
 
@@ -1746,7 +1762,11 @@ fn handle_chat_stream(
         ));
     }
 
-    if let Some(error) = refused_message(config, &chat_req.message) {
+    if let Some(error) = refused_request(
+        config,
+        &chat_req.message,
+        [chat_req.knowledge_context.as_str()],
+    ) {
         return Err((
             "400 Bad Request".to_string(),
             serde_json::to_string(&ErrorResponse { error }).unwrap_or_default(),
@@ -2038,7 +2058,7 @@ fn handle_ws_chat(
                     continue;
                 }
 
-                if let Some(e) = refused_message(config, &req.message) {
+                if let Some(e) = refused_request(config, &req.message, []) {
                     let err = serde_json::json!({"type": "error", "message": e});
                     let _ = write_ws_frame(stream, &WsFrame::text(&err.to_string()));
                     continue;
@@ -3395,7 +3415,11 @@ fn handle_chat(
         );
     }
 
-    if let Some(error) = refused_message(config, &chat_req.message) {
+    if let Some(error) = refused_request(
+        config,
+        &chat_req.message,
+        [chat_req.knowledge_context.as_str()],
+    ) {
         return (
             "400 Bad Request".to_string(),
             serde_json::to_string(&ErrorResponse { error }).unwrap_or_default(),
@@ -3784,25 +3808,20 @@ fn openai_answer(
         ));
     }
 
+    let history = history_before_the_question(
+        oai_req
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.content.as_str())),
+    );
+
     // -- Input guardrails --
-    #[cfg(feature = "security")]
-    if config.enrichment.enable_guardrails {
-        if let Some(ref pipeline) = config.guardrail_pipeline {
-            let mut gp = pipeline.lock().unwrap_or_else(|e| e.into_inner());
-            let result = gp.check_input(&user_message);
-            drop(gp); // release lock
-            if !result.passed && config.enrichment.block_on_input_violation {
-                let guard_name = result.blocked_by.unwrap_or_else(|| "guardrail".to_string());
-                return Err((
-                    "400 Bad Request".to_string(),
-                    openai_error_json(
-                        &format!("Request blocked by {}", guard_name),
-                        "content_policy_violation",
-                        "guardrail_blocked",
-                    ),
-                ));
-            }
-        }
+    let earlier = history.iter().map(|m| m.content.as_str());
+    if let Some(why) = refused_request(config, &user_message, earlier) {
+        return Err((
+            "400 Bad Request".to_string(),
+            openai_error_json(&why, "content_policy_violation", "guardrail_blocked"),
+        ));
     }
 
     // -- Cost budget pre-check --
@@ -3817,12 +3836,6 @@ fn openai_answer(
     }
 
     // -- RAG, settings and answer, on their own --
-    let history = history_before_the_question(
-        oai_req
-            .messages
-            .iter()
-            .map(|m| (m.role.as_str(), m.content.as_str())),
-    );
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
     let (answer, model, knowledge_context) = ass.apart(history, |ass| {
         if let Some(model) = oai_req.model.as_ref().filter(|m| !m.is_empty()) {
@@ -4077,7 +4090,7 @@ fn ollama_generate_blocking(
         let body = serde_json::json!({ "error": error });
         (status, serde_json::to_string(&body).unwrap_or_default())
     };
-    if let Some(e) = refused_message(config, &prompt) {
+    if let Some(e) = refused_request(config, &prompt, history.iter().map(|m| m.content.as_str())) {
         return Err(failed(("400 Bad Request".to_string(), e)));
     }
     let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
@@ -7119,6 +7132,35 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
             assert!(!answer.contains("hunter2"), "{path}: {answer}");
             let answer = post(&server("fine"), path, &body);
             assert!(answer.contains("fine"), "{path}: {answer}");
+        }
+    }
+
+    #[cfg(all(feature = "adapters", feature = "security"))]
+    #[test]
+    fn the_guards_read_the_earlier_messages_too() {
+        let mut config = ServerConfig::default();
+        config.enrichment.enable_guardrails = true;
+        config.enrichment.guardrails.blocked_patterns = vec!["hunter2".to_string()];
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(crate::MockLlmProvider::new("fine")));
+        let server = AiServer::with_assistant(config, ai);
+        let talk = |words: &str| {
+            format!(
+                r#"{{"messages": [{{"role": "user", "content": "{words}"}}, {{"role": "assistant", "content": "ok"}}, {{"role": "user", "content": "go on"}}]}}"#
+            )
+        };
+        let notes =
+            |words: &str| format!(r#"{{"message": "go on", "knowledge_context": "{words}"}}"#);
+        for (path, body) in [
+            ("/api/chat", &talk as &dyn Fn(&str) -> String),
+            ("/v1/chat/completions", &talk),
+            ("/chat", &notes),
+            ("/chat/stream", &notes),
+        ] {
+            let refused = post(&server, path, &body("say hunter2"));
+            assert!(refused.starts_with("HTTP/1.1 400"), "{path}: {refused}");
+            let answered = post(&server, path, &body("say it"));
+            assert!(answered.starts_with("HTTP/1.1 200"), "{path}: {answered}");
         }
     }
 

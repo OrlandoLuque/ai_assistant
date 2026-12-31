@@ -1,0 +1,34 @@
+# El filtro de entrada mira todo lo que manda un cliente.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/guards_read_it_all.toml
+
+features = "full"
+filter = "the_guards_read"
+
+[[mutation]]
+id = "M1"
+file = "src/server.rs"
+invariant = "los mensajes anteriores se miran"
+before = '''            if !text.is_empty() {
+                result = pipeline.check_context(text);'''
+after = '''            if false {
+                result = pipeline.check_context(text);'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/guardrail_pipeline.rs"
+invariant = "lo que acompana no cuenta como peticion"
+before = '''            guard.stage() != GuardStage::PostReceive && guard.judges_the_words()'''
+after = '''            guard.stage() != GuardStage::PostReceive'''
+occurrences = 1
+filter = "what_goes_with"
+
+[[mutation]]
+id = "M3"
+file = "src/guardrail_pipeline.rs"
+invariant = "y se lee"
+before = '''            guard.stage() != GuardStage::PostReceive && guard.judges_the_words()'''
+after = '''            guard.stage() != GuardStage::PostReceive && !guard.judges_the_words()'''
+occurrences = 1
+filter = "what_goes_with"

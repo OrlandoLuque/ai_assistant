@@ -80,6 +80,11 @@ pub trait Guard: Send + Sync {
     fn stage(&self) -> GuardStage;
     /// Run the guard against `text` and return a result.
     fn check(&self, text: &str) -> GuardCheckResult;
+    /// Whether it judges what the text says. One that counts requests or measures
+    /// a message does not, and [`GuardrailPipeline::check_context`] leaves it out.
+    fn judges_the_words(&self) -> bool {
+        true
+    }
 }
 
 /// Aggregated result from running all applicable guards in a pipeline.
@@ -145,6 +150,15 @@ impl GuardrailPipeline {
         })
     }
 
+    /// [`check_input`](Self::check_input) for what goes with a message and is not
+    /// the message: the earlier ones, or documents. The guards that count requests
+    /// or measure a message do not run, since this is neither.
+    pub fn check_context(&mut self, text: &str) -> PipelineResult {
+        self.run(text, |guard| {
+            guard.stage() != GuardStage::PostReceive && guard.judges_the_words()
+        })
+    }
+
     /// Run all guards whose stage is [`GuardStage::PostReceive`] or [`GuardStage::Both`].
     pub fn check_output(&mut self, text: &str) -> PipelineResult {
         self.run_stage(text, |stage| {
@@ -172,11 +186,16 @@ impl GuardrailPipeline {
     where
         F: Fn(GuardStage) -> bool,
     {
+        self.run(text, |guard| stage_filter(guard.stage()))
+    }
+
+    // Internal: run every guard that `applies`.
+    fn run(&mut self, text: &str, applies: impl Fn(&dyn Guard) -> bool) -> PipelineResult {
         let mut results = Vec::new();
         let mut blocked_by: Option<String> = None;
 
         for guard in &self.guards {
-            if !stage_filter(guard.stage()) {
+            if !applies(guard.as_ref()) {
                 continue;
             }
 
@@ -291,6 +310,10 @@ impl Guard for ContentLengthGuard {
         "content_length"
     }
 
+    fn judges_the_words(&self) -> bool {
+        false
+    }
+
     fn stage(&self) -> GuardStage {
         GuardStage::Both
     }
@@ -344,6 +367,10 @@ impl RateLimitGuard {
 impl Guard for RateLimitGuard {
     fn name(&self) -> &str {
         "rate_limit"
+    }
+
+    fn judges_the_words(&self) -> bool {
+        false
     }
 
     fn stage(&self) -> GuardStage {
@@ -2859,6 +2886,23 @@ mod tests {
         fn check(&self, _text: &str) -> GuardCheckResult {
             panic!("this guard panics on purpose");
         }
+    }
+
+    #[test]
+    fn what_goes_with_a_message_is_read_and_not_counted() {
+        let mut pipeline = GuardrailPipeline::new();
+        pipeline.add_guard(Box::new(ContentLengthGuard::new(10)));
+        pipeline.add_guard(Box::new(RateLimitGuard::new(1, 60)));
+        pipeline.add_guard(Box::new(PatternGuard::new(vec!["hunter2".to_string()])));
+        assert!(pipeline.check_input("hello").passed);
+        assert!(pipeline.check_context("a long earlier message").passed);
+        let refused = pipeline.check_context("it was hunter2");
+        assert_eq!(refused.blocked_by.as_deref(), Some("pattern"));
+        // The context did not spend the second request, and this one does.
+        assert_eq!(
+            pipeline.check_input("hello").blocked_by.as_deref(),
+            Some("rate_limit")
+        );
     }
 
     #[test]
