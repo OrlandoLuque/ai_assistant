@@ -1084,6 +1084,7 @@ impl ProceduralStore {
     /// Write down that an agent's run had these procedures in its prompt, each
     /// with how well it fit `task`. This is what makes the run ratable by its
     /// identifier, now or in another process if the store has a history file.
+    #[cfg(feature = "autonomous")]
     pub(crate) fn log_run(&mut self, run: &str, model: &str, task: &str, used: &[(String, f64)]) {
         let task: String = task.chars().take(200).collect();
         for (id, fit) in used {
@@ -1101,6 +1102,7 @@ impl ProceduralStore {
     }
 
     /// Write down that nothing proved how `run` went.
+    #[cfg(feature = "autonomous")]
     pub(crate) fn log_unproven(&mut self, run: &str, reason: &str) {
         for used in self.run_history(run) {
             if matches!(used.event, HistoryEvent::Used { .. }) {

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v558 (2026-12-31) - V674: las pruebas de los agentes no compilaban con el conjunto minimo mas `multi-agent` (0.2.641)
+
+Tres lineas de una prueba de V662 usaban `Arc` sin importarlo. Con `autonomous` el nombre llega de otro sitio, y por eso compilaba con los conjuntos que se miran en local. Lo dijo la matriz de features de CI.
+
+### Que cambia
+
+- La prueba usa el nombre que su modulo importa.
+- Dos metodos de la memoria de procedimientos que solo usa el agente autonomo llevan su feature: sin ella eran un aviso.
+
+### Lo que NO es
+
+Lo de `Arc` no afectaba a la biblioteca: es codigo de prueba, y la comprobacion sin pruebas de ese mismo trabajo salia bien.
+
+**Verificacion:** la matriz de features de CI y las once que van aparte, compiladas en local con sus pruebas; las 119 de `multi_agent` pasan con `multi-agent` y con `sub-agents`.
+
 ## [Unreleased] - v557 (2026-12-31) - V673: un cliente podia preguntar que ficheros hay en la maquina del servidor (0.2.640)
 
 `POST /recommend-model` leia la ruta que venia en la peticion, y contestaba una cosa si el fichero estaba y otra si no.

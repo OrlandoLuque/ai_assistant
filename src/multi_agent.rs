@@ -5654,13 +5654,13 @@ mod tests {
             |_| Ok("they agree".to_string()),
             |_| Err("down".to_string()),
         ];
-        let audits = wrong.map(|says| ModelConsensus::new(Arc::new(Says(says))).unwrap_err());
+        let audits = wrong.map(|says| ModelConsensus::new(StdArc::new(Says(says))).unwrap_err());
         assert_eq!(audits[0].false_agreements, audits[0].disagreements);
         assert_eq!(audits[1].agreements_seen, 0);
         assert_eq!(audits[2].unreadable, default_consensus_cases().len());
         assert_eq!(audits[3], audits[2]);
 
-        let model = ModelConsensus::new(Arc::new(Says(right))).unwrap();
+        let model = ModelConsensus::new(StdArc::new(Says(right))).unwrap();
         assert_eq!(model.ask(&["one voice"]), Ok(false));
         let mut runner = two_agents_saying(
             &["Yes, ship it", "I think we should release"],
@@ -5674,7 +5674,7 @@ mod tests {
 
     #[test]
     fn a_model_that_fails_does_not_end_the_conversation() {
-        let down = ModelConsensus(Arc::new(Says(|_| Err("down".to_string()))));
+        let down = ModelConsensus(StdArc::new(Says(|_| Err("down".to_string()))));
         let mut runner = two_agents_saying(
             &["same", "same", "same", "same"],
             TerminationCondition::Consensus,
