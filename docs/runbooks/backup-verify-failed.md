@@ -1,117 +1,67 @@
 # Runbook: `ai_backup verify` failed
 
 **Severity**: P1 if this is your last good backup; P2 otherwise.
-**Owner**: Platform / SRE.
-**Last reviewed**: 2026-05-06 (V130).
+**Last reviewed**: 2026-12-31 (V628). Every command and message below was checked against
+the source of that day.
 
-The `ai_backup verify` subcommand (V128) walks the SHA-256 sidecar,
-the per-file `manifest.json` digests, and (optionally) the Ed25519
-signature. A non-zero exit means **at least one of those layers
-disagrees**. This runbook walks you from the failure to a confident
-"this backup is / is not usable".
+`ai_backup verify` checks four things in this order and stops at the first that
+fails: the `.sha256` file beside the archive, the Ed25519 signature (only with
+`--verify-key`), the decryption, and the size and SHA-256 of each file against the
+manifest inside. It exits 1 with one line, `ai_backup: verify_backup: ...`.
 
-## 1. Symptoms
+## 1. Symptoms: what the line says
 
-* `ai_backup verify` exits non-zero.
-* Possible specific errors (from `secure_backup::BackupError`):
-  - `IntegrityCheckFailed` — sidecar SHA-256 differs from archive.
-  - `Crypto(...)` — `aead::Error` decrypting (wrong passphrase or
-    bit flip in ciphertext).
-  - `Format(...)` — `manifest.json` missing, malformed, or
-    references a relative path that violates zip-slip.
-  - `Signature(...)` — Ed25519 verification failed.
+| Message | What failed |
+|---|---|
+| `verification failed: SHA-256 sidecar mismatch` | The archive is not the one the sidecar was written for |
+| `verification failed: verify_key supplied but signature file missing` | There is no `.sig` beside it: it was not signed, or the file was not copied |
+| `verification failed: Ed25519 verify failed` | It was signed with another key, or it was changed |
+| `verification failed: archive is encrypted but no key supplied` | `--passphrase-env` is missing |
+| `crypto error: AES-GCM decrypt` | Wrong passphrase, or changed bytes: the two look the same |
+| `verification failed: SHA-256 mismatch for <file>` | One file is not what the manifest says |
+| `archive format error`, `ZIP error`, `manifest error` | Truncated, or not an `ai_backup` archive |
+
+A missing `.sha256` is **not** an error: that check is skipped. Look for the file
+yourself before you trust an `OK`.
 
 ## 2. Likely causes
 
-| # | Cause | Frequency |
-|---|---|---|
-| 1 | Wrong passphrase / wrong env var | high |
-| 2 | Wrong `--verify-key` (rotated since signing) | medium |
-| 3 | Bit rot on the storage medium | medium |
-| 4 | Archive truncated (interrupted upload/download) | medium |
-| 5 | Tampering — caught by either SHA-256 or signature | low |
-| 6 | Bug in a release; report upstream | very low |
+Wrong passphrase or the wrong variable; a key that was rotated after signing; an
+upload or download that was cut; damaged storage; and somebody having changed it.
 
 ## 3. Diagnose
 
 ```bash
-# Confirm the archive is the size you expect (e.g. matches what s3
-# ls says, or what the producer logged).
-ls -l <archive>.zip.enc
-shasum -a 256 <archive>.zip.enc                    # Linux/macOS
-Get-FileHash -Algorithm SHA256 <archive>.zip.enc   # Windows PS
+ls -l <base>.zip.enc <base>.zip.enc.sha256 <base>.zip.enc.sig
+sha256sum <base>.zip.enc                              # Linux
+Get-FileHash -Algorithm SHA256 <base>.zip.enc         # Windows PowerShell
+cat <base>.zip.enc.sha256
 
-# Compare against the sidecar (sidecar SHA must match the on-disk).
-cat <archive>.zip.enc.sha256
-
-# If they disagree → the archive was modified or corrupted in
-# storage/transport, regardless of crypto.
-
-# If sidecar matches, drop crypto and inspect manifest:
-ai_backup verify --input <archive>.zip.enc \
-                 --passphrase-env AI_BACKUP_PASS 2>&1 | head -20
-
-# If the error is signature-only, you might have a stale verify key:
-ls -la <verify_key.bin>      # was this rotated?
+# The passphrase goes in a variable, and the option takes the variable's NAME.
+ai_backup verify --input <base>.zip.enc --passphrase-env AI_BACKUP_PASS
+ai_backup verify --input <base>.zip.enc --passphrase-env AI_BACKUP_PASS --verify-key <key.pub>
 ```
 
 ## 4. Mitigate
 
-**A. Passphrase wrong:**
-- Re-enter via the env var:
-  `AI_BACKUP_PASS=<passphrase> ai_backup verify --input ... --passphrase-env AI_BACKUP_PASS`.
-- If the passphrase was rotated, look up the historic one in your
-  password manager / vault. AES-GCM has no fallback; the wrong
-  passphrase yields *exactly* the same `aead::Error` as bit-rot of
-  the tag.
-
-**B. Signature key rotated:**
-- Find the public key that was current at the archive's
-  `manifest.created_at`. Pass it via `--verify-key`.
-
-**C. Truncation / bit-rot:**
-- Re-fetch from the source. If the source is gone, you cannot
-  recover this archive — proceed to the *previous* archive in your
-  retention window and flag this archive as unusable.
-
-**D. Tamper:**
-- If sidecar SHA-256 matches the on-disk hash *and* signature
-  fails, someone with sidecar-write access modified the archive.
-  Treat as a security incident; preserve the original bytes for
-  forensics.
-
-**E. Suspected upstream bug:**
-- File a bug with `ai_backup verify --input ... --verbose` output,
-  the crate version, and a hex-dump of the first 64 bytes of the
-  envelope (`xxd -l 64 <archive>.zip.enc`).
+* **Passphrase**: try the one that was in use when the archive was made. AES-GCM
+  cannot tell a wrong one from damage; if the SHA-256 matches the sidecar, it is
+  the passphrase.
+* **Signature**: use the public key of that date. A signature that fails with the
+  right key while the SHA-256 matches means that somebody who can write the
+  sidecar changed the archive. Keep the bytes and treat it as an incident.
+* **Truncated or damaged**: copy it again from where it came. If that one is bad
+  too, go to the previous archive.
 
 ## 5. Resolve
 
-* **Verify on a schedule.** A backup that has never been verified
-  is not a backup. Add a daily job (`ai_jobs add ...`) that runs
-  `ai_backup verify` against the most recent N archives.
-* **Test restore quarterly.** Verification proves bytes are intact;
-  restore proves the snapshot is *useful*. They are different
-  guarantees.
-* **Separate sidecar storage.** If sidecar (`.sha256`) lives in the
-  same bucket as the archive, an attacker who can write the archive
-  can also rewrite the sidecar. Park sidecars in an immutable
-  store (object-lock S3, append-only ledger) so the SHA mismatch
-  becomes detectable.
-* **Sign every archive** — `--sign-key` adds an Ed25519 signature
-  layer that the bucket-write-attacker cannot forge without the
-  signing key.
+* Verify on a schedule: a `shell` job of `ai_jobs` that runs `ai_backup verify`.
+* Restore for real now and then, to an empty directory:
+  `ai_backup restore --input <base>.zip.enc --output <new_dir> --passphrase-env AI_BACKUP_PASS`.
+* Sign (`--sign-key`), and keep the sidecars where whoever writes the archives
+  cannot write.
 
 ## 6. Postmortem
 
-Log:
-
-| Field | Value |
-|---|---|
-| Archive id / path | |
-| Expected size | from producer log |
-| Observed size | from §3 |
-| Failure mode | sidecar / crypto / format / signature |
-| Cause | from §2 |
-| Recovery | restored from / accepted loss |
-| Action items | owner + due date |
+Which archive, which of the messages above, the cause, what was restored and what
+was lost.

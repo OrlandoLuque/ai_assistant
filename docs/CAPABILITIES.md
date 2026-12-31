@@ -156,7 +156,7 @@ than discovered by a user:
 **MCP is wired since V356** — `ai_mcp_server --table ventas=ventas.csv` serves the
 three tools, and a client sees them over real stdio JSON-RPC. What is still missing:
 
-- **no CLI** for ad-hoc querying outside MCP (`ai_cli table query` does not exist);
+- **no CLI** for ad-hoc querying outside MCP (`ai_cli` has no `table` command);
 - **no GUI** surface, so the SQL a model ran has no place a human reads it yet;
 - ~~no automatic engine choice~~ — **done in V358**: `tabular::engine_for(path)` picks
   Polars for Parquet and SQLite otherwise, and a build without Polars asked for a

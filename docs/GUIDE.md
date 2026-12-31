@@ -1540,6 +1540,8 @@ if agent.should_stop() {
 
 **What**: Extension system for adding functionality without modifying core code.
 
+A plugin is a Rust type compiled into your program. **Native libraries (`.dll`, `.so`) are not loaded, by decision**: Rust has no stable ABI, and such a library would have every permission of your program. For code that arrives while the program runs, use a WASM skill (`skill_forge`, with limits) or an MCP server (another process).
+
 **Lifecycle hooks**:
 - `on_message_received` - Before processing user input
 - `on_response_generated` - After getting LLM response

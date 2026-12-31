@@ -21,7 +21,11 @@ them the guide said "Copy, paste, run."
 
 What is checked, for every `ai_cli <sub> …` line in the scanned files:
 
-  1. `<sub>` is a real top-level subcommand.
+  1. `<sub>` is a real top-level subcommand. Until V637 this line was here and the
+     check was not: a word that is no subcommand was taken for prose and skipped, so
+     `ai_cli rag query --top-k 5`, which has never existed, was green in the
+     runbooks. A command is what starts a line of a code fence or a `code span`;
+     anywhere else `ai_cli` may be the subject of a sentence.
   2. Every `--flag` on that line is accepted by that subcommand — resolved by
      walking the subcommand's `cmd_*` function and the `cmd_*` helpers it calls,
      so `research review --mode` resolves through `cmd_research_review`.
@@ -29,7 +33,7 @@ What is checked, for every `ai_cli <sub> …` line in the scanned files:
 Usage:
     python scripts/check_documented_cli.py [paths...]
 
-With no arguments it scans `docs/*.md` and `../ai_assistant-website/*.html` when
+With no arguments it scans `docs/*.md`, `docs/runbooks/*.md` and `../ai_assistant-website/*.html` when
 that directory exists. Exits 1 if anything is flagged.
 
 Resolution is deliberately narrow. Widening the rule to "any flag that exists
@@ -103,6 +107,7 @@ def default_targets():
     targets = [
         p
         for p in sorted(glob.glob(os.path.join("docs", "*.md")))
+        + sorted(glob.glob(os.path.join("docs", "runbooks", "*.md")))
         if not os.path.basename(p).startswith("IMPROVEMENTS_V")
     ]
     website = os.path.join("..", "ai_assistant-website")
@@ -111,7 +116,55 @@ def default_targets():
     return targets
 
 
+# A command, and not a mention: at the start of a line of a fence (after a prompt, or
+# through `cargo run`), or of a code span. `ai_cli <sub>` and `ai_cli ...` name none.
+COMMAND = re.compile(
+    r"^\s*(?:[$>]\s+)?(?:cargo run [^\n]*--bin )?(?:\S*/)?ai_cli(?:\.exe)?"
+    r"(?:(?:\s[^\n]*?)?\s--(?=\s))?((?:\s+-{1,2}[a-z-]+)*)\s+([a-z][a-z_-]*)\b"
+)
+
+
+def commands_in(text):
+    """The first word after `ai_cli` in every command line of a Markdown or HTML text."""
+    found = []
+    text = re.sub(r"<pre[^>]*>(?:\s*<code[^>]*>)?|(?:</code>\s*)?</pre>", "\n```\n", text)
+    text = re.sub(r"</?code[^>]*>", "`", text)
+    text = re.sub(r"<[a-z/][^>\n]*>", "", text)
+    inside = False
+    for line in text.split("\n"):
+        if line.lstrip().startswith("```"):
+            inside = not inside
+            continue
+        pieces = [line] if inside else re.findall(r"`([^`\n]+)`", line)
+        for piece in pieces:
+            m = COMMAND.match(piece)
+            if m:
+                found.append(m.group(2))
+    return found
+
+
+def self_test():
+    text = (
+        "Run `ai_cli rag info`, or ai_cli which is a program. `ai_cli <command>`.\n"
+        "```bash\n$ ai_cli scan   # ai_cli nothing\nai_cli -v query hi\n"
+        'cargo run --bin ai_cli --features "full" -- models\n./target/ai_cli auth check\n```\n'
+        "ai_cli takes a prompt.\n"
+    )
+    page = "<p>The <code>ai_cli rag</code></p><pre><code>ai_cli <span>butler</span></code></pre>"
+    cases = [
+        (commands_in(text), ["rag", "scan", "query", "models", "auth"]),
+        (commands_in(page), ["rag", "butler"]),
+    ]
+    bad = [(got, want) for got, want in cases if got != want]
+    for got, want in bad:
+        print("FAIL: {} and not {}".format(got, want))
+    print("{} of {} cases".format(len(cases) - len(bad), len(cases)))
+    return 1 if bad else 0
+
+
 def main(argv):
+    if "--self-test" in argv:
+        return self_test()
     if not os.path.exists(CLI_SRC):
         print("error: run this from the repository root ({} not found)".format(CLI_SRC))
         return 2
@@ -122,6 +175,14 @@ def main(argv):
     if not dispatch:
         print("error: could not parse the ai_cli dispatch table — has main() changed shape?")
         return 2
+    # The arms of the first `match`, with or without arguments, `help` among them.
+    first = src[src.index("fn main("):]
+    first = first[: first.index("\n}\n")]
+    known = {
+        word
+        for arm in re.findall(r"^\s*((?:\"[a-z][a-z_-]*\"(?:\s*\|\s*)?|\"-[^\"]*\"\s*\|\s*)+)\s*=>", first, re.M)
+        for word in re.findall(r'"([a-z][a-z_-]*)"', arm)
+    }
     per_cmd = {sub: flags_of(bodies, fn) for sub, fn in dispatch.items()}
     global_flags = set(re.findall(r'"(--[a-z][a-z0-9-]*)"', bodies.get("main", "")))
 
@@ -161,6 +222,9 @@ def main(argv):
         # Shell line continuations: join so a flag on its own line still belongs
         # to the command that started above it.
         text = text.replace("\\\n", " ")
+        for word in commands_in(text):
+            if word not in known:
+                issues[path].add((word, "(no such command)"))
         for m in invocation.finditer(text):
             sub, rest = m.group(1), m.group(2)
             if sub not in per_cmd:
@@ -174,7 +238,7 @@ def main(argv):
 
     total = sum(len(v) for v in issues.values())
     if total:
-        print("Documented flags the subcommand does not accept:\n")
+        print("Documented commands and flags that ai_cli does not have:\n")
         for path in sorted(issues):
             print("  {}".format(path))
             for sub, flag in sorted(issues[path]):
@@ -185,7 +249,7 @@ def main(argv):
         print("argument, so the command 'works' and answers the wrong question.")
         return 1
 
-    print("OK - every documented ai_cli flag is accepted by its subcommand ({} files).".format(scanned))
+    print("OK - every documented ai_cli command exists and takes its flags ({} files).".format(scanned))
     return 0
 
 

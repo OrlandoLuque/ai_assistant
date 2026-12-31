@@ -13,8 +13,13 @@
 //!
 //! A plugin is a Rust type compiled into the program and handed to the
 //! [`PluginManager`] as a `Box<dyn Plugin>`. Nothing here loads code from
-//! disk: there is no `.dll` / `.so` loading. This line said "Dynamic loading:
-//! Load plugins at runtime" until V549, which reads as exactly that.
+//! disk: there is no `.dll` / `.so` loading, and that is a decision, not
+//! something missing. Rust has no stable ABI, so a library built with another
+//! compiler or another version of this crate is undefined behaviour; and code
+//! loaded that way has every permission of the program that loads it. For code
+//! that arrives while the program runs there are the WASM skills of `skill_forge`,
+//! with their instructions, memory and time limited, and MCP servers, which are
+//! another process.
 //!
 //! # Example
 //!

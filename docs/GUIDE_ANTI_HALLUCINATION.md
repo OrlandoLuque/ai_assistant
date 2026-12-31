@@ -659,82 +659,64 @@ cargo run --bin ai_cli --features full -- verify \
 
 ## 10. Server / API Integration
 
-The embedded HTTP server exposes verification as REST endpoints.
-
-### Starting the Server with Verification
+The axum server (`AxumServer`, and the program `ai_assistant_standalone` that starts
+it) has three routes for this, with the `eval` feature. They calculate with what the
+request brings: none of them asks a model, and no other answer of the server is
+checked or changed by them.
 
 ```bash
-cargo run --bin ai_cli --features full -- serve \
-    --enable-verification \
-    --verification-strategy mark
+cargo run --bin ai_assistant_standalone --features "full,server-axum" -- --port 8090
 ```
 
 ### Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/v1/verify/faithfulness` | Evaluate faithfulness of a response against context |
-| `POST` | `/api/v1/verify/quality-check` | Run quality gates on text |
-| `GET` | `/api/v1/verify/config` | Retrieve current verification configuration |
+| `POST` | `/api/v1/verify/faithfulness` | What part of the words of `text` are in `context` |
+| `POST` | `/api/v1/verify/quality-check` | Run the quality gates on the scores **you send** |
+| `GET` | `/api/v1/verify/config` | Whether there are gates and a configuration |
 
-### Response Headers
-
-Every response from the verification endpoints includes diagnostic headers:
-
-| Header | Example | Description |
-|--------|---------|-------------|
-| `X-Quality-Score` | `0.85` | Overall quality score (0.0 - 1.0) |
-| `X-Faithfulness` | `0.92` | Faithfulness score |
-| `X-Hallucination-Risk` | `low` | Risk level: `low`, `medium`, `high` |
+`quality-check` answers 503 (`Quality gates not configured`) unless the assistant of
+the server has a `quality_gate_runner`, and `ai_assistant_standalone` has no option
+that sets one.
 
 ### Example: POST /api/v1/verify/faithfulness
 
 ```bash
-curl -X POST http://localhost:8080/api/v1/verify/faithfulness \
+curl -X POST http://localhost:8090/api/v1/verify/faithfulness \
   -H "Content-Type: application/json" \
   -d '{
-    "response": "Paris is the capital of France with 2.1M people.",
-    "context": "Paris is the capital and largest city of France.",
-    "method": "word_overlap"
+    "text": "Paris is the capital of France with 2.1M people.",
+    "context": "Paris is the capital and largest city of France."
   }'
 ```
 
-Response:
-
 ```json
 {
-  "faithfulness_score": 0.75,
-  "claims": [
-    {
-      "text": "Paris is the capital of France",
-      "verdict": "Entailed",
-      "confidence": 0.95
-    },
-    {
-      "text": "Paris has 2.1M people",
-      "verdict": "Neutral",
-      "confidence": 0.40
-    }
-  ]
+  "faithfulness_score": 0.5555555555555556,
+  "text_words": 9,
+  "context_words": 9,
+  "overlap_words": 5
 }
 ```
+
+It compares words as they are written, with their case and punctuation: `France` and
+`France.` are two. It says how much is copied, and not whether it is true. For a
+judgement claim by claim there is `FaithfulnessScorer`, section 6.
 
 ---
 
 ## 11. MCP Tools
 
-Three MCP tools are exposed for integration with MCP-compatible clients:
+The same server registers three MCP tools, also with `eval`:
 
-| Tool | Description |
+| Tool | What it does |
 |------|-------------|
-| `check_faithfulness` | Evaluate the faithfulness of a response against provided context |
-| `verify_claims` | Run the CoVe pipeline on a set of claims |
-| `run_quality_gates` | Run quality gates on arbitrary text |
+| `check_faithfulness` | The same comparison of words as the route |
+| `verify_claims` | Counts the sentences and says that verifying them needs a model. **It verifies nothing** |
+| `run_quality_gates` | The default gates on the scores you send |
 
-These tools are available when the MCP server is started with verification
-features enabled. They follow the standard MCP tool calling protocol and can
-be used by any MCP-compatible client (Claude Desktop, VS Code extensions,
-custom agents, etc.).
+To verify claims, `ai_cli verify --cove` or the pipeline of section 7 in your program.
 
 ---
 
