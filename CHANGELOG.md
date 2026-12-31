@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v616 (2026-12-31) - V732: los cambios de escena de un video se inventaban (0.2.699)
+
+`compute_frame_timestamps` daba momentos a la misma distancia sin haber abierto el video.
+
+### Que cambia
+
+- Con `SceneChange` y `KeyframeOnly` es un error: hace falta un descodificador, y aqui no lo hay.
+- La funcion devuelve `Result`.
+
+**Verificacion:** 2 mutaciones (`nobody_looked_at_the_video`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v615 (2026-12-31) - V731: `WorkflowTool` describia una herramienta que no se podia usar (0.2.698)
 
 Daba la definicion y nada la ejecutaba.

@@ -1795,10 +1795,13 @@ mod inner {
     pub enum FrameExtractionStrategy {
         /// Extract a frame every `interval_ms` milliseconds.
         FixedInterval { interval_ms: u64 },
-        /// Detect scene changes above a similarity threshold.
-        /// In practice this is simulated as uniform spacing.
+        /// Where the scene changes more than a threshold. It takes the frames of
+        /// the video, which this crate does not decode: see
+        /// [`VideoAnalyzer::compute_frame_timestamps`].
         SceneChange { threshold: f64 },
-        /// Extract only keyframes (I-frames) at quarter-points of the video.
+        /// Only the keyframes (I-frames) of the video. Only its file says where
+        /// they are, and this crate does not read it: see
+        /// [`VideoAnalyzer::compute_frame_timestamps`].
         KeyframeOnly,
         /// Extract a fixed number of evenly-spaced frames.
         Uniform { count: usize },
@@ -1932,9 +1935,27 @@ mod inner {
         /// Compute the timestamps (in milliseconds) at which frames should be
         /// extracted, based on the configured extraction strategy and
         /// `max_frames` cap.
-        pub fn compute_frame_timestamps(&self, video_duration_ms: u64) -> Vec<u64> {
-            if video_duration_ms == 0 {
-                return vec![0];
+        ///
+        /// # Errors
+        /// With `SceneChange` and `KeyframeOnly`, which only somebody who opens
+        /// the video can work out. Until V732 the answer to both was moments at
+        /// the same distance, with nothing to say that nobody had looked.
+        pub fn compute_frame_timestamps(
+            &self,
+            video_duration_ms: u64,
+        ) -> Result<Vec<u64>, AiError> {
+            let nobody_looks = |what: &str| {
+                Err(MediaGenerationError::InvalidParams {
+                    param: "extraction_strategy".to_string(),
+                    reason: format!("{what} needs a video decoder, and there is none here"),
+                }
+                .into())
+            };
+            match &self.config.extraction_strategy {
+                FrameExtractionStrategy::SceneChange { .. } => return nobody_looks("SceneChange"),
+                FrameExtractionStrategy::KeyframeOnly => return nobody_looks("KeyframeOnly"),
+                _ if video_duration_ms == 0 => return Ok(vec![0]),
+                _ => {}
             }
 
             let raw_timestamps = match &self.config.extraction_strategy {
@@ -1948,26 +1969,9 @@ mod inner {
                     }
                     ts
                 }
-                FrameExtractionStrategy::SceneChange { .. } => {
-                    // Scene-change detection is simulated as uniform spacing
-                    // because actual pixel-level analysis requires a video
-                    // decoder.  The threshold is acknowledged but uniform
-                    // distribution provides a reasonable approximation.
-                    let count = self.config.max_frames.max(1);
-                    Self::uniform_timestamps(video_duration_ms, count)
-                }
-                FrameExtractionStrategy::KeyframeOnly => {
-                    // Keyframes at 0, 1/4, 1/2, 3/4 and end of video.
-                    let mut ts = vec![
-                        0,
-                        video_duration_ms / 4,
-                        video_duration_ms / 2,
-                        (video_duration_ms * 3) / 4,
-                        video_duration_ms,
-                    ];
-                    ts.dedup();
-                    ts
-                }
+                // Refused above
+                FrameExtractionStrategy::SceneChange { .. }
+                | FrameExtractionStrategy::KeyframeOnly => Vec::new(),
                 FrameExtractionStrategy::Uniform { count } => {
                     let count = (*count).max(1);
                     Self::uniform_timestamps(video_duration_ms, count)
@@ -1976,11 +1980,7 @@ mod inner {
 
             // Enforce the max_frames cap.
             let max = self.config.max_frames.max(1);
-            if raw_timestamps.len() > max {
-                raw_timestamps.into_iter().take(max).collect()
-            } else {
-                raw_timestamps
-            }
+            Ok(raw_timestamps.into_iter().take(max).collect())
         }
 
         /// Build a full [`VideoAnalysisResult`] from a set of per-frame
@@ -2144,7 +2144,7 @@ mod inner {
                     .with_max_frames(30),
             );
 
-            let timestamps = analyzer.compute_frame_timestamps(10_000);
+            let timestamps = analyzer.compute_frame_timestamps(10_000).unwrap();
             assert_eq!(timestamps, vec![0, 2_000, 4_000, 6_000, 8_000, 10_000]);
 
             let describe = |ts: u64| -> String {
@@ -3094,7 +3094,7 @@ mod inner {
                 ..Default::default()
             };
             let analyzer = VideoAnalyzer::new(config);
-            let ts = analyzer.compute_frame_timestamps(10000);
+            let ts = analyzer.compute_frame_timestamps(10000).unwrap();
             assert_eq!(ts.len(), 5);
             assert_eq!(ts[0], 0);
             assert_eq!(*ts.last().unwrap(), 10000);
@@ -3112,22 +3112,21 @@ mod inner {
                 ..Default::default()
             };
             let analyzer = VideoAnalyzer::new(config);
-            let ts = analyzer.compute_frame_timestamps(10000);
+            let ts = analyzer.compute_frame_timestamps(10000).unwrap();
             // 0, 3000, 6000, 9000 (next would be 12000 > 10000)
             assert_eq!(ts, vec![0, 3000, 6000, 9000]);
         }
 
         #[test]
-        fn test_video_analyzer_compute_timestamps_keyframe_only() {
-            let config = VideoAnalysisConfig {
-                extraction_strategy: FrameExtractionStrategy::KeyframeOnly,
-                max_frames: 20,
-                ..Default::default()
-            };
-            let analyzer = VideoAnalyzer::new(config);
-            let ts = analyzer.compute_frame_timestamps(20000);
-            // 0, 5000, 10000, 15000, 20000
-            assert_eq!(ts, vec![0, 5000, 10000, 15000, 20000]);
+        fn what_takes_a_look_at_the_video_is_refused() {
+            for strategy in [
+                FrameExtractionStrategy::KeyframeOnly,
+                FrameExtractionStrategy::SceneChange { threshold: 0.3 },
+            ] {
+                let config = VideoAnalysisConfig::default().with_extraction_strategy(strategy);
+                let error = VideoAnalyzer::new(config).compute_frame_timestamps(20_000);
+                assert!(error.unwrap_err().to_string().contains("video decoder"));
+            }
         }
 
         #[test]

@@ -9226,7 +9226,7 @@ println!("Reward {:.2} -> {:.2}", refined.initial_reward, refined.final_reward);
     );
 
     // Where to sample a 10 s clip: [0, 2000, 4000, 6000, 8000, 10000].
-    let timestamps = analyzer.compute_frame_timestamps(10_000);
+    let timestamps = analyzer.compute_frame_timestamps(10_000)?;
 
     // Decoding each frame and describing it is your job: the analyzer has no
     // video decoder and calls no vision model. This closure stands in for it.

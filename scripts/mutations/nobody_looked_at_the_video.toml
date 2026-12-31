@@ -1,0 +1,24 @@
+# Lo que pide mirar el video es un error.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/nobody_looked_at_the_video.toml
+
+features = "full,media-generation"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/media_generation.rs"
+invariant = "cambios de escena"
+before = '''FrameExtractionStrategy::SceneChange { .. } => return nobody_looks("SceneChange"),'''
+after = '''FrameExtractionStrategy::SceneChange { .. } => {}'''
+occurrences = 1
+filter = "what_takes_a_look"
+
+[[mutation]]
+id = "M2"
+file = "src/media_generation.rs"
+invariant = "fotogramas clave"
+before = '''FrameExtractionStrategy::KeyframeOnly => return nobody_looks("KeyframeOnly"),'''
+after = '''FrameExtractionStrategy::KeyframeOnly => {}'''
+occurrences = 1
+filter = "what_takes_a_look"
