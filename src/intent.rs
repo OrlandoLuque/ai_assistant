@@ -510,7 +510,8 @@ impl IntentClassifier {
 
         Some(format!(
             "Classify the intent of this message. Return JSON: \
-             {{\"intent\":\"question|command|greeting|request|complaint|chitchat\",\"confidence\":0.9}}\n\n\
+             {{\"intent\":\"question|command|greeting|request|complaint|chitchat|code_request|\
+             explanation|comparison\",\"confidence\":0.9}}\n\n\
              Examples:\n\
              Input: \"What time is the meeting tomorrow?\"\n\
              Output: {{\"intent\": \"question\", \"confidence\": 0.95}}\n\n\
@@ -563,7 +564,8 @@ impl IntentClassifier {
     /// Classify intent with optional LLM enhancement.
     ///
     /// If `llm` is Some and config.llm_enhanced is true, uses LLM for
-    /// classification. Otherwise falls back to heuristic classification.
+    /// classification. Otherwise falls back to heuristic classification, and also
+    /// when the call fails or its answer has no intent, with a warning in the log.
     pub fn classify_with_llm(
         &self,
         message: &str,
@@ -573,11 +575,14 @@ impl IntentClassifier {
         if let Some(enhancer) = llm {
             if self.config.llm_enhanced && enhancer.is_available() {
                 if let Some(prompt) = self.build_classify_prompt(message) {
-                    if let Ok(response) = enhancer.generate(&prompt, 200) {
-                        if let Some(result) = Self::parse_classify_response(&response) {
-                            return result;
-                        }
-                    }
+                    let failed = match enhancer.generate(&prompt, 200) {
+                        Ok(response) => match Self::parse_classify_response(&response) {
+                            Some(result) => return result,
+                            None => "its answer has no intent".to_string(),
+                        },
+                        Err(e) => e,
+                    };
+                    log::warn!("the model did not classify the message, a rule will: {failed}");
                 }
             }
         }

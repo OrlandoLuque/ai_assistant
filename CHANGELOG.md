@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v491 (2026-12-31) - V607: pedir que el modelo clasificara el mensaje lo hacian las reglas, sin decirlo (0.2.574)
+
+`ScoringMode::LlmEnhanced` y `Hybrid` reparten el contexto segun la intencion que lee el
+modelo. No se le preguntaba nunca.
+
+### Que cambia
+
+- `LlmEnhanced` pregunta al modelo en uso antes de enviar; `Hybrid`, solo cuando las reglas
+  estan menos seguras que su umbral.
+- Si la llamada falla o no contesta una intencion, deciden las reglas y queda un aviso en el
+  registro.
+
+Es una llamada mas por mensaje: el modo por defecto no la hace.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v490 (2026-12-31) - V606: el modelo que resumia una conversacion no veia lo que se quitaba (0.2.573)
 
 Al compactar, `compact_with_llm` le ensenaba los mensajes que **se quedan** y le pedia un

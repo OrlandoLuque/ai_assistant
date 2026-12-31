@@ -7033,8 +7033,8 @@ let config = ContextBudgetConfig::default().with_enable_strategy_learning(true);
 **Scoring modes**:
 - `Static`: Uses base scores from config directly (default, zero cost)
 - `Heuristic`: Adjusts scores based on intent (e.g., coding question boosts procedural +0.10, greeting reduces all -0.20)
-- `LlmEnhanced`: meant for a model to classify the query and return per-source weights. Not wired: it behaves as `Heuristic` and makes no LLM call
-- `Hybrid`: meant to fall back to a model when the heuristic's confidence is under the threshold. Not wired either: the heuristic is applied on both sides of the threshold
+- `LlmEnhanced`: the model in use classifies the query, one call before each message, and the sources are adjusted for that intent. If the call fails, the heuristic decides and the log says so
+- `Hybrid`: the heuristic decides, and when its confidence is under the threshold the model does, as in `LlmEnhanced`
 
 **Feature flag**: none (always available)
 

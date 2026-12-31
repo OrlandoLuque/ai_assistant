@@ -1,0 +1,24 @@
+# Quien clasifica es quien se pidio.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/intent_by_model.toml
+
+features = "full"
+filter = "assistant::tests::the_scoring_mode"
+
+[[mutation]]
+id = "M1"
+file = "src/assistant/memory.rs"
+filter = "assistant::tests::the_scoring_mode"
+invariant = "LlmEnhanced pregunta al modelo"
+before = '''            ScoringMode::LlmEnhanced => Some(ask_the_model()),'''
+after = '''            ScoringMode::LlmEnhanced => Some(heuristic()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/memory.rs"
+filter = "assistant::tests::the_scoring_mode"
+invariant = "Hybrid solo pregunta si no esta seguro"
+before = '''                Some(if sure { guess } else { ask_the_model() })'''
+after = '''                Some(if sure { ask_the_model() } else { guess })'''
+occurrences = 1

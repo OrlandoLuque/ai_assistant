@@ -218,14 +218,32 @@ impl AiAssistant {
     }
 
     /// Classify intent for context budget scoring (returns None if Static mode).
+    ///
+    /// `LlmEnhanced` asks the model in use, before the message is sent; `Hybrid`
+    /// only when the heuristic is less sure than its threshold.
     pub(crate) fn classify_intent_for_budget(
         &self,
         user_message: &str,
     ) -> Option<crate::intent::IntentResult> {
         use crate::context_budget::ScoringMode;
+        use crate::intent::{IntentClassifier, IntentConfig};
+        let ask_the_model = || {
+            let model = crate::self_enhancer::SelfChatEnhancer::new(self.config.clone());
+            IntentClassifier::with_config(IntentConfig { llm_enhanced: true })
+                .classify_with_llm(user_message, Some(&model))
+        };
+        let heuristic = || IntentClassifier::new().classify(user_message);
         match &self.context_budget_config.scoring_mode {
             ScoringMode::Static => None,
-            _ => Some(crate::intent::IntentClassifier::new().classify(user_message)),
+            ScoringMode::Heuristic => Some(heuristic()),
+            ScoringMode::LlmEnhanced => Some(ask_the_model()),
+            ScoringMode::Hybrid {
+                confidence_threshold,
+            } => {
+                let guess = heuristic();
+                let sure = guess.confidence >= f64::from(*confidence_threshold);
+                Some(if sure { guess } else { ask_the_model() })
+            }
         }
     }
 

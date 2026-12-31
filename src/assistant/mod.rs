@@ -4105,4 +4105,65 @@ ws ::= " "*"#;
         assert_eq!(ai.conversation.len(), 1);
         assert!(ai.conversation[0].has_images());
     }
+
+    /// An assistant whose model is a local server with these answers queued.
+    fn with_answers(answers: &[&str]) -> (AiAssistant, crate::http_client::MockHttpServer) {
+        let server = crate::http_client::MockHttpServer::start();
+        for answer in answers {
+            server.enqueue_json(
+                200,
+                serde_json::json!({"message": {"role": "assistant", "content": answer}, "done": true}),
+            );
+        }
+        let mut ai = AiAssistant::new();
+        ai.config.provider = crate::config::AiProvider::Ollama;
+        ai.config.ollama_url = server.url();
+        ai.config.selected_model = "a-model".to_string();
+        ai.config.retry_config.max_retries = 0;
+        (ai, server)
+    }
+
+    #[test]
+    fn the_scoring_mode_says_who_classifies_the_message() {
+        use crate::context_budget::ScoringMode;
+        use crate::intent::Intent;
+        // The rules see a greeting, and the model a comparison.
+        let classify = |mode| {
+            let (mut ai, _server) =
+                with_answers(&["{\"intent\": \"comparison\", \"confidence\": 0.9}"]);
+            ai.context_budget_config.scoring_mode = mode;
+            ai.classify_intent_for_budget("hello").map(|r| r.primary)
+        };
+        let hybrid = |confidence_threshold| ScoringMode::Hybrid {
+            confidence_threshold,
+        };
+        assert_eq!(classify(ScoringMode::Static), None);
+        assert_eq!(classify(ScoringMode::Heuristic), Some(Intent::Greeting));
+        assert_eq!(classify(ScoringMode::LlmEnhanced), Some(Intent::Comparison));
+        assert_eq!(classify(hybrid(0.0)), Some(Intent::Greeting));
+        assert_eq!(classify(hybrid(1.1)), Some(Intent::Comparison));
+    }
+
+    #[test]
+    fn a_model_that_does_not_classify_leaves_it_to_the_rules() {
+        let (mut ai, _server) = with_answers(&["I cannot tell"]);
+        ai.context_budget_config.scoring_mode = crate::context_budget::ScoringMode::LlmEnhanced;
+        let result = ai.classify_intent_for_budget("hello").unwrap();
+        assert_eq!(result.primary, crate::intent::Intent::Greeting);
+    }
+
+    #[test]
+    fn the_assistant_summarizes_with_its_model_when_it_is_told_to() {
+        for (enhanced, expected) in [(true, "They spoke of ships."), (false, "[Earlier")] {
+            let (mut ai, _server) = with_answers(&["{\"summary\": \"They spoke of ships.\"}"]);
+            ai.compaction_config.llm_enhanced = enhanced;
+            for i in 0..30 {
+                ai.conversation
+                    .push(ChatMessage::user(&format!("Message {i}")));
+            }
+            let result = ai.compact_conversation();
+            assert!(result.summary.unwrap().starts_with(expected));
+            assert!(ai.conversation[1].content.starts_with(expected));
+        }
+    }
 }

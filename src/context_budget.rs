@@ -40,8 +40,8 @@ pub enum ScoringMode {
     /// Boosts sources that match the detected intent (e.g., Memory for recall
     /// questions, RAG for search queries, Procedural for commands).
     Heuristic,
-    /// LLM classifies query and returns per-source weights (1 LLM call).
-    /// Most accurate but adds latency and token cost per message.
+    /// The model in use classifies the query (1 LLM call before each message),
+    /// and the sources are adjusted for that intent as in `Heuristic`.
     LlmEnhanced,
     /// Heuristic by default, LLM when heuristic confidence is below threshold.
     /// Best balance of cost and accuracy.
@@ -230,9 +230,8 @@ impl ContextBudgetConfig {
     /// Compute the effective score for an item, applying scoring mode logic.
     ///
     /// - `Static`: returns base score unchanged
-    /// - `Heuristic` / `Hybrid` (when confident): applies intent boost
-    /// - `LlmEnhanced` / `Hybrid` (when not confident): caller should use
-    ///   LLM-provided scores; this method falls back to heuristic
+    /// - the others: applies the boost of `intent`. They differ in who classified
+    ///   it, which [`crate::AiAssistant`] does before calling this
     pub fn effective_score(
         &self,
         base_score: f32,
@@ -241,30 +240,9 @@ impl ContextBudgetConfig {
     ) -> f32 {
         match &self.scoring_mode {
             ScoringMode::Static => base_score,
-            ScoringMode::Heuristic | ScoringMode::LlmEnhanced => {
-                if let Some(ir) = intent {
-                    self.adjust_score_for_intent(base_score, source, ir)
-                } else {
-                    base_score
-                }
-            }
-            ScoringMode::Hybrid {
-                confidence_threshold,
-            } => {
-                if let Some(ir) = intent {
-                    // For Hybrid, always apply heuristic; LLM override is done
-                    // at a higher level when confidence < threshold
-                    if ir.confidence >= *confidence_threshold as f64 {
-                        self.adjust_score_for_intent(base_score, source, ir)
-                    } else {
-                        // Low confidence — caller should have used LLM scores
-                        // but as fallback we still apply heuristic
-                        self.adjust_score_for_intent(base_score, source, ir)
-                    }
-                } else {
-                    base_score
-                }
-            }
+            _ => intent.map_or(base_score, |intent| {
+                self.adjust_score_for_intent(base_score, source, intent)
+            }),
         }
     }
 }
