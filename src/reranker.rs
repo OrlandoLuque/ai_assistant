@@ -17,7 +17,8 @@ use std::sync::Arc;
 pub struct RerankerConfig {
     /// Maximum number of documents to return.
     pub top_k: usize,
-    /// Diversity weight for MMR (0.0 = max diversity, 1.0 = max relevance).
+    /// Diversity weight of a [`DiversityReranker::from_config`] (0.0 = max diversity,
+    /// 1.0 = max relevance).
     pub diversity_lambda: f64,
     /// Minimum score threshold; documents below this are filtered out.
     pub min_score: f64,
@@ -340,16 +341,23 @@ impl Default for ReciprocalRankFusion {
 /// Similarity is Jaccard over word sets.
 #[derive(Debug)]
 pub struct DiversityReranker {
-    /// Balance between relevance (1.0) and diversity (0.0).
-    lambda: f64,
+    /// Balance between relevance (1.0) and diversity (0.0). `None` is the one of the
+    /// configuration.
+    lambda: Option<f64>,
 }
 
 impl DiversityReranker {
     /// Create a new MMR diversity reranker.
     pub fn new(lambda: f64) -> Self {
         Self {
-            lambda: lambda.clamp(0.0, 1.0),
+            lambda: Some(lambda.clamp(0.0, 1.0)),
         }
+    }
+
+    /// One whose balance is the `diversity_lambda` of the configuration that each
+    /// [`rerank`](Reranker::rerank) receives.
+    pub fn from_config() -> Self {
+        Self { lambda: None }
     }
 }
 
@@ -374,6 +382,10 @@ impl Reranker for DiversityReranker {
             .map(|ws| jaccard_similarity(&query_words, ws))
             .collect();
 
+        let lambda = self
+            .lambda
+            .unwrap_or(config.diversity_lambda)
+            .clamp(0.0, 1.0);
         let mut selected: Vec<usize> = Vec::new();
         let mut remaining: Vec<usize> = (0..docs.len()).collect();
         let mut result: Vec<ScoredDocument> = Vec::new();
@@ -397,7 +409,7 @@ impl Reranker for DiversityReranker {
                         .fold(0.0_f64, f64::max)
                 };
 
-                let mmr = self.lambda * rel - (1.0 - self.lambda) * max_sim_selected;
+                let mmr = lambda * rel - (1.0 - lambda) * max_sim_selected;
 
                 if mmr > best_mmr {
                     best_mmr = mmr;
@@ -563,7 +575,7 @@ mod tests {
     // Helpers
     // -----------------------------------------------------------------------
 
-    fn make_doc(content: &str, score: f64, rank: usize) -> ScoredDocument {
+    pub(super) fn make_doc(content: &str, score: f64, rank: usize) -> ScoredDocument {
         ScoredDocument::new(content, score, rank)
     }
 
@@ -1073,5 +1085,25 @@ mod the_default_scorer_is_word_overlap {
         // It is not broken; it is lexical.
         let same = score("cargo capacity", "cargo capacity");
         assert!((same - 1.0).abs() < 1e-9, "identical text scored {same}");
+    }
+
+    #[test]
+    fn the_balance_can_be_the_one_of_the_configuration() {
+        use super::tests::make_doc;
+        let docs = [
+            make_doc("rust is fast", 0.9, 0),
+            make_doc("rust is fast indeed", 0.8, 1),
+            make_doc("cooking rice", 0.1, 2),
+        ];
+        let second = |reranker: DiversityReranker, lambda: f64| {
+            let config = RerankerConfig::default()
+                .with_min_score(-1.0)
+                .with_diversity_lambda(lambda);
+            let ranked = reranker.rerank("rust is fast", &docs, &config);
+            ranked[1].original_rank
+        };
+        assert_eq!(second(DiversityReranker::from_config(), 1.0), 1);
+        assert_eq!(second(DiversityReranker::from_config(), 0.1), 2);
+        assert_eq!(second(DiversityReranker::new(1.0), 0.1), 1);
     }
 }

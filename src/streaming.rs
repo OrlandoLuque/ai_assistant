@@ -42,7 +42,7 @@ pub struct StreamingConfig {
     pub high_water_mark: usize,
     /// Low water mark - resume normal speed at this level
     pub low_water_mark: usize,
-    /// Maximum time to wait when buffer is full
+    /// Maximum time that [`StreamBuffer::push`] waits when the buffer is full
     pub backpressure_timeout: Duration,
     /// Chunk size for optimal processing
     pub chunk_size: usize,
@@ -80,6 +80,7 @@ pub struct StreamBuffer {
 }
 
 struct StreamBufferInner {
+    backpressure_timeout: Duration,
     data: Mutex<StreamBufferData>,
     not_full: Condvar,
     not_empty: Condvar,
@@ -110,6 +111,7 @@ impl StreamBuffer {
     pub fn with_config(config: StreamingConfig) -> Self {
         Self {
             inner: Arc::new(StreamBufferInner {
+                backpressure_timeout: config.backpressure_timeout,
                 data: Mutex::new(StreamBufferData {
                     chunks: VecDeque::new(),
                     current_size: 0,
@@ -125,15 +127,21 @@ impl StreamBuffer {
         }
     }
 
-    /// Push a chunk to the buffer, blocking if full
+    /// Push a chunk to the buffer, blocking if full, as long as the
+    /// `backpressure_timeout` of the configuration says
     pub fn push(&self, chunk: String) -> Result<(), StreamError> {
-        self.push_timeout(chunk, Duration::from_secs(30))
+        self.push_timeout(chunk, self.inner.backpressure_timeout)
     }
 
-    /// Push with timeout
+    /// Push with timeout. A chunk that is larger than the whole buffer is
+    /// [`StreamError::BufferFull`] at once.
     pub fn push_timeout(&self, chunk: String, timeout: Duration) -> Result<(), StreamError> {
         let chunk_size = chunk.len();
         let mut data = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+
+        if chunk_size > data.max_size {
+            return Err(StreamError::BufferFull);
+        }
 
         // Wait if buffer is full
         let deadline = Instant::now() + timeout;
@@ -1253,5 +1261,21 @@ mod tests {
         let result = buf.drain_all().unwrap();
         assert!(result.is_empty());
         assert_eq!(buf.total_bytes(), 0);
+    }
+
+    #[test]
+    fn a_full_buffer_is_waited_for_as_long_as_the_configuration_says() {
+        let config = StreamingConfig::default()
+            .with_buffer_size(4)
+            .with_backpressure_timeout(Duration::from_millis(20));
+        let buffer = StreamBuffer::with_config(config);
+        buffer.push("1234".to_string()).unwrap();
+        let start = Instant::now();
+        assert_eq!(buffer.push("5".to_string()), Err(StreamError::Timeout));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            buffer.push("12345".to_string()),
+            Err(StreamError::BufferFull)
+        );
     }
 }

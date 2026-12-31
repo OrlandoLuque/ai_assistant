@@ -189,7 +189,9 @@ impl PriorityRequest {
 
         // Boost based on age (anti-starvation)
         let age_boost = if config.anti_starvation {
-            (self.age().as_secs() / config.age_boost_interval.as_secs()) as i64 * 100
+            (self.age().as_millis() / config.age_boost_interval.as_millis().max(1)).min(1_000_000)
+                as i64
+                * 100
         } else {
             0
         };
@@ -256,7 +258,8 @@ pub struct QueueConfig {
     pub deadline_urgent_threshold: Duration,
     /// Maximum requests per user in queue
     pub max_per_user: Option<usize>,
-    /// Enable fairness across users
+    /// Whether, among the requests of the same priority, the next one is of the user
+    /// that has waited longest since their last one, and not simply the oldest
     pub fair_scheduling: bool,
 }
 
@@ -289,6 +292,8 @@ pub struct PriorityQueue {
     sequence: Mutex<u64>,
     pending: RwLock<HashMap<String, PriorityRequest>>,
     user_counts: Mutex<HashMap<String, usize>>,
+    /// The turn of the last request that each user got.
+    turns: Mutex<HashMap<String, u64>>,
     stats: Mutex<QueueStats>,
 }
 
@@ -309,6 +314,7 @@ impl PriorityQueue {
             sequence: Mutex::new(0),
             pending: RwLock::new(HashMap::new()),
             user_counts: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
             stats: Mutex::new(QueueStats::default()),
         }
     }
@@ -372,14 +378,48 @@ impl PriorityQueue {
         Ok(request_id)
     }
 
+    /// Take out of the heap the request whose turn it is.
+    fn next_entry(&self) -> Option<QueueEntry> {
+        // What a request has waited counts now, not when it came
+        self.rebalance();
+        let mut heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = heap.pop()?;
+        if !self.config.fair_scheduling {
+            return Some(next);
+        }
+
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = |entry: &QueueEntry| {
+            let user = entry.request.user_id.as_ref();
+            user.and_then(|u| turns.get(u)).copied().unwrap_or(0)
+        };
+        let mut others = Vec::new();
+        while heap
+            .peek()
+            .is_some_and(|e| e.effective_priority == next.effective_priority)
+        {
+            let Some(other) = heap.pop() else { break };
+            // They come from the oldest to the newest
+            if turn(&other) < turn(&next) {
+                others.push(std::mem::replace(&mut next, other));
+            } else {
+                others.push(other);
+            }
+        }
+        heap.extend(others);
+
+        if heap.is_empty() {
+            turns.clear();
+        } else if let Some(user) = &next.request.user_id {
+            let last = turns.values().max().copied().unwrap_or(0);
+            turns.insert(user.clone(), last + 1);
+        }
+        Some(next)
+    }
+
     /// Dequeue the highest priority request
     pub fn dequeue(&self) -> Option<PriorityRequest> {
-        let entry = {
-            let mut heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
-            heap.pop()
-        }?;
-
-        let request = entry.request;
+        let request = self.next_entry()?.request;
 
         // Remove from pending
         {
@@ -864,5 +904,50 @@ mod tests {
         assert_eq!(Priority::from_value(99), Priority::Background);
         assert_eq!(Priority::Normal.name(), "Normal");
         assert_eq!(Priority::Critical.name(), "Critical");
+    }
+
+    #[test]
+    fn the_users_take_turns_if_the_queue_is_fair() {
+        for (fair, expected) in [(true, "a1 b1 a2 b2 a3"), (false, "a1 a2 a3 b1 b2")] {
+            let config = QueueConfig::default().with_fair_scheduling(fair);
+            let queue = PriorityQueue::with_config(config);
+            for name in ["a1", "a2", "a3", "b1", "b2"] {
+                let request = PriorityRequest::new(name, Priority::Normal);
+                queue.enqueue(request.with_user(&name[..1])).unwrap();
+            }
+            // The priority goes first
+            let urgent = PriorityRequest::new("a0", Priority::High).with_user("a");
+            queue.enqueue(urgent).unwrap();
+            assert_eq!(queue.dequeue().unwrap().content, "a0");
+            if fair {
+                // The one of a0 waits for the other
+                queue
+                    .enqueue(PriorityRequest::new("b0", Priority::Normal))
+                    .unwrap();
+                assert_ne!(queue.dequeue().unwrap().content, "a1");
+                continue;
+            }
+            let order: Vec<_> = std::iter::from_fn(|| queue.dequeue()).collect();
+            let order: Vec<_> = order.iter().map(|r| r.content.as_str()).collect();
+            assert_eq!(order.join(" "), expected);
+        }
+    }
+
+    #[test]
+    fn a_request_that_has_waited_goes_before() {
+        for (boost, first) in [(true, "old"), (false, "new")] {
+            let config = QueueConfig::default()
+                .with_anti_starvation(boost)
+                .with_age_boost_interval(Duration::from_millis(1));
+            let queue = PriorityQueue::with_config(config);
+            queue
+                .enqueue(PriorityRequest::new("old", Priority::Low))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            queue
+                .enqueue(PriorityRequest::new("new", Priority::High))
+                .unwrap();
+            assert_eq!(queue.dequeue().unwrap().content, first);
+        }
     }
 }

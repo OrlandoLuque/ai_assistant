@@ -26,7 +26,8 @@ pub struct PrefetchConfig {
     pub max_age: Duration,
     /// Enable pattern learning
     pub learn_patterns: bool,
-    /// Maximum patterns to track
+    /// Maximum patterns to track, of all the queries. The ones that go are the least
+    /// sure, and of those the oldest.
     pub max_patterns: usize,
     /// Cooldown between prefetch operations
     pub prefetch_cooldown: Duration,
@@ -179,8 +180,8 @@ impl Prefetcher {
         if let Some(pattern) = entries.iter_mut().find(|p| p.followup == followup) {
             pattern.occurrences += 1;
             pattern.last_seen = Instant::now();
-            // Update confidence based on frequency
-            pattern.confidence = (pattern.occurrences as f64 / 10.0).min(0.95);
+            // From the 0.3 of the first time, it grows each time that it is seen
+            pattern.confidence = (0.2 + pattern.occurrences as f64 / 10.0).min(0.95);
         } else {
             entries.push(QueryPattern {
                 trigger: trigger.clone(),
@@ -207,6 +208,29 @@ impl Prefetcher {
 
         // Limit patterns per trigger
         entries.truncate(10);
+
+        // And in all
+        let mut all: usize = patterns.values().map(Vec::len).sum();
+        while all > self.config.max_patterns {
+            let worst = patterns
+                .iter()
+                .flat_map(|(key, entries)| entries.iter().map(move |p| (key, p)))
+                .min_by(|(_, a), (_, b)| {
+                    let by_age = a.last_seen.cmp(&b.last_seen);
+                    a.confidence.total_cmp(&b.confidence).then(by_age)
+                })
+                .map(|(key, p)| (key.clone(), p.followup.clone()));
+            let Some((key, followup)) = worst else {
+                break;
+            };
+            if let Some(entries) = patterns.get_mut(&key) {
+                entries.retain(|p| p.followup != followup);
+                if entries.is_empty() {
+                    patterns.remove(&key);
+                }
+            }
+            all -= 1;
+        }
 
         // Update stats
         if let Ok(mut stats) = self.stats.lock() {
@@ -666,5 +690,22 @@ mod tests {
         let prefetcher = Prefetcher::default();
         let candidates = prefetcher.get_candidates("random query", "model");
         assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn only_as_many_patterns_as_the_configuration_says_are_kept() {
+        let config = PrefetchConfig {
+            max_patterns: 3,
+            min_confidence: 0.0,
+            ..Default::default()
+        };
+        let prefetcher = Prefetcher::new(config);
+        // One that is seen twice, and then many
+        for query in ["a", "b", "a", "b", "c", "d", "e", "f", "g"] {
+            prefetcher.record_query(query, "m");
+        }
+        assert_eq!(prefetcher.pattern_count(), 3);
+        let after = prefetcher.get_candidates("a", "m");
+        assert_eq!(after[0].query, "b");
     }
 }

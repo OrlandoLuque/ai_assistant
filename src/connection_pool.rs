@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 pub struct PoolConfig {
     /// Maximum connections per host
     pub max_connections_per_host: usize,
-    /// Maximum total connections
+    /// Maximum total connections that wait to be used again
     pub max_total_connections: usize,
     /// Connection timeout
     pub connect_timeout: Duration,
@@ -43,9 +43,10 @@ pub struct PoolConfig {
     pub read_timeout: Duration,
     /// Idle connection timeout
     pub idle_timeout: Duration,
-    /// Enable connection keep-alive
+    /// Whether a connection is kept to be used again. Without it each one is new.
     pub keep_alive: bool,
-    /// Health check interval
+    /// How often asking for a connection makes the ones of every host that have been
+    /// idle too long go away. [`ConnectionPool::cleanup`] does it at any time.
     pub health_check_interval: Duration,
 }
 
@@ -84,12 +85,13 @@ pub struct PooledConnection {
 
 impl PooledConnection {
     fn new(host: String, config: &PoolConfig) -> Self {
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_connect(Some(config.connect_timeout))
-                .timeout_per_read(Some(config.read_timeout))
-                .build(),
-        );
+        let mut settings = ureq::Agent::config_builder()
+            .timeout_connect(Some(config.connect_timeout))
+            .timeout_per_read(Some(config.read_timeout));
+        if !config.keep_alive {
+            settings = settings.max_idle_connections(0);
+        }
+        let agent = ureq::Agent::new_with_config(settings.build());
 
         Self {
             host,
@@ -132,6 +134,7 @@ pub struct ConnectionPool {
     config: PoolConfig,
     pools: RwLock<HashMap<String, Arc<Mutex<Vec<PooledConnection>>>>>,
     metrics: Mutex<PoolMetrics>,
+    last_check: Mutex<Instant>,
 }
 
 impl ConnectionPool {
@@ -141,12 +144,24 @@ impl ConnectionPool {
             config,
             pools: RwLock::new(HashMap::new()),
             metrics: Mutex::new(PoolMetrics::default()),
+            last_check: Mutex::new(Instant::now()),
         }
     }
 
     /// Get or create a connection for a host
     pub fn get(&self, host: &str) -> PooledConnectionGuard<'_> {
         let normalized_host = Self::normalize_host(host);
+        let due = {
+            let mut last = self.last_check.lock().unwrap_or_else(|e| e.into_inner());
+            let due = last.elapsed() >= self.config.health_check_interval;
+            if due {
+                *last = Instant::now();
+            }
+            due
+        };
+        if due {
+            self.cleanup();
+        }
 
         // Try to get an existing connection
         if let Some(conn) = self.try_get_existing(&normalized_host) {
@@ -190,6 +205,9 @@ impl ConnectionPool {
     }
 
     fn return_connection(&self, conn: PooledConnection) {
+        if !self.config.keep_alive || self.waiting() >= self.config.max_total_connections {
+            return;
+        }
         let host = conn.host.clone();
 
         // Get or create pool for this host
@@ -216,6 +234,15 @@ impl ConnectionPool {
             let mut metrics = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
             metrics.connections_reused += 1;
         }
+    }
+
+    /// How many connections wait to be used again.
+    fn waiting(&self) -> usize {
+        let pools = self.pools.read().unwrap_or_else(|e| e.into_inner());
+        let sizes = pools
+            .values()
+            .map(|pool| pool.lock().unwrap_or_else(|e| e.into_inner()).len());
+        sizes.sum()
     }
 
     fn normalize_host(url: &str) -> String {
@@ -506,5 +533,32 @@ mod tests {
         let _c2 = pool.get("http://host-b:80");
         let stats = pool.stats();
         assert!(stats.connections_created >= 2);
+    }
+
+    #[test]
+    fn the_connections_wait_as_the_configuration_says() {
+        let waiting = |config: PoolConfig| {
+            let pool = ConnectionPool::new(config);
+            for host in ["http://a", "http://b", "http://c"] {
+                drop(pool.get(host));
+            }
+            pool.stats().total_connections
+        };
+        let config = PoolConfig::default();
+        assert_eq!(waiting(config.clone()), 3);
+        assert_eq!(waiting(config.clone().with_max_total_connections(2)), 2);
+        assert_eq!(waiting(config.clone().with_keep_alive(false)), 0);
+
+        // The ones of the other hosts go away too, when it is time
+        let config = config.with_idle_timeout(Duration::from_millis(1));
+        for (interval, left) in [(Duration::ZERO, 0), (Duration::from_secs(60), 1)] {
+            let pool = ConnectionPool::new(config.clone().with_health_check_interval(interval));
+            let old = PooledConnection::new("a".to_string(), &config);
+            let waiting = Arc::new(Mutex::new(vec![old]));
+            pool.pools.write().unwrap().insert("a".to_string(), waiting);
+            std::thread::sleep(Duration::from_millis(5));
+            let _other = pool.get("http://b");
+            assert_eq!(pool.stats().total_connections, left);
+        }
     }
 }

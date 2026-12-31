@@ -1,0 +1,33 @@
+# Las conexiones, la cola y la corriente esperan lo que se dice.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/wait_in_line.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/connection_pool.rs"
+invariant = "sin conexiones vivas"
+before = '''!self.config.keep_alive || self.waiting()'''
+after = '''self.waiting()'''
+occurrences = 1
+filter = "the_connections_wait"
+
+[[mutation]]
+id = "M2"
+file = "src/prefetch.rs"
+invariant = "los patrones que caben"
+before = '''while all > self.config.max_patterns {'''
+after = '''while false {'''
+occurrences = 1
+filter = "only_as_many_patterns"
+
+[[mutation]]
+id = "M3"
+file = "src/priority_queue.rs"
+invariant = "por turnos, si se dice"
+before = '''if !self.config.fair_scheduling {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_users_take_turns"
