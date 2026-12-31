@@ -10,7 +10,6 @@ mod tests {
     use super::super::dataset::*;
     use super::super::runner::ModelIdentifier;
     use super::super::scoring::{DefaultScorer, ProblemScorer};
-    use super::super::subtask::Subtask;
     use crate::decision_tree::{
         Condition, ConditionOperator, DecisionBranch, DecisionNode, DecisionTreeBuilder,
     };
@@ -1890,6 +1889,7 @@ mod tests {
     ))]
     mod full_stack_tests {
         use super::super::super::agent_config::EvalAgentConfig;
+        use super::super::super::subtask::Subtask;
         use super::*;
         use crate::advanced_memory::{Episode, EpisodicStore, ProceduralStore, Procedure};
         use crate::embeddings::{EmbeddingConfig, LocalEmbedder};

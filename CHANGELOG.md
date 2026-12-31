@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v660 (2026-12-31) - V776: quedaban dos avisos de los que V775 daba por quitados (0.2.743)
+
+V775 decia que la matriz compilaba sin avisos. Al medir otra vez salieron dos: un campo de `ai_jobs` que solo lee el runtime empotrado y un import de las pruebas de la suite de evaluacion.
+
+### Que cambia
+
+- Las dos combinaciones compilan sin avisos.
+
+**Verificacion:** El lote V776-V781 se midio junto: 9.937 pruebas (`FEATURES_STD --lib`), 8.007 con `full`, 8.508 con `FEATURES_NETWORK` y 5.708 en el minimo; el arnes, 694 de 694; las puertas en verde, con el numero de ficheros del README corregido a 589. La matriz de 38 features compila sin avisos. Medido el 2026-12-31.
+
 ## [Unreleased] - v659 (2026-12-31) - V775: la matriz compilaba con seis avisos (0.2.742)
 
 Dos combinaciones de features compilaban con codigo que nadie usaba en ellas: ai_jobs sin el runtime empotrado y las pruebas de la suite de evaluacion sin embeddings.

@@ -97,6 +97,8 @@ struct JobConfig {
     cron: String,
     #[serde(default = "default_runtime")]
     runtime: JobRuntime,
+    // Only the embedded runtime uses it, and it has to be read in any build.
+    #[cfg_attr(not(feature = "full"), allow(dead_code))]
     #[serde(default)]
     session_id: Option<String>,
     #[serde(flatten)]
