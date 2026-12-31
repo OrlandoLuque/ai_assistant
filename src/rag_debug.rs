@@ -129,7 +129,7 @@ pub struct RagDebugConfig {
     /// Include timestamps in logs
     pub include_timestamps: bool,
 
-    /// Include timing information
+    /// Whether the lines of the log say how long each step took. The files always do.
     pub include_timing: bool,
 
     /// Maximum entries to keep in memory
@@ -141,10 +141,12 @@ pub struct RagDebugConfig {
     /// Log LLM prompts and responses
     pub log_llm_details: bool,
 
-    /// Log embedding vectors (warning: large)
+    /// Whether the vector of each text that is embedded is one of the steps (warning:
+    /// large)
     pub log_embeddings: bool,
 
-    /// Log score calculations
+    /// Whether the steps have the scores: the best one of each search, and how each
+    /// reranking changes them
     pub log_scores: bool,
 
     /// Pretty-print JSON output
@@ -842,12 +844,20 @@ impl RagDebugLogger {
     /// Log a step to the current session.
     /// The feature_filter only affects console/file output — all steps are always
     /// recorded in the session for programmatic access.
-    pub fn log_step(&self, step: RagDebugStep) {
+    pub fn log_step(&self, mut step: RagDebugStep) {
         if !self.is_enabled() {
             return;
         }
 
         let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        if !config.log_scores {
+            match &mut step {
+                RagDebugStep::KeywordSearch { top_score, .. } => *top_score = None,
+                RagDebugStep::SemanticSearch { top_similarity, .. } => *top_similarity = None,
+                RagDebugStep::Reranking { score_changes, .. } => score_changes.clear(),
+                _ => {}
+            }
+        }
 
         // Check feature filter — only affects console/file output, not memory
         let passes_filter = config.feature_filter.is_empty() || {
@@ -874,7 +884,13 @@ impl RagDebugLogger {
 
     /// Log a step to stderr/file
     fn log_step_to_output(&self, step: &RagDebugStep, config: &RagDebugConfig) {
-        let message = format_step(step, config);
+        let mut message = format_step(step, config);
+        if !config.include_timing {
+            // It is always at the end: «(12ms)», or «: 12ms»
+            let end = message.rfind(" (").filter(|_| message.ends_with("ms)"));
+            let end = end.or_else(|| message.rfind(": ").filter(|_| message.ends_with("ms")));
+            message.truncate(end.unwrap_or(message.len()));
+        }
 
         if config.log_to_stderr {
             let timestamp = if config.include_timestamps {
@@ -1427,9 +1443,9 @@ fn format_step(step: &RagDebugStep, config: &RagDebugConfig) -> String {
             ..
         } => {
             format!(
-                "Keyword search: {} results, top score={:.3} ({}ms)",
+                "Keyword search: {} results{} ({}ms)",
                 results_count,
-                top_score.unwrap_or(0.0),
+                top_score.map_or(String::new(), |s| format!(", top score={s:.3}")),
                 duration_ms
             )
         }
@@ -1441,10 +1457,10 @@ fn format_step(step: &RagDebugStep, config: &RagDebugConfig) -> String {
             ..
         } => {
             format!(
-                "Semantic search ({}): {} results, top sim={:.3} ({}ms)",
+                "Semantic search ({}): {} results{} ({}ms)",
                 embedding_model,
                 results_count,
-                top_similarity.unwrap_or(0.0),
+                top_similarity.map_or(String::new(), |s| format!(", top sim={s:.3}")),
                 duration_ms
             )
         }
@@ -2916,5 +2932,24 @@ mod tests {
         // Not strictly guaranteed, but practically always different
         // If they happen to collide, the test still passes — we just test it doesn't panic
         let _ = (a, b);
+    }
+
+    #[test]
+    fn the_scores_are_in_the_steps_if_they_are_asked_for() {
+        for scores in [true, false] {
+            let config = RagDebugConfig::default()
+                .with_enabled(true)
+                .with_log_scores(scores);
+            let logger = RagDebugLogger::new(config);
+            let session = logger.start_query("q");
+            session.log_keyword_search("q", 3, Some(0.5), Duration::from_millis(1));
+            session.complete_no_response();
+            let steps = logger.recent_sessions(1).remove(0).steps;
+            let score = steps.iter().find_map(|s| match s {
+                RagDebugStep::KeywordSearch { top_score, .. } => Some(*top_score),
+                _ => None,
+            });
+            assert_eq!(score, Some(scores.then_some(0.5)));
+        }
     }
 }

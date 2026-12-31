@@ -1,0 +1,42 @@
+# La recuperacion hace lo que dice su configuracion.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/retrieve_as_told.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/rag_pipeline.rs"
+invariant = "pocos trozos son ninguno"
+before = '''!final_chunks.is_empty() && final_chunks.len() < self.config.min_chunks'''
+after = '''false'''
+occurrences = 1
+filter = "what_is_found_is_cut"
+
+[[mutation]]
+id = "M2"
+file = "src/rag_pipeline.rs"
+invariant = "los casi iguales sobran"
+before = '''both as f32 / all as f32 >= self.config.dedup_threshold'''
+after = '''false'''
+occurrences = 1
+filter = "what_is_found_is_cut"
+
+[[mutation]]
+id = "M3"
+file = "src/rag_pipeline.rs"
+invariant = "no se espera mas de lo dicho"
+before = '''Some(d) if !self.config.continue_on_error && Instant::now() >= d'''
+after = '''Some(d) if false && Instant::now() >= d'''
+occurrences = 1
+filter = "a_search_that_takes"
+
+[[mutation]]
+id = "M4"
+file = "src/rag_debug.rs"
+invariant = "las notas, si se piden"
+before = '''if !config.log_scores {'''
+after = '''if false {'''
+occurrences = 1
+filter = "the_scores_are_in"

@@ -1355,7 +1355,8 @@ pub struct RagTierConfig {
     /// Embedding model name (if different from chat model)
     pub embedding_model: Option<String>,
 
-    /// Cross-encoder model name (for cross_encoder_rerank)
+    /// Cross-encoder model name (for cross_encoder_rerank): the pipeline asks a local
+    /// `llama-server --rerank` for it. For another service, `RagPipeline::set_reranker`.
     pub rerank_model: Option<String>,
 
     // === Behavior ===
@@ -1365,10 +1366,11 @@ pub struct RagTierConfig {
     /// Path for debug log files (if enabled)
     pub debug_log_path: Option<String>,
 
-    /// Log individual retrieval steps
+    /// Whether each step is a line of the log, and not only the start and the end of a
+    /// query. The files of `debug_log_path` always have them.
     pub log_retrieval_steps: bool,
 
-    /// Log LLM calls made by RAG
+    /// Whether each call to the model is one of the steps
     pub log_llm_calls: bool,
 
     // === Advanced ===
@@ -3283,7 +3285,6 @@ mod flags_that_govern_nothing {
         "chunk_granular_scoring",
         "context_budget_allocation",
         "context_scoring_mode",
-        "cross_encoder_rerank",
         "deduplication",
         "discourse_chunking",
         "distributed_search",

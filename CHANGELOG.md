@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v635 (2026-12-31) - V751: la recuperacion no quitaba duplicados, no usaba el modelo de reordenar y no respetaba sus plazos (0.2.718)
+
+Ocho opciones de la tuberia de RAG se leian y no cambiaban nada.
+
+### Que cambia
+
+- Los trozos casi iguales salen una vez, y con menos de `min_chunks` no se da contexto.
+- `rerank_model` pregunta a un `llama-server` local, y su orden ya no lo deshace el paso siguiente.
+- Un vector ya pedido no se pide otra vez.
+
+### Lo que NO es
+
+El servidor de reordenar real no se ha probado aqui: la prueba usa uno simulado.
+
+**Verificacion:** 4 mutaciones (`retrieve_as_told`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v634 (2026-12-31) - V750: las trazas no salian de la memoria (0.2.717)
 
 `export_enabled` no mandaba nada a ningun sitio.

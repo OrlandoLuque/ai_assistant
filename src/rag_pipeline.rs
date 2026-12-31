@@ -96,8 +96,9 @@
 //! chunks live in a vector database.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -105,6 +106,7 @@ use crate::rag_debug::{
     RagDebugConfig, RagDebugLogger, RagDebugStep, RagQuerySession, ScoreChange,
 };
 use crate::rag_tiers::{RagFeatures, RagRequirement, RagStats, RagTier, RagTierConfig};
+use crate::rerank_service::{HttpReranker, RerankEndpoint, RerankService};
 
 // ============================================================================
 // Pipeline Result Types
@@ -432,22 +434,27 @@ pub struct RagPipelineConfig {
     /// Base RAG configuration
     pub rag_config: RagTierConfig,
 
-    /// Timeout for entire pipeline (ms)
+    /// Timeout for entire pipeline (ms). When it is over the model is not asked for
+    /// anything else, nor are more variants of the query searched: what there is is
+    /// what there is. If `continue_on_error` is off it is an error.
     pub timeout_ms: Option<u64>,
 
-    /// Timeout for individual LLM calls (ms)
+    /// How long a call to the model may take (ms). One cannot be interrupted: after a
+    /// call that takes longer, the rest of the query goes on without the model.
     pub llm_timeout_ms: u64,
 
     /// Whether to continue on non-fatal errors
     pub continue_on_error: bool,
 
-    /// Minimum chunks required for valid context
+    /// Minimum chunks required for valid context. With fewer there is no context at
+    /// all: better to have the model say that it does not know.
     pub min_chunks: usize,
 
-    /// Enable caching of intermediate results
+    /// Whether the vector of a text that has been embedded before, in this query or in
+    /// an earlier one, is used again
     pub enable_caching: bool,
 
-    /// Deduplication threshold (similarity)
+    /// Of two chunks whose words are this alike (0-1), only the better one stays
     pub dedup_threshold: f32,
 
     /// Query expansion: max variants to generate
@@ -535,6 +542,122 @@ pub struct RagPipeline {
     debug_logger: Arc<RagDebugLogger>,
     stats: RagStats,
     raptor: Option<Arc<crate::rag_methods::RaptorTree>>,
+    reranker: Option<Arc<dyn RerankService>>,
+    embedded: Mutex<HashMap<(String, String), Vec<f32>>>,
+}
+
+/// How many vectors a pipeline remembers.
+const MAX_EMBEDDED: usize = 512;
+
+/// The embeddings of a query, with the memory of the pipeline.
+struct RememberedEmbeddings<'a> {
+    inner: &'a dyn EmbeddingCallback,
+    /// `None` if nothing is remembered.
+    known: Option<&'a Mutex<HashMap<(String, String), Vec<f32>>>>,
+    /// Where the vectors are written, if they are.
+    log: Option<&'a RagQuerySession<'a>>,
+}
+
+impl EmbeddingCallback for RememberedEmbeddings<'_> {
+    fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
+        let key = (self.inner.model_name().to_string(), text.to_string());
+        let known = self
+            .known
+            .map(|k| k.lock().unwrap_or_else(|e| e.into_inner()));
+        let known = known.and_then(|k| k.get(&key).cloned());
+        let start = Instant::now();
+        let vector = match known {
+            Some(vector) => vector,
+            None => {
+                let vector = self.inner.embed(text)?;
+                if let Some(known) = self.known {
+                    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+                    if known.len() >= MAX_EMBEDDED {
+                        known.clear();
+                    }
+                    known.insert(key, vector.clone());
+                }
+                vector
+            }
+        };
+        if let Some(log) = self.log {
+            log.log_step(RagDebugStep::Custom {
+                name: "embedding".to_string(),
+                data: HashMap::from([
+                    ("text".to_string(), serde_json::json!(text)),
+                    ("vector".to_string(), serde_json::json!(vector)),
+                ]),
+                duration_ms: Some(start.elapsed().as_millis() as u64),
+            });
+        }
+        Ok(vector)
+    }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+}
+
+/// The model of a query, with the time that it has and a line for each call.
+struct TimedLlm<'a> {
+    inner: &'a dyn LlmCallback,
+    deadline: Option<Instant>,
+    call_limit: Duration,
+    too_slow: AtomicBool,
+    log: Option<&'a RagQuerySession<'a>>,
+    log_texts: bool,
+}
+
+impl LlmCallback for TimedLlm<'_> {
+    fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        if self.too_slow.load(Ordering::Relaxed) {
+            return Err(format!("a call took more than {:?}", self.call_limit));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err("the time of the query is over".to_string());
+        }
+        let start = Instant::now();
+        let answer = self.inner.generate(prompt, max_tokens);
+        let took = start.elapsed();
+        self.too_slow
+            .store(took > self.call_limit, Ordering::Relaxed);
+        if let Some(log) = self.log {
+            let text = answer.as_deref().unwrap_or_default();
+            let preview = |text: &str| self.log_texts.then(|| truncate(text, 500));
+            log.log_step(RagDebugStep::LlmCall {
+                purpose: "rag".to_string(),
+                model: self.inner.model_name().to_string(),
+                input_tokens: self.inner.estimate_tokens(prompt),
+                output_tokens: self.inner.estimate_tokens(text),
+                prompt_preview: preview(prompt),
+                response_preview: preview(text),
+                duration_ms: took.as_millis() as u64,
+            });
+        }
+        answer
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+
+    fn estimate_tokens(&self, text: &str) -> usize {
+        self.inner.estimate_tokens(text)
+    }
+}
+
+/// Give the scores that some chunks have in their order, the best one to the first.
+/// Who sorts them by score later leaves them as they are.
+fn scores_follow_order(chunks: &mut [RetrievedChunk]) {
+    let mut scores: Vec<f32> = chunks.iter().map(|c| c.score).collect();
+    scores.sort_by(|a, b| b.total_cmp(a));
+    for (chunk, score) in chunks.iter_mut().zip(scores) {
+        chunk.score = score;
+    }
 }
 
 /// How many chunks are ever put in front of a model for ranking.
@@ -604,7 +727,11 @@ impl RagPipeline {
         let debug_config = if config.rag_config.debug_enabled {
             RagDebugConfig {
                 enabled: true,
-                level: crate::rag_debug::RagDebugLevel::Detailed,
+                level: if config.rag_config.log_retrieval_steps {
+                    crate::rag_debug::RagDebugLevel::Detailed
+                } else {
+                    crate::rag_debug::RagDebugLevel::Basic
+                },
                 log_to_file: config.rag_config.debug_log_path.is_some(),
                 log_path: config.rag_config.debug_log_path.clone().map(Into::into),
                 log_to_stderr: true,
@@ -614,22 +741,37 @@ impl RagPipeline {
             RagDebugConfig::default()
         };
 
-        Self {
-            config,
-            debug_logger: Arc::new(RagDebugLogger::new(debug_config)),
-            stats: RagStats::default(),
-            raptor: None,
-        }
+        Self::with_debug_logger(config, Arc::new(RagDebugLogger::new(debug_config)))
     }
 
     /// Create with custom debug logger
     pub fn with_debug_logger(config: RagPipelineConfig, logger: Arc<RagDebugLogger>) -> Self {
+        let reranker = config.rag_config.rerank_model.as_ref().map(|model| {
+            let endpoint = RerankEndpoint {
+                model: model.clone(),
+                ..RerankEndpoint::local_llama_cpp()
+            };
+            Arc::new(HttpReranker::new(endpoint)) as Arc<dyn RerankService>
+        });
         Self {
             config,
             debug_logger: logger,
             stats: RagStats::default(),
             raptor: None,
+            reranker,
+            embedded: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Order what is found with this service, when the `cross_encoder_rerank` feature
+    /// is on. The `rerank_model` of the configuration sets one by itself: a local
+    /// `llama-server --rerank` in its port.
+    ///
+    /// Without a service that feature does nothing: it is logged, and it is in
+    /// [`check_requirements`](Self::check_requirements) and not in the
+    /// `features_executed` of a result.
+    pub fn set_reranker(&mut self, reranker: Arc<dyn RerankService>) {
+        self.reranker = Some(reranker);
     }
 
     /// Search this tree of summaries too, when the `raptor` feature is on.
@@ -670,7 +812,7 @@ impl RagPipeline {
             let met = match &req {
                 RagRequirement::EmbeddingModel => has_embeddings,
                 RagRequirement::GraphDatabase => has_graph,
-                RagRequirement::CrossEncoderModel => has_cross_encoder,
+                RagRequirement::CrossEncoderModel => has_cross_encoder || self.reranker.is_some(),
                 RagRequirement::PreprocessedCorpus => self.raptor.is_some(),
                 // These are data requirements, assume met if not checked
                 RagRequirement::VisionModel => true,
@@ -720,6 +862,30 @@ impl RagPipeline {
 
         let mut stats = RagPipelineStats::default();
         let mut llm_calls_remaining = self.config.rag_config.max_extra_llm_calls;
+        let limit = self.config.timeout_ms.map(Duration::from_millis);
+        let deadline = limit.and_then(|limit| start.checked_add(limit));
+        let in_time = || match deadline {
+            Some(d) if !self.config.continue_on_error && Instant::now() >= d => {
+                Err(RagPipelineError::Timeout)
+            }
+            _ => Ok(()),
+        };
+        let debug_config = self.debug_logger.config();
+        let log_calls = self.config.rag_config.log_llm_calls || debug_config.log_llm_details;
+        let llm = &TimedLlm {
+            inner: llm,
+            deadline,
+            call_limit: Duration::from_millis(self.config.llm_timeout_ms),
+            too_slow: AtomicBool::new(false),
+            log: log_calls.then_some(&debug_session),
+            log_texts: debug_config.log_llm_details,
+        };
+        let remembered = embeddings.map(|inner| RememberedEmbeddings {
+            inner,
+            known: self.config.enable_caching.then_some(&self.embedded),
+            log: debug_config.log_embeddings.then_some(&debug_session),
+        });
+        let embeddings = remembered.as_ref().map(|e| e as &dyn EmbeddingCallback);
 
         // Stage 1: Query Processing
         let query_start = Instant::now();
@@ -732,6 +898,7 @@ impl RagPipeline {
             &debug_session,
         )?;
         stats.query_processing_ms = query_start.elapsed().as_millis() as u64;
+        in_time()?;
 
         // Stage 2: Retrieval
         let retrieval_start = Instant::now();
@@ -741,9 +908,11 @@ impl RagPipeline {
             embeddings,
             retrieval,
             graph,
+            deadline,
             &debug_session,
         )?;
         stats.retrieval_ms = retrieval_start.elapsed().as_millis() as u64;
+        in_time()?;
         stats.chunks_retrieved = chunks.len();
 
         // Stage 3: Post-Processing
@@ -758,11 +927,12 @@ impl RagPipeline {
             &debug_session,
         )?;
         stats.post_processing_ms = post_start.elapsed().as_millis() as u64;
+        in_time()?;
         stats.chunks_filtered = chunks.len();
 
         // Stage 4: Self-Improvement (may trigger re-retrieval)
         let self_improve_start = Instant::now();
-        let (final_chunks, self_improve_triggered) = self.self_improve(
+        let (mut final_chunks, self_improve_triggered) = self.self_improve(
             query,
             chunks,
             &features,
@@ -774,6 +944,13 @@ impl RagPipeline {
         )?;
         stats.self_improvement_ms = self_improve_start.elapsed().as_millis() as u64;
         stats.self_reflection_triggered = self_improve_triggered;
+        in_time()?;
+        if !final_chunks.is_empty() && final_chunks.len() < self.config.min_chunks {
+            let found = final_chunks.len();
+            let wanted = self.config.min_chunks;
+            debug_session.log_warning("min_chunks", &format!("{found} chunks, not {wanted}"));
+            final_chunks.clear();
+        }
 
         // Stage 5: Context Assembly
         let assembly_start = Instant::now();
@@ -788,7 +965,11 @@ impl RagPipeline {
         stats.features_executed = features
             .enabled_features()
             .iter()
-            .filter(|name| **name != "raptor" || self.raptor.is_some())
+            .filter(|name| match **name {
+                "raptor" => self.raptor.is_some(),
+                "cross_encoder_rerank" => self.reranker.is_some(),
+                _ => true,
+            })
             .map(|s| s.to_string())
             .collect();
 
@@ -1011,12 +1192,18 @@ impl RagPipeline {
         embeddings: Option<&dyn EmbeddingCallback>,
         retrieval: &dyn RetrievalCallback,
         graph: Option<&dyn GraphCallback>,
+        deadline: Option<Instant>,
         debug: &RagQuerySession<'_>,
     ) -> Result<Vec<RetrievedChunk>, RagPipelineError> {
         let mut all_chunks: Vec<RetrievedChunk> = Vec::new();
         let limit = self.config.rag_config.max_chunks;
 
-        for query in queries {
+        for (i, query) in queries.iter().enumerate() {
+            // The first one is what was asked
+            if i > 0 && deadline.is_some_and(|d| Instant::now() >= d) {
+                debug.log_warning("retrieve", "the time of the query is over");
+                break;
+            }
             // Keyword search
             if features.fts_search {
                 let start = Instant::now();
@@ -1305,12 +1492,28 @@ impl RagPipeline {
             }
         }
 
-        let mut result: Vec<_> = seen.into_values().collect();
-        result.sort_by(|a, b| {
+        let mut sorted: Vec<_> = seen.into_values().collect();
+        sorted.sort_by(|a, b| {
             b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&a.score)
+                .then_with(|| a.chunk_id.cmp(&b.chunk_id))
         });
+
+        let mut words: Vec<HashSet<String>> = Vec::new();
+        let mut result = Vec::new();
+        for chunk in sorted {
+            let lower = chunk.content.to_lowercase();
+            let new: HashSet<String> = lower.split_whitespace().map(String::from).collect();
+            let alike = |old: &HashSet<String>| {
+                let both = old.intersection(&new).count();
+                let all = old.len() + new.len() - both;
+                all > 0 && both as f32 / all as f32 >= self.config.dedup_threshold
+            };
+            if !words.iter().any(alike) {
+                words.push(new);
+                result.push(chunk);
+            }
+        }
         result
     }
 
@@ -1354,6 +1557,46 @@ impl RagPipeline {
                 parent_docs_retrieved: parent_count as usize,
                 duration_ms: start.elapsed().as_millis() as u64,
             });
+        }
+
+        // Reranking with a cross-encoder
+        if features.cross_encoder_rerank && !processed.is_empty() {
+            match &self.reranker {
+                None => debug.log_warning("cross_encoder_rerank", "no model: see set_reranker"),
+                Some(service) => {
+                    let start = Instant::now();
+                    let texts: Vec<String> = processed.iter().map(|c| c.content.clone()).collect();
+                    match service.rerank(query, &texts, None) {
+                        Ok(ranking) => {
+                            let placed = ranking.hits.iter().map(|hit| hit.index);
+                            let order: Vec<usize> = placed.chain(ranking.unscored).collect();
+                            let mut chunks: Vec<_> =
+                                order.iter().map(|&i| processed[i].clone()).collect();
+                            scores_follow_order(&mut chunks);
+                            let changes = order.iter().zip(&chunks).enumerate();
+                            let changes = changes.map(|(rank, (&before, chunk))| ScoreChange {
+                                chunk_id: chunk.chunk_id.clone(),
+                                before: processed[before].score,
+                                after: chunk.score,
+                                rank_before: before,
+                                rank_after: rank,
+                            });
+                            debug.log_step(RagDebugStep::Reranking {
+                                input_count: processed.len(),
+                                output_count: chunks.len(),
+                                method: format!("cross_encoder ({})", ranking.service),
+                                score_changes: changes.collect(),
+                                duration_ms: start.elapsed().as_millis() as u64,
+                            });
+                            processed = chunks;
+                        }
+                        Err(e) if self.config.continue_on_error => {
+                            debug.log_warning("cross_encoder_rerank", &e.to_string());
+                        }
+                        Err(e) => return Err(RagPipelineError::PostProcessingError(e.to_string())),
+                    }
+                }
+            }
         }
 
         // LLM-based reranking
@@ -1407,6 +1650,7 @@ impl RagPipeline {
                     });
 
                     processed = reranked.chunks;
+                    scores_follow_order(&mut processed);
                 }
                 Err(e) if self.config.continue_on_error => {
                     debug.log_warning("reranking", &e);
@@ -3971,5 +4215,254 @@ mod expansion_adds_context_without_judging_relevance {
             "being somebody parent demoted it to {}",
             big.score
         );
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    fn chunk(id: &str, score: f32) -> RetrievedChunk {
+        RetrievedChunk {
+            chunk_id: id.to_string(),
+            content: format!("passage {id}"),
+            source: "doc.md".to_string(),
+            section: None,
+            score,
+            keyword_score: Some(score),
+            semantic_score: None,
+            token_count: 4,
+            position: None,
+            metadata: HashMap::new(),
+        }
+    }
+
+    /// A model that takes its time and embeds, a search and a cross-encoder.
+    struct Slow(Mutex<usize>, u64);
+    impl LlmCallback for Slow {
+        fn generate(&self, _: &str, _: usize) -> Result<String, String> {
+            *self.0.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_millis(self.1));
+            Ok("another query\nand another".to_string())
+        }
+        fn model_name(&self) -> &str {
+            "slow"
+        }
+    }
+    impl EmbeddingCallback for Slow {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            *self.0.lock().unwrap() += 1;
+            Ok(vec![1.0])
+        }
+        fn model_name(&self) -> &str {
+            "slow"
+        }
+        fn dimension(&self) -> usize {
+            1
+        }
+    }
+    struct Three;
+    impl RetrievalCallback for Three {
+        fn keyword_search(&self, _: &str, _: usize) -> Result<Vec<RetrievedChunk>, String> {
+            let mut chunks = vec![chunk("a", 0.9), chunk("b", 0.8), chunk("c", 0.7)];
+            chunks[1].content = "Rust has no garbage collector and it is fast".to_string();
+            chunks[2].content = "Rust has no garbage collector and it is fast indeed".to_string();
+            Ok(chunks)
+        }
+        fn semantic_search(&self, _: &[f32], _: usize) -> Result<Vec<RetrievedChunk>, String> {
+            Ok(vec![])
+        }
+        fn get_chunk(&self, _: &str) -> Result<Option<RetrievedChunk>, String> {
+            Ok(None)
+        }
+    }
+    struct Backwards;
+    impl RerankService for Backwards {
+        fn rerank(
+            &self,
+            _: &str,
+            documents: &[String],
+            _: Option<usize>,
+        ) -> Result<crate::rerank_service::Reranking, crate::rerank_service::RerankError> {
+            // The last one goes first, and the first one is not even scored
+            let hits = (1..documents.len())
+                .rev()
+                .map(|index| crate::rerank_service::RerankHit {
+                    index,
+                    relevance_score: -1.0,
+                });
+            Ok(crate::rerank_service::Reranking {
+                hits: hits.collect(),
+                unscored: vec![0],
+                service: self.name().to_string(),
+            })
+        }
+        fn name(&self) -> &str {
+            "backwards"
+        }
+    }
+
+    fn with_features(on: impl Fn(&mut RagFeatures)) -> RagPipelineConfig {
+        let mut config = RagTierConfig::with_tier(RagTier::Custom);
+        config.use_custom_features = true;
+        config.features = RagFeatures::none();
+        config.features.fts_search = true;
+        on(&mut config.features);
+        RagPipelineConfig::from_rag_config(config)
+    }
+
+    fn ids(result: &RagPipelineResult) -> String {
+        result.chunks.iter().map(|c| c.chunk_id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_cross_encoder_orders_what_was_found_if_there_is_one() {
+        let ask = |config: RagPipelineConfig, reranker: Option<Arc<dyn RerankService>>| {
+            let mut pipeline = RagPipeline::with_config(config.with_dedup_threshold(2.0));
+            if let Some(reranker) = reranker {
+                pipeline.set_reranker(reranker);
+            }
+            let done = pipeline
+                .process("rust", &Slow(Mutex::new(0), 0), None, &Three, None)
+                .unwrap();
+            let missing = pipeline.check_requirements(true, true, false);
+            let said = done
+                .stats
+                .features_executed
+                .contains(&"cross_encoder_rerank".to_string());
+            assert_eq!(said, !missing.contains(&RagRequirement::CrossEncoderModel));
+            let scores: Vec<f32> = done.chunks.iter().map(|c| c.score).collect();
+            assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+            (ids(&done), said)
+        };
+        let config = with_features(|f| f.cross_encoder_rerank = true);
+        assert_eq!(ask(config.clone(), None), ("abc".to_string(), false));
+        let backwards = Some(Arc::new(Backwards) as Arc<dyn RerankService>);
+        assert_eq!(ask(config.clone(), backwards), ("cba".to_string(), true));
+        // With the name of a model there is a service, that here nobody answers for
+        let mut named = config.clone();
+        named.rag_config.rerank_model = Some("bge".to_string());
+        let pipeline = RagPipeline::with_config(named);
+        assert_eq!(pipeline.reranker.unwrap().name(), "http:bge");
+    }
+
+    #[test]
+    fn what_is_found_is_cut_as_the_configuration_says() {
+        let found = |config: RagPipelineConfig| {
+            let mut pipeline = RagPipeline::with_config(config);
+            let llm = Slow(Mutex::new(0), 0);
+            let done = pipeline.process("rust", &llm, None, &Three, None).unwrap();
+            assert_eq!(done.context.is_empty(), done.chunks.is_empty());
+            ids(&done)
+        };
+        let config = with_features(|_| {});
+        // b and c say the same: 9 words of 10
+        assert_eq!(found(config.clone()), "ab");
+        assert_eq!(found(config.clone().with_dedup_threshold(0.95)), "abc");
+        assert_eq!(found(config.clone().with_min_chunks(2)), "ab");
+        assert_eq!(found(config.with_min_chunks(3)), "");
+    }
+
+    #[test]
+    fn a_vector_is_asked_for_once() {
+        for (remember, asked) in [(true, 1), (false, 2)] {
+            let config = with_features(|f| f.semantic_search = true).with_enable_caching(remember);
+            let mut pipeline = RagPipeline::with_config(config);
+            let model = Slow(Mutex::new(0), 0);
+            for _ in 0..2 {
+                let asked = pipeline.process("rust", &model, Some(&model), &Three, None);
+                asked.unwrap();
+            }
+            assert_eq!(*model.0.lock().unwrap(), asked);
+        }
+    }
+
+    /// It finds what [`Three`] finds, and takes its time.
+    struct Late;
+    impl RetrievalCallback for Late {
+        fn keyword_search(&self, q: &str, limit: usize) -> Result<Vec<RetrievedChunk>, String> {
+            std::thread::sleep(Duration::from_millis(30));
+            Three.keyword_search(q, limit)
+        }
+        fn semantic_search(&self, _: &[f32], _: usize) -> Result<Vec<RetrievedChunk>, String> {
+            Ok(vec![])
+        }
+        fn get_chunk(&self, _: &str) -> Result<Option<RetrievedChunk>, String> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_search_that_takes_too_long_is_a_timeout_if_errors_count() {
+        let ends_well = |go_on: bool| {
+            let config = with_features(|_| {})
+                .with_timeout_ms(Some(5))
+                .with_continue_on_error(go_on);
+            let llm = Slow(Mutex::new(0), 0);
+            RagPipeline::with_config(config)
+                .process("rust", &llm, None, &Late, None)
+                .is_ok()
+        };
+        assert_eq!([ends_well(true), ends_well(false)], [true, false]);
+    }
+
+    #[test]
+    fn the_model_is_not_waited_for_more_than_the_configuration_says() {
+        let ask = |config: RagPipelineConfig| {
+            let mut pipeline = RagPipeline::with_config(config);
+            let llm = Slow(Mutex::new(0), 30);
+            let done = pipeline.process("rust", &llm, None, &Three, None);
+            let calls = *llm.0.lock().unwrap();
+            (done.map(|d| ids(&d)).map_err(|e| e.to_string()), calls)
+        };
+        let config = with_features(|f| {
+            f.query_expansion = true;
+            f.multi_query = true;
+        });
+        let all = || Ok("ab".to_string());
+        assert_eq!(ask(config.clone()), (all(), 2));
+        assert_eq!(ask(config.clone().with_llm_timeout_ms(5)), (all(), 1));
+        assert_eq!(ask(config.clone().with_timeout_ms(Some(5))), (all(), 1));
+        let strict = config
+            .with_timeout_ms(Some(5))
+            .with_continue_on_error(false);
+        assert!(ask(strict).0.is_err());
+    }
+
+    #[test]
+    fn the_calls_and_the_vectors_are_in_the_log_if_they_are_asked_for() {
+        let steps = |calls: bool, details: bool, vectors: bool| {
+            let mut config = with_features(|f| {
+                f.query_expansion = true;
+                f.semantic_search = true;
+            });
+            config.rag_config.log_llm_calls = calls;
+            let debug = RagDebugConfig::default()
+                .with_enabled(true)
+                .with_log_llm_details(details)
+                .with_log_embeddings(vectors);
+            let logger = Arc::new(RagDebugLogger::new(debug));
+            let mut pipeline = RagPipeline::with_debug_logger(config, Arc::clone(&logger));
+            let model = Slow(Mutex::new(0), 0);
+            pipeline
+                .process("rust", &model, Some(&model), &Three, None)
+                .unwrap();
+            let session = logger.recent_sessions(1).remove(0);
+            let (mut call, mut text, mut vector) = (false, false, false);
+            for step in &session.steps {
+                match step {
+                    RagDebugStep::LlmCall { prompt_preview, .. } => {
+                        call = true;
+                        text |= prompt_preview.is_some();
+                    }
+                    RagDebugStep::Custom { name, .. } => vector |= name == "embedding",
+                    _ => {}
+                }
+            }
+            (call, text, vector)
+        };
+        assert_eq!(steps(false, false, false), (false, false, false));
+        assert_eq!(steps(true, false, false), (true, false, false));
+        assert_eq!(steps(false, true, true), (true, true, true));
     }
 }
