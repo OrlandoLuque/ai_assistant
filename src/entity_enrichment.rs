@@ -5,12 +5,14 @@
 //! applying auto-tagging heuristics, and offering configurable merge strategies.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::entities::EntityType;
+use crate::http_client::{HttpClient, UreqClient};
 
 // ============================================================================
 // Data Types
@@ -199,6 +201,7 @@ pub struct EntityEnricher {
     config: EnrichmentConfig,
     /// Registry of known entities for duplicate checking.
     known_entities: Vec<EnrichableEntity>,
+    client: Arc<dyn HttpClient>,
 }
 
 impl EntityEnricher {
@@ -207,7 +210,14 @@ impl EntityEnricher {
         Self {
             config,
             known_entities: Vec::new(),
+            client: Arc::new(UreqClient),
         }
+    }
+
+    /// The same enricher over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
     }
 
     /// Enrich a single entity by querying configured sources, merging results,
@@ -233,9 +243,7 @@ impl EntityEnricher {
                     }
                 }
                 Ok(None) => {}
-                Err(_) => {
-                    // Source query failed; skip this source silently
-                }
+                Err(e) => log::warn!("enrichment source '{}' skipped: {e:#}", source.name),
             }
         }
 
@@ -439,6 +447,9 @@ impl EntityEnricher {
     /// Query an external enrichment source for data about an entity.
     /// Performs a GET request to `base_url + search_path + "?q=" + urlencoded(entity.text)`,
     /// and attempts to parse the JSON response as enrichment attributes.
+    ///
+    /// `None` is a source that answered and knows nothing. One that did not
+    /// answer in ten seconds, or refused, is an error.
     fn query_source(
         &self,
         entity: &EnrichableEntity,
@@ -450,72 +461,65 @@ impl EntityEnricher {
             source.base_url, source.search_path, encoded_query
         );
 
-        let response = ureq::get(&url).call();
+        let json = self.client.get_json(&url, 10)?;
 
-        match response {
-            Ok(mut resp) => {
-                let json: serde_json::Value = resp.body_mut().read_json()?;
+        // Try to extract attributes from the response object
+        let mut attributes = HashMap::new();
+        let mut description = None;
+        let mut related_entities = Vec::new();
+        let mut urls = Vec::new();
 
-                // Try to extract attributes from the response object
-                let mut attributes = HashMap::new();
-                let mut description = None;
-                let mut related_entities = Vec::new();
-                let mut urls = Vec::new();
-
-                if let Some(obj) = json.as_object() {
-                    for (key, value) in obj {
-                        match key.as_str() {
-                            "description" => {
-                                description = value.as_str().map(|s| s.to_string());
-                            }
-                            "related" | "related_entities" => {
-                                if let Some(arr) = value.as_array() {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            related_entities.push(s.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                            "urls" | "links" => {
-                                if let Some(arr) = value.as_array() {
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            urls.push(s.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {
-                                if let Some(s) = value.as_str() {
-                                    attributes.insert(key.clone(), s.to_string());
-                                } else if let Some(n) = value.as_f64() {
-                                    attributes.insert(key.clone(), n.to_string());
-                                } else if let Some(b) = value.as_bool() {
-                                    attributes.insert(key.clone(), b.to_string());
+        if let Some(obj) = json.as_object() {
+            for (key, value) in obj {
+                match key.as_str() {
+                    "description" => {
+                        description = value.as_str().map(|s| s.to_string());
+                    }
+                    "related" | "related_entities" => {
+                        if let Some(arr) = value.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    related_entities.push(s.to_string());
                                 }
                             }
                         }
                     }
+                    "urls" | "links" => {
+                        if let Some(arr) = value.as_array() {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    urls.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(s) = value.as_str() {
+                            attributes.insert(key.clone(), s.to_string());
+                        } else if let Some(n) = value.as_f64() {
+                            attributes.insert(key.clone(), n.to_string());
+                        } else if let Some(b) = value.as_bool() {
+                            attributes.insert(key.clone(), b.to_string());
+                        }
+                    }
                 }
-
-                // If no useful data was extracted, return None
-                if attributes.is_empty() && description.is_none() && related_entities.is_empty() {
-                    return Ok(None);
-                }
-
-                Ok(Some(EnrichmentData {
-                    source: source.name.clone(),
-                    attributes,
-                    description,
-                    related_entities,
-                    confidence: source.weight,
-                    fetched_at: Utc::now(),
-                    urls,
-                }))
             }
-            Err(_) => Ok(None),
         }
+
+        // If no useful data was extracted, return None
+        if attributes.is_empty() && description.is_none() && related_entities.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(EnrichmentData {
+            source: source.name.clone(),
+            attributes,
+            description,
+            related_entities,
+            confidence: source.weight,
+            fetched_at: Utc::now(),
+            urls,
+        }))
     }
 }
 

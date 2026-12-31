@@ -20,6 +20,7 @@ mod inner {
     use uuid::Uuid;
 
     use crate::error::{AiError, DistillationError};
+    use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
     // ========================================================================
     // 5.1 — Agent Trajectory Collector
@@ -1148,7 +1149,8 @@ mod inner {
         }
     }
 
-    /// A trigger that calls a webhook URL with cycle stats.
+    /// A trigger that calls a webhook URL with cycle stats. Thirty seconds
+    /// without a 2xx is an error.
     #[derive(Debug)]
     pub struct WebhookTrigger {
         pub url: String,
@@ -1172,15 +1174,15 @@ mod inner {
                 "output_path": path,
             });
 
-            ureq::post(&self.url)
-                .header("Content-Type", "application/json")
-                .send(&payload.to_string())
-                .map_err(|e| {
-                    AiError::Distillation(DistillationError::FlywheelFailed {
-                        cycle_id: stats.cycle_id.clone(),
-                        reason: format!("Webhook call failed: {}", e),
-                    })
-                })?;
+            let sent = HttpRequest::post_json(&self.url, &payload)
+                .and_then(|request| UreqClient.send(&request))
+                .and_then(|response| response.error_for_status());
+            sent.map_err(|e| {
+                AiError::Distillation(DistillationError::FlywheelFailed {
+                    cycle_id: stats.cycle_id.clone(),
+                    reason: format!("Webhook call failed: {e:#}"),
+                })
+            })?;
 
             Ok(())
         }

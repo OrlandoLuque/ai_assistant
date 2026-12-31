@@ -38,6 +38,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+
 /// Connection state
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -483,22 +485,7 @@ impl KeepaliveManager {
     }
 
     fn do_heartbeat(&self, endpoint: &str) -> Result<(), String> {
-        // Simple HTTP GET to check if endpoint is alive
-        let url = if endpoint.ends_with('/') {
-            format!("{}api/version", endpoint)
-        } else {
-            format!("{}/api/version", endpoint)
-        };
-
-        match ureq::get(&url)
-            .config()
-            .timeout_global(Some(self.config.heartbeat_timeout))
-            .build()
-            .call()
-        {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+        beat(endpoint, self.config.heartbeat_timeout)
     }
 
     /// Start the keepalive monitoring loop
@@ -572,6 +559,15 @@ pub struct KeepaliveStats {
     total_latency_ms: u64,
 }
 
+/// Asks `endpoint` for its version. Only a 2xx is alive.
+fn beat(endpoint: &str, timeout: Duration) -> Result<(), String> {
+    let url = format!("{}/api/version", endpoint.trim_end_matches('/'));
+    let response = UreqClient.send(&HttpRequest::get(url).timeout(timeout));
+    response
+        .and_then(|response| response.error_for_status())
+        .map_err(|e| format!("{e:#}"))
+}
+
 /// Simple connection monitor for single provider
 pub struct ConnectionMonitor {
     endpoint: String,
@@ -598,19 +594,7 @@ impl ConnectionMonitor {
 
     /// Check connection now
     pub fn check(&self) -> bool {
-        let url = if self.endpoint.ends_with('/') {
-            format!("{}api/version", self.endpoint)
-        } else {
-            format!("{}/api/version", self.endpoint)
-        };
-
-        let result = ureq::get(&url)
-            .config()
-            .timeout_global(Some(self.config.heartbeat_timeout))
-            .build()
-            .call();
-
-        let success = result.is_ok();
+        let success = beat(&self.endpoint, self.config.heartbeat_timeout).is_ok();
 
         {
             let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
@@ -669,6 +653,22 @@ mod tests {
 
         manager.unregister("test");
         assert_eq!(manager.get_state("test"), None);
+    }
+
+    #[test]
+    fn only_a_proper_answer_is_alive() {
+        let server = crate::http_client::MockHttpServer::start();
+        let monitor = ConnectionMonitor::new(&server.url(), KeepaliveConfig::default());
+        server.enqueue_text(200, "{}");
+        assert!(monitor.check());
+        assert_eq!(server.last_request().unwrap().1, "/api/version");
+        server.enqueue_text(500, "the model is gone");
+        assert!(!monitor.check());
+        let manager = KeepaliveManager::default();
+        manager.register("p", &server.url());
+        server.enqueue_text(500, "the model is gone");
+        let beat = manager.heartbeat("p").unwrap();
+        assert!(!beat.success && beat.error.unwrap().contains("the model is gone"));
     }
 
     #[test]

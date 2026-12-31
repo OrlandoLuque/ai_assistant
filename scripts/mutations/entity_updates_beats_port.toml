@@ -1,0 +1,34 @@
+# Enriquecimiento, avisos de version y latidos detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/entity_updates_beats_port.toml
+
+features = "full"
+filter = "keepalive::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/keepalive.rs"
+invariant = "solo un 2xx es estar vivo"
+before = '''        .and_then(|response| response.error_for_status())
+'''
+after = '''        .map(|_| ())
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/keepalive.rs"
+invariant = "se pregunta por la version"
+before = '''format!("{}/api/version"'''
+after = '''format!("{}/api/tags"'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/update_checker.rs"
+invariant = "una negativa no es una version nueva"
+before = '''    response.error_for_status().ok()?;
+'''
+after = ''''''
+occurrences = 1
+filter = "update_checker"

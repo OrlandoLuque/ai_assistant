@@ -10,6 +10,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+
 /// Information about an available update.
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -30,15 +32,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 /// Returns `Some(UpdateInfo)` if a newer version exists, `None` otherwise.
 /// Silently returns `None` on any network or parsing error.
 pub fn check_for_update(current_version: &str) -> Option<UpdateInfo> {
-    let mut resp = ureq::get(GITHUB_API_URL)
-        .header("User-Agent", "ai_assistant-update-checker")
-        .config()
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .build()
-        .call()
-        .ok()?;
+    check_for_update_with(&UreqClient, current_version)
+}
 
-    let body: serde_json::Value = resp.body_mut().read_json().ok()?;
+/// [`check_for_update`] over another transport.
+pub fn check_for_update_with(client: &dyn HttpClient, current_version: &str) -> Option<UpdateInfo> {
+    let request = HttpRequest::get(GITHUB_API_URL)
+        .header("User-Agent", "ai_assistant-update-checker")
+        .timeout(REQUEST_TIMEOUT);
+    let response = client.send(&request).ok()?;
+    response.error_for_status().ok()?;
+    let body = response.json().ok()?;
     let tag = body["tag_name"].as_str()?;
     let url = body["html_url"].as_str()?;
 
@@ -86,6 +90,21 @@ fn is_newer(latest: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_release_is_told_and_a_refusal_is_not_one() {
+        use crate::http_client::CannedHttpClient;
+        let release = r#"{"tag_name":"v0.3.0","html_url":"https://x/r"}"#;
+        let fine = CannedHttpClient::new(200, release);
+        let found = check_for_update_with(&fine, "0.2.9").unwrap();
+        assert_eq!(
+            (found.latest.as_str(), found.url.as_str()),
+            ("0.3.0", "https://x/r")
+        );
+        assert!(check_for_update_with(&fine, "0.3.0").is_none());
+        let refusing = CannedHttpClient::new(403, release);
+        assert!(check_for_update_with(&refusing, "0.2.9").is_none());
+    }
 
     #[test]
     fn test_is_newer() {

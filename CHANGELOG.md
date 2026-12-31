@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v528 (2026-12-31) - V644: cualquier respuesta contaba como un servidor vivo (0.2.611)
+
+Tambien un 500. Y una pagina de error podia parecer una version nueva.
+
+### Que cambia
+
+- Vivo es contestar bien. El enriquecimiento, el aviso del volante y el de version van detras del puerto.
+
+**Verificacion:** 3 mutaciones (`entity_updates_beats_port`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v527 (2026-12-31) - V643: un webhook reintentaba lo que no iba a cambiar y daba por entregada una redireccion (0.2.610)
 
 Un 404 se repetia igual que un 503.
