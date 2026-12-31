@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v669 (2027-01-01) - V785: quitar el margen a un texto con espacios anchos era un panic (0.2.752)
+
+`Dedent` cortaba por bytes, y un espacio japones tiene tres. Lo demas que se ha visto en `TextTransformer` no se caia pero cambiaba el texto de mas.
+
+### Que cambia
+
+- Reemplazar sin mirar mayusculas pone el texto como esta escrito: `$1` era un grupo y desaparecia.
+- Poner en titulo ya no junta las lineas.
+- Partir lineas cuenta letras y no bytes.
+- `changes` es 0 cuando el texto queda igual.
+
+**Verificacion:** Una mutacion en `memory_and_text`: se nota. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v668 (2027-01-01) - V784: «la 3rd» de una lista era la cuarta (0.2.751)
 
 `ReferenceResolver` traducia mal un ordinal, entre dos listas igual de parecidas elegia la mas vieja, y tomaba cualquier `cual` por una referencia. Y la memoria guardaba para siempre cada mensaje de la conversacion, a la espera de un resumen que solo hace quien usa la biblioteca.

@@ -145,7 +145,7 @@ pub enum Transform {
     /// Remove all blank lines at end
     TrimTrailingBlankLines,
 
-    /// Custom transformation function (for advanced use)
+    /// Something your program does: here it only leaves its description, and changes nothing
     Custom(String),
 }
 
@@ -236,7 +236,17 @@ impl TextTransformer {
 
     /// Apply a transformation
     pub fn apply(&mut self, transform: Transform) -> TransformResult {
-        self.history.push(self.text.clone());
+        let before = self.text.clone();
+        let mut result = self.change(transform);
+        // Some count what they looked at. What is as it was has no changes.
+        if self.text == before {
+            result.changes = 0;
+        }
+        self.history.push(before);
+        result
+    }
+
+    fn change(&mut self, transform: Transform) -> TransformResult {
         let original_len = self.text.len();
 
         match transform {
@@ -373,13 +383,10 @@ impl TextTransformer {
                     .text
                     .lines()
                     .map(|l| {
-                        let trimmed = l
-                            .chars()
-                            .skip_while(|c| c.is_whitespace())
-                            .collect::<String>();
-                        let leading: String = l.chars().take_while(|c| c.is_whitespace()).collect();
-                        let to_remove = leading.len().min(spaces);
-                        format!("{}{}", &leading[to_remove..], trimmed)
+                        let indent = l.chars().take_while(|c| c.is_whitespace());
+                        l.chars()
+                            .skip(indent.take(spaces).count())
+                            .collect::<String>()
                     })
                     .collect();
                 self.text = lines.join("\n");
@@ -567,6 +574,8 @@ impl TextTransformer {
                 }
             }
             Transform::SpacesToTabs(n) => {
+                // Groups of none would be between each two letters
+                let n = n.max(1);
                 let spaces = " ".repeat(n);
                 let count = self.text.matches(&spaces).count();
                 self.text = self.text.replace(&spaces, "\t");
@@ -673,23 +682,19 @@ impl TextTransformer {
     }
 
     fn replace_all(&mut self, find: &str, replace: &str, case_sensitive: bool) -> TransformResult {
-        let count = if case_sensitive {
-            self.text.matches(find).count()
-        } else {
-            self.text
-                .to_lowercase()
-                .matches(&find.to_lowercase())
-                .count()
-        };
-
-        self.text = if case_sensitive {
-            self.text.replace(find, replace)
+        let count;
+        if case_sensitive {
+            count = self.text.matches(find).count();
+            self.text = self.text.replace(find, replace);
         } else {
             // Use (?i) flag for case-insensitive matching
             let pattern = format!("(?i){}", regex::escape(find));
             let re = Regex::new(&pattern).expect("valid regex");
-            re.replace_all(&self.text, replace).to_string()
-        };
+            count = re.find_iter(&self.text).count();
+            // As it is written: a `$1` here is a price and not a group
+            let replace = regex::NoExpand(replace);
+            self.text = re.replace_all(&self.text, replace).to_string();
+        }
 
         TransformResult {
             text: self.text.clone(),
@@ -718,19 +723,18 @@ impl TextTransformer {
     }
 
     fn to_title_case(&self, s: &str) -> String {
-        s.split_whitespace()
-            .map(|word| {
-                let mut chars = word.chars();
-                match chars.next() {
-                    None => String::new(),
-                    Some(first) => first
-                        .to_uppercase()
-                        .chain(chars.flat_map(|c| c.to_lowercase()))
-                        .collect(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
+        // One by one, so that the lines and the spaces stay as they are
+        let mut starts = true;
+        let mut title = String::with_capacity(s.len());
+        for c in s.chars() {
+            if starts {
+                title.extend(c.to_uppercase());
+            } else {
+                title.extend(c.to_lowercase());
+            }
+            starts = c.is_whitespace();
+        }
+        title
     }
 
     fn to_sentence_case(&self, s: &str) -> String {
@@ -754,7 +758,9 @@ impl TextTransformer {
     }
 
     fn wrap_line(&self, line: &str, width: usize) -> Vec<String> {
-        if line.len() <= width {
+        // In letters: an accent takes two bytes and one column
+        let columns = |text: &str| text.chars().count();
+        if columns(line) <= width {
             return vec![line.to_string()];
         }
 
@@ -764,7 +770,7 @@ impl TextTransformer {
         for word in line.split_whitespace() {
             if current.is_empty() {
                 current = word.to_string();
-            } else if current.len() + 1 + word.len() <= width {
+            } else if columns(&current) + 1 + columns(word) <= width {
                 current.push(' ');
                 current.push_str(word);
             } else {
@@ -950,6 +956,107 @@ mod tests {
 
         t.undo();
         assert_eq!(t.text(), "Hello");
+    }
+
+    #[test]
+    fn each_transform_does_what_it_says() {
+        use Transform::*;
+        let s = String::from;
+        for (transform, text, expected) in [
+            (
+                ToSentenceCase,
+                "HELLO. how ARE you? fine",
+                "Hello. How are you? Fine",
+            ),
+            (ToTitleCase, "una línea\n  y ÑU", "Una Línea\n  Y Ñu"),
+            (TrimStart, "  a ", "a "),
+            (TrimEnd, " a  ", " a"),
+            (NormalizeWhitespace, "a \n\t b", "a b"),
+            (PrefixLines(s("> ")), "a\nb", "> a\n> b"),
+            (SuffixLines(s(";")), "a\nb", "a;\nb;"),
+            (Dedent(2), "    a\n b\nc", "  a\nb\nc"),
+            // A wide space takes three bytes: it was cut in the middle, with a panic
+            (Dedent(1), "\u{3000}a", "a"),
+            (SortLinesReverse, "a\nc\nb", "c\nb\na"),
+            (FilterLinesInvert(s("^a")), "ab\nba", "ba"),
+            (FilterLines(s("(")), "ab", "ab"),
+            (RemoveEmptyLines, "a\n \n\nb", "a\nb"),
+            (RemoveLinesContaining(s("x")), "ax\nb", "b"),
+            (KeepLinesContaining(s("x")), "ax\nb", "ax"),
+            (WrapLines(9), "ñandú ágil corre", "ñandú\nágil\ncorre"),
+            (WrapLines(10), "ñandú ágil corre", "ñandú ágil\ncorre"),
+            (JoinLines(s(", ")), "a\nb", "a, b"),
+            (SplitLines(s(", ")), "a, b", "a\nb"),
+            (ReverseLines, "a\nb", "b\na"),
+            (RemoveLineNumbers, "1. a\n 12) b\nc3", "a\nb\nc3"),
+            (TabsToSpaces(2), "\ta", "  a"),
+            (SpacesToTabs(2), "    a b", "\t\ta b"),
+            (SpacesToTabs(0), "a b", "a\tb"),
+            (RemoveTrailingWhitespace, "a \nb\t", "a\nb"),
+            (EnsureTrailingNewline, "a", "a\n"),
+            (TrimTrailingBlankLines, "a\n\n\n", "a\n"),
+            (Custom(s("mine")), "a", "a"),
+        ] {
+            let mut transformer = TextTransformer::new(text);
+            let what = format!("{transform:?} on {text:?}");
+            let result = transformer.apply(transform);
+            assert_eq!(transformer.text(), expected, "{what}");
+            assert_eq!(result.changes > 0, text != expected, "{what}");
+            assert!(transformer.undo());
+            assert_eq!(transformer.text(), text, "{what}");
+            assert!(!transformer.undo());
+        }
+    }
+
+    #[test]
+    fn what_replaces_is_put_as_it_is_written() {
+        for case_sensitive in [true, false] {
+            let mut t = TextTransformer::new("price and PRICE");
+            let result = t.apply(Transform::ReplaceAll {
+                find: "price".to_string(),
+                replace: "$5".to_string(),
+                case_sensitive,
+            });
+            let (text, changes) = if case_sensitive {
+                ("$5 and PRICE", 1)
+            } else {
+                ("$5 and $5", 2)
+            };
+            assert_eq!((t.text(), result.changes), (text, changes));
+
+            let mut t = TextTransformer::new("Price, price");
+            t.apply(Transform::Replace {
+                find: "price".to_string(),
+                replace: "$1".to_string(),
+                case_sensitive,
+            });
+            let first = if case_sensitive {
+                "Price, $1"
+            } else {
+                "$1, price"
+            };
+            assert_eq!(t.text(), first);
+        }
+        // In the one of patterns it is a group, and a wrong pattern changes nothing
+        let steps = TransformPipeline::new()
+            .regex("(a)(b)", "$2$1")
+            .regex("(", "x");
+        let (text, results) = steps.apply_with_results("ab");
+        assert_eq!(
+            (text.as_str(), results[0].changes, results[1].changes),
+            ("ba", 1, 0)
+        );
+        assert!(results[1].description.contains("Invalid regex"));
+    }
+
+    #[test]
+    fn a_pipeline_does_its_steps_in_order() {
+        let steps = TransformPipeline::new()
+            .sort_lines()
+            .dedupe()
+            .uppercase()
+            .indent(1);
+        assert_eq!(steps.apply("b\na\nb"), " A\n B");
     }
 
     #[test]
