@@ -188,7 +188,7 @@ In your own program, `ConfigWatcher` looks at the file from time to time and say
 use ai_assistant::server::{AiServer, ServerConfig};
 
 let config = ServerConfig::default()
-    .with_host("0.0.0.0") // Bind to all interfaces
+    .with_host("0.0.0.0".to_string()) // Bind to all interfaces
     .with_port(8090)
     .with_max_body_size(1_048_576) // 1 MB
     .with_read_timeout_secs(30) // For each read

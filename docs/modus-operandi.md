@@ -474,7 +474,7 @@ cargo check --features "full,autonomous,scheduler,butler,browser,distributed-age
 | `src/memory_service.rs` | Background memory service (episodic, entity, plans) |
 | `src/rag.rs` | RAG database (SQLite + FTS5) |
 | `src/guardrail_pipeline.rs` | Constitutional AI, PII, toxicity, injection detection |
-| `src/mcp_protocol/` | MCP server with 40+ tools |
+| `src/mcp_protocol/` | MCP server and client, and the tools the servers offer (`tools/list` gives them) |
 | `src/advanced_memory/` | Entity memory, episodic, consolidation |
 | `src/prompt_signature/` | DSPy-style optimizable prompts |
 | `src/document_parsing/` | PDF, EPUB, DOCX, HTML, etc. |

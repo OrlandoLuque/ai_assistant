@@ -7,7 +7,7 @@
 > propio apartado al final, porque un inventario que solo lista aciertos no sirve para
 > nada.
 >
-> Fecha: 4 de septiembre de 2026 · versión 0.2.248 · feature flag `research`
+> Fecha: 4 de septiembre de 2026, repasado el 31 de diciembre · feature flag `research`
 
 ---
 
@@ -23,17 +23,17 @@ lenguaje para la parte de buscar y estructurar.
 
 | Módulo | Qué hace | Líneas | Tests |
 |---|---|---:|---:|
-| `academic_search.rs` | Los cinco proveedores + motor multi-fuente | 2 409 | 45 |
+| `academic_search.rs` | Los cinco proveedores + motor multi-fuente | 2 703 | 47 |
 | `bibtex.rs` | Parser y generador de BibTeX | 958 | 23 |
 | `citations.rs` | Atribución de fuentes en respuestas generadas | 904 | 16 |
 | `paper_metadata.rs` | Extracción estructurada del texto de un paper | 903 | 20 |
-| `literature_review.rs` | La tubería de revisión bibliográfica | 862 | 20 |
-| `mcp_research_tools.rs` | Las seis herramientas expuestas por MCP | 460 | 11 |
+| `literature_review.rs` | La tubería de revisión bibliográfica | 1 016 | 22 |
+| `mcp_research_tools.rs` | Las seis herramientas expuestas por MCP | 992 | 19 |
 | `research_rag.rs` | El puente papers → índice RAG | 298 | 8 |
-| `paper_fulltext.rs` | Descarga el PDF y lo convierte en texto | 329 | 7 |
-| **Total** | | **7 123** | **150** |
+| `paper_fulltext.rs` | Descarga el PDF y lo convierte en texto | 363 | 8 |
+| **Total** | | **8 137** | **163** |
 
-Sobre un total de 540 000 líneas y 9 750+ tests en la librería entera.
+Las de la librería entera están en el [`README`](../README.md).
 
 ---
 
@@ -154,9 +154,13 @@ ai_cli research ask "<pregunta>" --index papers.db # pregunta al índice
 ai_cli research review <tema> --mode systematic --out revision.md --bibtex
 ```
 
+Con `--config <fichero>`, `research` y `research review` toman las fuentes, los límites y las
+claves de la sección `[research]`. Si no contesta ninguna fuente, la orden acaba con error.
+
 **MCP** — seis herramientas expuestas a cualquier cliente del protocolo:
 `search_papers`, `get_paper_metadata`, `import_bibtex`, `export_bibtex`,
-`literature_review`, `extract_paper_metadata`.
+`literature_review`, `extract_paper_metadata`. Un parámetro que no conocen es un error, y una
+fuente caída se dice en la respuesta.
 
 **Multi-agente** — tres roles pensados para este dominio: `ResearchAssistant` (busca,
 filtra, resume), `PeerReviewer` (critica borradores y verifica afirmaciones) y
@@ -189,7 +193,7 @@ Esto importa tanto como lo anterior:
 ## Cómo verificar cualquier afirmación de este documento
 
 Todo lo anterior tiene tests y casi todo se ha ejercitado contra las APIs reales, no solo
-contra ejemplos guardados. Los 150 tests corren con:
+contra ejemplos guardados. Los 163 tests corren con `--features full --lib`; los de las piezas principales:
 
 ```
 cargo test --features "full" --lib academic_search

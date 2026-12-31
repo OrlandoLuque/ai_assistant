@@ -1122,15 +1122,15 @@ let config = NotesManagerConfig::default()
     .with_session_enabled(true)
     .with_global_enabled(true)
     .with_knowledge_enabled(true)
-    .with_session_label("Session Notes")
-    .with_global_label("Global Notes")
-    .with_knowledge_label("Guide Notes")
-    .with_session_tooltip("Notes for this conversation")
-    .with_global_tooltip("Notes for all conversations")
-    .with_knowledge_tooltip("Notes for knowledge guides")
-    .with_session_title("Edit Session Notes")
-    .with_global_title("Edit Global Notes")
-    .with_knowledge_title("Edit Knowledge Notes");
+    .with_session_label("Session Notes".to_string())
+    .with_global_label("Global Notes".to_string())
+    .with_knowledge_label("Guide Notes".to_string())
+    .with_session_tooltip("Notes for this conversation".to_string())
+    .with_global_tooltip("Notes for all conversations".to_string())
+    .with_knowledge_tooltip("Notes for knowledge guides".to_string())
+    .with_session_title("Edit Session Notes".to_string())
+    .with_global_title("Edit Global Notes".to_string())
+    .with_knowledge_title("Edit Knowledge Notes".to_string());
 
 let notes_manager = NotesManager::with_config(config);
 ```
@@ -1492,7 +1492,7 @@ let mut executor = ResilientExecutor::new(
     Duration::from_secs(30),     // recovery timeout
 );
 
-let result = executor.execute(|| api_call())?;
+let result = executor.execute(|| Ok(api_call()?))?;
 ```
 
 ### Model Profiles
@@ -1542,7 +1542,7 @@ let mut metrics = StreamingMetrics::new();
 metrics.start();
 
 // Record tokens as they arrive
-metrics.record_token("Hello");
+metrics.record_chunk("Hello");
 
 let snapshot = metrics.snapshot();
 println!("Tokens so far: {}", snapshot.total_tokens);
@@ -1778,7 +1778,7 @@ if let Some(stats) = cache.stats() {
 Compare text and responses:
 
 ```rust
-use ai_assistant::{diff, compare_responses};
+use ai_assistant::{diff, diff_compare_responses};
 
 // Line-by-line diff
 let result = diff("old text\nline 2", "new text\nline 2\nline 3");
@@ -1787,7 +1787,7 @@ println!("Additions: {}, Deletions: {}", result.additions, result.deletions);
 println!("{}", result.to_unified("old.txt", "new.txt"));
 
 // Response comparison
-let comparison = compare_responses(
+let comparison = diff_compare_responses(
     "The quick brown fox",
     "The fast brown fox jumps"
 );
@@ -1908,7 +1908,7 @@ let client = ReqwestClient::new();
 let config = AiConfig::default();
 
 // Blocking bridge for sync code
-let models = block_on_async(async move { fetch_models_async(&client, &config).await })??;
+let models = block_on_async(async move { fetch_models_async(&client, &config).await })?;
 
 println!("Found {} models", models.len());
 ```

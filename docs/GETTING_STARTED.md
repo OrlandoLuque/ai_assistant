@@ -419,8 +419,8 @@ use ai_assistant::{AiAssistant, AiConfig, AiProvider};
 fn main() {
     let config = AiConfig::default()
         .with_provider(AiProvider::Ollama)
-        .with_selected_model("llama3.2:1b")
-        .with_ollama_url("http://localhost:11434");
+        .with_model("llama3.2:1b")
+        .with_ollama_url("http://localhost:11434".to_string());
 
     let mut assistant = AiAssistant::new();
     assistant.load_config(config);

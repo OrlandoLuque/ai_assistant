@@ -1,4 +1,4 @@
-# Blocks of docs/GUIDE.md that do not compile alone, by name. Written by
+# Blocks of the documents that do not compile alone, by name. Written by
 #   python scripts/check_guide_examples.py --update
 # and read by the gate. One line per block: `<heading> #<n>  --  <first error>`.
 # Most are fragments that use a value the reader is expected to have. The list

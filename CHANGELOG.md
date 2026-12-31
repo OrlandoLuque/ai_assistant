@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v586 (2026-12-31) - V702: el inventario de investigacion llevaba cuatro meses con las cifras de septiembre (0.2.669)
+
+Y la hoja de trabajo prometia un servidor con mas de cuarenta herramientas, que no hay en ninguna compilacion.
+
+### Que cambia
+
+- Las cifras de `RESEARCH_SUBSYSTEM.md` se han medido hoy, y cuenta la seccion `[research]` y que pasa cuando no contesta nadie.
+- Trece ejemplos mas de README y de cuatro guias que no compilaban estan corregidos: nombraban metodos y tipos que no existen.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v585 (2026-12-31) - V701: `ai_logs export` perdia las entradas mas antiguas de una traza larga (0.2.668)
 
 Pasaba por un recolector que guarda 500, y lo demas se iba sin decirlo.

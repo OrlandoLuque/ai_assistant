@@ -152,8 +152,14 @@ strategies all need a model, and the library never picks one for you. Attach it
 with a callback:
 
 ```rust
-let scorer = FaithfulnessScorer::new(config)
-    .with_llm_verifier(|prompt| my_assistant.generate_sync(prompt, "").ok());
+use ai_assistant::faithfulness::{FaithfulnessConfig, FaithfulnessScorer};
+
+// Call your model here. Return its answer, or None when it gave none.
+fn ask(_prompt: &str) -> Option<String> {
+    Some("Entailed".to_string())
+}
+
+let scorer = FaithfulnessScorer::new(FaithfulnessConfig::default()).with_llm_verifier(ask);
 ```
 
 **Without a verifier those options fall back to the cheap method, and the report
@@ -438,7 +444,7 @@ engine sends a *Supported / Contradicted / Unsupported* prompt
 to the model and uses its verdict.
 
 ```rust
-use ai_assistant::{ChainOfVerification, CoVeConfig};
+use ai_assistant::chain_of_verification::{ChainOfVerification, CoVeConfig};
 
 // Call your model here. Return its answer, or None when it gave none.
 fn ask(_prompt: &str) -> Option<String> {
@@ -492,7 +498,7 @@ They are designed to be used in both runtime and CI/CD contexts.
 ### Production Defaults
 
 ```rust
-use ai_assistant::QualityGateRunner;
+use ai_assistant::quality_gates::QualityGateRunner;
 
 let gates = QualityGateRunner::production_defaults();
 ```
@@ -743,7 +749,7 @@ let config = AntiHallucinationConfig::permissive();
 ### Quality Gate Preset
 
 ```rust
-use ai_assistant::QualityGateRunner;
+use ai_assistant::quality_gates::QualityGateRunner;
 
 let gates = QualityGateRunner::production_defaults();
 // Confidence   < 0.3 -> Fail

@@ -202,7 +202,7 @@ consistent type with optional fields for data that not every provider supplies.
 ```rust
 use ai_assistant::academic_search::{AcademicPaper, AcademicSource};
 
-let mut paper = AcademicPaper::new("1706.03762", "Attention Is All You Need", AcademicSource::Arxiv);
+let mut paper = AcademicPaper::new("1706.03762", "Attention Is All You Need", AcademicSource::ArXiv);
 // What the provider gives; the rest stays empty
 paper.year = Some(2017);
 paper.pdf_url = Some("https://arxiv.org/pdf/1706.03762".to_string());
@@ -405,7 +405,7 @@ use ai_assistant::bibtex::BibGenerator;
 let papers = vec![AcademicPaper::new(
     "1706.03762",
     "Attention Is All You Need",
-    AcademicSource::Arxiv,
+    AcademicSource::ArXiv,
 )];
 let bib_output = BibGenerator::from_papers(&papers);
 std::fs::write("output.bib", bib_output)?;
