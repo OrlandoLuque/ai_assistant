@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v622 (2026-12-31) - V738: las citas no llevaban la pagina ni el dia aunque se pidieran (0.2.705)
+
+Estaban en la configuracion y en la fuente, y no en el texto.
+
+### Que cambia
+
+- Salen si se piden, y los trozos respetan o no los limites de frase y de parrafo como se diga.
+
+**Verificacion:** 2 mutaciones (`cite_and_cut`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v621 (2026-12-31) - V737: los resumenes, las sugerencias y la telemetria no miraban su configuracion (0.2.704)
 
 Daban siempre lo mismo, estuviera activado o no.

@@ -20,7 +20,8 @@ pub struct CitationConfig {
     pub style: CitationStyle,
     /// Include page numbers if available
     pub include_pages: bool,
-    /// Include access dates
+    /// Say in the references when a source with a URL was looked at: the day of
+    /// the citation
     pub include_access_date: bool,
     /// Maximum citations per claim
     pub max_citations_per_claim: usize,
@@ -458,9 +459,18 @@ impl CitationGenerator {
             entry.push_str(&format!(" ({})", date));
         }
 
+        // Page
+        if let Some(page) = source.page.as_ref().filter(|_| self.config.include_pages) {
+            entry.push_str(&format!(", p. {page}"));
+        }
+
         // URL
         if let Some(ref url) = source.url {
             entry.push_str(&format!(". Available: {}", url));
+            if self.config.include_access_date {
+                let today = chrono::Utc::now().date_naive();
+                entry.push_str(&format!(" (accessed {today})"));
+            }
         }
 
         entry
@@ -900,5 +910,30 @@ mod tests {
         assert!(source.doi.is_none());
         assert!(source.venue.is_none());
         assert!(source.citation_count.is_none());
+    }
+
+    #[test]
+    fn the_references_say_the_page_and_the_day_if_asked() {
+        let mut source = Source::new("s", "A book", "words");
+        source.page = Some("12".to_string());
+        source.url = Some("http://b.example".to_string());
+        let entry = |pages: bool, day: bool| {
+            let config = CitationConfig {
+                include_pages: pages,
+                include_access_date: day,
+                ..Default::default()
+            };
+            CitationGenerator::new(config).format_bibliography_entry(&source, 1)
+        };
+        let whole = entry(true, true);
+        assert!(
+            whole.contains(", p. 12") && whole.contains("(accessed 20"),
+            "{whole}"
+        );
+        let short = entry(false, false);
+        assert!(
+            !short.contains("p. 12") && !short.contains("accessed"),
+            "{short}"
+        );
     }
 }

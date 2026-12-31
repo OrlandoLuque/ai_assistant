@@ -20,7 +20,7 @@ pub struct ComparisonConfig {
     pub confidence_level: f64,
     /// K-factor for ELO calculation (default 32.0)
     pub elo_k_factor: f64,
-    /// Optional metric weights for overall ranking
+    /// Optional metric weights for [`ComparisonMatrix::ranking`]
     pub metric_weights: HashMap<String, f64>,
 }
 
@@ -200,6 +200,11 @@ impl ComparisonMatrix {
             }
         }
         result
+    }
+
+    /// The models from best to worst with the weights of `config`.
+    pub fn ranking(&self, config: &ComparisonConfig) -> Vec<(ModelIdentifier, f64)> {
+        self.overall_ranking(&config.metric_weights)
     }
 
     /// Get overall model ranking with optional metric weights.
@@ -596,7 +601,8 @@ mod tests {
         // With only accuracy weight
         let mut weights = HashMap::new();
         weights.insert("accuracy".to_string(), 1.0);
-        let ranking = matrix.overall_ranking(&weights);
+        let config = ComparisonConfig::default().with_metric_weights(weights);
+        let ranking = matrix.ranking(&config);
         assert_eq!(ranking[0].0.name, "accurate");
     }
 

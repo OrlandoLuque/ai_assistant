@@ -2285,7 +2285,8 @@ impl BoundaryDetector {
     /// Detect natural boundaries in text, returning (offset, boundary_type) pairs
     pub fn detect_boundaries(&self, text: &str) -> Vec<(usize, BoundaryType)> {
         let mut boundaries = Vec::new();
-        let lines: Vec<&str> = text.lines().collect();
+        // With its line break, which may be of two bytes
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let mut offset = 0;
 
         for (i, line) in lines.iter().enumerate() {
@@ -2313,8 +2314,7 @@ impl BoundaryDetector {
                 boundaries.push((offset, BoundaryType::ParagraphBreak));
             }
 
-            // Advance offset: line length + 1 for the newline character
-            offset += line.len() + 1;
+            offset += line.len();
         }
 
         // Deduplicate boundaries at the same offset
@@ -2491,7 +2491,12 @@ impl DiscourseChunker {
         }
 
         // Step 1: Detect boundaries
-        let boundaries = self.boundary_detector.detect_boundaries(text);
+        let mut boundaries = self.boundary_detector.detect_boundaries(text);
+        boundaries.retain(|(_, kind)| match kind {
+            BoundaryType::HeadingBreak => self.config.respect_headings,
+            BoundaryType::ParagraphBreak => self.config.respect_paragraphs,
+            _ => true,
+        });
 
         // Step 2: Split text at boundaries into raw segments
         let mut segments: Vec<(String, usize, usize, BoundaryType)> = Vec::new();
@@ -4616,5 +4621,25 @@ mod what_the_knowledge_base_actually_stores {
             "the default changed; the documentation on search_knowledge_hybrid \
              says it is off"
         );
+    }
+
+    #[test]
+    fn a_boundary_that_is_not_respected_is_not_one() {
+        let text = "# Uno\r\nTexto con ñ y tildes: áéí.\r\n\r\nOtro párrafo.\r\n# Dos\r\nFin.\r\n";
+        let chunks = |headings: bool, paragraphs: bool| {
+            let config = DiscourseConfig::default()
+                .with_min_chunk_size(0)
+                .with_respect_headings(headings)
+                .with_respect_paragraphs(paragraphs);
+            DiscourseChunker::new(config).chunk(text)
+        };
+        assert_eq!(chunks(false, false).len(), 1);
+        assert_eq!(chunks(true, false).len(), 2);
+        let all = chunks(true, true);
+        assert_eq!(all.len(), 3);
+        for chunk in &all {
+            assert_eq!(chunk.text, text[chunk.start_offset..chunk.end_offset]);
+        }
+        assert!(all[2].text.starts_with("# Dos"), "{:?}", all[2].text);
     }
 }

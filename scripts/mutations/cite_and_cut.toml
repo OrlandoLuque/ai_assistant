@@ -1,0 +1,24 @@
+# Las citas y los trozos son los pedidos.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/cite_and_cut.toml
+
+features = "full,eval-suite"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/citations.rs"
+invariant = "la pagina, si se pide"
+before = '''source.page.as_ref().filter(|_| self.config.include_pages)'''
+after = '''source.page.as_ref()'''
+occurrences = 1
+filter = "the_references_say"
+
+[[mutation]]
+id = "M2"
+file = "src/citations.rs"
+invariant = "el dia, si se pide"
+before = '''if self.config.include_access_date {'''
+after = '''if true {'''
+occurrences = 1
+filter = "the_references_say"
