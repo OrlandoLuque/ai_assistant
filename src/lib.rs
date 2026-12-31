@@ -1598,11 +1598,10 @@ pub mod unified_tools;
 #[cfg(feature = "tools")]
 pub use unified_tools::{
     builtin_tools as unified_builtin_tools, evaluate_math, parse_tool_calls, ParamSchema,
-    ParamType as UnifiedParamType, ProviderCapabilities as UnifiedProviderCapabilities,
-    ProviderPlugin as UnifiedProviderPlugin, ProviderRegistry as UnifiedProviderRegistry,
-    ToolBuilder, ToolCall as UnifiedToolCall, ToolChoice as UnifiedToolChoice,
-    ToolError as UnifiedToolError, ToolHandler as UnifiedToolHandler,
-    ToolRegistry as UnifiedToolRegistry,
+    ParamType as UnifiedParamType, ToolBuilder, ToolCall as UnifiedToolCall,
+    ToolChoice as UnifiedToolChoice, ToolError as UnifiedToolError,
+    ToolHandler as UnifiedToolHandler, ToolRegistry as UnifiedToolRegistry,
+    UnifiedProviderCapabilities, UnifiedProviderPlugin, UnifiedProviderRegistry,
 };
 
 // The canonical module owns the plain names (N135 / V396).

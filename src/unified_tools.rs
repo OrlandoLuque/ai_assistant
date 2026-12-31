@@ -1207,7 +1207,7 @@ fn try_parse_xml_format(text: &str) -> Vec<ToolCall> {
 
 /// Capability flags for a provider.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ProviderCapabilities {
+pub struct UnifiedProviderCapabilities {
     pub streaming: bool,
     pub tool_calling: bool,
     pub vision: bool,
@@ -1216,16 +1216,25 @@ pub struct ProviderCapabilities {
     pub system_prompt: bool,
 }
 
-/// Trait for provider plugins that supply model inference.
+/// A model behind plain values: names are strings, and messages, options and
+/// tools are JSON.
 ///
-/// Implementations provide model listing, text generation, streaming,
-/// tool-augmented generation, and optional embeddings.
-pub trait ProviderPlugin: Send + Sync {
+/// **It is not the trait of the crate's own providers.** That is
+/// `ai_assistant::ProviderPlugin` (`tools::ProviderPlugin`), which takes
+/// `AiConfig` and `ChatMessage`, and which Ollama, Gemini and the rest
+/// implement. Nothing in this crate implements this one, and the two cannot be
+/// given to each other's registry. It is for a program that keeps its own
+/// [`UnifiedProviderRegistry`] and does not want the types of the crate.
+///
+/// Both were called `ProviderPlugin` until V636. The old name still works
+/// inside this module; Rust has no way of marking the alias of a trait as
+/// deprecated, so nothing warns.
+pub trait UnifiedProviderPlugin: Send + Sync {
     /// Provider name (e.g. "ollama", "openai").
     fn name(&self) -> &str;
 
     /// Supported capabilities.
-    fn capabilities(&self) -> ProviderCapabilities;
+    fn capabilities(&self) -> UnifiedProviderCapabilities;
 
     /// Whether the provider is currently reachable.
     fn is_available(&self) -> bool;
@@ -1270,13 +1279,29 @@ pub trait ProviderPlugin: Send + Sync {
     }
 }
 
-/// Registry for provider plugins.
-pub struct ProviderRegistry {
-    providers: HashMap<String, Box<dyn ProviderPlugin>>,
+pub use UnifiedProviderPlugin as ProviderPlugin;
+
+/// The old name of [`UnifiedProviderCapabilities`].
+#[deprecated(
+    since = "0.2.603",
+    note = "Use UnifiedProviderCapabilities instead: `tools` has another ProviderCapabilities - see docs/FEATURE_LIFECYCLE.md."
+)]
+pub type ProviderCapabilities = UnifiedProviderCapabilities;
+
+/// The old name of [`UnifiedProviderRegistry`].
+#[deprecated(
+    since = "0.2.603",
+    note = "Use UnifiedProviderRegistry instead: `tools` has another ProviderRegistry - see docs/FEATURE_LIFECYCLE.md."
+)]
+pub type ProviderRegistry = UnifiedProviderRegistry;
+
+/// Registry for the plugins of [`UnifiedProviderPlugin`].
+pub struct UnifiedProviderRegistry {
+    providers: HashMap<String, Box<dyn UnifiedProviderPlugin>>,
     default_provider: Option<String>,
 }
 
-impl ProviderRegistry {
+impl UnifiedProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: HashMap::new(),
@@ -1285,7 +1310,7 @@ impl ProviderRegistry {
     }
 
     /// Register a provider plugin.
-    pub fn register(&mut self, provider: Box<dyn ProviderPlugin>) {
+    pub fn register(&mut self, provider: Box<dyn UnifiedProviderPlugin>) {
         let name = provider.name().to_string();
         self.providers.insert(name, provider);
     }
@@ -1296,12 +1321,12 @@ impl ProviderRegistry {
     }
 
     /// Get a provider by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ProviderPlugin> {
+    pub fn get(&self, name: &str) -> Option<&dyn UnifiedProviderPlugin> {
         self.providers.get(name).map(|p| p.as_ref())
     }
 
     /// Get the default provider.
-    pub fn get_default(&self) -> Option<&dyn ProviderPlugin> {
+    pub fn get_default(&self) -> Option<&dyn UnifiedProviderPlugin> {
         self.default_provider
             .as_ref()
             .and_then(|name| self.get(name))
@@ -1327,8 +1352,8 @@ impl ProviderRegistry {
     }
 
     /// Combined capabilities of all registered providers.
-    pub fn combined_capabilities(&self) -> ProviderCapabilities {
-        let mut caps = ProviderCapabilities::default();
+    pub fn combined_capabilities(&self) -> UnifiedProviderCapabilities {
+        let mut caps = UnifiedProviderCapabilities::default();
         for provider in self.providers.values() {
             let pc = provider.capabilities();
             caps.streaming |= pc.streaming;
@@ -1342,7 +1367,7 @@ impl ProviderRegistry {
     }
 }
 
-impl Default for ProviderRegistry {
+impl Default for UnifiedProviderRegistry {
     fn default() -> Self {
         Self::new()
     }
@@ -2257,12 +2282,12 @@ mod tests {
     #[test]
     fn test_provider_registry() {
         struct TestProvider;
-        impl ProviderPlugin for TestProvider {
+        impl UnifiedProviderPlugin for TestProvider {
             fn name(&self) -> &str {
                 "test"
             }
-            fn capabilities(&self) -> ProviderCapabilities {
-                ProviderCapabilities {
+            fn capabilities(&self) -> UnifiedProviderCapabilities {
+                UnifiedProviderCapabilities {
                     streaming: true,
                     tool_calling: true,
                     ..Default::default()
@@ -2284,7 +2309,7 @@ mod tests {
             }
         }
 
-        let mut reg = ProviderRegistry::new();
+        let mut reg = UnifiedProviderRegistry::new();
         reg.register(Box::new(TestProvider));
         reg.set_default("test");
 

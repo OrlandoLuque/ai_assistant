@@ -387,7 +387,11 @@ pub struct ProviderCapabilities {
     pub system_prompt: bool,
 }
 
-/// A provider plugin interface
+/// What a provider of models does, with the types of this crate.
+///
+/// This is the one the crate's own providers implement (`OllamaProvider`,
+/// `GeminiProvider`...). There is another in `unified_tools`,
+/// `UnifiedProviderPlugin`, that takes plain JSON.
 pub trait ProviderPlugin: Send + Sync {
     /// Get provider name
     fn name(&self) -> &str;

@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v520 (2026-12-31) - V636: dos rasgos publicos se llamaban `ProviderPlugin` y no son intercambiables (0.2.603)
+
+Uno lo implementan los proveedores de la libreria y el otro ninguno.
+
+### Que cambia
+
+- El de `unified_tools` se llama `UnifiedProviderPlugin`, que es como ya se reexportaba. El nombre viejo sigue valiendo dentro del modulo, y cada uno dice cual es el otro.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v519 (2026-12-31) - V635: el documento de conceptos decia que RAPTOR no existia y que un paso se ejecuta exactamente una vez (0.2.602)
 
 RAPTOR esta desde V617, y desde V616 un paso interrumpido se repite.
