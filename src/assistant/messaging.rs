@@ -1012,7 +1012,12 @@ impl AiAssistant {
                     match response {
                         AiResponse::Complete(text) => {
                             // Finalize thinking parser if active
-                            if let Some(ref mut parser) = self.thinking_parser {
+                            if self.thinking_parser.is_some() {
+                                // From the start: `text` is the whole answer, and the
+                                // parser of the chunks has already read most of it.
+                                let mut parser = ThinkingTagParser::new(
+                                    self.adaptive_thinking.strip_thinking_from_response,
+                                );
                                 parser.process_chunk(&text);
                                 parser.finalize();
                                 let parse_result = parser.result();

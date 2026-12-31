@@ -1,0 +1,18 @@
+# La respuesta con razonamiento se lee una vez.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/thinking_read_once.toml
+
+features = "full"
+filter = "a_streamed_answer_with_thinking"
+
+[[mutation]]
+id = "M1"
+file = "src/assistant/messaging.rs"
+filter = "a_streamed_answer_with_thinking"
+invariant = "el texto final se lee una vez"
+before = '''                                parser.process_chunk(&text);
+                                parser.finalize();'''
+after = '''                                parser.process_chunk(&text);
+                                parser.process_chunk(&text);
+                                parser.finalize();'''
+occurrences = 1

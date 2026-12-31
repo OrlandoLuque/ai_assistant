@@ -4166,4 +4166,42 @@ ws ::= " "*"#;
             assert!(ai.conversation[1].content.starts_with(expected));
         }
     }
+
+    #[test]
+    fn a_streamed_answer_with_thinking_is_kept_once() {
+        let (mut ai, server) = with_answers(&[]);
+        server.enqueue_text(
+            200,
+            concat!(
+                r#"{"message": {"content": "<think>it is a sum"}, "done": false}"#,
+                "\n",
+                r#"{"message": {"content": "</think>Four, "}, "done": false}"#,
+                "\n",
+                r#"{"message": {"content": "that is two and two."}, "done": true}"#,
+                "\n",
+            ),
+        );
+        ai.adaptive_thinking.enabled = true;
+        ai.adaptive_thinking.parse_thinking_tags = true;
+        ai.adaptive_thinking.transparent_thinking_parse = true;
+        ai.adaptive_thinking.strip_thinking_from_response = true;
+        ai.send_message_with_notes("How much is two and two?".to_string(), "", "", "");
+        let mut answer = String::new();
+        for _ in 0..500 {
+            match ai.poll_response() {
+                Some(AiResponse::Complete(text)) => {
+                    answer = text;
+                    break;
+                }
+                Some(AiResponse::Error(e)) => panic!("{e}"),
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        // Until this version: "Four, that is twoFour, that is two and two."
+        assert_eq!(answer, "Four, that is two and two.");
+        assert_eq!(ai.conversation.last().unwrap().content, answer);
+        let thinking = ai.last_thinking_result.unwrap();
+        assert_eq!(thinking.thinking.as_deref(), Some("it is a sum"));
+        assert_eq!(thinking.thinking_block_count, 1);
+    }
 }
