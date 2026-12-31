@@ -44,21 +44,26 @@ pub struct GpuSharingConfig {
     pub enabled: bool,
     /// Operating mode: Provider, Gateway, or Both.
     pub mode: SharingMode,
-    /// Maximum concurrent inference jobs to provide to the network.
+    /// Maximum concurrent inference jobs to provide to the network
+    /// ([`GpuSharingNode::accept`]).
     pub max_concurrent_provide: usize,
-    /// Maximum concurrent inference requests to send to the network.
+    /// Maximum concurrent inference requests to send to the network
+    /// ([`GpuSharingNode::ask`]).
     pub max_concurrent_request: usize,
     /// Stake amount in credits required to join the network.
     pub stake_amount: f64,
-    /// Seconds before earned credits mature and become spendable.
+    /// Seconds before earned credits mature and become spendable
+    /// ([`GpuSharingNode::finish`]).
     pub credit_maturity_secs: u64,
-    /// Hours between GPU benchmark challenge rounds.
+    /// Hours between GPU benchmark challenge rounds
+    /// ([`GpuSharingNode::challenge_due`]).
     pub challenge_interval_hours: u64,
     /// Privacy level for outgoing prompts: "none", "tokenize", "aggressive", "paranoid".
     pub privacy_level: String,
     /// Percentage of transactions (0–100) that auditors verify.
     pub auditor_verify_percent: u32,
-    /// Transaction fee percentage taken by the network pool.
+    /// Transaction fee percentage taken by the network pool
+    /// ([`GpuSharingNode::finish`]).
     pub transaction_fee_percent: f64,
     /// Request routing configuration.
     pub routing: RoutingConfig,
@@ -130,7 +135,8 @@ impl std::fmt::Display for SharingMode {
 pub struct RoutingConfig {
     /// Routing strategy for incoming requests.
     pub strategy: RoutingStrategy,
-    /// Timeout in seconds for queued requests before falling back.
+    /// Timeout in seconds for queued requests before falling back
+    /// ([`GpuSharingNode::route`]).
     pub queue_timeout_secs: u64,
 }
 
@@ -195,7 +201,8 @@ pub struct GpuNetworkConfig {
     pub mode: String,
     /// Whitelisted node IDs (only relevant in private mode).
     pub whitelist: Vec<String>,
-    /// Whether the network requires an invite to join.
+    /// Whether the network requires an invite to join
+    /// ([`GpuSharingNode::admits`]).
     pub invite_only: bool,
 }
 
@@ -818,6 +825,98 @@ impl GpuSharingNode {
         }
     }
 
+    /// Whether `node_id` may join: it is on the list of a private network, and it
+    /// was invited if that is needed.
+    pub fn admits(&self, node_id: &str, invited: bool) -> bool {
+        let network = &self.config.network;
+        let listed = network.whitelist.iter().any(|known| known == node_id);
+        (network.mode != "private" || listed) && (!network.invite_only || invited)
+    }
+
+    /// Take a request of another node to do it here. Give its result with
+    /// [`finish`](Self::finish).
+    ///
+    /// # Errors
+    ///
+    /// If this node does not provide, or it has as many as
+    /// `max_concurrent_provide`.
+    pub fn accept(&mut self, request: InferenceRequest) -> Result<(), String> {
+        if !self.config.enabled || self.config.mode == SharingMode::Gateway {
+            return Err("this node does not provide inference".to_string());
+        }
+        let most = self.config.max_concurrent_provide;
+        if self.active_requests.len() >= most {
+            return Err(format!("this node is doing {most} already"));
+        }
+        self.active_requests.push(request);
+        Ok(())
+    }
+
+    /// An accepted request ended, and `credits` were paid for it. The network
+    /// takes its fee, and the rest can be spent when it matures. Gives the rest,
+    /// or nothing if there was no such request.
+    pub fn finish(&mut self, request_id: &str, credits: f64) -> Option<f64> {
+        let done = |r: &InferenceRequest| r.request_id == request_id;
+        let at = self.active_requests.iter().position(done)?;
+        self.active_requests.remove(at);
+        let fee = (self.config.transaction_fee_percent / 100.0).clamp(0.0, 1.0);
+        let earned = credits * (1.0 - fee);
+        let matures = self.config.credit_maturity_secs;
+        self.credits.earn(earned, request_id, matures);
+        Some(earned)
+    }
+
+    /// Hold what a request to the network may cost, before it is sent. When it
+    /// ends, `credits.escrow_release` pays it or gives it back.
+    ///
+    /// # Errors
+    ///
+    /// If this node does not ask, it cannot pay it, or it is waiting for as many
+    /// as `max_concurrent_request`.
+    pub fn ask(&mut self, request: &InferenceRequest) -> Result<(), String> {
+        if !self.config.enabled || self.config.mode == SharingMode::Provider {
+            return Err("this node does not send requests to the network".to_string());
+        }
+        let most = self.config.max_concurrent_request;
+        if self.credits.held() >= most {
+            return Err(format!("this node is waiting for {most} already"));
+        }
+        self.credits
+            .escrow_lock(request.budget_credits, &request.request_id)
+    }
+
+    /// Where a request that has waited `waited_secs` goes. After
+    /// `routing.queue_timeout_secs` it does not wait any more: it goes to the
+    /// network, unless the strategy or the credits do not allow it.
+    pub fn route(
+        &self,
+        local_queue: usize,
+        waited_secs: u64,
+        prompt_tokens: usize,
+    ) -> RouteDecision {
+        let routing = &self.config.routing;
+        let credits = self.credits.effective_balance();
+        let decision = route_request(&routing.strategy, local_queue, credits, prompt_tokens);
+        if decision != RouteDecision::LocalWait || waited_secs < routing.queue_timeout_secs {
+            return decision;
+        }
+        if credits > 0.0 && routing.strategy != RoutingStrategy::LocalOnly {
+            return RouteDecision::Network;
+        }
+        let why = format!(
+            "no slot in {} s, and nowhere else",
+            routing.queue_timeout_secs
+        );
+        RouteDecision::Error(why)
+    }
+
+    /// Whether a node must prove its GPU again. `last` is when it last did, in
+    /// Unix seconds like `now`; one that never did must.
+    pub fn challenge_due(&self, last: Option<u64>, now: u64) -> bool {
+        let every = self.config.challenge_interval_hours.saturating_mul(3600);
+        last.map_or(true, |last| now.saturating_sub(last) >= every)
+    }
+
     /// Get the current dynamic price per 1K tokens.
     pub fn current_price(&self) -> f64 {
         self.pricer.current_price()
@@ -1214,5 +1313,89 @@ mod tests {
         node.record_transaction("node-a", "node-b", 5.0, "rcpt-test");
         // Collusion detector should have tracked the transaction pair
         // (internal state — we just verify it doesn't panic)
+    }
+
+    fn a_request(id: &str) -> InferenceRequest {
+        let (mut request, _) =
+            InferenceRequest::new("m", "hello", 10, 0.5, 4.0, RequestGoal::Auto, 7);
+        request.request_id = id.to_string();
+        request
+    }
+
+    #[test]
+    fn a_node_does_as_many_as_it_said_and_pays_the_fee() {
+        let mut config = GpuSharingConfig {
+            enabled: true,
+            max_concurrent_provide: 1,
+            credit_maturity_secs: 0,
+            transaction_fee_percent: 25.0,
+            ..Default::default()
+        };
+        let mut node = GpuSharingNode::new(config.clone(), "n");
+        node.accept(a_request("one")).unwrap();
+        assert!(node.accept(a_request("two")).is_err());
+        assert_eq!(node.finish("two", 8.0), None);
+        assert_eq!(node.finish("one", 8.0), Some(6.0));
+        assert_eq!(node.credits.balance(), 6.0);
+        node.accept(a_request("two")).unwrap();
+
+        config.credit_maturity_secs = 3600;
+        let mut node = GpuSharingNode::new(config.clone(), "n");
+        node.accept(a_request("one")).unwrap();
+        node.finish("one", 8.0);
+        assert_eq!(node.credits.balance(), 0.0, "it has not matured");
+
+        config.mode = SharingMode::Gateway;
+        let mut node = GpuSharingNode::new(config, "n");
+        assert!(node.accept(a_request("one")).is_err());
+    }
+
+    #[test]
+    fn a_node_asks_for_as_many_as_it_said() {
+        let config = GpuSharingConfig {
+            enabled: true,
+            max_concurrent_request: 1,
+            ..Default::default()
+        };
+        let mut node = GpuSharingNode::new(config, "n");
+        assert!(node.ask(&a_request("one")).is_err(), "it cannot pay");
+        node.credits.earn(100.0, "r", 0);
+        node.ask(&a_request("one")).unwrap();
+        assert!(node.ask(&a_request("two")).is_err());
+        node.credits.escrow_release("one", true);
+        node.ask(&a_request("two")).unwrap();
+        node.config.mode = SharingMode::Provider;
+        node.credits.escrow_release("two", true);
+        assert!(node.ask(&a_request("three")).is_err());
+    }
+
+    #[test]
+    fn a_request_does_not_wait_for_ever() {
+        let mut node = GpuSharingNode::new(GpuSharingConfig::default(), "n");
+        node.config.routing.queue_timeout_secs = 30;
+        assert_eq!(node.route(50, 29, 10), RouteDecision::LocalWait);
+        assert!(matches!(node.route(50, 30, 10), RouteDecision::Error(_)));
+        node.credits.earn(100.0, "r", 0);
+        node.config.routing.strategy = RoutingStrategy::LocalOnly;
+        assert!(matches!(node.route(50, 30, 10), RouteDecision::Error(_)));
+        assert_eq!(node.route(0, 30, 10), RouteDecision::Local);
+    }
+
+    #[test]
+    fn who_joins_and_who_proves_its_gpu() {
+        let mut node = GpuSharingNode::new(GpuSharingConfig::default(), "n");
+        assert!(node.admits("a", false));
+        node.config.network.invite_only = true;
+        assert!(!node.admits("a", false));
+        assert!(node.admits("a", true));
+        node.config.network.mode = "private".to_string();
+        assert!(!node.admits("a", true));
+        node.config.network.whitelist = vec!["a".to_string()];
+        assert!(node.admits("a", true));
+
+        node.config.challenge_interval_hours = 2;
+        assert!(node.challenge_due(None, 0));
+        assert!(!node.challenge_due(Some(1000), 1000 + 7199));
+        assert!(node.challenge_due(Some(1000), 1000 + 7200));
     }
 }

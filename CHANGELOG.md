@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v639 (2026-12-31) - V755: el nodo de GPU no aplicaba sus limites, su comision ni sus plazos (0.2.722)
+
+La configuracion se imprimia y nada mas.
+
+### Que cambia
+
+- `accept`, `ask`, `finish`, `route`, `admits` y `challenge_due` los aplican.
+
+### Lo que NO es
+
+No hay una red detras: los llama el programa que la tenga.
+
+**Verificacion:** 5 mutaciones (`a_node_keeps_its_word`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v638 (2026-12-31) - V754: `top_k`, `repeat_penalty` y `stop_sequences` se leian del fichero y no se mandaban (0.2.721)
 
 `AiConfig` no los tenia.

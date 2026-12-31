@@ -1,0 +1,51 @@
+# El nodo de GPU hace, pide y espera lo que dijo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_node_keeps_its_word.toml
+
+features = "full,gpu-sharing"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/gpu_sharing.rs"
+invariant = "no hace mas de lo dicho"
+before = '''self.active_requests.len() >= most'''
+after = '''false'''
+occurrences = 1
+filter = "a_node_does_as_many"
+
+[[mutation]]
+id = "M2"
+file = "src/gpu_sharing.rs"
+invariant = "la red cobra"
+before = '''let earned = credits * (1.0 - fee);'''
+after = '''let earned = credits;'''
+occurrences = 1
+filter = "a_node_does_as_many"
+
+[[mutation]]
+id = "M3"
+file = "src/gpu_sharing.rs"
+invariant = "no pide mas de lo dicho"
+before = '''self.credits.held() >= most'''
+after = '''false'''
+occurrences = 1
+filter = "a_node_asks"
+
+[[mutation]]
+id = "M4"
+file = "src/gpu_sharing.rs"
+invariant = "solo local no sale a la red"
+before = '''credits > 0.0 && routing.strategy != RoutingStrategy::LocalOnly'''
+after = '''credits > 0.0'''
+occurrences = 1
+filter = "a_request_does_not_wait"
+
+[[mutation]]
+id = "M5"
+file = "src/gpu_sharing.rs"
+invariant = "hace falta invitacion"
+before = '''&& (!network.invite_only || invited)'''
+after = ''''''
+occurrences = 1
+filter = "who_joins"

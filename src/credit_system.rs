@@ -97,6 +97,11 @@ impl CreditManager {
         Ok(())
     }
 
+    /// How many requests have credits held.
+    pub fn held(&self) -> usize {
+        self.escrow.len()
+    }
+
     /// Release a previously locked escrow.
     ///
     /// If `to_provider` is `true` the funds are considered paid out (removed).
