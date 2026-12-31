@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v646 (2026-12-31) - V762: las trazas llevaban un `traceId` de ocho bytes y no decian el modelo (0.2.729)
+
+El protocolo pide dieciseis, y un recolector que lo comprueba las rechaza.
+
+### Que cambia
+
+- El identificador tiene dieciseis bytes.
+- El proveedor, el modelo, los tokens y el error van como atributos.
+- `SpanExporter` escribe lo mismo que `OtlpHttpExporter`.
+
+### Lo que NO es
+
+No se ha mandado a un recolector real.
+
+**Verificacion:** 2 mutaciones (`a_trace_a_collector_takes`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v645 (2026-12-31) - V761: `/api/v1/verify/quality-check` contestaba 503 siempre (0.2.728)
 
 No habia opcion que pusiera las puertas de calidad en el servidor.

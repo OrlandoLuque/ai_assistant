@@ -70,7 +70,8 @@ impl AiSpan {
             .as_millis() as u64;
         Self {
             span_id: generate_span_id(),
-            trace_id: generate_span_id(),
+            // Sixteen bytes. Until V762 it had eight, and a collector refuses that
+            trace_id: uuid::Uuid::new_v4().simple().to_string(),
             parent_id: None,
             operation: operation.to_string(),
             kind: "internal".to_string(),
@@ -1074,29 +1075,13 @@ impl SpanExporter {
         serde_json::Value::Array(span_values)
     }
 
-    /// Export spans in an OTLP-like JSON structure.
+    /// Export spans as what [`OtlpHttpExporter`] sends.
     pub fn export_otlp_json(&self) -> serde_json::Value {
-        let span_values: Vec<serde_json::Value> = self
-            .spans
-            .iter()
-            .map(|s| {
-                serde_json::json!({
-                    "spanId": s.span_id,
-                    "name": s.operation,
-                    "status": { "code": if s.status == "ok" { 1 } else { 2 } },
-                    "startTimeUnixNano": s.start_time_ms * 1_000_000,
-                    "endTimeUnixNano": s.end_time_ms.unwrap_or(0) * 1_000_000,
-                })
-            })
-            .collect();
-
-        serde_json::json!({
-            "resourceSpans": [{
-                "scopeSpans": [{
-                    "spans": span_values
-                }]
-            }]
-        })
+        let mut exporter = OtlpHttpExporter::new("");
+        for span in &self.spans {
+            exporter.add_span(span);
+        }
+        exporter.payload()
     }
 
     /// Export spans using the configured format.
@@ -2168,14 +2153,34 @@ impl OtlpHttpExporter {
 
     /// Convert an AiSpan to ExportableSpan and add to batch.
     pub fn add_span(&mut self, span: &AiSpan) {
-        let attrs: Vec<SpanAttribute> = span
+        let mut attributes: std::collections::BTreeMap<&str, String> = span
             .attributes
             .iter()
-            .map(|(k, v)| SpanAttribute {
-                key: k.clone(),
-                value: SpanAttributeValue {
-                    string_value: v.clone(),
-                },
+            .map(|(k, v)| (k.as_str(), v.clone()))
+            .collect();
+        // What the span has in its own fields, unless it is an attribute already
+        for (name, value) in [
+            (GenAiConventions::SYSTEM, span.provider.clone()),
+            (GenAiConventions::REQUEST_MODEL, span.model.clone()),
+            (
+                GenAiConventions::USAGE_INPUT_TOKENS,
+                span.input_tokens.map(|n| n.to_string()),
+            ),
+            (
+                GenAiConventions::USAGE_OUTPUT_TOKENS,
+                span.output_tokens.map(|n| n.to_string()),
+            ),
+            ("error.message", span.error_message.clone()),
+        ] {
+            if let Some(value) = value {
+                attributes.entry(name).or_insert(value);
+            }
+        }
+        let attrs = attributes
+            .into_iter()
+            .map(|(key, string_value)| SpanAttribute {
+                key: key.to_string(),
+                value: SpanAttributeValue { string_value },
             })
             .collect();
 
@@ -2207,10 +2212,14 @@ impl OtlpHttpExporter {
 
     /// Build OTLP JSON payload from current batch.
     pub fn to_otlp_json(&self) -> String {
+        self.payload().to_string()
+    }
+
+    fn payload(&self) -> serde_json::Value {
         let attributes = self.resource.iter().map(
             |(key, value)| serde_json::json!({ "key": key, "value": { "stringValue": value } }),
         );
-        let payload = serde_json::json!({
+        serde_json::json!({
             "resourceSpans": [{
                 "resource": { "attributes": attributes.collect::<Vec<_>>() },
                 "scopeSpans": [{
@@ -2218,8 +2227,7 @@ impl OtlpHttpExporter {
                     "spans": self.batch.iter().map(|s| serde_json::to_value(s).unwrap_or_default()).collect::<Vec<_>>()
                 }]
             }]
-        });
-        payload.to_string()
+        })
     }
 
     /// Flush the current batch to the OTLP endpoint via HTTP POST.
@@ -3011,8 +3019,23 @@ mod tests {
         let spans_arr = scope_spans[0]["spans"].as_array().unwrap();
         assert_eq!(spans_arr.len(), 1);
         assert_eq!(spans_arr[0]["name"], "test.op");
-        assert!(spans_arr[0]["spanId"].is_string());
+        assert_eq!(spans_arr[0]["spanId"].as_str().unwrap().len(), 16);
+        assert_eq!(spans_arr[0]["traceId"].as_str().unwrap().len(), 32);
         assert!(spans_arr[0]["startTimeUnixNano"].is_number());
+
+        let mut span = AiSpan::new("gen_ai.chat");
+        span.model = Some("ours".to_string());
+        span.output_tokens = Some(7);
+        let json = SpanExporter::new(vec![span], ExportFormat::OtlpJson).export_otlp_json();
+        let said = json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].clone();
+        let attribute = |key: &str, value: &str| serde_json::json!({ "key": key, "value": { "stringValue": value } });
+        assert_eq!(
+            said,
+            serde_json::json!([
+                attribute("gen_ai.request.model", "ours"),
+                attribute("gen_ai.usage.output_tokens", "7"),
+            ])
+        );
 
         // Also test the export() dispatcher with OtlpJson format
         let tracer2 = OtelTracer::new(OtelConfig::default());

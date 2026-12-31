@@ -1,0 +1,24 @@
+# Una traza lleva un id de 16 bytes y sus datos.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_trace_a_collector_takes.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/opentelemetry_integration.rs"
+invariant = "el id de la traza"
+before = '''trace_id: uuid::Uuid::new_v4().simple().to_string(),'''
+after = '''trace_id: generate_span_id(),'''
+occurrences = 1
+filter = "test_span_exporter_otlp"
+
+[[mutation]]
+id = "M2"
+file = "src/opentelemetry_integration.rs"
+invariant = "el modelo va en la traza"
+before = '''attributes.entry(name).or_insert(value);'''
+after = '''let _ = (name, value);'''
+occurrences = 1
+filter = "test_span_exporter_otlp"
