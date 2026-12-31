@@ -7728,10 +7728,10 @@ AiAssistant::generate_with_grammar(grammar: &str, prompt: &str)
        ▼
 ┌──────────────────────────────┐
 │  1. Parse GBNF grammar      │
-│     GbnfGrammar::parse()     │
+│     Grammar::from_gbnf()     │
 │                              │
-│  2. Send prompt to LLM      │
-│     (active provider)        │
+│  2. Send prompt and grammar │
+│     (error if not taken)     │
 │                              │
 │  3. Validate response        │
 │     against grammar rules    │
@@ -7741,7 +7741,7 @@ AiAssistant::generate_with_grammar(grammar: &str, prompt: &str)
 └──────────────────────────────┘
 ```
 
-El metodo `generate_with_grammar()` acepta una gramatica en formato GBNF (GGML BNF), la parsea, envia el prompt al LLM activo y valida que la respuesta cumpla las reglas gramaticales definidas. Esto permite forzar formatos de salida estructurados (JSON schema, XML, listas numeradas, etc.) sin depender de prompt engineering.
+El metodo `generate_with_grammar()` acepta una gramatica en formato GBNF (GGML BNF), la parsea, la envia con el prompt al LLM activo y valida que la respuesta entera la cumpla. La admiten llama.cpp, vLLM, LocalAI, Kobold.cpp y text-generation-webui; con otro proveedor es un error. Esto permite forzar formatos de salida estructurados (JSON, XML, listas numeradas, etc.) sin depender de prompt engineering.
 
 ### 46.2 HITL (Human-in-the-Loop) Integration
 

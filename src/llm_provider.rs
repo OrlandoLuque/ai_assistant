@@ -55,6 +55,21 @@ pub trait LlmProvider: Send + Sync {
         cancel_token: &CancellationToken,
     ) -> Result<()>;
 
+    /// Like [`generate`](Self::generate), with the answer held to a GBNF grammar
+    /// whose root rule is called `root`. It is the backend that holds it: an
+    /// adapter that has no way to send the grammar gives an error.
+    fn generate_with_grammar(
+        &self,
+        _conversation: &[ChatMessage],
+        _system_prompt: &str,
+        _grammar: &str,
+    ) -> Result<String> {
+        anyhow::bail!(
+            "the provider '{}' does not take a grammar",
+            self.backend_name()
+        )
+    }
+
     /// Short identifier of the backend this adapter targets (diagnostics). The
     /// default covers adapters that dispatch by config; dedicated adapters
     /// override it.
@@ -89,6 +104,21 @@ impl ConfigLlmProvider {
 impl LlmProvider for ConfigLlmProvider {
     fn generate(&self, conversation: &[ChatMessage], system_prompt: &str) -> Result<String> {
         crate::providers::generate_response(&self.config, conversation, system_prompt)
+    }
+
+    fn generate_with_grammar(
+        &self,
+        conversation: &[ChatMessage],
+        system_prompt: &str,
+        grammar: &str,
+    ) -> Result<String> {
+        crate::providers::generate_with_grammar(
+            &crate::http_client::UreqClient,
+            &self.config,
+            conversation,
+            system_prompt,
+            grammar,
+        )
     }
 
     fn generate_streaming(
@@ -409,6 +439,14 @@ impl LlmProvider for MockLlmProvider {
     fn generate(&self, _conversation: &[ChatMessage], _system_prompt: &str) -> Result<String> {
         Ok(self.reply.clone())
     }
+    fn generate_with_grammar(
+        &self,
+        _conversation: &[ChatMessage],
+        _system_prompt: &str,
+        _grammar: &str,
+    ) -> Result<String> {
+        Ok(self.reply.clone())
+    }
     fn generate_streaming(
         &self,
         _conversation: &[ChatMessage],
@@ -527,6 +565,28 @@ impl LlmProvider for FallbackLlmProvider {
         Err(Self::all_failed(first_err))
     }
 
+    fn generate_with_grammar(
+        &self,
+        conversation: &[ChatMessage],
+        system_prompt: &str,
+        grammar: &str,
+    ) -> Result<String> {
+        let mut first_err = None;
+        for (label, p) in &self.providers {
+            match p.generate_with_grammar(conversation, system_prompt, grammar) {
+                Ok(text) => {
+                    self.record(Some(label));
+                    return Ok(text);
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        self.record(None);
+        Err(Self::all_failed(first_err))
+    }
+
     fn generate_streaming(
         &self,
         conversation: &[ChatMessage],
@@ -636,6 +696,21 @@ impl LlmProvider for PiiMaskingProvider {
         } else {
             result.map(|r| crate::pii_tokenizer::PiiTokenizer::unmask(&r, &pii_map))
         }
+    }
+
+    fn generate_with_grammar(
+        &self,
+        conversation: &[ChatMessage],
+        system_prompt: &str,
+        grammar: &str,
+    ) -> Result<String> {
+        let (masked, pii_map) = Self::mask(conversation);
+        let answer = self
+            .inner
+            .generate_with_grammar(&masked, system_prompt, grammar)?;
+        Ok(crate::pii_tokenizer::PiiTokenizer::unmask(
+            &answer, &pii_map,
+        ))
     }
 
     fn generate_streaming(

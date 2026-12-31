@@ -2802,7 +2802,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **The fundamental idea**: Asking an LLM to produce structured output (JSON, SQL, code) with a prompt alone is unreliable — the model might produce syntactically invalid output. Grammar-guided generation constrains the model's output to match a formal grammar specified in GBNF format (GGML BNF, a BNF variant used by llama.cpp and compatible runtimes). A runtime that has the grammar only lets the model write what fits it. The implementation includes a fluent builder API for constructing grammars programmatically and a compiler that converts JSON Schema definitions into equivalent GBNF grammars.
 
-**In this crate**: it writes the grammar, and sending it to the runtime is up to your program. `generate_with_grammar` does not send it.
+**In this crate**: `generate_with_grammar` sends the grammar to llama.cpp, vLLM (0.12 or later), LocalAI, Kobold.cpp or text-generation-webui, and checks the whole answer against it when it comes. With another provider it is an error: Ollama and LM Studio take a JSON Schema, not a grammar.
 
 **Feature flag**: `core`
 

@@ -417,92 +417,60 @@ impl AiAssistant {
 
     /// Generate a response constrained by a GBNF grammar.
     ///
-    /// Parses the grammar string (in GBNF format) into a
-    /// [`crate::constrained_decoding::Grammar`], sends
-    /// the prompt to the configured LLM provider (synchronously), and validates
-    /// the response against the grammar using a
-    /// [`crate::constrained_decoding::StreamingValidator`]-style
-    /// check.
+    /// The grammar goes with the request, so the server lets the model write
+    /// only what fits it, and the answer is checked against it when it comes.
+    /// llama.cpp, vLLM, LocalAI, Kobold.cpp and text-generation-webui take one;
+    /// with another provider it is an error. A provider of your own has to
+    /// implement [`crate::LlmProvider::generate_with_grammar`].
     ///
     /// # Arguments
     /// * `grammar` - A GBNF grammar string (e.g. `root ::= "yes" | "no"`)
     /// * `prompt` - The user prompt to send to the LLM
     ///
     /// # Errors
-    /// Returns `AiError` if the grammar cannot be parsed, the LLM call fails,
-    /// or the response does not conform to the grammar.
+    /// Returns `AiError` if the grammar cannot be read, the LLM call fails, or
+    /// the answer does not fit the grammar: one that is cut by the limit of
+    /// tokens does not.
     #[cfg(feature = "constrained-decoding")]
     pub fn generate_with_grammar(
         &mut self,
         grammar: &str,
         prompt: &str,
     ) -> Result<String, crate::error::AiError> {
-        use crate::constrained_decoding::{Grammar, GrammarConstraint};
+        use crate::constrained_decoding::Grammar;
+        use crate::error::{AiError, ConstrainedDecodingError};
 
-        // 1. Parse the GBNF grammar
-        let parsed_grammar = Grammar::from_gbnf(grammar)?;
+        let parsed = Grammar::from_gbnf(grammar)?;
+        parsed.check_names()?;
+        // It goes as it was written. The servers start with the rule `root`.
+        let mut to_send = grammar.to_string();
+        if parsed.root_rule != "root" {
+            to_send.push_str(&format!("\nroot ::= {}\n", parsed.root_rule));
+        }
 
-        // 2. Verify the grammar can be formatted for the current provider
-        let provider_name = self.config.provider.display_name();
-        // Attempt to format — if provider is unsupported, we still proceed
-        // with validation-only mode.
-        let _grammar_str = GrammarConstraint::for_provider(&parsed_grammar, provider_name)
-            .unwrap_or_else(|_| parsed_grammar.to_gbnf());
-
-        // 3. Build conversation with the prompt
         let conversation = vec![crate::messages::ChatMessage::user(prompt)];
         let system_prompt = build_system_prompt(&self.system_prompt_base, &self.preferences, "");
-
-        // 4. Call the LLM synchronously through the port (F5): honours an injected
-        // provider, else the config-dispatch chain.
         self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
         let response = self
             .resolve_provider()
-            .generate(&conversation, &system_prompt)
-            .map_err(|e| crate::error::AiError::Other(format!("LLM generation failed: {}", e)))?;
+            .generate_with_grammar(&conversation, &system_prompt, &to_send)
+            .map_err(|e| AiError::Other(format!("LLM generation failed: {e:#}")))?;
         self.settle_cost(&response);
 
-        // 5. Validate the response against the grammar rules
-        // Check if the response matches any of the root rule's alternatives
-        let root_rule = parsed_grammar
-            .rules
-            .iter()
-            .find(|r| r.name == parsed_grammar.root_rule);
-        if let Some(rule) = root_rule {
-            let trimmed = response.trim();
-            let valid = rule.alternatives.iter().any(|alt| {
-                // Simple validation: check literal-only alternatives
-                let literal_match: String = alt
-                    .elements
-                    .iter()
-                    .filter_map(|el| {
-                        if let crate::constrained_decoding::GrammarElement::Literal(s) = el {
-                            Some(s.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !literal_match.is_empty() {
-                    return trimmed == literal_match || trimmed.contains(&literal_match);
-                }
-                // For non-literal rules, accept the response as valid
-                // (full recursive validation would require a full parser)
-                true
-            });
-            if !valid {
-                return Err(crate::error::AiError::ConstrainedDecoding(
-                    crate::error::ConstrainedDecodingError::GrammarCompilationFailed {
-                        reason: format!(
-                            "Response '{}' does not match grammar root rule '{}'",
-                            trimmed, parsed_grammar.root_rule
-                        ),
-                    },
-                ));
-            }
+        // Some servers put a space around what the grammar wrote.
+        if parsed.matches(&response)? {
+            return Ok(response);
         }
-
-        Ok(response)
+        match parsed.mismatch(response.trim())? {
+            None => Ok(response),
+            Some(position) => Err(AiError::ConstrainedDecoding(
+                ConstrainedDecodingError::ValidationFailed {
+                    position,
+                    expected: format!("something that fits the rule '{}'", parsed.root_rule),
+                    got: response,
+                },
+            )),
+        }
     }
 
     // =========================================================================

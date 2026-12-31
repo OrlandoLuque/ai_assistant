@@ -1,0 +1,75 @@
+# La gramatica llega al modelo y la respuesta se comprueba entera.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/grammar_sent.toml
+
+features = "full,constrained-decoding"
+filter = "grammar"
+
+[[mutation]]
+id = "M1"
+file = "src/constrained_decoding.rs"
+invariant = "lo que sobra al final no vale"
+before = '''(!ends.contains(&matcher.text.len()))'''
+after = '''(ends.is_empty())'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/constrained_decoding.rs"
+invariant = "una repeticion puede no estar"
+before = '''                    if *kind == RepeatKind::ZeroOrMore {'''
+after = '''                    if *kind == RepeatKind::OneOrMore {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/constrained_decoding.rs"
+invariant = "la raiz es root"
+before = '''rules.iter().find(|r| r.name == "root").unwrap_or(first)'''
+after = '''rules.last().unwrap_or(first)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/constrained_decoding.rs"
+invariant = "un rango no es tres caracteres"
+before = '''self.peek() == Some('-') && self.chars.get(self.at + 1) != Some(&']')'''
+after = '''false'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/constrained_decoding.rs"
+invariant = "una regla que falta se dice"
+before = '''            match named
+                .iter()
+                .find('''
+after = '''            match named
+                .iter()
+                .take(0)
+                .find('''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/providers.rs"
+invariant = "vLLM la quiere en su sitio"
+before = '''"structured_outputs",'''
+after = '''"grammar",'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/providers.rs"
+invariant = "con Kobold tambien va"
+before = '''return kobold_response(client, config, conversation, system_prompt, Some(field));'''
+after = '''return kobold_response(client, config, conversation, system_prompt, None);'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/assistant/integrations.rs"
+invariant = "se le dice cual es la raiz"
+before = '''if parsed.root_rule != "root" {'''
+after = '''if false {'''
+occurrences = 1

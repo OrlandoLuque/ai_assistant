@@ -845,6 +845,51 @@ pub fn generate_openai_response_with(
     conversation: &[ChatMessage],
     system_prompt: &str,
 ) -> Result<String> {
+    openai_response(client, config, conversation, system_prompt, None)
+}
+
+/// Generate a response that the server holds to a GBNF grammar.
+///
+/// Each server takes it in a field of its own, and those here are the ones that
+/// take one. To the others it is not sent: many pass over the fields that they do
+/// not know, and the answer would come as if the grammar had been applied.
+pub(crate) fn generate_with_grammar(
+    client: &dyn HttpClient,
+    config: &AiConfig,
+    conversation: &[ChatMessage],
+    system_prompt: &str,
+    grammar: &str,
+) -> Result<String> {
+    let field = match &config.provider {
+        AiProvider::LlamaCpp | AiProvider::LocalAI | AiProvider::KoboldCpp => {
+            ("grammar", serde_json::json!(grammar))
+        }
+        // From vLLM 0.12 on; before, it was `guided_grammar`.
+        AiProvider::VLLM => (
+            "structured_outputs",
+            serde_json::json!({ "grammar": grammar }),
+        ),
+        AiProvider::TextGenWebUI => ("grammar_string", serde_json::json!(grammar)),
+        other => anyhow::bail!(
+            "{} does not take a GBNF grammar: llama.cpp, vLLM, LocalAI, Kobold.cpp and \
+             text-generation-webui do",
+            other.display_name()
+        ),
+    };
+    if config.provider == AiProvider::KoboldCpp {
+        return kobold_response(client, config, conversation, system_prompt, Some(field));
+    }
+    openai_response(client, config, conversation, system_prompt, Some(field))
+}
+
+/// `more` is a field to add to the request.
+fn openai_response(
+    client: &dyn HttpClient,
+    config: &AiConfig,
+    conversation: &[ChatMessage],
+    system_prompt: &str,
+    more: Option<(&str, serde_json::Value)>,
+) -> Result<String> {
     let base_url = match &config.provider {
         AiProvider::LMStudio => config.lm_studio_url.clone(),
         AiProvider::TextGenWebUI => config.text_gen_webui_url.clone(),
@@ -891,6 +936,9 @@ pub fn generate_openai_response_with(
         "stream": false
     });
     apply_openai_options(&mut request_body, config);
+    if let Some((name, value)) = more {
+        request_body[name] = value;
+    }
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -1172,6 +1220,17 @@ pub fn generate_kobold_response_with(
     conversation: &[ChatMessage],
     system_prompt: &str,
 ) -> Result<String> {
+    kobold_response(client, config, conversation, system_prompt, None)
+}
+
+/// `more` is a field to add to the request.
+fn kobold_response(
+    client: &dyn HttpClient,
+    config: &AiConfig,
+    conversation: &[ChatMessage],
+    system_prompt: &str,
+    more: Option<(&str, serde_json::Value)>,
+) -> Result<String> {
     let url = format!("{}/api/v1/generate", config.kobold_url);
     log::debug!(
         "[llm] kobold_request model={} url={} temperature={}",
@@ -1197,13 +1256,16 @@ pub fn generate_kobold_response_with(
 
     full_prompt.push_str("### Assistant:\n");
 
-    let request_body = serde_json::json!({
+    let mut request_body = serde_json::json!({
         "prompt": full_prompt,
         "max_length": config.max_reply_tokens.unwrap_or(KOBOLD_REPLY_TOKENS),
         "temperature": config.temperature,
         "top_p": config.top_p.unwrap_or(0.9),
         "rep_pen": 1.1
     });
+    if let Some((name, value)) = more {
+        request_body[name] = value;
+    }
 
     let response = retry_with_config(config.retry_config.clone(), || {
         let resp = client.send(
@@ -5046,5 +5108,40 @@ mod images_on_the_wire_tests {
             matches!(got.last(), Some(AiResponse::Complete(t)) if t == "a red square"),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn a_grammar_goes_in_the_field_of_each_server_or_it_is_not_sent() {
+        let grammar = "root ::= \"yes\"";
+        let answers = r#"{"choices":[{"message":{"content":"yes"}}],"results":[{"text":"yes"}]}"#;
+        let ask = |provider: AiProvider| {
+            let config = AiConfig {
+                provider,
+                ..Default::default()
+            };
+            let client = crate::http_client::CannedHttpClient::new(200, answers);
+            let talk = [ChatMessage::user("yes?")];
+            let answer = generate_with_grammar(&client, &config, &talk, "", grammar);
+            (answer, client)
+        };
+        for (provider, field) in [
+            (AiProvider::LlamaCpp, "/grammar"),
+            (AiProvider::LocalAI, "/grammar"),
+            (AiProvider::KoboldCpp, "/grammar"),
+            (AiProvider::VLLM, "/structured_outputs/grammar"),
+            (AiProvider::TextGenWebUI, "/grammar_string"),
+        ] {
+            let (answer, client) = ask(provider.clone());
+            assert_eq!(answer.unwrap(), "yes", "{provider:?}");
+            let sent = client.seen().body.expect("a body");
+            let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(sent.pointer(field), Some(&grammar.into()), "{provider:?}");
+        }
+        for provider in [AiProvider::Ollama, AiProvider::LMStudio, AiProvider::OpenAI] {
+            let (answer, client) = ask(provider.clone());
+            let error = answer.unwrap_err().to_string();
+            assert!(error.contains("does not take a GBNF grammar"), "{error}");
+            assert_eq!(client.calls(), 0, "{provider:?}");
+        }
     }
 }

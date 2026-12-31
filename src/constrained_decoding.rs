@@ -5,7 +5,7 @@
 //! - **8.2 JSON Schema to Grammar Compiler**: Convert JSON Schema to GBNF grammars
 //! - **8.3 Streaming Structured Validation**: Incremental token validation against schemas
 //!
-//! GBNF (GGML BNF) is the grammar format used by llama.cpp and Ollama for
+//! GBNF (GGML BNF) is the grammar format used by llama.cpp for
 //! constraining model output to match specific syntactic patterns (JSON objects,
 //! SQL queries, function calls, etc.).
 //!
@@ -61,6 +61,8 @@ mod inner {
         Group(Vec<GrammarElement>),
         /// Optional element (shorthand for `element?`).
         Optional(Box<GrammarElement>),
+        /// One of several sequences, e.g. `("a" | "b" "c")`.
+        Choice(Vec<GrammarAlternative>),
     }
 
     impl GrammarElement {
@@ -72,6 +74,7 @@ mod inner {
                         .replace('\\', "\\\\")
                         .replace('"', "\\\"")
                         .replace('\n', "\\n")
+                        .replace('\r', "\\r")
                         .replace('\t', "\\t");
                     format!("\"{}\"", escaped)
                 }
@@ -86,6 +89,8 @@ mod inner {
                     let inner: String = chars.iter().map(|c| escape_char_for_charset(*c)).collect();
                     format!("[{}]", inner)
                 }
+                // Any character.
+                GrammarElement::NegatedCharSet(chars) if chars.is_empty() => ".".to_string(),
                 GrammarElement::NegatedCharSet(chars) => {
                     let inner: String = chars.iter().map(|c| escape_char_for_charset(*c)).collect();
                     format!("[^{}]", inner)
@@ -96,6 +101,7 @@ mod inner {
                     let needs_parens = matches!(
                         elem.as_ref(),
                         GrammarElement::Group(_)
+                            | GrammarElement::Choice(_)
                             | GrammarElement::Literal(_)
                             | GrammarElement::CharRange(_, _)
                             | GrammarElement::CharSet(_)
@@ -111,6 +117,10 @@ mod inner {
                 GrammarElement::Group(elems) => {
                     let parts: Vec<String> = elems.iter().map(|e| e.to_gbnf()).collect();
                     format!("({})", parts.join(" "))
+                }
+                GrammarElement::Choice(alternatives) => {
+                    let parts: Vec<String> = alternatives.iter().map(|a| a.to_gbnf()).collect();
+                    format!("({})", parts.join(" | "))
                 }
                 GrammarElement::Optional(elem) => {
                     let inner = elem.to_gbnf();
@@ -129,6 +139,7 @@ mod inner {
             '^' => "\\^".to_string(),
             '"' => "\\\"".to_string(),
             '\n' => "\\n".to_string(),
+            '\r' => "\\r".to_string(),
             '\t' => "\\t".to_string(),
             ' ' => " ".to_string(),
             other => other.to_string(),
@@ -152,6 +163,9 @@ mod inner {
 
         /// Serialize this alternative to a GBNF fragment.
         fn to_gbnf(&self) -> String {
+            if self.elements.is_empty() {
+                return "\"\"".to_string();
+            }
             self.elements
                 .iter()
                 .map(|e| e.to_gbnf())
@@ -225,475 +239,474 @@ mod inner {
 
         /// Parse a GBNF-format string into a Grammar.
         ///
-        /// The first rule encountered becomes the root rule.
+        /// The root is the rule called `root`, as in llama.cpp, or else the first
+        /// one. A rule ends with its line, unless it has a parenthesis open or a `|`
+        /// at the end, or the next line starts with one.
         pub fn from_gbnf(input: &str) -> Result<Grammar, AiError> {
+            let mut parser = GbnfParser {
+                chars: input.chars().collect(),
+                at: 0,
+            };
             let mut rules = Vec::new();
-            let mut root_rule = String::new();
-
-            for (line_idx, raw_line) in input.lines().enumerate() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
+            loop {
+                parser.skip_blank(true);
+                if parser.peek().is_none() {
+                    break;
                 }
-
-                let sep_pos = line.find("::=").ok_or_else(|| {
-                    AiError::ConstrainedDecoding(ConstrainedDecodingError::GrammarSyntaxError {
-                        line: line_idx + 1,
-                        message: format!("expected '::=' separator in: {}", line),
-                    })
-                })?;
-
-                let name = line[..sep_pos].trim().to_string();
-                if name.is_empty() {
-                    return Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::GrammarSyntaxError {
-                            line: line_idx + 1,
-                            message: "rule name is empty".to_string(),
-                        },
-                    ));
-                }
-
-                let rhs = line[sep_pos + 3..].trim();
-                let alternatives = parse_alternatives(rhs, line_idx + 1)?;
-
-                if root_rule.is_empty() {
-                    root_rule.clone_from(&name);
-                }
-                rules.push(GrammarRule { name, alternatives });
+                rules.push(parser.rule()?);
             }
-
-            if rules.is_empty() {
+            let Some(first) = rules.first() else {
                 return Err(AiError::ConstrainedDecoding(
                     ConstrainedDecodingError::GrammarCompilationFailed {
                         reason: "grammar has no rules".to_string(),
                     },
                 ));
-            }
-
+            };
+            let root = rules.iter().find(|r| r.name == "root").unwrap_or(first);
+            let root_rule = root.name.clone();
             Ok(Grammar { rules, root_rule })
         }
-    }
 
-    // ------------------------------------------------------------------------
-    // GBNF parser helpers
-    // ------------------------------------------------------------------------
-
-    /// Split the right-hand side of a rule by top-level `|` and parse each alternative.
-    fn parse_alternatives(rhs: &str, line_num: usize) -> Result<Vec<GrammarAlternative>, AiError> {
-        let parts = split_top_level(rhs, '|');
-        let mut alts = Vec::new();
-        for part in &parts {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let elements = parse_elements(trimmed, line_num)?;
-            alts.push(GrammarAlternative { elements });
+        /// Whether the whole of `text` is one the grammar can write.
+        ///
+        /// # Errors
+        /// If the grammar names a rule that it does not have, if a rule starts with
+        /// itself, or if the text needs more than 200 rules or groups one inside
+        /// another: a long list has to be written with `*`, not with a rule that calls itself.
+        pub fn matches(&self, text: &str) -> Result<bool, AiError> {
+            Ok(self.mismatch(text)?.is_none())
         }
-        if alts.is_empty() {
-            alts.push(GrammarAlternative::new());
+
+        /// The character from which the grammar has no way to write `text`, if it
+        /// cannot write it.
+        pub(crate) fn mismatch(&self, text: &str) -> Result<Option<usize>, AiError> {
+            self.check_names()?;
+            let mut matcher = Matcher {
+                rules: self.rules.iter().map(|r| (r.name.as_str(), r)).collect(),
+                text: text.chars().collect(),
+                seen: HashMap::new(),
+                depth: 0,
+                farthest: 0,
+            };
+            let ends = matcher.rule(&self.root_rule, 0)?;
+            Ok((!ends.contains(&matcher.text.len())).then_some(matcher.farthest))
         }
-        Ok(alts)
-    }
 
-    /// Split a string by a delimiter character, but only at the top level
-    /// (respecting quotes, brackets, and parentheses).
-    fn split_top_level(s: &str, delimiter: char) -> Vec<String> {
-        let mut parts = Vec::new();
-        let mut current = String::new();
-        let mut chars = s.chars().peekable();
-        let mut depth = 0i32; // tracks (), []
-        let mut in_quote = false;
-
-        while let Some(c) = chars.next() {
-            if c == '\\' && in_quote {
-                current.push(c);
-                if let Some(escaped) = chars.next() {
-                    current.push(escaped);
-                }
-                continue;
+        /// An error if a rule names one that is not there.
+        pub(crate) fn check_names(&self) -> Result<(), AiError> {
+            let mut named = vec![&self.root_rule];
+            let mut elements: Vec<&GrammarElement> = Vec::new();
+            for alternative in self.rules.iter().flat_map(|r| &r.alternatives) {
+                elements.extend(&alternative.elements);
             }
-            if c == '"' {
-                in_quote = !in_quote;
-                current.push(c);
-                continue;
-            }
-            if in_quote {
-                current.push(c);
-                continue;
-            }
-            if c == '(' || c == '[' {
-                depth += 1;
-                current.push(c);
-                continue;
-            }
-            if c == ')' || c == ']' {
-                depth -= 1;
-                current.push(c);
-                continue;
-            }
-            if c == delimiter && depth == 0 {
-                parts.push(current.clone());
-                current.clear();
-                continue;
-            }
-            current.push(c);
-        }
-        if !current.is_empty() {
-            parts.push(current);
-        }
-        parts
-    }
-
-    /// Parse a sequence of GBNF elements from a string (one alternative).
-    fn parse_elements(s: &str, line_num: usize) -> Result<Vec<GrammarElement>, AiError> {
-        let mut elements = Vec::new();
-        let mut chars = s.chars().peekable();
-
-        while chars.peek().is_some() {
-            // Skip whitespace
-            while chars.peek().map_or(false, |c| c.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek().is_none() {
-                break;
-            }
-
-            let elem = parse_single_element(&mut chars, line_num)?;
-
-            // Check for repetition suffix (*, +, ?)
-            if let Some(&suffix) = chars.peek() {
-                match suffix {
-                    '*' => {
-                        chars.next();
-                        elements.push(GrammarElement::Repeat(
-                            Box::new(elem),
-                            RepeatKind::ZeroOrMore,
-                        ));
-                        continue;
+            while let Some(element) = elements.pop() {
+                match element {
+                    GrammarElement::RuleRef(name) => named.push(name),
+                    GrammarElement::Repeat(inner, _) | GrammarElement::Optional(inner) => {
+                        elements.push(inner)
                     }
-                    '+' => {
-                        chars.next();
-                        elements.push(GrammarElement::Repeat(
-                            Box::new(elem),
-                            RepeatKind::OneOrMore,
-                        ));
-                        continue;
-                    }
-                    '?' => {
-                        chars.next();
-                        elements.push(GrammarElement::Optional(Box::new(elem)));
-                        continue;
+                    GrammarElement::Group(inner) => elements.extend(inner),
+                    GrammarElement::Choice(alternatives) => {
+                        elements.extend(alternatives.iter().flat_map(|a| &a.elements))
                     }
                     _ => {}
                 }
             }
-
-            elements.push(elem);
-        }
-
-        Ok(elements)
-    }
-
-    /// Parse a single GBNF element from a character stream.
-    fn parse_single_element(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-        line_num: usize,
-    ) -> Result<GrammarElement, AiError> {
-        match chars.peek() {
-            Some('"') => parse_literal(chars, line_num),
-            Some('[') => parse_charset(chars, line_num),
-            Some('(') => parse_group(chars, line_num),
-            Some(c) if c.is_alphanumeric() || *c == '_' || *c == '-' => parse_rule_ref(chars),
-            Some(c) => Err(AiError::ConstrainedDecoding(
-                ConstrainedDecodingError::GrammarSyntaxError {
-                    line: line_num,
-                    message: format!("unexpected character: '{}'", c),
-                },
-            )),
-            None => Err(AiError::ConstrainedDecoding(
-                ConstrainedDecodingError::GrammarSyntaxError {
-                    line: line_num,
-                    message: "unexpected end of input".to_string(),
-                },
-            )),
-        }
-    }
-
-    /// Parse a quoted literal like `"true"`.
-    fn parse_literal(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-        line_num: usize,
-    ) -> Result<GrammarElement, AiError> {
-        chars.next(); // consume opening '"'
-        let mut value = String::new();
-        loop {
-            match chars.next() {
-                Some('\\') => match chars.next() {
-                    Some('n') => value.push('\n'),
-                    Some('t') => value.push('\t'),
-                    Some('"') => value.push('"'),
-                    Some('\\') => value.push('\\'),
-                    Some(c) => {
-                        value.push('\\');
-                        value.push(c);
-                    }
-                    None => {
-                        return Err(AiError::ConstrainedDecoding(
-                            ConstrainedDecodingError::GrammarSyntaxError {
-                                line: line_num,
-                                message: "unexpected end of escape in literal".to_string(),
-                            },
-                        ))
-                    }
-                },
-                Some('"') => break,
-                Some(c) => value.push(c),
-                None => {
-                    return Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::GrammarSyntaxError {
-                            line: line_num,
-                            message: "unterminated string literal".to_string(),
-                        },
-                    ))
-                }
+            match named
+                .iter()
+                .find(|name| !self.rules.iter().any(|r| r.name == ***name))
+            {
+                Some(name) => Err(unusable(format!("there is no rule '{name}'"))),
+                None => Ok(()),
             }
         }
-        Ok(GrammarElement::Literal(value))
     }
 
-    /// Parse a character set like `[a-z]`, `[abc]`, or `[^"\\]`.
-    fn parse_charset(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-        line_num: usize,
-    ) -> Result<GrammarElement, AiError> {
-        chars.next(); // consume '['
-        let negated = chars.peek() == Some(&'^');
-        if negated {
-            chars.next();
-        }
+    fn unusable(reason: String) -> AiError {
+        AiError::ConstrainedDecoding(ConstrainedDecodingError::GrammarCompilationFailed { reason })
+    }
 
-        let mut set_chars = Vec::new();
-        let mut range_from: Option<char> = None;
-        let mut expect_range_end = false;
+    /// How deep a grammar can go, both when it is read and when a text is matched.
+    const MAX_DEPTH: usize = 200;
 
-        loop {
-            match chars.next() {
-                Some(']') => break,
-                Some('\\') => {
-                    let esc = match chars.next() {
-                        Some('n') => '\n',
-                        Some('t') => '\t',
-                        Some('\\') => '\\',
-                        Some('"') => '"',
-                        Some(']') => ']',
-                        Some('-') => '-',
-                        Some('^') => '^',
-                        Some(c) => c,
-                        None => {
-                            return Err(AiError::ConstrainedDecoding(
-                                ConstrainedDecodingError::GrammarSyntaxError {
-                                    line: line_num,
-                                    message: "unexpected end of escape in charset".to_string(),
-                                },
-                            ))
-                        }
-                    };
-                    if expect_range_end {
-                        if let Some(from) = range_from.take() {
-                            // This is a range: from-esc
-                            return if negated {
-                                // Negated ranges not directly representable; store as NegatedCharSet
-                                // with expanded chars
-                                let mut expanded = set_chars;
-                                for c in from..=esc {
-                                    expanded.push(c);
-                                }
-                                // Consume remaining chars in charset
-                                consume_remaining_charset(chars, &mut expanded, line_num)?;
-                                Ok(GrammarElement::NegatedCharSet(expanded))
-                            } else {
-                                let mut expanded = set_chars;
-                                for c in from..=esc {
-                                    expanded.push(c);
-                                }
-                                consume_remaining_charset(chars, &mut expanded, line_num)?;
-                                // Check if it's actually a single range
-                                if expanded.len() == (esc as u32 - from as u32 + 1) as usize {
-                                    Ok(GrammarElement::CharRange(from, esc))
-                                } else {
-                                    Ok(GrammarElement::CharSet(expanded))
-                                }
-                            };
-                        }
-                        expect_range_end = false;
-                    }
-                    range_from = Some(esc);
-                    set_chars.push(esc);
-                }
-                Some('-') if range_from.is_some() => {
-                    // Potential range: remove the last char from set and mark range start
-                    set_chars.pop(); // will be re-added as part of range
-                    expect_range_end = true;
-                }
-                Some(c) => {
-                    if expect_range_end {
-                        if let Some(from) = range_from.take() {
-                            // Range from..=c
-                            if negated {
-                                for rc in from..=c {
-                                    set_chars.push(rc);
-                                }
-                                consume_remaining_charset(chars, &mut set_chars, line_num)?;
-                                return Ok(GrammarElement::NegatedCharSet(set_chars));
-                            }
-                            // Non-negated range
-                            for rc in from..=c {
-                                set_chars.push(rc);
-                            }
-                            consume_remaining_charset(chars, &mut set_chars, line_num)?;
-                            if set_chars.len() == (c as u32 - from as u32 + 1) as usize {
-                                return Ok(GrammarElement::CharRange(from, c));
-                            }
-                            return Ok(GrammarElement::CharSet(set_chars));
-                        }
-                        expect_range_end = false;
-                    }
-                    range_from = Some(c);
-                    set_chars.push(c);
-                }
-                None => {
-                    return Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::GrammarSyntaxError {
-                            line: line_num,
-                            message: "unterminated character set".to_string(),
-                        },
-                    ))
-                }
+    /// Where in the text each part of a grammar can end.
+    struct Matcher<'g> {
+        rules: HashMap<&'g str, &'g GrammarRule>,
+        text: Vec<char>,
+        /// What is known of a rule at a place; `None`, that it is being looked at.
+        seen: HashMap<(&'g str, usize), Option<Ends>>,
+        depth: usize,
+        farthest: usize,
+    }
+
+    type Ends = std::collections::BTreeSet<usize>;
+
+    impl<'g> Matcher<'g> {
+        fn rule(&mut self, name: &'g str, at: usize) -> Result<Ends, AiError> {
+            match self.seen.get(&(name, at)) {
+                Some(Some(ends)) => return Ok(ends.clone()),
+                Some(None) => return Err(unusable(format!("rule '{name}' starts with itself"))),
+                None => {}
             }
+            let Some(rule) = self.rules.get(name).copied() else {
+                return Err(unusable(format!("there is no rule '{name}'")));
+            };
+            self.seen.insert((name, at), None);
+            let ends = self.any_of(&rule.alternatives, at)?;
+            self.seen.insert((name, at), Some(ends.clone()));
+            Ok(ends)
         }
 
-        if negated {
-            Ok(GrammarElement::NegatedCharSet(set_chars))
-        } else if set_chars.is_empty() {
+        fn any_of(&mut self, all: &'g [GrammarAlternative], at: usize) -> Result<Ends, AiError> {
+            let mut ends = Ends::new();
+            for alternative in all {
+                ends.extend(self.sequence(&alternative.elements, at)?);
+            }
+            Ok(ends)
+        }
+
+        fn sequence(&mut self, elements: &'g [GrammarElement], at: usize) -> Result<Ends, AiError> {
+            if self.depth == MAX_DEPTH {
+                return Err(unusable(format!(
+                    "the text needs more than {MAX_DEPTH} rules or groups one inside another"
+                )));
+            }
+            self.depth += 1;
+            let mut ends = Ends::from([at]);
+            for element in elements {
+                let mut next = Ends::new();
+                for from in ends {
+                    next.extend(self.element(element, from)?);
+                }
+                ends = next;
+            }
+            self.depth -= 1;
+            Ok(ends)
+        }
+
+        fn element(&mut self, element: &'g GrammarElement, at: usize) -> Result<Ends, AiError> {
+            self.farthest = self.farthest.max(at);
+            let next = self.text.get(at).copied();
+            let one = |fits: bool| {
+                if fits {
+                    Ends::from([at + 1])
+                } else {
+                    Ends::new()
+                }
+            };
+            Ok(match element {
+                GrammarElement::Literal(literal) => {
+                    let literal: Vec<char> = literal.chars().collect();
+                    if self.text[at..].starts_with(&literal) {
+                        Ends::from([at + literal.len()])
+                    } else {
+                        Ends::new()
+                    }
+                }
+                GrammarElement::CharRange(a, b) => {
+                    one(next.is_some_and(|c| (*a..=*b).contains(&c)))
+                }
+                GrammarElement::CharSet(set) => one(next.is_some_and(|c| set.contains(&c))),
+                GrammarElement::NegatedCharSet(set) => one(next.is_some_and(|c| !set.contains(&c))),
+                GrammarElement::RuleRef(name) => self.rule(name, at)?,
+                GrammarElement::Group(elements) => self.sequence(elements, at)?,
+                GrammarElement::Choice(alternatives) => self.any_of(alternatives, at)?,
+                GrammarElement::Optional(inner) => {
+                    let mut ends = self.element(inner, at)?;
+                    ends.insert(at);
+                    ends
+                }
+                GrammarElement::Repeat(inner, kind) => {
+                    let mut ends = self.element(inner, at)?;
+                    let mut to_see: Vec<usize> = ends.iter().copied().collect();
+                    while let Some(from) = to_see.pop() {
+                        for end in self.element(inner, from)? {
+                            if ends.insert(end) {
+                                to_see.push(end);
+                            }
+                        }
+                    }
+                    if *kind == RepeatKind::ZeroOrMore {
+                        ends.insert(at);
+                    }
+                    ends
+                }
+            })
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GBNF parser
+    // ------------------------------------------------------------------------
+
+    struct GbnfParser {
+        chars: Vec<char>,
+        at: usize,
+    }
+
+    impl GbnfParser {
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.at).copied()
+        }
+
+        fn takes(&mut self, wanted: char) -> bool {
+            let is_it = self.peek() == Some(wanted);
+            self.at += usize::from(is_it);
+            is_it
+        }
+
+        fn fail<T>(&self, message: impl Into<String>) -> Result<T, AiError> {
+            let read = &self.chars[..self.at.min(self.chars.len())];
             Err(AiError::ConstrainedDecoding(
                 ConstrainedDecodingError::GrammarSyntaxError {
-                    line: line_num,
-                    message: "empty character set".to_string(),
+                    line: read.iter().filter(|c| **c == '\n').count() + 1,
+                    message: message.into(),
                 },
             ))
-        } else {
-            Ok(GrammarElement::CharSet(set_chars))
         }
-    }
 
-    /// Consume the rest of a charset until `]` and add chars to `out`.
-    fn consume_remaining_charset(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-        out: &mut Vec<char>,
-        line_num: usize,
-    ) -> Result<(), AiError> {
-        loop {
-            match chars.next() {
-                Some(']') => return Ok(()),
-                Some('\\') => match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some(c) => out.push(c),
-                    None => {
-                        return Err(AiError::ConstrainedDecoding(
-                            ConstrainedDecodingError::GrammarSyntaxError {
-                                line: line_num,
-                                message: "unexpected end in charset".to_string(),
-                            },
-                        ))
-                    }
-                },
-                Some(c) => out.push(c),
-                None => {
-                    return Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::GrammarSyntaxError {
-                            line: line_num,
-                            message: "unterminated charset".to_string(),
-                        },
-                    ))
-                }
-            }
-        }
-    }
-
-    /// Parse a parenthesized group like `("," ws value)`.
-    fn parse_group(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-        line_num: usize,
-    ) -> Result<GrammarElement, AiError> {
-        chars.next(); // consume '('
-        let mut depth = 1i32;
-        let mut inner = String::new();
-        loop {
-            match chars.next() {
-                Some('(') => {
-                    depth += 1;
-                    inner.push('(');
-                }
-                Some(')') => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                    inner.push(')');
-                }
-                Some('"') => {
-                    inner.push('"');
-                    // Consume string contents verbatim
-                    loop {
-                        match chars.next() {
-                            Some('\\') => {
-                                inner.push('\\');
-                                if let Some(c) = chars.next() {
-                                    inner.push(c);
-                                }
-                            }
-                            Some('"') => {
-                                inner.push('"');
-                                break;
-                            }
-                            Some(c) => inner.push(c),
-                            None => break,
+        /// Pass over the spaces and the comments, and the ends of line if asked to.
+        fn skip_blank(&mut self, lines_too: bool) {
+            while let Some(c) = self.peek() {
+                match c {
+                    '#' => {
+                        while self.peek().is_some_and(|c| c != '\n') {
+                            self.at += 1;
                         }
                     }
-                }
-                Some(c) => inner.push(c),
-                None => {
-                    return Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::GrammarSyntaxError {
-                            line: line_num,
-                            message: "unterminated group".to_string(),
-                        },
-                    ))
+                    '\n' if !lines_too => break,
+                    c if c.is_whitespace() => self.at += 1,
+                    _ => break,
                 }
             }
         }
-        let elements = parse_elements(inner.trim(), line_num)?;
-        Ok(GrammarElement::Group(elements))
-    }
 
-    /// Parse a rule reference (identifier).
-    fn parse_rule_ref(
-        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
-    ) -> Result<GrammarElement, AiError> {
-        let mut name = String::new();
-        while let Some(&c) = chars.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '-' {
-                name.push(c);
-                chars.next();
-            } else {
-                break;
+        fn name(&mut self) -> String {
+            let from = self.at;
+            while self
+                .peek()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            {
+                self.at += 1;
+            }
+            self.chars[from..self.at].iter().collect()
+        }
+
+        fn rule(&mut self) -> Result<GrammarRule, AiError> {
+            let name = self.name();
+            if name.is_empty() {
+                return self.fail("expected the name of a rule");
+            }
+            self.skip_blank(false);
+            if !(self.takes(':') && self.takes(':') && self.takes('=')) {
+                return self.fail(format!("expected '::=' after '{name}'"));
+            }
+            let alternatives = self.alternatives(0)?;
+            match self.peek() {
+                None | Some('\n') => Ok(GrammarRule { name, alternatives }),
+                Some(c) => self.fail(format!("unexpected character: '{c}'")),
             }
         }
-        Ok(GrammarElement::RuleRef(name))
+
+        /// The alternatives up to the end of the rule or, inside a parenthesis
+        /// (`depth` over 0), up to the one that closes it.
+        fn alternatives(&mut self, depth: usize) -> Result<Vec<GrammarAlternative>, AiError> {
+            if depth > MAX_DEPTH {
+                return self.fail("too many parentheses one inside another");
+            }
+            let mut all = Vec::new();
+            loop {
+                // After `::=`, `(` or `|` the rule goes on, in this line or below.
+                self.skip_blank(true);
+                let mut elements = Vec::new();
+                loop {
+                    let before = self.at;
+                    self.skip_blank(true);
+                    let below = self.chars[before..self.at].contains(&'\n');
+                    if below && depth == 0 && self.peek() != Some('|') {
+                        // Another rule: leave the end of line for it.
+                        self.at = before;
+                        self.skip_blank(false);
+                        break;
+                    }
+                    if matches!(self.peek(), None | Some('|') | Some(')')) {
+                        break;
+                    }
+                    let element = self.element(depth)?;
+                    self.repeated(element, &mut elements)?;
+                }
+                all.push(GrammarAlternative { elements });
+                if !self.takes('|') {
+                    return Ok(all);
+                }
+            }
+        }
+
+        fn element(&mut self, depth: usize) -> Result<GrammarElement, AiError> {
+            let Some(c) = self.peek() else {
+                return self.fail("unexpected end of the grammar");
+            };
+            match c {
+                '"' => {
+                    self.at += 1;
+                    let mut text = String::new();
+                    while !self.takes('"') {
+                        text.push(self.character("string literal")?);
+                    }
+                    Ok(GrammarElement::Literal(text))
+                }
+                '[' => {
+                    self.at += 1;
+                    self.char_set()
+                }
+                '(' => {
+                    self.at += 1;
+                    let mut inner = self.alternatives(depth + 1)?;
+                    if !self.takes(')') {
+                        return self.fail("unterminated group");
+                    }
+                    Ok(match inner.pop() {
+                        Some(only) if inner.is_empty() => GrammarElement::Group(only.elements),
+                        last => {
+                            inner.extend(last);
+                            GrammarElement::Choice(inner)
+                        }
+                    })
+                }
+                '.' => {
+                    self.at += 1;
+                    Ok(GrammarElement::NegatedCharSet(Vec::new()))
+                }
+                c if c.is_alphanumeric() || c == '_' || c == '-' => {
+                    Ok(GrammarElement::RuleRef(self.name()))
+                }
+                c => self.fail(format!("unexpected character: '{c}'")),
+            }
+        }
+
+        /// The next character of a literal or a set, with its escape undone.
+        fn character(&mut self, of: &str) -> Result<char, AiError> {
+            let Some(c) = self.peek() else {
+                return self.fail(format!("unterminated {of}"));
+            };
+            self.at += 1;
+            if c != '\\' {
+                return Ok(c);
+            }
+            let Some(escaped) = self.peek() else {
+                return self.fail(format!("unexpected end of escape in {of}"));
+            };
+            self.at += 1;
+            let digits = match escaped {
+                'n' => return Ok('\n'),
+                'r' => return Ok('\r'),
+                't' => return Ok('\t'),
+                '\\' | '"' | '[' | ']' | '-' | '^' => return Ok(escaped),
+                'x' => 2,
+                'u' => 4,
+                'U' => 8,
+                other => return self.fail(format!("unknown escape: '\\{other}'")),
+            };
+            let end = (self.at + digits).min(self.chars.len());
+            let code: String = self.chars[self.at..end].iter().collect();
+            self.at = end;
+            match u32::from_str_radix(&code, 16).ok().and_then(char::from_u32) {
+                Some(c) if code.len() == digits => Ok(c),
+                _ => self.fail(format!("'\\{escaped}{code}' is not a character")),
+            }
+        }
+
+        fn char_set(&mut self) -> Result<GrammarElement, AiError> {
+            /// More than this are kept as ranges, not one by one.
+            const MANY: usize = 1024;
+            let negated = self.takes('^');
+            let mut ranges = Vec::new();
+            while !self.takes(']') {
+                let from = self.character("character set")?;
+                // A hyphen at the end is a hyphen.
+                let is_range =
+                    self.peek() == Some('-') && self.chars.get(self.at + 1) != Some(&']');
+                let to = if is_range {
+                    self.at += 1;
+                    self.character("character set")?
+                } else {
+                    from
+                };
+                if to < from {
+                    return self.fail(format!("the range '{from}-{to}' is backwards"));
+                }
+                ranges.push((from, to));
+            }
+            if ranges.is_empty() && !negated {
+                return self.fail("empty character set");
+            }
+            if let (false, &[(from, to)]) = (negated, ranges.as_slice()) {
+                if from != to {
+                    return Ok(GrammarElement::CharRange(from, to));
+                }
+            }
+            let expanded = || ranges.iter().flat_map(|(from, to)| *from..=*to);
+            if expanded().nth(MANY).is_none() {
+                let chars = expanded().collect();
+                return Ok(match negated {
+                    true => GrammarElement::NegatedCharSet(chars),
+                    false => GrammarElement::CharSet(chars),
+                });
+            }
+            if negated {
+                return self.fail(format!("a negated set of more than {MANY} characters"));
+            }
+            let alternatives = ranges.iter().map(|(from, to)| GrammarAlternative {
+                elements: vec![GrammarElement::CharRange(*from, *to)],
+            });
+            Ok(GrammarElement::Choice(alternatives.collect()))
+        }
+
+        /// Put the element with its `*`, `+`, `?` or `{m,n}`, if it has one.
+        fn repeated(
+            &mut self,
+            element: GrammarElement,
+            into: &mut Vec<GrammarElement>,
+        ) -> Result<(), AiError> {
+            const MOST: usize = 1000;
+            let repeat = |kind| GrammarElement::Repeat(Box::new(element.clone()), kind);
+            if self.takes('*') {
+                into.push(repeat(RepeatKind::ZeroOrMore));
+            } else if self.takes('+') {
+                into.push(repeat(RepeatKind::OneOrMore));
+            } else if self.takes('?') {
+                into.push(GrammarElement::Optional(Box::new(element)));
+            } else if self.takes('{') {
+                let from = self.at;
+                while self.peek().is_some_and(|c| c != '}') {
+                    self.at += 1;
+                }
+                let written: String = self.chars[from..self.at].iter().collect();
+                let number = |s: &str| s.trim().parse::<usize>().ok().filter(|n| *n <= MOST);
+                let (least, most) = match written.split_once(',') {
+                    None => (number(&written), number(&written).map(Some)),
+                    Some((least, most)) if most.trim().is_empty() => (number(least), Some(None)),
+                    Some((least, most)) => (number(least), number(most).map(Some)),
+                };
+                let (Some(least), Some(most), true) = (least, most, self.takes('}')) else {
+                    return self.fail(format!("'{{{written}}}' is not a repetition, up to {MOST}"));
+                };
+                into.extend(std::iter::repeat_n(element.clone(), least));
+                match most {
+                    None => into.push(repeat(RepeatKind::ZeroOrMore)),
+                    Some(most) if most < least => {
+                        return self.fail(format!("'{{{written}}}' is backwards"))
+                    }
+                    Some(most) => into.extend(std::iter::repeat_n(
+                        GrammarElement::Optional(Box::new(element)),
+                        most - least,
+                    )),
+                }
+            } else {
+                into.push(element);
+            }
+            Ok(())
+        }
     }
 
     // ========================================================================
@@ -878,119 +891,24 @@ mod inner {
             }
         }
 
-        /// Format the grammar for a specific provider.
-        ///
-        /// Supported providers: `"ollama"`, `"llama.cpp"`, `"lmstudio"`, `"vllm"`, `"openai"`.
+        /// The grammar as a specific provider takes it, which is GBNF in all those
+        /// that take one: `"llama.cpp"`, `"vllm"`, `"localai"`, `"koboldcpp"` and
+        /// `"text-generation-webui"`. The rest are an error; Ollama and LM Studio
+        /// take a JSON Schema, not a grammar.
         pub fn for_provider(grammar: &Grammar, provider: &str) -> Result<String, AiError> {
             match provider.to_lowercase().as_str() {
-                "ollama" | "llama.cpp" | "llamacpp" | "lmstudio" => Ok(grammar.to_gbnf()),
-                "vllm" => {
-                    // vLLM uses regex; produce a simplified regex from the grammar root
-                    Ok(grammar_to_simple_regex(grammar))
-                }
-                "openai" => {
-                    // OpenAI uses JSON Schema pass-through; not truly grammar-based
-                    Err(AiError::ConstrainedDecoding(
-                        ConstrainedDecodingError::ProviderUnsupported {
-                            provider: provider.to_string(),
-                        },
-                    ))
-                }
+                "llama.cpp"
+                | "llamacpp"
+                | "vllm"
+                | "localai"
+                | "koboldcpp"
+                | "kobold.cpp"
+                | "text-generation-webui" => Ok(grammar.to_gbnf()),
                 _ => Err(AiError::ConstrainedDecoding(
                     ConstrainedDecodingError::ProviderUnsupported {
                         provider: provider.to_string(),
                     },
                 )),
-            }
-        }
-    }
-
-    /// Produce a simple regex approximation of the grammar root rule.
-    /// This is a best-effort translation; complex grammars may not translate perfectly.
-    fn grammar_to_simple_regex(grammar: &Grammar) -> String {
-        let rule_map: HashMap<String, &GrammarRule> =
-            grammar.rules.iter().map(|r| (r.name.clone(), r)).collect();
-        if let Some(root) = rule_map.get(&grammar.root_rule) {
-            let alts: Vec<String> = root
-                .alternatives
-                .iter()
-                .map(|alt| {
-                    alt.elements
-                        .iter()
-                        .map(|e| element_to_regex(e, &rule_map, 0))
-                        .collect::<Vec<_>>()
-                        .join("")
-                })
-                .collect();
-            if alts.len() == 1 {
-                alts.into_iter().next().unwrap_or_default()
-            } else {
-                format!("({})", alts.join("|"))
-            }
-        } else {
-            ".*".to_string()
-        }
-    }
-
-    /// Convert a single grammar element to a regex fragment (best-effort, depth-limited).
-    fn element_to_regex(
-        elem: &GrammarElement,
-        rules: &HashMap<String, &GrammarRule>,
-        depth: usize,
-    ) -> String {
-        if depth > 10 {
-            return ".*".to_string(); // prevent infinite recursion
-        }
-        match elem {
-            GrammarElement::Literal(s) => regex::escape(s),
-            GrammarElement::CharRange(a, b) => format!("[{}-{}]", a, b),
-            GrammarElement::CharSet(cs) => {
-                let inner: String = cs.iter().map(|c| regex::escape(&c.to_string())).collect();
-                format!("[{}]", inner)
-            }
-            GrammarElement::NegatedCharSet(cs) => {
-                let inner: String = cs.iter().map(|c| regex::escape(&c.to_string())).collect();
-                format!("[^{}]", inner)
-            }
-            GrammarElement::RuleRef(name) => {
-                if let Some(rule) = rules.get(name) {
-                    let alts: Vec<String> = rule
-                        .alternatives
-                        .iter()
-                        .map(|alt| {
-                            alt.elements
-                                .iter()
-                                .map(|e| element_to_regex(e, rules, depth + 1))
-                                .collect::<Vec<_>>()
-                                .join("")
-                        })
-                        .collect();
-                    if alts.len() == 1 {
-                        alts.into_iter().next().unwrap_or_default()
-                    } else {
-                        format!("({})", alts.join("|"))
-                    }
-                } else {
-                    ".*".to_string()
-                }
-            }
-            GrammarElement::Repeat(inner, kind) => {
-                let r = element_to_regex(inner, rules, depth);
-                match kind {
-                    RepeatKind::ZeroOrMore => format!("({})*", r),
-                    RepeatKind::OneOrMore => format!("({})+", r),
-                }
-            }
-            GrammarElement::Group(elems) => {
-                let inner: String = elems
-                    .iter()
-                    .map(|e| element_to_regex(e, rules, depth))
-                    .collect();
-                format!("({})", inner)
-            }
-            GrammarElement::Optional(inner) => {
-                let r = element_to_regex(inner, rules, depth);
-                format!("({})?", r)
             }
         }
     }
@@ -2307,6 +2225,80 @@ mod inner {
             assert_eq!(gbnf_str, round_trip);
         }
 
+        fn fits(grammar: &str, text: &str) -> bool {
+            let read = Grammar::from_gbnf(grammar).expect(grammar);
+            let fits = read.matches(text).expect(text);
+            // And the same once written again.
+            let again = Grammar::from_gbnf(&read.to_gbnf()).expect("its own text");
+            assert_eq!(again.matches(text).expect(text), fits, "{}", read.to_gbnf());
+            fits
+        }
+
+        #[test]
+        fn a_grammar_says_which_texts_are_its_own() {
+            for (grammar, yes, no) in [
+                (r#"root ::= "yes" | "no""#, "no", "no, thanks"),
+                (r#"root ::= [a-zA-Z0-9_-]+"#, "aZ_9-x", "a b"),
+                (r#"root ::= "a" ("b" | "c" "d")* "e""#, "abcdbe", "acbe"),
+                (r#"root ::= "\"" [^"\\]* "\"" | "none""#, "\"|(x\"", "\"x"),
+                (r#"root ::= [0-9]{2,3} "-"?"#, "123-", "1"),
+                (r#"root ::= "a"{2}"#, "aa", "aaa"),
+                (r#"root ::= ("a" | "") "b""#, "b", "a"),
+                (r#"root ::= "a"{1,}"#, "aaaa", ""),
+                (r#"root ::= . "\x41""#, "ñA", "A"),
+                (r#"root ::= [\u0100-\uffff!]+"#, "\u{4e2d}!", "a"),
+                ("a ::= \"x\"\nroot ::= a # one\n  | a a", "xx", "xxx"),
+                ("root ::= (\n \"x\" # one\n \"y\"\n)", "xy", "x"),
+                ("root ::= item (\",\" item)*\nitem ::= [a-z]*", "a,,b", "a;"),
+            ] {
+                assert!(fits(grammar, yes), "{grammar} / {yes}");
+                assert!(!fits(grammar, no), "{grammar} / {no}");
+            }
+            let grammar = Grammar::from_gbnf("root ::= [a-c]+ \"!\"").unwrap();
+            assert_eq!(grammar.mismatch("abXc!").unwrap(), Some(2));
+            assert_eq!(grammar.mismatch("abc").unwrap(), Some(3));
+            let long = format!("[{}1]", "1,".repeat(5_000));
+            assert!(fits(r#"root ::= "[" ([0-9] ",")* [0-9] "]""#, &long));
+        }
+
+        #[test]
+        fn what_cannot_be_read_or_checked_is_an_error() {
+            for wrong in [
+                "root ::= \"a",
+                "root ::= [a",
+                "root ::= []",
+                "root ::= (\"a\"",
+                "root ::= \"a\")",
+                "root ::= [z-a]",
+                "root ::= \"\\q\"",
+                "root ::= \"\\xg0\"",
+                "root ::= \"a\"{3,1}",
+                "root ::= \"a\"{x}",
+                "root ::= 'a'",
+            ] {
+                assert!(Grammar::from_gbnf(wrong).is_err(), "{wrong}");
+            }
+            for (grammar, text, says) in [
+                ("root ::= thing", "a", "no rule 'thing'"),
+                ("root ::= root \"a\" | \"a\"", "aa", "starts with itself"),
+                (
+                    "root ::= \"a\" root | \"a\"",
+                    &"a".repeat(300),
+                    "one inside another",
+                ),
+            ] {
+                let grammar = Grammar::from_gbnf(grammar).unwrap();
+                let error = grammar.matches(text).unwrap_err().to_string();
+                assert!(error.contains(says), "{error}");
+            }
+            let deep = format!(
+                "root ::= {}\"a\"{}",
+                "(".repeat(100_000),
+                ")".repeat(100_000)
+            );
+            assert!(Grammar::from_gbnf(&deep).is_err());
+        }
+
         // ----------------------------------------------------------------
         // Grammar::from_gbnf tests
         // ----------------------------------------------------------------
@@ -2546,7 +2538,8 @@ mod inner {
                 root_rule: "root".to_string(),
             };
 
-            let result = GrammarConstraint::for_provider(&grammar, "ollama");
+            assert!(GrammarConstraint::for_provider(&grammar, "ollama").is_err());
+            let result = GrammarConstraint::for_provider(&grammar, "llama.cpp");
             assert!(result.is_ok());
             let gbnf = result.unwrap();
             assert!(gbnf.contains("root ::="));
@@ -2762,12 +2755,9 @@ mod inner {
 
             let result = GrammarConstraint::for_provider(&grammar, "vllm");
             assert!(result.is_ok());
-            let regex_str = result.unwrap();
-            // Should contain regex alternation for true|false
-            assert!(
-                regex_str.contains("true") && regex_str.contains("false"),
-                "regex should contain both alternatives: {}",
-                regex_str
+            assert_eq!(
+                result.unwrap(),
+                "root ::= bool\nbool ::= \"true\" | \"false\""
             );
         }
 

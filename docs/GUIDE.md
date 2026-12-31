@@ -9533,11 +9533,12 @@ let mut assistant = AiAssistant::default();
 
 // --- Constrained decoding via GBNF grammar ---
 // Force the LLM to output valid JSON matching a schema
-let grammar = r#"root ::= "{" '"name"' ":" string "," '"age"' ":" number "}"
-string ::= '"' [a-zA-Z ]+ '"'
+let grammar = r#"root ::= "{\"name\":" string ",\"age\":" number "}"
+string ::= "\"" [a-zA-Z ]+ "\""
 number ::= [0-9]+"#;
 let result = assistant.generate_with_grammar(grammar, "Generate a person record");
-// Output is guaranteed to match the grammar
+// An answer that does not fit the grammar is an error, and so is a provider that
+// takes none: llama.cpp, vLLM, LocalAI, Kobold.cpp and text-generation-webui do.
 
 // --- HITL approval gate ---
 // Ask a person before the message is sent to the model

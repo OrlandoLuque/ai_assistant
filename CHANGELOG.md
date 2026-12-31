@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v569 (2026-12-31) - V685: `generate_with_grammar` no enviaba la gramatica (0.2.652)
+
+Comprobaba despues solo los textos fijos.
+
+### Que cambia
+
+- La recibe llama.cpp, vLLM, LocalAI, Kobold.cpp y text-generation-webui, y la respuesta se comprueba entera.
+- Con Ollama y LM Studio es un error: no admiten una gramatica.
+
+### Lo que NO es
+
+Lo que se envia esta comprobado contra dobles. No se ha probado con los programas de verdad.
+
+**Verificacion:** 8 mutaciones (`grammar_sent`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v568 (2026-12-31) - V684: la voz contestaba frases inventadas cuando le faltaba una parte (0.2.651)
 
 Sin transcriptor, sin modelo o sin voz habia un texto de relleno.

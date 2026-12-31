@@ -2379,16 +2379,82 @@ mod tests {
     // Constrained Decoding Integration Tests (v9 item 3.1)
     // =========================================================================
 
+    /// Answers with a text, and keeps the grammars that it is given.
+    #[cfg(feature = "constrained-decoding")]
+    struct AnswersToGrammars(&'static str, std::sync::Mutex<Vec<String>>);
+
+    #[cfg(feature = "constrained-decoding")]
+    impl crate::llm_provider::LlmProvider for AnswersToGrammars {
+        fn generate(&self, _: &[ChatMessage], _: &str) -> anyhow::Result<String> {
+            anyhow::bail!("asked without the grammar")
+        }
+        fn generate_with_grammar(
+            &self,
+            _: &[ChatMessage],
+            _: &str,
+            grammar: &str,
+        ) -> anyhow::Result<String> {
+            self.1.lock().unwrap().push(grammar.to_string());
+            Ok(self.0.to_string())
+        }
+        fn generate_streaming(
+            &self,
+            _: &[ChatMessage],
+            _: &str,
+            _: &std::sync::mpsc::Sender<AiResponse>,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("asked without the grammar")
+        }
+        fn generate_streaming_cancellable(
+            &self,
+            _: &[ChatMessage],
+            _: &str,
+            _: &std::sync::mpsc::Sender<AiResponse>,
+            _: &CancellationToken,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("asked without the grammar")
+        }
+    }
+
     #[cfg(feature = "constrained-decoding")]
     #[test]
-    fn test_generate_with_grammar_parses_valid_gbnf() {
-        // Verify that the method correctly parses a GBNF grammar.
-        // The LLM call will fail (no server), but grammar parsing should succeed first.
+    fn the_grammar_reaches_the_model_and_the_answer_is_checked_whole() {
+        let ask = |answer, grammar: &str| {
+            let model = std::sync::Arc::new(AnswersToGrammars(answer, Default::default()));
+            let mut ai = AiAssistant::new();
+            ai.set_llm_provider(model.clone());
+            let answer = ai.generate_with_grammar(grammar, "Do you agree?");
+            let sent = model.1.lock().unwrap().clone();
+            (answer.map_err(|e| e.to_string()), sent)
+        };
+        let yes_or_no = r#"root ::= "yes" | "no""#;
+        let (answer, sent) = ask("yes", yes_or_no);
+        assert_eq!(answer.unwrap(), "yes");
+        assert_eq!(sent, [yes_or_no]);
+        assert_eq!(ask(" no\n", yes_or_no).0.unwrap(), " no\n");
+        // Until V685 it was enough that the answer had the text somewhere...
+        assert!(ask("yes, but no", yes_or_no).0.is_err());
+        // ...and a rule with no fixed text let anything through.
+        assert!(ask("twelve", "root ::= [0-9]+").0.is_err());
+
+        let (answer, sent) = ask("hi", "greeting ::= \"hi\"");
+        assert_eq!(answer.unwrap(), "hi");
+        assert_eq!(sent, ["greeting ::= \"hi\"\nroot ::= greeting\n"]);
+        let (answer, sent) = ask("hi", "root ::= greeting");
+        assert!(answer.unwrap_err().contains("no rule 'greeting'"));
+        assert!(sent.is_empty());
+    }
+
+    #[cfg(feature = "constrained-decoding")]
+    #[test]
+    fn a_provider_that_takes_no_grammar_is_an_error_and_not_a_free_answer() {
         let mut ai = AiAssistant::new();
-        let grammar = r#"root ::= "yes" | "no""#;
-        let result = ai.generate_with_grammar(grammar, "Do you agree?");
-        // LLM call will fail because no server is running, which is expected
-        assert!(result.is_err());
+        ai.config.provider = AiProvider::Ollama;
+        let error = ai
+            .generate_with_grammar("root ::= \"a\"", "a?")
+            .unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("does not take a GBNF grammar"), "{error}");
     }
 
     #[cfg(feature = "constrained-decoding")]
