@@ -7732,6 +7732,7 @@ broadcast.add_agent(PatternAgent::new("a1", "Analyst", "analyst", "Analyze from 
 broadcast.add_agent(PatternAgent::new("a2", "Engineer", "engineer", "Analyze from a technical perspective."));
 let result = broadcast.run("Evaluate this startup idea")?;
 println!("Collected {} responses", result.messages.len());
+let broadcast_messages = result.messages;
 
 // --- Agent Handoffs ---
 let mut mgr = HandoffManager::new();
@@ -7743,9 +7744,11 @@ let request = HandoffRequest::new(
     "User asked a legal question",
     ContextTransferPolicy::LastN(5),
 );
-let result = mgr.request_handoff(request)?;
-// What the policy asks for, not what was moved: the manager has no history.
-println!("Handoff recorded: the policy asks for {} messages", result.transferred_messages);
+// The conversation so far, and what of it the policy lets through. `Summary` needs a
+// model in the last argument.
+let said = &broadcast_messages;
+let (result, context) = mgr.hand_off(request, said, None)?;
+println!("{} takes over with {} messages", result.to_agent, context.len());
 // Refuse a ping-pong yourself, if you want to:
 if mgr.detect_circular_handoff("legal", "general") {
     println!("general just handed this to legal");
@@ -7790,11 +7793,11 @@ Until V561 the patterns had only been run against test doubles. On 2026-12-29 th
 | Pattern | Set-up | Calls | What came out |
 |---------|--------|-------|---------------|
 | Debate | 2 debaters and a judge, 2 rounds | 5 | Four arguments that answer each other, then a decision that picks a side |
-| Swarm | 2 workers, 3 tasks | 3 | One right answer per task (Paris, 391, Au). `final_output` is the **last** task's answer only; the rest are in `messages` |
+| Swarm | 2 workers, 3 tasks | 3 | One right answer per task (Paris, 391, Au). `final_output` was the last task's answer only; since 2026-12-31 it has them all, each under its task |
 | RoundRobin | planner and critic, 2 rounds | 4 | The second-round plan answers the first-round criticism |
 | Sequential | extract, translate, title | 3 | Facts, then the facts in Spanish, then a title |
 | NestedChat | a lead and 2 specialists | 4 | See below |
-| Broadcast | 3 agents | 3 | Three independent answers. `final_output` is a count ("3 agents responded"), not a synthesis |
+| Broadcast | 3 agents | 3 | Three independent answers. `final_output` was a count ("3 agents responded"); since 2026-12-31 it has every answer under its agent, and is still not a synthesis |
 
 All six ran to the end. Two things were wrong, and both were the library's and not the model's:
 

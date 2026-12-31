@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v495 (2026-12-31) - V611: lo que varios agentes contestaban se perdia al juntarlo, y el relevo llegaba sin contexto (0.2.578)
+
+`run_swarm` devolvia la respuesta de la ultima tarea, `run_broadcast` cuantos habian
+contestado, y `request_handoff` cambiaba de agente sin darle nada de lo hablado.
+
+### Que cambia
+
+- La salida de los dos trae la respuesta de cada uno, con su nombre.
+- `HandoffManager::hand_off` entrega la conversacion segun la politica: entera, los ultimos
+  mensajes o un resumen. El resumen necesita un modelo, y sin el es un error.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v494 (2026-12-31) - V610: elegir Bedrock en el asistente daba siempre un error (0.2.577)
 
 `AiProvider::Bedrock` se podia configurar y `AiAssistant` no sabia que hacer con el. La

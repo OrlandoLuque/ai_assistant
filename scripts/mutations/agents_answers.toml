@@ -1,0 +1,24 @@
+# La salida trae la respuesta de cada agente.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agents_answers.toml
+
+features = "full"
+filter = "multi_agent"
+
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+filter = "multi_agent"
+invariant = "todas y no la ultima"
+before = '''    if answers.len() < 2 {'''
+after = '''    if !answers.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/multi_agent.rs"
+filter = "multi_agent"
+invariant = "los ultimos n"
+before = '''                conversation[conversation.len().saturating_sub(*n)..].to_vec()'''
+after = '''                conversation[..(*n).min(conversation.len())].to_vec()'''
+occurrences = 1

@@ -2226,13 +2226,15 @@ impl PatternRunner {
         let mut round = 0usize;
         let mut task_idx = 0usize;
         let agent_count = self.agents.len();
+        let mut answers = Vec::new();
 
         while task_idx < tasks.len() && round < self.config.max_rounds {
             let agent_idx = task_idx % agent_count;
             let agent = self.agents[agent_idx].clone();
             let task = &tasks[task_idx];
 
-            self.speak(&agent, TurnKind::Task, input, task, round, agent_idx)?;
+            let answer = self.speak(&agent, TurnKind::Task, input, task, round, agent_idx)?;
+            answers.push((task.clone(), answer));
 
             task_idx += 1;
             if task_idx % agent_count == 0 || task_idx >= tasks.len() {
@@ -2244,7 +2246,7 @@ impl PatternRunner {
             }
         }
 
-        let final_output = self.transcript.last().map(|m| m.content.clone());
+        let final_output = all_answers(answers);
         let terminated_by = if round >= self.config.max_rounds {
             "max_rounds".to_string()
         } else if task_idx >= tasks.len() {
@@ -2516,10 +2518,7 @@ impl PatternRunner {
             self.transcript.push(PatternMessage::new(id, response, 0));
         }
 
-        let final_output = Some(format!(
-            "Broadcast complete: {} agents responded",
-            responses.len()
-        ));
+        let final_output = all_answers(responses);
 
         Ok(PatternResult {
             messages: self.transcript.clone(),
@@ -2635,6 +2634,19 @@ impl PatternRunner {
 // =============================================================================
 // 7.4 Agent Handoffs
 // =============================================================================
+
+/// Independent answers as one text: the only one as it is, and several each
+/// under what it answers or who gave it. Nothing here is a synthesis.
+fn all_answers(mut answers: Vec<(String, String)>) -> Option<String> {
+    if answers.len() < 2 {
+        return answers.pop().map(|(_, answer)| answer);
+    }
+    let parts: Vec<String> = answers
+        .iter()
+        .map(|(of, answer)| format!("[{of}]\n{answer}"))
+        .collect();
+    Some(parts.join("\n\n"))
+}
 
 /// Policy for how much context to transfer during a handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2757,7 +2769,9 @@ impl HandoffManager {
     /// conversation, so `transferred_messages` is what the policy asks for
     /// (`LastN(5)` says 5 whatever the history holds, `Summary` says 1 and
     /// nothing is summarized, `Full` says `usize::MAX`), for the caller to
-    /// carry out. And it does **not** refuse a hand-back: handing a
+    /// carry out. [`hand_off`](Self::hand_off) does carry it out.
+    ///
+    /// And it does **not** refuse a hand-back: handing a
     /// conversation back to where it came from is ordinary. A caller that
     /// wants to stop two agents passing it to and fro asks
     /// [`detect_circular_handoff`](Self::detect_circular_handoff) first.
@@ -2808,6 +2822,63 @@ impl HandoffManager {
 
         self.handoff_history.push(result.clone());
         Ok(result)
+    }
+
+    /// Hand a conversation over: what the policy of `request` lets through, for
+    /// the target agent to start from.
+    ///
+    /// `Summary` needs `summarizer`, which writes one message in the name of
+    /// the agent that hands over; without one, or if it fails, this is an error
+    /// and no handoff is recorded. An empty conversation needs no summary.
+    /// `transferred_messages` is the number of messages returned.
+    pub fn hand_off(
+        &mut self,
+        request: HandoffRequest,
+        conversation: &[PatternMessage],
+        summarizer: Option<&dyn crate::llm_enhance::LlmEnhancer>,
+    ) -> Result<(HandoffResult, Vec<PatternMessage>), OrchestrationError> {
+        let from = request.from_agent_id.clone();
+        let known = |id: &String| self.agents.contains_key(id);
+        if !known(&from) || !known(&request.to_agent_id) {
+            return Err(OrchestrationError::AgentNotFound);
+        }
+        let context = match &request.context_policy {
+            ContextTransferPolicy::Full => conversation.to_vec(),
+            ContextTransferPolicy::LastN(n) => {
+                conversation[conversation.len().saturating_sub(*n)..].to_vec()
+            }
+            ContextTransferPolicy::None => Vec::new(),
+            ContextTransferPolicy::Summary if conversation.is_empty() => Vec::new(),
+            ContextTransferPolicy::Summary => {
+                let failed = |reason: String| OrchestrationError::ResponderFailed {
+                    agent_id: from.clone(),
+                    reason,
+                };
+                let llm = summarizer
+                    .ok_or_else(|| failed("a summary of the handoff needs a model".into()))?;
+                let turns: Vec<(String, String)> = conversation
+                    .iter()
+                    .map(|m| (m.agent_id.clone(), m.content.clone()))
+                    .collect();
+                let summarizer = crate::summarization::ConversationSummarizer::new(
+                    crate::summarization::SummaryConfig::default(),
+                );
+                let summary = llm
+                    .generate(&summarizer.build_summary_prompt(&turns), 500)
+                    .map_err(failed)?;
+                if summary.trim().is_empty() {
+                    return Err(failed("the model wrote an empty summary".into()));
+                }
+                let round = conversation.last().map_or(0, |m| m.round);
+                vec![PatternMessage::new(&from, summary.trim(), round)]
+            }
+        };
+        let mut result = self.request_handoff(request)?;
+        result.transferred_messages = context.len();
+        if let Some(recorded) = self.handoff_history.last_mut() {
+            recorded.transferred_messages = context.len();
+        }
+        Ok((result, context))
     }
 }
 
@@ -3972,7 +4043,7 @@ mod tests {
         assert_eq!(result.messages.len(), 3);
         assert_eq!(result.terminated_by, "broadcast_complete");
         let final_out = result.final_output.unwrap();
-        assert!(final_out.contains("3 agents responded"));
+        assert_eq!(final_out.matches("broadcast response").count(), 3);
     }
 
     #[test]
@@ -4171,7 +4242,7 @@ mod tests {
         let result = runner.run("mass query").unwrap();
         assert_eq!(result.messages.len(), 5);
         let final_out = result.final_output.unwrap();
-        assert!(final_out.contains("5 agents responded"));
+        assert_eq!(final_out.matches("broadcast response").count(), 5);
     }
 
     #[test]
@@ -4744,6 +4815,62 @@ mod tests {
         assert_eq!(
             orch.assign_task("t1", "a1"),
             Err(OrchestrationError::DependencyNotMet)
+        );
+    }
+
+    #[test]
+    fn a_handoff_carries_what_its_policy_says() {
+        let mut mgr = HandoffManager::new();
+        for id in ["general", "legal"] {
+            mgr.register_agent(PatternAgent::new(id, id, "role", "prompt"));
+        }
+        let said: Vec<PatternMessage> = (0..4)
+            .map(|i| PatternMessage::new("general", &format!("m{i}"), i))
+            .collect();
+        let model = crate::llm_enhance::MockLlm::new("they asked about a lease");
+        let mut carried = |policy, llm: Option<&dyn crate::llm_enhance::LlmEnhancer>| {
+            let request = HandoffRequest::new("general", "legal", "why", policy);
+            mgr.hand_off(request, &said, llm).map(|(result, context)| {
+                assert_eq!(result.transferred_messages, context.len());
+                context.into_iter().map(|m| m.content).collect::<Vec<_>>()
+            })
+        };
+        use ContextTransferPolicy::{Full, LastN, None as Nothing, Summary};
+        assert_eq!(carried(Full, None).unwrap(), ["m0", "m1", "m2", "m3"]);
+        assert_eq!(carried(LastN(2), None).unwrap(), ["m2", "m3"]);
+        assert_eq!(carried(LastN(9), None).unwrap().len(), 4);
+        assert!(carried(Nothing, None).unwrap().is_empty());
+        assert_eq!(
+            carried(Summary, Some(&model)).unwrap(),
+            ["they asked about a lease"]
+        );
+        // No model, no summary, and the handoff did not happen.
+        assert!(carried(Summary, None).is_err());
+        assert_eq!(mgr.get_handoff_history().len(), 5);
+        assert_eq!(mgr.get_handoff_history()[2].transferred_messages, 4);
+    }
+
+    #[test]
+    fn the_output_of_a_swarm_and_of_a_broadcast_has_every_answer() {
+        let (_, responder) = recording();
+        let queue = vec!["t1".to_string(), "t2".to_string()];
+        let mut swarm = PatternRunner::new(
+            ConversationPattern::Swarm,
+            PatternConfig::new().with_task_queue(queue),
+        )
+        .with_responder(responder.clone());
+        three_agents(&mut swarm);
+        assert_eq!(
+            swarm.run("topic").unwrap().final_output.as_deref(),
+            Some("[t1]\na:Task\n\n[t2]\nb:Task")
+        );
+        let mut broadcast =
+            PatternRunner::new(ConversationPattern::Broadcast, PatternConfig::new())
+                .with_responder(responder);
+        three_agents(&mut broadcast);
+        assert_eq!(
+            broadcast.run("topic").unwrap().final_output.as_deref(),
+            Some("[a]\na:Broadcast\n\n[b]\nb:Broadcast\n\n[c]\nc:Broadcast")
         );
     }
 
