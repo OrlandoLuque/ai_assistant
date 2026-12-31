@@ -1,0 +1,49 @@
+# El cliente de ajuste fino detras del puerto.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/fine_tune_port.toml
+
+features = "full"
+filter = "fine_tuning"
+
+[[mutation]]
+id = "M1"
+file = "src/fine_tuning.rs"
+invariant = "auto es no saberlo"
+before = '''serde_json::Value::String(word) if word == "auto" => Ok(None)'''
+after = '''serde_json::Value::String(word) if word == "none" => Ok(None)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/fine_tuning.rs"
+invariant = "el estado se lee como lo escribe OpenAI"
+before = '''#[serde(rename = "validating_files", alias = "Validating")]'''
+after = '''#[serde(rename = "Validating")]'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/fine_tuning.rs"
+invariant = "lo que la API no toma se rechaza"
+before = '''        if lora || asked.max_seq_length.is_some() {'''
+after = '''        if lora {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/fine_tuning.rs"
+invariant = "una subida sin identificador es un error"
+before = '''let Some(id) = result["id"].as_str() else {'''
+after = '''let Some(id) = result["id"].as_str().or(Some("")) else {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/fine_tuning.rs"
+invariant = "una negativa no es una respuesta"
+before = '''        if !response.is_success() {
+            return Err(FineTuneApiError::from_answer(&response));
+        }
+'''
+after = ''''''
+occurrences = 1

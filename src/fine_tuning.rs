@@ -9,7 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, HttpResponse, UreqClient};
 
 /// Training data format
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,10 +455,13 @@ impl From<serde_json::Error> for DatasetError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hyperparameters {
     /// Number of training epochs
+    #[serde(default, deserialize_with = "auto_is_none")]
     pub n_epochs: Option<u32>,
     /// Batch size (number of examples per batch)
+    #[serde(default, deserialize_with = "auto_is_none")]
     pub batch_size: Option<u32>,
     /// Learning rate multiplier
+    #[serde(default, deserialize_with = "auto_is_none")]
     pub learning_rate_multiplier: Option<f64>,
     /// Warmup ratio
     pub warmup_ratio: Option<f64>,
@@ -471,6 +477,28 @@ pub struct Hyperparameters {
     pub lora_alpha: Option<f32>,
     /// LoRA dropout
     pub lora_dropout: Option<f32>,
+}
+
+/// OpenAI answers `"auto"` for what it decides by itself: no number is known.
+fn auto_is_none<'de, D, T>(from: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    match serde_json::Value::deserialize(from)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(word) if word == "auto" => Ok(None),
+        number => T::deserialize(number)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+/// The hyperparameters of a job that does not say them: none, and not the
+/// defaults of this crate.
+fn as_answered<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Hyperparameters, D::Error> {
+    let said = Option::<Hyperparameters>::deserialize(from)?;
+    Ok(said.unwrap_or_else(Hyperparameters::unknown))
 }
 
 impl Default for Hyperparameters {
@@ -491,6 +519,21 @@ impl Default for Hyperparameters {
 }
 
 impl Hyperparameters {
+    fn unknown() -> Self {
+        Self {
+            n_epochs: None,
+            batch_size: None,
+            learning_rate_multiplier: None,
+            warmup_ratio: None,
+            weight_decay: None,
+            max_seq_length: None,
+            gradient_accumulation_steps: None,
+            lora_rank: None,
+            lora_alpha: None,
+            lora_dropout: None,
+        }
+    }
+
     /// Configure for LoRA fine-tuning
     pub fn with_lora(mut self, rank: u32, alpha: f32, dropout: f32) -> Self {
         self.lora_rank = Some(rank);
@@ -500,15 +543,25 @@ impl Hyperparameters {
     }
 }
 
-/// Fine-tuning job status
+/// Fine-tuning job status, written as OpenAI writes it. Until V640 only the names
+/// of the variants were read (`Queued`), and no answer of the API could be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum FineTuneStatus {
+    #[serde(rename = "validating_files", alias = "Validating")]
     Validating,
+    #[serde(alias = "Queued")]
     Queued,
+    #[serde(alias = "Running")]
     Running,
+    Pausing,
+    Paused,
+    #[serde(alias = "Succeeded")]
     Succeeded,
+    #[serde(alias = "Failed")]
     Failed,
+    #[serde(alias = "Cancelled")]
     Cancelled,
 }
 
@@ -523,10 +576,14 @@ pub struct FineTuneJob {
     pub fine_tuned_model: Option<String>,
     pub training_file: String,
     pub validation_file: Option<String>,
+    #[serde(default = "Hyperparameters::unknown", deserialize_with = "as_answered")]
     pub hyperparameters: Hyperparameters,
     pub result_files: Vec<String>,
     pub trained_tokens: Option<u64>,
     pub error: Option<FineTuneError>,
+    /// OpenAI does not send them with the job:
+    /// [`OpenAIFineTuneClient::list_events`] asks for them.
+    #[serde(default)]
     pub events: Vec<FineTuneEvent>,
 }
 
@@ -591,6 +648,8 @@ pub struct OpenAIFineTuneClient {
     api_key: String,
     base_url: String,
     organization: Option<String>,
+    timeout: Duration,
+    client: Arc<dyn HttpClient>,
 }
 
 impl OpenAIFineTuneClient {
@@ -599,6 +658,8 @@ impl OpenAIFineTuneClient {
             api_key: api_key.to_string(),
             base_url: "https://api.openai.com/v1".to_string(),
             organization: None,
+            timeout: Duration::from_secs(600),
+            client: Arc::new(UreqClient),
         }
     }
 
@@ -610,6 +671,45 @@ impl OpenAIFineTuneClient {
     pub fn with_organization(mut self, org: &str) -> Self {
         self.organization = Some(org.to_string());
         self
+    }
+
+    /// How long a whole request may take, sending the file included. Ten
+    /// minutes if it is not said.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The same client over another transport.
+    pub fn with_http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
+        self.client = client;
+        self
+    }
+
+    /// Sends `request` with the credentials, and reads the answer.
+    fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        request: HttpRequest,
+    ) -> Result<T, FineTuneApiError> {
+        let mut request = request
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .timeout(self.timeout);
+        if let Some(org) = &self.organization {
+            request = request.header("OpenAI-Organization", org);
+        }
+        let response = self
+            .client
+            .send(&request)
+            .map_err(|e| FineTuneApiError::NetworkError(format!("{e:#}")))?;
+        if !response.is_success() {
+            return Err(FineTuneApiError::from_answer(&response));
+        }
+        serde_json::from_slice(&response.body)
+            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}/{path}", self.base_url)
     }
 
     /// Upload a training file to OpenAI's `/files` endpoint.
@@ -633,174 +733,114 @@ impl OpenAIFineTuneClient {
     ) -> Result<FileUploadResponse, FineTuneApiError> {
         let jsonl = dataset.to_jsonl();
 
-        let mut request = ureq::post(&format!("{}/files", self.base_url))
-            .header("Authorization", &format!("Bearer {}", self.api_key));
-
-        if let Some(ref org) = self.organization {
-            request = request.header("OpenAI-Organization", org);
-        }
-
         let (boundary, body) = multipart_body("fine-tune", "training.jsonl", &jsonl);
-        let mut response = request
+        let request = HttpRequest::new(HttpMethod::Post, self.url("files"))
             .header(
                 "Content-Type",
-                &format!("multipart/form-data; boundary={boundary}"),
+                format!("multipart/form-data; boundary={boundary}"),
             )
-            .send(&body)
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
+            .body(body);
+        let result: serde_json::Value = self.ask(request)?;
 
-        let result: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
+        // Without its id the file cannot be used for anything.
+        let Some(id) = result["id"].as_str() else {
+            return Err(FineTuneApiError::ParseError(format!(
+                "no id in the answer: {result}"
+            )));
+        };
         Ok(FileUploadResponse {
-            id: result["id"].as_str().unwrap_or_default().to_string(),
-            bytes: result["bytes"].as_u64().unwrap_or(0),
+            id: id.to_string(),
+            // It may come as null, and it is known: it was sent from here.
+            bytes: result["bytes"].as_u64().unwrap_or(jsonl.len() as u64),
             created_at: result["created_at"].as_u64().unwrap_or(0),
             filename: result["filename"].as_str().unwrap_or_default().to_string(),
             purpose: result["purpose"].as_str().unwrap_or_default().to_string(),
         })
     }
 
-    /// Create a fine-tuning job
+    /// Create a fine-tuning job.
+    ///
+    /// Of the [`Hyperparameters`], OpenAI takes `n_epochs`, `batch_size` and
+    /// `learning_rate_multiplier`; one that is `None` is left out and OpenAI
+    /// decides it. LoRA and `max_seq_length` are refused, because they would be
+    /// ignored; the rest are for training of your own.
+    ///
+    /// OpenAI's reference said on 2026-12-31 that creating jobs had been closed
+    /// for self-service on 2026-12-15. Other services with the same API take
+    /// [`with_base_url`](Self::with_base_url).
     pub fn create_job(
         &self,
         request: CreateFineTuneRequest,
     ) -> Result<FineTuneJob, FineTuneApiError> {
-        let mut req = ureq::post(&format!("{}/fine_tuning/jobs", self.base_url))
-            .header("Authorization", &format!("Bearer {}", self.api_key))
-            .header("Content-Type", "application/json");
-
-        if let Some(ref org) = self.organization {
-            req = req.header("OpenAI-Organization", org);
+        let asked = &request.hyperparameters;
+        let lora =
+            asked.lora_rank.is_some() || asked.lora_alpha.is_some() || asked.lora_dropout.is_some();
+        if lora || asked.max_seq_length.is_some() {
+            return Err(FineTuneApiError::ApiError {
+                code: "unsupported_parameter".to_string(),
+                message: "this API takes neither LoRA nor max_seq_length; nothing was sent".into(),
+            });
         }
-
+        let mut hyperparameters = serde_json::Map::new();
+        for (name, value) in [
+            ("n_epochs", asked.n_epochs.map(serde_json::Value::from)),
+            ("batch_size", asked.batch_size.map(serde_json::Value::from)),
+            (
+                "learning_rate_multiplier",
+                asked.learning_rate_multiplier.map(serde_json::Value::from),
+            ),
+        ] {
+            if let Some(value) = value {
+                hyperparameters.insert(name.to_string(), value);
+            }
+        }
         let body = serde_json::json!({
             "model": request.model,
             "training_file": request.training_file,
             "validation_file": request.validation_file,
-            "hyperparameters": {
-                "n_epochs": request.hyperparameters.n_epochs,
-                "batch_size": request.hyperparameters.batch_size,
-                "learning_rate_multiplier": request.hyperparameters.learning_rate_multiplier,
-            },
+            "hyperparameters": hyperparameters,
             "suffix": request.suffix,
         });
-
-        let mut response = req
-            .send_json(body)
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
-
-        let result: FineTuneJob = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        Ok(result)
+        let url = self.url("fine_tuning/jobs");
+        let request = HttpRequest::post_json(url, &body);
+        self.ask(request.map_err(|e| FineTuneApiError::ParseError(e.to_string()))?)
     }
 
     /// Get fine-tuning job status
     pub fn get_job(&self, job_id: &str) -> Result<FineTuneJob, FineTuneApiError> {
-        let mut req = ureq::get(&format!("{}/fine_tuning/jobs/{}", self.base_url, job_id))
-            .header("Authorization", &format!("Bearer {}", self.api_key));
-
-        if let Some(ref org) = self.organization {
-            req = req.header("OpenAI-Organization", org);
-        }
-
-        let mut response = req
-            .call()
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
-
-        let result: FineTuneJob = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        Ok(result)
+        self.ask(HttpRequest::get(
+            self.url(&format!("fine_tuning/jobs/{job_id}")),
+        ))
     }
 
     /// List fine-tuning jobs
     pub fn list_jobs(&self, limit: Option<u32>) -> Result<Vec<FineTuneJob>, FineTuneApiError> {
         let url = match limit {
-            Some(l) => format!("{}/fine_tuning/jobs?limit={}", self.base_url, l),
-            None => format!("{}/fine_tuning/jobs", self.base_url),
+            Some(l) => self.url(&format!("fine_tuning/jobs?limit={l}")),
+            None => self.url("fine_tuning/jobs"),
         };
-
-        let mut req = ureq::get(&url).header("Authorization", &format!("Bearer {}", self.api_key));
-
-        if let Some(ref org) = self.organization {
-            req = req.header("OpenAI-Organization", org);
-        }
-
-        let mut response = req
-            .call()
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
-
-        let result: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        let jobs: Vec<FineTuneJob> = serde_json::from_value(result["data"].clone())
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        Ok(jobs)
+        let page: Page<FineTuneJob> = self.ask(HttpRequest::get(url))?;
+        Ok(page.data)
     }
 
     /// Cancel a fine-tuning job
     pub fn cancel_job(&self, job_id: &str) -> Result<FineTuneJob, FineTuneApiError> {
-        let mut req = ureq::post(&format!(
-            "{}/fine_tuning/jobs/{}/cancel",
-            self.base_url, job_id
-        ))
-        .header("Authorization", &format!("Bearer {}", self.api_key));
-
-        if let Some(ref org) = self.organization {
-            req = req.header("OpenAI-Organization", org);
-        }
-
-        // POST sin cuerpo: en ureq 3 `.call()` es solo de los builders
-        // `WithoutBody`, y lo explicito para un POST vacio es `send_empty()`.
-        let mut response = req
-            .send_empty()
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
-
-        let result: FineTuneJob = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        Ok(result)
+        let url = self.url(&format!("fine_tuning/jobs/{job_id}/cancel"));
+        self.ask(HttpRequest::new(HttpMethod::Post, url))
     }
 
     /// List events for a fine-tuning job
     pub fn list_events(&self, job_id: &str) -> Result<Vec<FineTuneEvent>, FineTuneApiError> {
-        let mut req = ureq::get(&format!(
-            "{}/fine_tuning/jobs/{}/events",
-            self.base_url, job_id
-        ))
-        .header("Authorization", &format!("Bearer {}", self.api_key));
-
-        if let Some(ref org) = self.organization {
-            req = req.header("OpenAI-Organization", org);
-        }
-
-        let mut response = req
-            .call()
-            .map_err(|e| FineTuneApiError::NetworkError(e.to_string()))?;
-
-        let result: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        let events: Vec<FineTuneEvent> = serde_json::from_value(result["data"].clone())
-            .map_err(|e| FineTuneApiError::ParseError(e.to_string()))?;
-
-        Ok(events)
+        let url = self.url(&format!("fine_tuning/jobs/{job_id}/events"));
+        let page: Page<FineTuneEvent> = self.ask(HttpRequest::get(url))?;
+        Ok(page.data)
     }
+}
+
+/// A list as OpenAI sends it.
+#[derive(Deserialize)]
+struct Page<T> {
+    data: Vec<T>,
 }
 
 /// File upload response
@@ -860,6 +900,25 @@ pub enum FineTuneApiError {
     Unauthorized,
     RateLimited,
     NotFound,
+}
+
+impl FineTuneApiError {
+    /// What an answer that is not a 2xx means, with the server's own words.
+    fn from_answer(response: &HttpResponse) -> Self {
+        match response.status {
+            401 => return Self::Unauthorized,
+            404 => return Self::NotFound,
+            429 => return Self::RateLimited,
+            _ => {}
+        }
+        let body = response.json().unwrap_or_default();
+        let said = |field: &str| body["error"][field].as_str().map(str::to_string);
+        Self::ApiError {
+            code: said("code").unwrap_or_else(|| response.status.to_string()),
+            message: said("message")
+                .unwrap_or_else(|| String::from_utf8_lossy(&response.body).into_owned()),
+        }
+    }
 }
 
 impl std::fmt::Display for FineTuneApiError {
@@ -1304,6 +1363,120 @@ impl TrainingCallback for EarlyStoppingCallback {
 
     fn should_stop(&self) -> bool {
         self.should_stop
+    }
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+    use crate::http_client::{CannedHttpClient, FailingHttpClient};
+
+    fn a_client(status: u16, body: &str) -> (OpenAIFineTuneClient, Arc<CannedHttpClient>) {
+        let server = Arc::new(CannedHttpClient::new(status, body));
+        let client = OpenAIFineTuneClient::new("k").with_organization("org-1");
+        (client.with_http_client(server.clone()), server)
+    }
+
+    /// The fields that OpenAI's reference gives as always present.
+    const JOB: &str = r#"{"object":"fine_tuning.job","id":"ftjob-1","model":"m","created_at":1,
+        "finished_at":null,"fine_tuned_model":null,"organization_id":"org-1","result_files":[],
+        "status":"validating_files","validation_file":null,"training_file":"file-1",
+        "trained_tokens":null,"error":null,"seed":7,
+        "hyperparameters":{"n_epochs":"auto","batch_size":4,"learning_rate_multiplier":"auto"}}"#;
+
+    #[test]
+    fn a_job_is_read_as_openai_writes_it() {
+        let (client, server) = a_client(200, JOB);
+        let job = client.get_job("ftjob-1").unwrap();
+        assert_eq!(job.status, FineTuneStatus::Validating);
+        assert_eq!(job.hyperparameters.n_epochs, None, "auto is not a number");
+        assert_eq!(job.hyperparameters.batch_size, Some(4));
+        assert!(job.events.is_empty());
+        let sent = server.seen();
+        assert!(
+            sent.url.ends_with("/v1/fine_tuning/jobs/ftjob-1"),
+            "{}",
+            sent.url
+        );
+        let header = |name: &str| {
+            let found = sent.headers.iter().find(|(n, _)| n == name);
+            found.map(|(_, value)| value.clone())
+        };
+        assert_eq!(header("Authorization").as_deref(), Some("Bearer k"));
+        assert_eq!(header("OpenAI-Organization").as_deref(), Some("org-1"));
+
+        // A job of another method does not have them, and none are made up.
+        let mut other: serde_json::Value = serde_json::from_str(JOB).unwrap();
+        other["hyperparameters"] = serde_json::Value::Null;
+        let read: FineTuneJob = serde_json::from_value(other.clone()).unwrap();
+        assert_eq!(read.hyperparameters.n_epochs, None);
+        other.as_object_mut().unwrap().remove("hyperparameters");
+        let read: FineTuneJob = serde_json::from_value(other).unwrap();
+        assert_eq!(read.hyperparameters.warmup_ratio, None);
+        // What this crate wrote before is still read.
+        let old: FineTuneStatus = serde_json::from_str(r#""Queued""#).unwrap();
+        assert_eq!(old, FineTuneStatus::Queued);
+
+        let (client, _) = a_client(200, &format!(r#"{{"data":[{JOB},{JOB}]}}"#));
+        assert_eq!(client.list_jobs(None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_job_asks_for_what_the_api_takes_and_nothing_else() {
+        let (client, server) = a_client(200, JOB);
+        let request = CreateFineTuneRequest::new("m", "file-1");
+        client.create_job(request.clone()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(server.seen().body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["hyperparameters"], serde_json::json!({"n_epochs": 3}));
+
+        let lora = Hyperparameters::default().with_lora(8, 16.0, 0.0);
+        let long = Hyperparameters {
+            max_seq_length: Some(2048),
+            ..Default::default()
+        };
+        for refused in [lora, long] {
+            let request = request.clone().with_hyperparameters(refused);
+            let error = client.create_job(request).unwrap_err().to_string();
+            assert!(error.contains("nothing was sent"), "{error}");
+        }
+        assert_eq!(server.calls(), 1, "and it was not sent");
+    }
+
+    #[test]
+    fn a_refusal_says_which_and_why() {
+        let refused = |status, body: &str| a_client(status, body).0.get_job("x").unwrap_err();
+        assert!(matches!(refused(401, "{}"), FineTuneApiError::Unauthorized));
+        assert!(matches!(refused(404, "{}"), FineTuneApiError::NotFound));
+        assert!(matches!(refused(429, "{}"), FineTuneApiError::RateLimited));
+        let said = r#"{"error":{"message":"no such model","code":"model_not_found"}}"#;
+        let error = refused(400, said).to_string();
+        assert_eq!(error, "API error model_not_found: no such model");
+        assert_eq!(
+            refused(502, "bad gateway").to_string(),
+            "API error 502: bad gateway"
+        );
+        let nobody = OpenAIFineTuneClient::new("k").with_http_client(Arc::new(FailingHttpClient));
+        let error = nobody.get_job("x").unwrap_err();
+        assert!(
+            matches!(error, FineTuneApiError::NetworkError(_)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_file_without_an_id_was_not_uploaded() {
+        let dataset = TrainingDataset::new("d", TrainingFormat::OpenAIChat);
+        let (client, server) = a_client(200, r#"{"object":"file"}"#);
+        assert!(client.upload_file(&dataset).is_err());
+        let kind = server.seen().headers[0].1.clone();
+        assert!(kind.starts_with("multipart/form-data; boundary="), "{kind}");
+        let (client, _) = a_client(200, r#"{"id":"file-1","bytes":null}"#);
+        let file = client.upload_file(&dataset).unwrap();
+        assert_eq!(
+            (file.id.as_str(), file.bytes),
+            ("file-1", dataset.to_jsonl().len() as u64)
+        );
     }
 }
 
