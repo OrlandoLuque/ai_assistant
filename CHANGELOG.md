@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v620 (2026-12-31) - V736: los filtros de la busqueda en la web no se mandaban (0.2.703)
+
+El idioma, el pais, la fecha y la busqueda segura se leian y se quedaban aqui.
+
+### Que cambia
+
+- Cada servicio recibe los suyos con sus nombres, y el que no tiene uno contesta que no lo admite.
+- Si ningun servicio puede buscar, se ve el error de cada uno y no una lista vacia.
+
+### Lo que NO es
+
+No se ha probado contra los servicios reales: los nombres salen de su documentacion.
+
+**Verificacion:** 2 mutaciones (`web_filters`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v619 (2026-12-31) - V735: un WAV se leia como si fuera de 16 kHz y de un canal (0.2.702)
 
 Whisper recibia a otra velocidad el audio de 22 o 48 kHz, y Piper y Coqui daban una duracion supuesta.

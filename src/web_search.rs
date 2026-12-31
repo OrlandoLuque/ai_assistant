@@ -50,7 +50,11 @@ fn extract_domain(url: &str) -> String {
         .to_string()
 }
 
-/// Search configuration
+/// Search configuration.
+///
+/// Every service has its own filters. One that is asked for and that the service
+/// does not have is a [`SearchError::Unsupported`], not a search without it, and
+/// a [`WebSearchEngine`] goes on to its next provider.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SearchConfig {
@@ -58,11 +62,11 @@ pub struct SearchConfig {
     pub max_results: usize,
     /// Timeout for requests
     pub timeout: Duration,
-    /// Safe search level
+    /// Safe search level. Where there are only two, `Moderate` is the strict one.
     pub safe_search: SafeSearch,
-    /// Language filter
+    /// Language of the results: two letters, like `es`
     pub language: Option<String>,
-    /// Region filter
+    /// Country of the results: two letters, like `ES`
     pub region: Option<String>,
     /// Time filter
     pub time_range: Option<TimeRange>,
@@ -108,6 +112,54 @@ pub enum TimeRange {
     Month,
     Year,
     All,
+}
+
+impl TimeRange {
+    /// `d`, `w`, `m` or `y`, or nothing if any time will do.
+    fn letter(self) -> Option<&'static str> {
+        match self {
+            Self::Day => Some("d"),
+            Self::Week => Some("w"),
+            Self::Month => Some("m"),
+            Self::Year => Some("y"),
+            Self::All => None,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// The letter of the time filter, if there is one.
+    fn since(&self) -> Option<&'static str> {
+        self.time_range.and_then(TimeRange::letter)
+    }
+
+    /// The country as two capital letters.
+    fn country(&self) -> Result<Option<String>, SearchError> {
+        let Some(region) = &self.region else {
+            return Ok(None);
+        };
+        if region.len() != 2 || !region.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let why = format!("'{region}' is not a country of two letters");
+            return Err(SearchError::Unsupported(why));
+        }
+        Ok(Some(region.to_ascii_uppercase()))
+    }
+}
+
+/// `url` with the parameters that have a value, encoded.
+fn with_filters(mut url: String, filters: &[(&str, Option<String>)]) -> String {
+    for (name, value) in filters {
+        if let Some(value) = value {
+            url.push_str(&format!("&{name}={}", urlencoding::encode(value)));
+        }
+    }
+    url
+}
+
+fn unsupported<T>(who: &str, what: &str) -> Result<T, SearchError> {
+    Err(SearchError::Unsupported(format!(
+        "{who} cannot filter by {what}"
+    )))
 }
 
 /// Search provider trait
@@ -213,7 +265,7 @@ impl Default for DuckDuckGoProvider {
 impl SearchProvider for DuckDuckGoProvider {
     fn search(&self, query: &str, config: &SearchConfig) -> Result<Vec<SearchResult>, SearchError> {
         let encoded_query = urlencoding::encode(query);
-        let url = format!("{}/?q={}", self.base_url, encoded_query);
+        let url = ddg_url(format!("{}/?q={}", self.base_url, encoded_query), config)?;
 
         let request = HttpRequest::get(url)
             .timeout(config.timeout)
@@ -235,6 +287,30 @@ impl SearchProvider for DuckDuckGoProvider {
     fn name(&self) -> &str {
         "DuckDuckGo"
     }
+}
+
+/// The filters of DuckDuckGo. `kp` and `kl` are in its help page of URL parameters;
+/// `df` is what its own form sends.
+fn ddg_url(url: String, config: &SearchConfig) -> Result<String, SearchError> {
+    let region = match (config.country()?, &config.language) {
+        (Some(country), language) => {
+            let language = language.as_deref().unwrap_or("en");
+            Some(format!("{}-{language}", country.to_lowercase()))
+        }
+        (None, Some(_)) => return unsupported("DuckDuckGo", "language without a region"),
+        (None, None) => None,
+    };
+    let safe = match config.safe_search {
+        SafeSearch::Off => "-2",
+        SafeSearch::Moderate => "-1",
+        SafeSearch::Strict => "1",
+    };
+    let filters = [
+        ("kp", Some(safe.to_string())),
+        ("kl", region),
+        ("df", config.since().map(str::to_string)),
+    ];
+    Ok(with_filters(url, &filters))
 }
 
 /// Simple HTML entity decoder
@@ -276,8 +352,23 @@ impl SearchProvider for BraveSearchProvider {
             "{}?q={}&count={}",
             self.base_url,
             urlencoding::encode(query),
-            config.max_results
+            config.max_results.min(20) // Brave max is 20 per page
         );
+        let safe = match config.safe_search {
+            SafeSearch::Off => "off",
+            SafeSearch::Moderate => "moderate",
+            SafeSearch::Strict => "strict",
+        };
+        let filters = [
+            ("safesearch", Some(safe.to_string())),
+            (
+                "freshness",
+                config.since().map(|letter| format!("p{letter}")),
+            ),
+            ("search_lang", config.language.clone()),
+            ("country", config.country()?),
+        ];
+        let url = with_filters(url, &filters);
 
         let request = HttpRequest::get(url)
             .timeout(config.timeout)
@@ -341,6 +432,27 @@ impl SearchProvider for SearXNGProvider {
             self.instance_url,
             urlencoding::encode(query)
         );
+        if config.region.is_some() {
+            return unsupported("SearXNG", "region");
+        }
+        let safe = match config.safe_search {
+            SafeSearch::Off => "0",
+            SafeSearch::Moderate => "1",
+            SafeSearch::Strict => "2",
+        };
+        let since = match config.time_range {
+            None | Some(TimeRange::All) => None,
+            Some(TimeRange::Day) => Some("day"),
+            Some(TimeRange::Week) => return unsupported("SearXNG", "week"),
+            Some(TimeRange::Month) => Some("month"),
+            Some(TimeRange::Year) => Some("year"),
+        };
+        let filters = [
+            ("safesearch", Some(safe.to_string())),
+            ("time_range", since.map(str::to_string)),
+            ("language", config.language.clone()),
+        ];
+        let url = with_filters(url, &filters);
 
         let request = HttpRequest::get(url).timeout(config.timeout);
 
@@ -369,6 +481,15 @@ impl SearchProvider for SearXNGProvider {
 // =============================================================================
 // Additional Search Providers (API-based)
 // =============================================================================
+
+/// The safe search of the services that only have it or not.
+fn on_or_off(level: SafeSearch) -> String {
+    match level {
+        SafeSearch::Off => "off",
+        SafeSearch::Moderate | SafeSearch::Strict => "active",
+    }
+    .to_string()
+}
 
 /// Google Custom Search API provider.
 ///
@@ -409,6 +530,16 @@ impl SearchProvider for GoogleSearchProvider {
             urlencoding::encode(query),
             config.max_results.min(10), // Google max is 10 per page
         );
+        let filters = [
+            ("safe", Some(on_or_off(config.safe_search))),
+            (
+                "dateRestrict",
+                config.since().map(|letter| format!("{letter}1")),
+            ),
+            ("lr", config.language.as_ref().map(|l| format!("lang_{l}"))),
+            ("gl", config.country()?),
+        ];
+        let url = with_filters(url, &filters);
 
         let request = HttpRequest::get(url).timeout(config.timeout);
 
@@ -461,8 +592,35 @@ impl SearchProvider for BingSearchProvider {
         let url = format!(
             "https://api.bing.microsoft.com/v7.0/search?q={}&count={}",
             urlencoding::encode(query),
-            config.max_results,
+            config.max_results.min(50), // Bing max is 50 per page
         );
+        let safe = match config.safe_search {
+            SafeSearch::Off => "Off",
+            SafeSearch::Moderate => "Moderate",
+            SafeSearch::Strict => "Strict",
+        };
+        let since = match config.time_range {
+            None | Some(TimeRange::All) => None,
+            Some(TimeRange::Day) => Some("Day".to_string()),
+            Some(TimeRange::Week) => Some("Week".to_string()),
+            Some(TimeRange::Month) => Some("Month".to_string()),
+            // It has no word for a year, and it takes two dates
+            Some(TimeRange::Year) => {
+                let today = chrono::Utc::now().date_naive();
+                Some(format!("{}..{today}", today - chrono::Days::new(365)))
+            }
+        };
+        let market = match (&config.language, config.country()?) {
+            (Some(language), Some(country)) => Some(format!("{language}-{country}")),
+            (None, None) => None,
+            _ => return unsupported("Bing", "language or region alone: it takes both"),
+        };
+        let filters = [
+            ("safeSearch", Some(safe.to_string())),
+            ("freshness", since),
+            ("mkt", market),
+        ];
+        let url = with_filters(url, &filters);
 
         let request = HttpRequest::get(url)
             .timeout(config.timeout)
@@ -536,6 +694,22 @@ impl SearchProvider for SerpApiProvider {
             urlencoding::encode(query),
             config.max_results,
         );
+        let country = config.country()?;
+        // Each engine has its own names for these
+        let asked = config.since().is_some() || country.is_some() || config.language.is_some();
+        let filters = if self.engine == "google" {
+            vec![
+                ("safe", Some(on_or_off(config.safe_search))),
+                ("tbs", config.since().map(|letter| format!("qdr:{letter}"))),
+                ("lr", config.language.as_ref().map(|l| format!("lang_{l}"))),
+                ("gl", country.map(|c| c.to_lowercase())),
+            ]
+        } else if asked || config.safe_search == SafeSearch::Strict {
+            return unsupported(&format!("SerpAPI with {}", self.engine), "anything here");
+        } else {
+            Vec::new()
+        };
+        let url = with_filters(url, &filters);
 
         let request = HttpRequest::get(url).timeout(config.timeout);
 
@@ -584,12 +758,23 @@ impl TavilyProvider {
 
 impl SearchProvider for TavilyProvider {
     fn search(&self, query: &str, config: &SearchConfig) -> Result<Vec<SearchResult>, SearchError> {
-        let body = serde_json::json!({
+        if config.region.is_some() {
+            return unsupported("Tavily", "a country of two letters: it takes its name");
+        }
+        let mut body = serde_json::json!({
             "api_key": self.api_key,
             "query": query,
-            "max_results": config.max_results,
+            "max_results": config.max_results.min(20), // Tavily max is 20
             "search_depth": "basic",
+            "safe_search": config.safe_search != SafeSearch::Off,
         });
+        if let Some(since) = config.since() {
+            body["time_range"] = since.into();
+        }
+        if let Some(language) = &config.language {
+            body["language"] = language.as_str().into();
+            body["filter_by_language"] = true.into();
+        }
 
         // `post_json` pone el `Content-Type` por contrato del puerto, que es
         // donde debe estar: ponerlo a mano era la trampa de la subida a ureq 3.
@@ -639,7 +824,11 @@ impl WebSearchEngine {
         self.providers.push(provider);
     }
 
-    /// Search using all providers
+    /// Ask the providers in order until one has results.
+    ///
+    /// # Errors
+    /// [`SearchError::NoResults`] if somebody looked and found nothing. If none
+    /// could look, the error of the last one.
     pub fn search(&mut self, query: &str) -> Result<Vec<SearchResult>, SearchError> {
         // Check cache
         let cache_key = query.to_lowercase();
@@ -650,6 +839,8 @@ impl WebSearchEngine {
         }
 
         // Try each provider
+        let mut looked = self.providers.is_empty();
+        let mut failed = SearchError::NoResults;
         for provider in &self.providers {
             match provider.search(query, &self.config) {
                 Ok(results) if !results.is_empty() => {
@@ -657,11 +848,19 @@ impl WebSearchEngine {
                         .insert(cache_key, (results.clone(), std::time::Instant::now()));
                     return Ok(results);
                 }
-                _ => continue,
+                Ok(_) => looked = true,
+                Err(e) => {
+                    log::warn!("web search: {} failed: {e}", provider.name());
+                    failed = e;
+                }
             }
         }
 
-        Err(SearchError::NoResults)
+        Err(if looked {
+            SearchError::NoResults
+        } else {
+            failed
+        })
     }
 
     /// Search and format results for AI context
@@ -850,17 +1049,19 @@ impl EnhancedDuckDuckGoProvider {
 
 impl SearchProvider for EnhancedDuckDuckGoProvider {
     fn search(&self, query: &str, config: &SearchConfig) -> Result<Vec<SearchResult>, SearchError> {
-        let cache_key = query.to_lowercase();
+        let url = format!(
+            "https://html.duckduckgo.com/html/?q={}",
+            search_urlencode(query)
+        );
+        let url = ddg_url(url, config)?;
+        // Not the words alone: another filter is another answer
+        let cache_key = url.to_lowercase();
         if let Some(hit) = self.cached(&cache_key, config.max_results) {
             return Ok(hit);
         }
 
         self.pace();
 
-        let url = format!(
-            "https://html.duckduckgo.com/html/?q={}",
-            search_urlencode(query)
-        );
         let request = HttpRequest::get(url)
             .timeout(config.timeout)
             .header("User-Agent", "Mozilla/5.0 (compatible; AIAssistant/1.0)");
@@ -1775,6 +1976,8 @@ pub enum SearchError {
     NoResults,
     RateLimit,
     InvalidQuery,
+    /// The service does not have a filter that the configuration asks for.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for SearchError {
@@ -1784,6 +1987,7 @@ impl std::fmt::Display for SearchError {
             Self::Parse(e) => write!(f, "Parse error: {}", e),
             Self::NoResults => write!(f, "No results found"),
             Self::RateLimit => write!(f, "Rate limited"),
+            Self::Unsupported(what) => write!(f, "Not supported: {what}"),
             Self::InvalidQuery => write!(f, "Invalid query"),
         }
     }
@@ -2377,6 +2581,80 @@ mod transport_tests {
         let results = provider.search("rust", &config_with(5)).expect("200");
         assert_eq!(results.len(), 1, "un anuncio no es un resultado organico");
         assert_eq!(results[0].title, "A");
+    }
+
+    #[test]
+    fn every_provider_sends_the_filters_or_says_that_it_has_none() {
+        let spy = Arc::new(CannedHttpClient::new(200, "{}"));
+        let client = || spy.clone() as Arc<dyn HttpClient>;
+        let config = SearchConfig::default()
+            .with_safe_search(SafeSearch::Strict)
+            .with_time_range(Some(TimeRange::Week))
+            .with_language(Some("es".to_string()));
+        let there = config.clone().with_region(Some("es".to_string()));
+        let sent = |provider: &dyn SearchProvider, config: &SearchConfig| {
+            provider.search("x", config).unwrap();
+            let request = spy.seen();
+            let body = request.body.unwrap_or_default();
+            request.url + &String::from_utf8(body).unwrap()
+        };
+        let ddg = DuckDuckGoProvider::new().with_http_client(client());
+        let brave = BraveSearchProvider::new("k").with_http_client(client());
+        let google = GoogleSearchProvider::new("k", "c").with_http_client(client());
+        let bing = BingSearchProvider::new("k").with_http_client(client());
+        let serp = SerpApiProvider::new("k").with_http_client(client());
+        let with_region: [(&dyn SearchProvider, &str); 5] = [
+            (&ddg, "&kp=1&kl=es-es&df=w"),
+            (
+                &brave,
+                "&safesearch=strict&freshness=pw&search_lang=es&country=ES",
+            ),
+            (&google, "&safe=active&dateRestrict=w1&lr=lang_es&gl=ES"),
+            (&bing, "&safeSearch=Strict&freshness=Week&mkt=es-ES"),
+            (&serp, "&safe=active&tbs=qdr%3Aw&lr=lang_es&gl=es"),
+        ];
+        for (provider, filters) in with_region {
+            let sent = sent(provider, &there);
+            assert!(sent.ends_with(filters), "{}: {sent}", provider.name());
+        }
+
+        let tavily = TavilyProvider::new("k").with_http_client(client());
+        let body = sent(&tavily, &config);
+        assert!(body.contains(r#""time_range":"w""#) && body.contains(r#""safe_search":true"#));
+        let searx = SearXNGProvider::new("http://s").with_http_client(client());
+        let month = config.clone().with_time_range(Some(TimeRange::Month));
+        assert!(sent(&searx, &month).ends_with("&safesearch=2&time_range=month&language=es"));
+
+        // What is not there is said, and nobody is asked
+        let calls = spy.calls();
+        let yahoo = SerpApiProvider::with_engine("k", "yahoo").with_http_client(client());
+        let nowhere = there.clone().with_region(Some("Spain".to_string()));
+        let refused: [(&dyn SearchProvider, &SearchConfig); 6] = [
+            (&searx, &config),
+            (&searx, &there),
+            (&tavily, &there),
+            (&yahoo, &config),
+            (&bing, &config),
+            (&brave, &nowhere),
+        ];
+        for (provider, config) in refused {
+            let error = provider.search("x", config).unwrap_err();
+            assert!(matches!(error, SearchError::Unsupported(_)), "{error}");
+        }
+        assert_eq!(spy.calls(), calls);
+    }
+
+    #[test]
+    fn a_search_that_nobody_could_make_is_not_a_search_without_results() {
+        let mut engine = WebSearchEngine::new(config_with(5));
+        let down = Arc::new(CannedHttpClient::new(429, "slow down"));
+        let brave = BraveSearchProvider::new("k").with_http_client(down);
+        engine.add_provider(Box::new(brave));
+        assert!(matches!(engine.search("x"), Err(SearchError::RateLimit)));
+        let empty = Arc::new(CannedHttpClient::new(200, "{}"));
+        let searx = SearXNGProvider::new("http://s").with_http_client(empty);
+        engine.add_provider(Box::new(searx));
+        assert!(matches!(engine.search("x"), Err(SearchError::NoResults)));
     }
 
     #[test]

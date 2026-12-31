@@ -1,0 +1,24 @@
+# Los filtros de la busqueda se mandan o se rechazan.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/web_filters.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/web_search.rs"
+invariant = "Google recibe el pais"
+before = '''("gl", config.country()?),'''
+after = '''("gl", None),'''
+occurrences = 1
+filter = "every_provider_sends"
+
+[[mutation]]
+id = "M2"
+file = "src/web_search.rs"
+invariant = "un pais mal escrito no se manda"
+before = '''region.len() != 2 || !region.bytes().all(|b| b.is_ascii_alphabetic())'''
+after = '''false'''
+occurrences = 1
+filter = "every_provider_sends"
