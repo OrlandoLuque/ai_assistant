@@ -1,0 +1,26 @@
+# Docker se pregunta y se suelta desde una tarea.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/asked_from_a_task.toml
+
+features = "full,containers"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/container_executor.rs"
+invariant = "terminar no espera"
+before = '''            runtime.shutdown_background();
+'''
+after = '''            drop(runtime);
+'''
+occurrences = 1
+filter = "it_can_be_made"
+
+[[mutation]]
+id = "M2"
+file = "src/container_executor.rs"
+invariant = "se pregunta desde otro hilo"
+before = '''std::thread::spawn(ask).join().unwrap_or(false)'''
+after = '''ask()'''
+occurrences = 1
+filter = "it_can_be_made"

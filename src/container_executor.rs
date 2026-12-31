@@ -448,8 +448,10 @@ fn unix_timestamp() -> u64 {
 /// All containers created through this executor are labeled with
 /// `ai.assistant.managed=true` for easy identification and cleanup.
 pub struct ContainerExecutor {
-    /// Tokio runtime for async -> sync bridge.
-    runtime: Runtime,
+    /// Where the calls to Docker run, for a synchronous interface.
+    runtime: tokio::runtime::Handle,
+    /// What keeps `runtime` alive.
+    _owned: OwnedRuntime,
     /// Bollard Docker client.
     docker: Docker,
     /// In-memory registry of managed containers (keyed by container ID).
@@ -467,6 +469,18 @@ impl std::fmt::Debug for ContainerExecutor {
     }
 }
 
+/// A runtime cannot be dropped inside another, as that of an axum server, so this one
+/// is told to end without waiting for it.
+struct OwnedRuntime(Option<Runtime>);
+
+impl Drop for OwnedRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 impl ContainerExecutor {
     /// Create a new ContainerExecutor, connecting to the Docker daemon.
     ///
@@ -479,12 +493,13 @@ impl ContainerExecutor {
             .enable_all()
             .build()
             .map_err(|e| ContainerError::DockerNotAvailable(format!("tokio runtime: {}", e)))?;
+        let handle = runtime.handle().clone();
+        let owned = OwnedRuntime(Some(runtime));
+        let runtime = handle;
 
         let docker = if let Some(ref host) = config.docker_host {
-            runtime
-                .block_on(async {
-                    Docker::connect_with_http(host, 120, bollard::API_DEFAULT_VERSION)
-                })
+            let _inside = runtime.enter();
+            Docker::connect_with_http(host, 120, bollard::API_DEFAULT_VERSION)
                 .map_err(|e| ContainerError::DockerNotAvailable(e.to_string()))?
         } else {
             Docker::connect_with_defaults()
@@ -493,6 +508,7 @@ impl ContainerExecutor {
 
         Ok(Self {
             runtime,
+            _owned: owned,
             docker,
             containers: HashMap::new(),
             config,
@@ -503,13 +519,18 @@ impl ContainerExecutor {
     ///
     /// Creates a temporary runtime and attempts to ping the daemon.
     /// Returns `false` if Docker is not installed, not running, or not reachable.
+    ///
+    /// It asks from a thread of its own, so it can be called from a task too.
     pub fn is_docker_available() -> bool {
-        if let Ok(rt) = tokio::runtime::Runtime::new() {
-            if let Ok(docker) = Docker::connect_with_defaults() {
-                return rt.block_on(async { docker.ping().await.is_ok() });
-            }
-        }
-        false
+        let ask = || {
+            let Ok(rt) = Runtime::new() else {
+                return false;
+            };
+            let _inside = rt.enter();
+            Docker::connect_with_defaults()
+                .is_ok_and(|docker| rt.block_on(async { docker.ping().await.is_ok() }))
+        };
+        std::thread::spawn(ask).join().unwrap_or(false)
     }
 
     /// Get the executor configuration.
@@ -2122,5 +2143,16 @@ mod tests {
         let debug = format!("{:?}", err);
         assert!(debug.contains("PolicyViolation"));
         assert!(debug.contains("too many containers"));
+    }
+
+    #[test]
+    fn it_can_be_made_and_dropped_inside_a_task() {
+        Runtime::new().unwrap().block_on(async {
+            ContainerExecutor::is_docker_available();
+            for host in [None, Some("http://127.0.0.1:9".to_string())] {
+                let config = ContainerConfig::default().with_docker_host(host);
+                drop(ContainerExecutor::new(config));
+            }
+        });
     }
 }

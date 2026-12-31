@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v657 (2026-12-31) - V773: el servidor axum se caia al arrancar si iba con `containers` (0.2.740)
+
+Preguntaba si hay Docker con un `tokio` propio, y uno no puede arrancar ni terminar dentro de otro. Ninguna combinacion del CI junta las dos features.
+
+### Que cambia
+
+- `ContainerExecutor` se puede crear, preguntar y soltar desde una tarea.
+
+### Lo que NO es
+
+Sin Docker en esta maquina: se prueba que no se cae, no los contenedores.
+
+**Verificacion:** 2 mutaciones (`asked_from_a_task`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v656 (2026-12-31) - V772: `InterruptionPolicy::EndSentence` prometia terminar la frase (0.2.739)
 
 El agente de voz no reproduce el sonido, asi que no puede. Hace lo mismo que `Immediate`, y apunta la politica.
