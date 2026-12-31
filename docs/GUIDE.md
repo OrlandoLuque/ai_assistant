@@ -13615,18 +13615,18 @@ ai_setup status
 ### Configuration Management
 
 ```bash
-# Show config (secrets redacted)
-ai_setup config show
+# Show config, without the secrets
+ai_setup config show --redact
 
 # Get/set specific values
 ai_setup config get provider.model
-ai_setup config set temperature 0.5
+ai_setup config set generation.temperature 0.5
 
 # Compare configs
 ai_setup config diff config-prod.toml config-dev.toml
 
 # Export/import
-ai_setup export --format json config-export.json
+ai_setup export json config-export.json
 ai_setup import config-from-colleague.toml
 ```
 
@@ -13637,13 +13637,13 @@ ai_setup import config-from-colleague.toml
 ai_setup docker build
 
 # Start 3-node cluster with Redis
-ai_setup docker up --profile redis
+ai_setup docker up redis
 
 # Check container status
 ai_setup docker status
 
 # View logs
-ai_setup docker logs node1 --tail 50
+ai_setup docker logs node1 50
 
 # Stop everything
 ai_setup docker down
@@ -13651,8 +13651,10 @@ ai_setup docker down
 
 ### Install Prerequisites
 
+These print how to install each thing. They install nothing.
+
 ```bash
-# Install Ollama
+# Ollama
 ai_setup install ollama
 
 # Pull a model
@@ -13669,7 +13671,7 @@ ai_setup install docker
 ai_setup backup
 
 # Restore from backup
-ai_setup restore ai_assistant_backup_2026-04-01.tar.gz
+ai_setup restore ai_assistant_backup_20260401_093000.gz
 ```
 
 ### GUI Version

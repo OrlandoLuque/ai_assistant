@@ -749,7 +749,11 @@ fn cmd_status(_args: &[String]) -> ExitCode {
                 ok(&format!("Running (PID: {}, port: {})", info.pid, info.port));
                 println!(
                     "  Health: {}{}{}",
-                    if info.health == "ok" { GREEN } else { YELLOW },
+                    if info.health.starts_with("ok") {
+                        GREEN
+                    } else {
+                        YELLOW
+                    },
                     info.health,
                     RESET
                 );

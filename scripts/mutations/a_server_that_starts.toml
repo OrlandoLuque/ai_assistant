@@ -1,0 +1,54 @@
+# ai_setup dice que el servidor ha arrancado cuando contesta, y solo para al servidor.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/a_server_that_starts.toml
+
+features = "full"
+filter = "setup::"
+
+[[mutation]]
+id = "M1"
+file = "src/setup/node_manager.rs"
+invariant = "la configuracion de la biblioteca va en su opcion"
+before = '''vec!["--assistant-config".into(), path]'''
+after = '''vec!["--config".into(), path]'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/setup/node_manager.rs"
+invariant = "si ha terminado no ha arrancado"
+before = '''            return Start::Ended(status);'''
+after = '''            let _ = status;'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/setup/node_manager.rs"
+invariant = "otro programa no es el servidor"
+before = '''said["status"].is_string()'''
+after = '''true'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/setup/node_manager.rs"
+invariant = "el puerto es el del servidor que se lanzo"
+before = '''launched.map_or_else(default_port, |(_, port)| port)'''
+after = '''launched.map_or_else(default_port, |_| default_port())'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/setup/node_manager.rs"
+invariant = "otro proceso no es el servidor"
+before = '''.contains(SERVER_NAME))'''
+after = '''.contains(""))'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/setup/config_ops.rs"
+invariant = "todas las claves o ninguna"
+before = '''        content = with_value(&content, format, key, value)?;'''
+after = '''        content = with_value(&content, format, key, value).unwrap_or(content);'''
+occurrences = 1

@@ -86,17 +86,44 @@ pub fn get_config_value(path: &Path, key: &str) -> Result<String, String> {
 ///
 /// Returns a [`SetResult`] indicating the old value and whether a restart is needed.
 pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<SetResult, String> {
-    let content = read(path)?;
-    let format = format_of(path, &content);
-    let old_value = flat_pairs(&read_value(path)?)
-        .get(key)
-        .cloned()
-        .unwrap_or_default();
+    let mut results = set_config_values(path, &[(key, value)])?;
+    results
+        .pop()
+        .ok_or_else(|| format!("{key} was not changed"))
+}
 
+/// Set several keys, all of them or none: if one is wrong nothing is written.
+///
+/// Each one is changed as [`set_config_value`] says, in this order.
+pub fn set_config_values(path: &Path, values: &[(&str, &str)]) -> Result<Vec<SetResult>, String> {
+    let mut content = read(path)?;
+    let format = format_of(path, &content);
+    let mut results = Vec::new();
+    for (key, value) in values {
+        let old = flat_pairs(&value_in(&content, format, path)?);
+        content = with_value(&content, format, key, value)?;
+        results.push(SetResult {
+            old_value: old.get(*key).cloned().unwrap_or_default(),
+            new_value: value.to_string(),
+            needs_restart: !HOT_RELOAD_KEYS.contains(key),
+        });
+    }
+    std::fs::write(path, &content)
+        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+    Ok(results)
+}
+
+/// The text of the file with one key changed.
+fn with_value(
+    content: &str,
+    format: ConfigFormat,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
     let changed = |value: &Value| -> Result<String, String> {
         let new = match format {
-            ConfigFormat::Json => set_in_json(&content, key, value)?,
-            ConfigFormat::Toml => rebuild_config(&content, key, &simple_toml::literal(value)),
+            ConfigFormat::Json => set_in_json(content, key, value)?,
+            ConfigFormat::Toml => rebuild_config(content, key, &simple_toml::literal(value)),
         };
         let read = ConfigFile::parse(&new, format).map_err(|e| e.to_string())?;
         match read.validate() {
@@ -110,21 +137,11 @@ pub fn set_config_value(path: &Path, key: &str, value: &str) -> Result<SetResult
     };
     // `7` is a number, unless the key wants a text: a model can be called `7`
     let text = Value::String(value.to_string());
-    let new_content = match simple_toml::bare_value(value) {
+    match simple_toml::bare_value(value) {
         Some(bare) => changed(&bare).or_else(|error| changed(&text).map_err(|_| error)),
         None => changed(&text),
     }
-    .map_err(|e| format!("{key} was not changed: {e}"))?;
-    std::fs::write(path, &new_content)
-        .map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
-
-    let needs_restart = !HOT_RELOAD_KEYS.contains(&key);
-
-    Ok(SetResult {
-        old_value,
-        new_value: value.to_string(),
-        needs_restart,
-    })
+    .map_err(|e| format!("{key} was not changed: {e}"))
 }
 
 /// Compare two config files and return the differences.
@@ -229,9 +246,13 @@ fn format_of(path: &Path, content: &str) -> ConfigFormat {
 
 fn read_value(path: &Path) -> Result<Value, String> {
     let content = read(path)?;
-    match format_of(path, &content) {
-        ConfigFormat::Json => serde_json::from_str(&content).map_err(|e| e.to_string()),
-        ConfigFormat::Toml => simple_toml::parse(&content),
+    value_in(&content, format_of(path, &content), path)
+}
+
+fn value_in(content: &str, format: ConfigFormat, path: &Path) -> Result<Value, String> {
+    match format {
+        ConfigFormat::Json => serde_json::from_str(content).map_err(|e| e.to_string()),
+        ConfigFormat::Toml => simple_toml::parse(content),
     }
     .map_err(|e| format!("Failed to read {}: {}", path.display(), e))
 }
@@ -451,6 +472,25 @@ mod tests {
         let after = std::fs::read_to_string(&cfg).unwrap();
         let _ = std::fs::remove_file(&cfg);
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn several_keys_are_changed_together_or_not_at_all() {
+        let before = "# mine\n[security]\naudit_logging = true\n";
+        let cfg = temp_config(before);
+        let wrong = [("provider.model", "a"), ("generation.temperature", "9")];
+        assert!(set_config_values(&cfg, &wrong).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), before);
+        let model = r#"C:\models\a "b".gguf"#;
+        let right = [("provider.model", model), ("cache.max_entries", "5")];
+        let results = set_config_values(&cfg, &right).unwrap();
+        assert_eq!(results.len(), 2);
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let config = ConfigFile::load(&cfg).unwrap();
+        let _ = std::fs::remove_file(&cfg);
+        assert!(text.starts_with(before), "{text}");
+        assert_eq!(config.provider.model, model);
+        assert_eq!(config.cache.max_entries, 5);
     }
 
     #[test]

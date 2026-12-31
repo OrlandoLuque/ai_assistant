@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v593 (2026-12-31) - V709: `ai_setup start` decia que el servidor habia arrancado, y no arrancaba nunca (0.2.676)
+
+Le daba la configuracion de la biblioteca en la opcion que espera la del servidor, el servidor terminaba con un error y nadie lo leia. Va en `--assistant-config`, y se dice que ha arrancado cuando contesta. Si termina antes, el error trae lo que escribio.
+
+### Que cambia
+
+- `ai_setup status` preguntaba en el puerto 3000 y el servidor escucha en el 8090. Otro programa que conteste ahi no se toma por el servidor.
+- `ai_setup stop` terminaba el proceso cuyo numero estuviera en el fichero, fuera cual fuera. Ahora comprueba que es el servidor, y que ha terminado.
+- `set_config_values` cambia varias claves de un fichero, o ninguna.
+
+### Lo que NO es
+
+En Unix esta compilado y no se ha ejecutado.
+
+**Verificacion:** 6 mutaciones (`a_server_that_starts`): todas se notan. El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v592 (2026-12-31) - V708: el pensamiento adaptativo solo funcionaba en los envios con notas (0.2.675)
 
 `send_message`, los cancelables y `generate_sync` lo aplican tambien, y la guia ya lo decia.
