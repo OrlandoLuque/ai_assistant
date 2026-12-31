@@ -7960,7 +7960,7 @@ What to know before relying on it:
 ```rust
 use ai_assistant::agent_definition::{
     AgentDefinition, AgentDefinitionLoader, AgentSpec, ToolRef,
-    MemorySpec, GuardrailSpec,
+    GuardrailSpec,
 };
 
 // Load from a JSON string
@@ -7977,11 +7977,6 @@ let json = r#"{
         { "name": "web_search", "needs_approval": false },
         { "name": "file_write", "needs_approval": true, "timeout_ms": 30000 }
     ],
-    "memory": {
-        "memory_type": "episodic",
-        "max_episodes": 1000,
-        "consolidation_enabled": true
-    },
     "guardrails": {
         "max_tokens_per_response": 2000,
         "block_pii": true,
@@ -8012,9 +8007,6 @@ assert!(findings.is_empty());
 // let def = AgentDefinitionLoader::from_file("agents/research.json")?;
 
 // Access individual specs
-if let Some(ref memory) = definition.memory {
-    println!("Memory type: {}", memory.memory_type);
-}
 if let Some(ref guardrails) = definition.guardrails {
     println!("PII blocking: {}", guardrails.block_pii);
 }
@@ -12666,8 +12658,10 @@ let generator =
 // who approves in `AgentCreateOptions::approval_handler`. `temperature`,
 // `top_p` and the token limit (the smaller of `max_tokens` and
 // `max_tokens_per_response`) reach your generator on every turn; honouring
-// them is the generator's part. `timeout_ms` and `memory` are parsed and
-// validated but not enforced. An unknown autonomy level is an error.
+// them is the generator's part. A tool with `timeout_ms` that takes longer is
+// an error for the agent, though what it was doing goes on. A definition with
+// `memory` is refused, because this agent has none, and so is an unknown
+// autonomy level.
 let mut agent = create_agent_from_definition(&definition, generator, &tools)
     ?;
 let result = agent.run("Audit src/auth.rs")?;

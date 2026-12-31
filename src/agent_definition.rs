@@ -9,7 +9,6 @@
 //! {
 //!   "agent": { "name": "research_assistant", "role": "Analyst", "model": "openai/gpt-4o" },
 //!   "tools": [{ "name": "web_search", "needs_approval": true }],
-//!   "memory": { "memory_type": "episodic", "max_episodes": 1000 },
 //!   "guardrails": { "max_tokens_per_response": 2000, "block_pii": true },
 //!   "metadata": { "author": "Lander", "version": "1.0" }
 //! }
@@ -71,7 +70,8 @@ pub struct AgentDefinition {
     /// Tool references available to this agent.
     #[serde(default)]
     pub tools: Vec<ToolRef>,
-    /// Optional memory configuration.
+    /// Optional memory configuration. An agent built from a definition has no
+    /// memory system, so asking for one is refused when it is built.
     #[serde(default)]
     pub memory: Option<MemorySpec>,
     /// Optional guardrail configuration.
@@ -134,7 +134,8 @@ pub struct ToolRef {
     /// Optional human-readable description of the tool.
     #[serde(default)]
     pub description: Option<String>,
-    /// Optional timeout in milliseconds for tool execution.
+    /// The most the agent waits for the tool, in milliseconds. A tool that
+    /// takes longer is an error for the agent; what it was doing goes on.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
 }
@@ -563,6 +564,13 @@ impl AgentDefinitionLoader {
                 warnings.push(ValidationWarning {
                     field: format!("tools[{}].name", i),
                     message: "tool name must be non-empty".to_string(),
+                    severity: WarningSeverity::Error,
+                });
+            }
+            if tool.timeout_ms == Some(0) {
+                warnings.push(ValidationWarning {
+                    field: format!("tools[{}].timeout_ms", i),
+                    message: "timeout_ms must be > 0".to_string(),
                     severity: WarningSeverity::Error,
                 });
             }

@@ -3782,7 +3782,7 @@ recovery.cleanup(executor.get_execution_id())?;
 fn the_guides_109_declarative_agent_definitions_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::agent_definition::{
     AgentDefinition, AgentDefinitionLoader, AgentSpec, ToolRef,
-    MemorySpec, GuardrailSpec,
+    GuardrailSpec,
 };
 
 // Load from a JSON string
@@ -3799,11 +3799,6 @@ let json = r#"{
         { "name": "web_search", "needs_approval": false },
         { "name": "file_write", "needs_approval": true, "timeout_ms": 30000 }
     ],
-    "memory": {
-        "memory_type": "episodic",
-        "max_episodes": 1000,
-        "consolidation_enabled": true
-    },
     "guardrails": {
         "max_tokens_per_response": 2000,
         "block_pii": true,
@@ -3834,9 +3829,6 @@ assert!(findings.is_empty());
 // let def = AgentDefinitionLoader::from_file("agents/research.json")?;
 
 // Access individual specs
-if let Some(ref memory) = definition.memory {
-    println!("Memory type: {}", memory.memory_type);
-}
 if let Some(ref guardrails) = definition.guardrails {
     println!("PII blocking: {}", guardrails.block_pii);
 }

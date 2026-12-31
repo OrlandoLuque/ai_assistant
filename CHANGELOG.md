@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v507 (2026-12-31) - V623: `timeout_ms` de una herramienta no limitaba nada, y `memory` se aceptaba y se olvidaba (0.2.590)
+
+Dos campos de `AgentDefinition` que se leian del fichero y no hacian nada.
+
+### Que cambia
+
+- Una herramienta que se pasa de su plazo es un error para el agente. Un plazo de cero se rechaza.
+- Pedir memoria en la definicion se rechaza al construir el agente: nadie se la daba.
+
+### Lo que NO es
+
+Lo que la herramienta estuviera haciendo sigue: un hilo no se puede cortar.
+
+**Verificacion:** El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v506 (2026-12-31) - V622: el volante de datos entrenaba con trayectorias de cualquier fecha (0.2.589)
 
 `collection_window_hours` no se leia.

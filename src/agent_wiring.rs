@@ -18,7 +18,7 @@ use crate::autonomous_loop::{
 use crate::inspector::InspectorVerdict;
 use crate::mode_manager::OperationMode;
 use crate::multi_agent::{Agent, AgentRole};
-use crate::unified_tools::ToolRegistry;
+use crate::unified_tools::{ToolCall, ToolError, ToolHandler, ToolRegistry};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
@@ -237,7 +237,11 @@ pub fn filter_tool_registry(
 
     for tool_ref in &def.tools {
         if let Some((def_tool, handler)) = full_registry.get_with_handler(&tool_ref.name) {
-            filtered.register(def_tool.clone(), Arc::clone(handler));
+            let handler = match tool_ref.timeout_ms {
+                Some(ms) => in_time(Arc::clone(handler), Duration::from_millis(ms)),
+                None => Arc::clone(handler),
+            };
+            filtered.register(def_tool.clone(), handler);
         } else {
             warnings.push(format!(
                 "Tool '{}' referenced in agent '{}' not found in registry",
@@ -252,6 +256,34 @@ pub fn filter_tool_registry(
 // ============================================================================
 // E4: create_agent_from_definition
 // ============================================================================
+
+/// The same tool, not waited for beyond `limit`. What it was doing is not
+/// stopped: its thread ends when it ends.
+fn in_time(handler: ToolHandler, limit: Duration) -> ToolHandler {
+    Arc::new(move |call: &ToolCall| {
+        let (send, receive) = std::sync::mpsc::channel();
+        let (handler, asked) = (Arc::clone(&handler), call.clone());
+        std::thread::Builder::new()
+            .name("tool-with-timeout".to_string())
+            .spawn(move || {
+                // Nobody listens any more if it was late.
+                let _ = send.send(handler(&asked));
+            })
+            .map_err(|e| ToolError::ExecutionFailed(format!("no thread for the tool: {e}")))?;
+        receive.recv_timeout(limit).unwrap_or_else(|e| {
+            Err(ToolError::ExecutionFailed(match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => format!(
+                    "'{}' did not finish in {} ms, and may still be running",
+                    call.name,
+                    limit.as_millis()
+                ),
+                std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                    format!("'{}' panicked", call.name)
+                }
+            }))
+        })
+    })
+}
 
 /// Parse autonomy level string to AutonomyLevel enum.
 fn parse_autonomy_level(s: &str) -> crate::agent_policy::AutonomyLevel {
@@ -525,6 +557,17 @@ pub fn create_agent_from_definition_with_options(
         return Err(AgentCreationError {
             message: "Definition has validation errors".to_string(),
             validation_errors: errors,
+        });
+    }
+
+    if let Some(memory) = &def.memory {
+        return Err(AgentCreationError {
+            message: "The definition asks for a memory this agent would not have".to_string(),
+            validation_errors: vec![format!(
+                "memory.memory_type = '{}': an agent made from a definition has no memory system; \
+                 take 'memory' out of the definition",
+                memory.memory_type
+            )],
         });
     }
 
@@ -1911,6 +1954,61 @@ mod tests {
         assert_eq!(pooled.output, "answered by local/qwen2.5-coder:7b");
         assert_eq!(pool.completed_results().len(), 1);
         assert_eq!(pool.completed_results()[0].agent_id, "security-auditor");
+    }
+
+    /// A definition with one tool, `wait`, and what else it says.
+    fn waiting_agent(rest: &str) -> AgentDefinition {
+        let json = format!(r#"{{ "agent": {{ "name": "a" }}, {rest} }}"#);
+        crate::agent_definition::AgentDefinitionLoader::from_json(&json).unwrap()
+    }
+
+    #[test]
+    fn a_tool_that_takes_too_long_is_an_error_and_not_a_wait() {
+        use crate::unified_tools::{ToolDef, ToolOutput};
+        let (hold, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let mut all = ToolRegistry::new();
+        all.register(
+            ToolDef::new("wait", "Waits when told to"),
+            Arc::new(move |call: &ToolCall| {
+                match call.arguments.contains_key("how") {
+                    // Until the test lets go of the other end.
+                    true => drop(held.lock().map(|held| held.recv())),
+                    false => {}
+                }
+                Ok(ToolOutput::text("done"))
+            }),
+        );
+        let def = waiting_agent(r#""tools": [{ "name": "wait", "timeout_ms": 400 }]"#);
+        let (tools, missing) = filter_tool_registry(&all, &def);
+        assert!(missing.is_empty());
+
+        let quick = tools.execute(&ToolCall::new("wait", HashMap::new()));
+        assert_eq!(quick.unwrap().content, "done");
+        let slow = HashMap::from([("how".to_string(), serde_json::json!("long"))]);
+        let late = tools.execute(&ToolCall::new("wait", slow)).unwrap_err();
+        assert!(
+            late.to_string().contains("did not finish in 400 ms"),
+            "{late}"
+        );
+        drop(hold);
+    }
+
+    #[test]
+    fn a_memory_nobody_would_keep_refuses_the_definition() {
+        let def = waiting_agent(r#""memory": { "memory_type": "episodic" }"#);
+        let generator = make_response_generator(|_, _| "hello".to_string());
+        let refused = create_agent_from_definition(&def, generator, &ToolRegistry::new());
+        let refused = refused.err().expect("nothing would remember");
+        assert!(refused.validation_errors[0].contains("memory_type = 'episodic'"));
+    }
+
+    #[test]
+    fn a_tool_with_no_time_at_all_refuses_the_definition() {
+        let def = waiting_agent(r#""tools": [{ "name": "wait", "timeout_ms": 0 }]"#);
+        let generator = make_response_generator(|_, _| "hello".to_string());
+        let refused = create_agent_from_definition(&def, generator, &ToolRegistry::new());
+        assert!(refused.is_err());
     }
 
     // ---- E2b: parse_agent_role ----
