@@ -1,0 +1,58 @@
+# What the memory remembers of a list, and what a transform changes.
+features = "full"
+
+[[mutation]]
+id = "the-third-is-the-fourth"
+file = "src/memory.rs"
+filter = "memory::"
+invariant = "the 3rd option is the third"
+before = '''            ("3rd", 2),'''
+after = '''            ("3rd", 3),'''
+occurrences = 1
+
+[[mutation]]
+id = "the-oldest-list"
+file = "src/memory.rs"
+filter = "memory::"
+invariant = "between two lists alike it is the newest"
+before = '''            let newest_last = self.tracked_lists.iter().rev();'''
+after = '''            let newest_last = self.tracked_lists.iter();'''
+occurrences = 1
+
+[[mutation]]
+id = "messages-without-end"
+file = "src/memory.rs"
+filter = "memory::"
+invariant = "the messages that nobody summarizes have a limit"
+before = '''        self.pending_messages.drain(..extra);'''
+after = '''        let _ = extra;'''
+occurrences = 1
+
+[[mutation]]
+id = "a-price-is-a-group"
+file = "src/text_transform.rs"
+filter = "text_transform::"
+invariant = "what replaces a text is put as it is written"
+before = '''regex::NoExpand(replace)'''
+after = '''(replace)'''
+occurrences = 1
+
+[[mutation]]
+id = "a-denied-mood"
+file = "src/emotion_detection.rs"
+features = "full,audio"
+filter = "emotion_detection::"
+invariant = "a mood that is denied is not that mood"
+before = '''    at.is_some() && !matches!'''
+after = '''    at.is_none() && !matches!'''
+occurrences = 1
+
+[[mutation]]
+id = "a-stale-replica-stays"
+file = "src/distributed_network.rs"
+features = "full,distributed-network"
+filter = "gives_the_newest"
+invariant = "a read sends the newest value to a replica that has an older one"
+before = '''            replicas.retain(|(_, theirs)| theirs < version);'''
+after = '''            replicas.retain(|(_, theirs)| theirs > version);'''
+occurrences = 1

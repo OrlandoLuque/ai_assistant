@@ -7245,7 +7245,9 @@ assert!(graph.session_graphs["s1"].has_entity("Paris"));
 
 **What**: Reliability improvements for the distributed hash table and peer-to-peer networking layer. A node buffers writes for peers that are down (hinted handoff) and can wait for a write quorum. `QuorumConfig` works out the numbers in three modes: Strict (a majority for reads and for writes), Flexible (one replica) and Mixed (a level for each).
 
-**Not there yet**: read repair (there is a type for it and no code that repairs), removing a dead node from the ring (only `disconnect()` does it), and applying a conflict policy inside the node (`VersionConflict::resolve` is for the versions you collect yourself).
+A read with a quorum also mends: if the node that reads has the newest value and a replica an older one, it sends it (`NetworkEvent::ReadRepair` says so). A replica without the key is left as it is, because it may have deleted it.
+
+**Not there yet**: removing a dead node from the ring (only `disconnect()` does it), and applying a conflict policy inside the node (`VersionConflict::resolve` is for the versions you collect yourself).
 
 **Why**: Distributed systems must handle node failures gracefully. 
 

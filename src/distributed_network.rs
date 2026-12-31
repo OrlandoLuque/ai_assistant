@@ -297,6 +297,9 @@ pub enum NetworkEvent {
     MessageReceived(NodeId, NodeMessage),
     /// Replication of a key completed to N nodes.
     ReplicationComplete(String, usize),
+    /// A read found a replica with an older value than this node's, and it was sent the
+    /// newest one.
+    ReadRepair(ReadRepairEntry),
     /// A join request was received.
     JoinRequestReceived(NodeId, SocketAddr),
     /// An error occurred.
@@ -1397,7 +1400,7 @@ impl EventLoop {
                 let _ = reply.send(result);
             }
             NetworkCommand::Get(key, reply) => {
-                let result = self.handle_get(&key).await;
+                let result = self.handle_get(&key, &link.event_tx).await;
                 let _ = reply.send(result);
             }
             NetworkCommand::Delete(key, reply) => {
@@ -2037,7 +2040,16 @@ impl EventLoop {
     /// Handle a Get command: read from local store and, if the quorum is of more
     /// than one, ask the replicas until that many nodes have said what they have.
     /// The answer is the newest of it, and an error if too few have answered.
-    async fn handle_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, String> {
+    ///
+    /// A replica whose value is older than the one here is sent this one. One that does
+    /// not have the key is not: it may be the one that has already deleted it. And when
+    /// the newest is of another node, it is that one that sends it, when it reads: how
+    /// long the value has left does not come in the answer.
+    async fn handle_get(
+        &mut self,
+        key: &str,
+        event_tx: &EventSender,
+    ) -> Result<Option<Vec<u8>>, String> {
         // Check local storage first
         let mut newest = {
             let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
@@ -2046,6 +2058,7 @@ impl EventLoop {
         };
         let quorum = self.config.replication.read_quorum;
         let mut answered = 1; // This one
+        let mut replicas = Vec::new();
 
         let replica_nodes = if quorum > 1 {
             let ring = self.ring.read().unwrap_or_else(|e| e.into_inner());
@@ -2072,6 +2085,9 @@ impl EventLoop {
                 self.request_from_peer(&replica_node, question).await
             {
                 answered += 1;
+                if let Some((_, version)) = &value {
+                    replicas.push((replica_node, *version));
+                }
                 newest = newest.max(value.map(|(data, version)| (version, data)));
             }
         }
@@ -2080,7 +2096,39 @@ impl EventLoop {
                 "Read quorum not met: {answered} < {quorum} for key {key}"
             ));
         }
+        if let Some((version, _)) = &newest {
+            replicas.retain(|(_, theirs)| theirs < version);
+            self.repair(key, *version, &replicas, event_tx).await;
+        }
         Ok(newest.map(|(_, data)| data))
+    }
+
+    /// Sends this node's `version` of a key to those that have an older one.
+    async fn repair(
+        &mut self,
+        key: &str,
+        version: u64,
+        behind: &[(NodeId, u64)],
+        event_tx: &EventSender,
+    ) {
+        let newest = {
+            let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
+            let stored = storage.get(key).filter(|v| v.version == version);
+            stored.map(|v| v.replica_of(key))
+        };
+        let Some(newest) = newest else { return };
+        for (node, theirs) in behind {
+            let answer = self.request_from_peer(node, newest.clone()).await;
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            event_tx.emit(NetworkEvent::ReadRepair(ReadRepairEntry {
+                key: key.to_string(),
+                expected_version: version,
+                actual_version: *theirs,
+                node_id: node.0.to_vec(),
+                timestamp: now.unwrap_or_default().as_secs(),
+                repaired: matches!(answer, Ok(NodeMessage::ReplicateAck { success: true, .. })),
+            }));
+        }
     }
 
     /// Handle a Delete command: delete locally and from replicas.
@@ -2832,7 +2880,8 @@ impl Link {
 // V4 ADDITIONS: P2P Hardening (items 9.1-9.5)
 // =============================================================================
 
-/// 9.1: Read repair entry - detected inconsistency during read
+/// 9.1: Read repair entry - detected inconsistency during read. It comes in
+/// [`NetworkEvent::ReadRepair`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadRepairEntry {
     pub key: String,
@@ -3548,7 +3597,29 @@ mod tests {
         stored(&a, b"old", 1);
         stored(&b, b"new", 2);
         assert_eq!(a.get("k"), Ok(Some(b"new".to_vec())));
+        // It does not know how long the value has left: it is `b` that sends it
+        assert_eq!(a.local_get("k"), Some(b"old".to_vec()));
+        a.poll_events();
         assert_eq!(b.get("k"), Ok(Some(b"new".to_vec())));
+        assert_eq!(a.local_get("k"), Some(b"new".to_vec()));
+        let repairs = |node: &NetworkNode| -> Vec<ReadRepairEntry> {
+            let events = node.poll_events().into_iter();
+            let repair = events.filter_map(|event| match event {
+                NetworkEvent::ReadRepair(entry) => Some(entry),
+                _ => None,
+            });
+            repair.collect()
+        };
+        let done = repairs(&b);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].expected_version, done[0].actual_version), (2, 1));
+        assert!(done[0].repaired);
+        // Once is enough, and a key that the other does not have is not given back to it
+        assert_eq!(b.get("k"), Ok(Some(b"new".to_vec())));
+        a.storage.write().unwrap().remove("k");
+        assert_eq!(b.get("k"), Ok(Some(b"new".to_vec())));
+        assert_eq!(a.local_get("k"), None);
+        assert!(repairs(&b).is_empty());
         assert_eq!(a.get("neither has it"), Ok(None));
     }
 

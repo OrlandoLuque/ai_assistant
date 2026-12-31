@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v674 (2027-01-01) - V790: habia un tipo para reparar replicas y nada que reparara (0.2.757)
+
+`ReadRepairEntry` estaba declarado y no lo usaba nadie.
+
+### Que cambia
+
+- Una lectura con quorum que encuentra una replica con un valor mas viejo que el de este nodo le manda el suyo, y lo dice en `NetworkEvent::ReadRepair`.
+
+### Lo que NO es
+
+Si el valor mas nuevo es de otro nodo, lo repara ese nodo cuando lea: en la respuesta no viene cuanto le queda. A una replica sin la clave no se le manda, porque puede haberla borrado.
+
+**Verificacion:** Una mutacion en `memory_and_text`, que cubre tambien V784, V785 y V788: todas se notan. El lote V783-V790 se midio junto: 9.980 pruebas de la biblioteca con el conjunto del CI, 8.049 con `full`, 8.550 con el de red y 5.749 con el minimo; 101 de documentacion y las 694 del arnes; las 44 puertas y las 38 combinaciones de la matriz, limpias. Medido el 2027-01-01.
+
 ## [Unreleased] - v673 (2027-01-01) - V789: los comentarios citaban notas que nadie mas puede abrir (0.2.756)
 
 Trece ficheros de codigo y uno de documentacion remitian a la memoria privada de quien los escribio.

@@ -2630,7 +2630,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `distributed`
 
-**In this crate**: `QuorumConfig` works out the numbers, a node can wait for a write quorum, and what could not be delivered when copies are made again is kept for later (hinted handoff). A read with a quorum gives the newest value of those that answer, and is an error if too few do. Read repair is not implemented: there is a type for it and no code that repairs.
+**In this crate**: `QuorumConfig` works out the numbers, a node can wait for a write quorum, and what could not be delivered when copies are made again is kept for later (hinted handoff). A read with a quorum gives the newest value of those that answer, and is an error if too few do. If the node that reads has that newest value, it sends it to the replicas that have an older one (`NetworkEvent::ReadRepair`); a replica without the key is left as it is, because it may have deleted it.
 
 ---
 
