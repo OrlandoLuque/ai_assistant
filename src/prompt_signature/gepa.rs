@@ -3,7 +3,8 @@
 use crate::error::AiError;
 
 use super::types::{
-    CompiledPrompt, EvalMetric, EvaluationBudget, PromptExample, Signature, TrainingExample,
+    shown_and_scored, CompiledPrompt, EvalMetric, EvaluationBudget, PromptExample, PromptModel,
+    Signature, TrainingExample, Trials,
 };
 
 // ============================================================================
@@ -202,12 +203,23 @@ impl ParetoFront {
 /// across multiple objectives simultaneously.
 pub struct GEPAOptimizer {
     config: GEPAConfig,
+    model: Option<PromptModel>,
 }
 
 impl GEPAOptimizer {
     /// Create a new GEPA optimizer with the given configuration.
     pub fn new(config: GEPAConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            model: None,
+        }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Initialize a population of compiled prompts from a signature and examples.
@@ -263,39 +275,16 @@ impl GEPAOptimizer {
         population
     }
 
-    /// Evaluate all solutions against all metrics.
+    /// Score all solutions with all metrics, by asking the model.
     fn evaluate_population(
-        signature: &Signature,
+        trials: &mut Trials<'_>,
         solutions: &mut [ParetoSolution],
-        examples: &[TrainingExample],
         metrics: &[&dyn EvalMetric],
-    ) {
-        let num_metrics = metrics.len();
-        for sol in solutions.iter_mut() {
-            sol.scores = vec![0.0; num_metrics];
-            if examples.is_empty() {
-                continue;
-            }
-            for (m_idx, metric) in metrics.iter().enumerate() {
-                let mut total = 0.0;
-                let mut count = 0usize;
-                for ex in examples {
-                    for output_field in &signature.outputs {
-                        if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                            let rendered = sol.compiled.build_full_prompt(&ex.inputs);
-                            let sim_predicted = if rendered.contains(&output_field.name) {
-                                expected.clone()
-                            } else {
-                                String::new()
-                            };
-                            total += metric.score(&sim_predicted, expected);
-                            count += 1;
-                        }
-                    }
-                }
-                sol.scores[m_idx] = if count > 0 { total / count as f64 } else { 0.0 };
-            }
+    ) -> Result<(), AiError> {
+        for solution in solutions.iter_mut() {
+            solution.scores = trials.scores(&solution.compiled, metrics)?;
         }
+        Ok(())
     }
 
     /// Tournament selection: pick the best individual from a random subset.
@@ -406,6 +395,11 @@ impl GEPAOptimizer {
     }
 
     /// Run the full multi-objective optimization.
+    ///
+    /// Each unit of `budget` is a generation: up to `population_size` prompts,
+    /// each asked for up to `max_examples` examples. A prompt that comes up again
+    /// is not asked again. The first half of `examples` are the ones prompts can
+    /// show, and the other half score them.
     pub fn optimize(
         &self,
         signature: &Signature,
@@ -417,8 +411,17 @@ impl GEPAOptimizer {
             return Err(AiError::other("GEPA requires at least one metric"));
         }
 
+        let (shown, scored) = shown_and_scored(examples);
+        let mut trials = Trials::new(
+            "GEPA",
+            self.model.as_ref(),
+            signature,
+            scored,
+            budget.max_examples,
+        )?;
+
         // Initialize population
-        let initial_prompts = self.initialize_population(signature, examples);
+        let initial_prompts = self.initialize_population(signature, shown);
         let mut solutions: Vec<ParetoSolution> = initial_prompts
             .into_iter()
             .map(|compiled| ParetoSolution {
@@ -435,7 +438,7 @@ impl GEPAOptimizer {
                 "GEPA budget exhausted before first evaluation",
             ));
         }
-        Self::evaluate_population(signature, &mut solutions, examples, metrics);
+        Self::evaluate_population(&mut trials, &mut solutions, metrics)?;
         ParetoFront::compute(&mut solutions);
 
         // Evolve for remaining generations
@@ -493,7 +496,7 @@ impl GEPAOptimizer {
             }
 
             // Evaluate and sort new generation
-            Self::evaluate_population(signature, &mut next_gen, examples, metrics);
+            Self::evaluate_population(&mut trials, &mut next_gen, metrics)?;
             ParetoFront::compute(&mut next_gen);
 
             solutions = next_gen;

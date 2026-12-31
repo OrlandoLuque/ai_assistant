@@ -1,0 +1,42 @@
+# Los optimizadores puntuan lo que contesta el modelo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/prompt_optimizers.toml
+
+features = "full,prompt-signatures"
+filter = "prompt_signature"
+
+[[mutation]]
+id = "M1"
+file = "src/prompt_signature/types.rs"
+filter = "prompt_signature"
+invariant = "se queda el mejor"
+before = '''        if self.best.as_ref().map_or(true, |(best, _)| score > *best) {'''
+after = '''        if self.best.as_ref().map_or(true, |(best, _)| score < *best) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/prompt_signature/types.rs"
+filter = "prompt_signature"
+invariant = "un prompt no se paga dos veces"
+before = '''        if let Some(scores) = self.tried.get(&key) {'''
+after = '''        if let Some(scores) = self.tried.get("") {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/prompt_signature/types.rs"
+filter = "prompt_signature"
+invariant = "lo que se ensena no puntua"
+before = '''    examples.split_at(examples.len() / 2)'''
+after = '''    (examples, examples)'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/prompt_signature/optimizers.rs"
+filter = "prompt_signature"
+invariant = "Bayesian sigue lo observado"
+before = '''        if value > best.1 {'''
+after = '''        if value > best.1 && i == 0 {'''
+occurrences = 1

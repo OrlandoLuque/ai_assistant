@@ -3,7 +3,8 @@
 use crate::error::AiError;
 
 use super::types::{
-    EvalMetric, EvaluationBudget, OptimizationResult, PromptExample, Signature, TrainingExample,
+    shown_and_scored, EvalMetric, EvaluationBudget, OptimizationResult, PromptExample, PromptModel,
+    Signature, TrainingExample, Trials,
 };
 
 // ============================================================================
@@ -17,6 +18,8 @@ pub struct BootstrapFewShot {
     pub max_examples: usize,
     /// The metric used to evaluate prompt quality
     pub metric: Box<dyn EvalMetric>,
+    /// The model that answers the prompts being tried
+    model: Option<PromptModel>,
 }
 
 impl BootstrapFewShot {
@@ -25,14 +28,23 @@ impl BootstrapFewShot {
         Self {
             max_examples,
             metric,
+            model: None,
         }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Optimize a signature by trying different subsets of training examples
     /// as few-shot demonstrations.
     ///
-    /// For each trial, a different subset of examples is selected and compiled
-    /// into the prompt. The remaining examples are used for evaluation.
+    /// The first half of the examples are the ones that can be shown; the other
+    /// half score each prompt, by asking the model. With a single example there
+    /// is nothing to show, and the prompt without examples is what is scored.
     pub fn optimize(
         &self,
         signature: &Signature,
@@ -45,87 +57,33 @@ impl BootstrapFewShot {
             ));
         }
 
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_prompt = signature.compile();
-        let mut scores_history: Vec<f64> = Vec::new();
-        let mut trials_run = 0usize;
+        let (shown, scored) = shown_and_scored(examples);
+        let mut trials = Trials::new(
+            "BootstrapFewShot",
+            self.model.as_ref(),
+            signature,
+            scored,
+            budget.max_examples,
+        )?;
 
-        let num_examples = examples.len();
-        let max_demo = self.max_examples.min(num_examples);
-
-        // Try different starting offsets to select different subsets
-        let mut offset = 0usize;
-
-        while budget.try_use() {
-            trials_run += 1;
-
-            // Select a subset of examples as demonstrations
-            let demo_count = max_demo.min(num_examples);
-            let mut demos: Vec<PromptExample> = Vec::new();
-            for i in 0..demo_count {
-                let idx = (offset + i) % num_examples;
-                let ex = &examples[idx];
-                demos.push(PromptExample {
+        // One subset for each starting point. After the last they repeat.
+        for offset in 0..shown.len().max(1) {
+            if !budget.try_use() {
+                break;
+            }
+            let demos: Vec<PromptExample> = (0..self.max_examples.min(shown.len()))
+                .map(|i| &shown[(offset + i) % shown.len()])
+                .map(|ex| PromptExample {
                     inputs: ex.inputs.clone(),
                     outputs: ex.expected_outputs.clone(),
-                });
-            }
-
-            let compiled = signature.compile_with_examples(&demos);
-
-            // Evaluate on all examples (simulated: compare expected outputs)
-            let eval_count = budget.max_examples.min(num_examples);
-            let mut total_score = 0.0;
-            let mut eval_done = 0usize;
-
-            for i in 0..eval_count {
-                let ex = &examples[i % num_examples];
-                // Simulated evaluation: score each output field
-                let mut field_scores = 0.0;
-                let mut field_count = 0usize;
-                for output_field in &signature.outputs {
-                    if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                        // In a real system this would call the LLM; here we
-                        // evaluate the compiled prompt quality heuristically
-                        // by checking if the prompt mentions the expected output
-                        let rendered = compiled.build_full_prompt(&ex.inputs);
-                        let sim_predicted = if rendered.contains(&output_field.name) {
-                            expected.clone()
-                        } else {
-                            String::new()
-                        };
-                        field_scores += self.metric.score(&sim_predicted, expected);
-                        field_count += 1;
-                    }
-                }
-                if field_count > 0 {
-                    total_score += field_scores / field_count as f64;
-                }
-                eval_done += 1;
-            }
-
-            let avg_score = if eval_done > 0 {
-                total_score / eval_done as f64
-            } else {
-                0.0
-            };
-
-            scores_history.push(avg_score);
-
-            if avg_score > best_score {
-                best_score = avg_score;
-                best_prompt = compiled;
-            }
-
-            offset += 1;
+                })
+                .collect();
+            trials.run(
+                signature.compile_with_examples(&demos),
+                self.metric.as_ref(),
+            )?;
         }
-
-        Ok(OptimizationResult {
-            best_prompt,
-            best_score,
-            trials_run,
-            scores_history,
-        })
+        trials.finish()
     }
 }
 
@@ -140,6 +98,8 @@ pub struct GridSearchOptimizer {
     pub instruction_variants: Vec<String>,
     /// The metric used to evaluate prompt quality
     pub metric: Box<dyn EvalMetric>,
+    /// The model that answers the prompts being tried
+    model: Option<PromptModel>,
 }
 
 impl GridSearchOptimizer {
@@ -148,7 +108,15 @@ impl GridSearchOptimizer {
         Self {
             instruction_variants,
             metric,
+            model: None,
         }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Optimize a signature by trying each instruction variant.
@@ -164,62 +132,24 @@ impl GridSearchOptimizer {
             ));
         }
 
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_prompt = signature.compile();
-        let mut scores_history: Vec<f64> = Vec::new();
-        let mut trials_run = 0usize;
-
+        let mut trials = Trials::new(
+            "GridSearchOptimizer",
+            self.model.as_ref(),
+            signature,
+            examples,
+            budget.max_examples,
+        )?;
         for variant in &self.instruction_variants {
             if !budget.try_use() {
                 break;
             }
-            trials_run += 1;
-
-            let sig_variant = signature.clone().with_instructions(variant.clone());
-            let compiled = sig_variant.compile();
-
-            // Evaluate on training examples
-            let eval_count = budget.max_examples.min(examples.len());
-            let mut total_score = 0.0;
-            let mut eval_done = 0usize;
-
-            for i in 0..eval_count {
-                let ex = &examples[i];
-                for output_field in &signature.outputs {
-                    if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                        // Simulated: better instructions produce better results
-                        let rendered = compiled.build_full_prompt(&ex.inputs);
-                        let sim_predicted = if rendered.len() > 50 {
-                            expected.clone()
-                        } else {
-                            String::new()
-                        };
-                        total_score += self.metric.score(&sim_predicted, expected);
-                        eval_done += 1;
-                    }
-                }
-            }
-
-            let avg_score = if eval_done > 0 {
-                total_score / eval_done as f64
-            } else {
-                0.0
-            };
-
-            scores_history.push(avg_score);
-
-            if avg_score > best_score {
-                best_score = avg_score;
-                best_prompt = compiled;
-            }
+            let compiled = signature
+                .clone()
+                .with_instructions(variant.clone())
+                .compile();
+            trials.run(compiled, self.metric.as_ref())?;
         }
-
-        Ok(OptimizationResult {
-            best_prompt,
-            best_score,
-            trials_run,
-            scores_history,
-        })
+        trials.finish()
     }
 }
 
@@ -233,12 +163,25 @@ pub struct RandomSearchOptimizer {
     pub num_trials: usize,
     /// The metric used to evaluate prompt quality
     pub metric: Box<dyn EvalMetric>,
+    /// The model that answers the prompts being tried
+    model: Option<PromptModel>,
 }
 
 impl RandomSearchOptimizer {
     /// Create a new random search optimizer.
     pub fn new(num_trials: usize, metric: Box<dyn EvalMetric>) -> Self {
-        Self { num_trials, metric }
+        Self {
+            num_trials,
+            metric,
+            model: None,
+        }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Generate a mutated instruction string based on a seed value.
@@ -269,65 +212,23 @@ impl RandomSearchOptimizer {
         examples: &[TrainingExample],
         budget: &mut EvaluationBudget,
     ) -> Result<OptimizationResult, AiError> {
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_prompt = signature.compile();
-        let mut scores_history: Vec<f64> = Vec::new();
-        let mut trials_run = 0usize;
-
+        let mut trials = Trials::new(
+            "RandomSearchOptimizer",
+            self.model.as_ref(),
+            signature,
+            examples,
+            budget.max_examples,
+        )?;
         let base_instructions = signature.instructions.as_deref().unwrap_or("");
-
         for trial in 0..self.num_trials {
             if !budget.try_use() {
                 break;
             }
-            trials_run += 1;
-
             let mutated = Self::mutate_instruction(base_instructions, trial);
-            let sig_variant = signature.clone().with_instructions(mutated);
-            let compiled = sig_variant.compile();
-
-            // Evaluate
-            let eval_count = budget.max_examples.min(examples.len());
-            let mut total_score = 0.0;
-            let mut eval_done = 0usize;
-
-            for i in 0..eval_count {
-                let ex = &examples[i];
-                for output_field in &signature.outputs {
-                    if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                        let rendered = compiled.build_full_prompt(&ex.inputs);
-                        // Simulate: longer, more detailed prompts score higher
-                        let sim_predicted = if rendered.len() > 80 {
-                            expected.clone()
-                        } else {
-                            String::new()
-                        };
-                        total_score += self.metric.score(&sim_predicted, expected);
-                        eval_done += 1;
-                    }
-                }
-            }
-
-            let avg_score = if eval_done > 0 {
-                total_score / eval_done as f64
-            } else {
-                0.0
-            };
-
-            scores_history.push(avg_score);
-
-            if avg_score > best_score {
-                best_score = avg_score;
-                best_prompt = compiled;
-            }
+            let compiled = signature.clone().with_instructions(mutated).compile();
+            trials.run(compiled, self.metric.as_ref())?;
         }
-
-        Ok(OptimizationResult {
-            best_prompt,
-            best_score,
-            trials_run,
-            scores_history,
-        })
+        trials.finish()
     }
 }
 
@@ -344,6 +245,8 @@ pub struct BayesianOptimizer {
     pub exploration_weight: f64,
     /// The metric used to evaluate prompt quality
     pub metric: Box<dyn EvalMetric>,
+    /// The model that answers the prompts being tried
+    model: Option<PromptModel>,
 }
 
 impl BayesianOptimizer {
@@ -353,7 +256,15 @@ impl BayesianOptimizer {
             num_trials,
             exploration_weight,
             metric,
+            model: None,
         }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Simple RBF (squared exponential) kernel between two parameter vectors.
@@ -489,22 +400,24 @@ impl BayesianOptimizer {
         x
     }
 
-    /// Optimize a signature using Bayesian optimization.
+    /// Optimize a signature using Bayesian optimization over a fixed set of ten
+    /// instructions. Each one is tried once at most.
     pub fn optimize(
         &self,
         signature: &Signature,
         examples: &[TrainingExample],
         budget: &mut EvaluationBudget,
     ) -> Result<OptimizationResult, AiError> {
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_prompt = signature.compile();
-        let mut scores_history: Vec<f64> = Vec::new();
-        let mut trials_run = 0usize;
+        let mut trials = Trials::new(
+            "BayesianOptimizer",
+            self.model.as_ref(),
+            signature,
+            examples,
+            budget.max_examples,
+        )?;
 
-        // Observations: (parameter_value, score)
+        // Observations: (instruction, score)
         let mut observations: Vec<(f64, f64)> = Vec::new();
-        let length_scale = 1.0;
-        let noise = 0.01;
 
         let instruction_pool = [
             "",
@@ -519,85 +432,58 @@ impl BayesianOptimizer {
             "Use examples to illustrate your points.",
         ];
 
-        for trial in 0..self.num_trials {
-            if !budget.try_use() {
-                break;
-            }
-            trials_run += 1;
-
-            // Select instruction using UCB acquisition
-            let selected_idx = if observations.is_empty() {
-                0 // Start with the first option
-            } else {
-                let mut best_ucb = f64::NEG_INFINITY;
-                let mut best_idx = 0;
-                for (idx, _) in instruction_pool.iter().enumerate() {
-                    let x = idx as f64;
-                    let (mean, std_dev) = Self::gp_predict(&observations, x, length_scale, noise);
-                    let ucb_val = self.ucb(mean, std_dev);
-                    if ucb_val > best_ucb {
-                        best_ucb = ucb_val;
-                        best_idx = idx;
-                    }
-                }
-                best_idx
-            };
-
-            let instruction = instruction_pool[selected_idx % instruction_pool.len()];
-            let sig_variant = if instruction.is_empty() {
+        let mut untried: Vec<usize> = (0..instruction_pool.len()).collect();
+        while observations.len() < self.num_trials && !untried.is_empty() && budget.try_use() {
+            let pick = self.most_promising(&observations, &untried, 1.0);
+            let selected = untried.remove(pick);
+            let instruction = instruction_pool[selected];
+            let variant = if instruction.is_empty() {
                 signature.clone()
             } else {
                 signature.clone().with_instructions(instruction)
             };
-            let compiled = sig_variant.compile();
-
-            // Evaluate
-            let eval_count = budget.max_examples.min(examples.len());
-            let mut total_score = 0.0;
-            let mut eval_done = 0usize;
-
-            for i in 0..eval_count {
-                let ex = &examples[i];
-                for output_field in &signature.outputs {
-                    if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                        let rendered = compiled.build_full_prompt(&ex.inputs);
-                        let sim_predicted = if rendered.len() > 60 {
-                            expected.clone()
-                        } else {
-                            String::new()
-                        };
-                        total_score += self.metric.score(&sim_predicted, expected);
-                        eval_done += 1;
-                    }
-                }
-            }
-
-            let avg_score = if eval_done > 0 {
-                total_score / eval_done as f64
-            } else {
-                0.0
-            };
-
-            // Record observation for GP
-            observations.push((selected_idx as f64, avg_score));
-
-            // Add slight variation to avoid degenerate GP
-            let adjusted_score = avg_score + (trial as f64 * 0.001);
-            let _ = adjusted_score; // used implicitly through observations
-
-            scores_history.push(avg_score);
-
-            if avg_score > best_score {
-                best_score = avg_score;
-                best_prompt = compiled;
-            }
+            let score = trials.run(variant.compile(), self.metric.as_ref())?;
+            observations.push((selected as f64, score));
         }
+        trials.finish()
+    }
 
-        Ok(OptimizationResult {
-            best_prompt,
-            best_score,
-            trials_run,
-            scores_history,
+    /// Which of `candidates` to try next: the one with the highest upper
+    /// confidence bound given what has been observed. An index into the slice.
+    fn most_promising(
+        &self,
+        observations: &[(f64, f64)],
+        candidates: &[usize],
+        length_scale: f64,
+    ) -> usize {
+        most_promising(observations, candidates, length_scale, |mean, std_dev| {
+            self.ucb(mean, std_dev)
         })
     }
+}
+
+/// The candidate with the highest `bound(mean, std_dev)` by a Gaussian process
+/// over the observations, taken around their mean. The first one while there is
+/// nothing observed, and on a tie.
+pub(super) fn most_promising(
+    observations: &[(f64, f64)],
+    candidates: &[usize],
+    length_scale: f64,
+    bound: impl Fn(f64, f64) -> f64,
+) -> usize {
+    if observations.is_empty() {
+        return 0;
+    }
+    let centre = observations.iter().map(|o| o.1).sum::<f64>() / observations.len() as f64;
+    let centred: Vec<(f64, f64)> = observations.iter().map(|o| (o.0, o.1 - centre)).collect();
+    let mut best = (0, f64::NEG_INFINITY);
+    for (i, &candidate) in candidates.iter().enumerate() {
+        let (mean, std_dev) =
+            BayesianOptimizer::gp_predict(&centred, candidate as f64, length_scale, 0.01);
+        let value = bound(centre + mean, std_dev);
+        if value > best.1 {
+            best = (i, value);
+        }
+    }
+    best.0
 }

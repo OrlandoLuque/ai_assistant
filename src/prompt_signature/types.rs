@@ -1,6 +1,7 @@
 //! Core types for prompt signatures: fields, signatures, compiled prompts, metrics, and budgets.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -210,6 +211,54 @@ impl Signature {
         }
     }
 
+    /// Read the output fields out of a model's answer.
+    ///
+    /// With one output field the answer is that field, with or without its label
+    /// in front. With several, each starts on the line that carries its label
+    /// (its prefix or its name) and goes on until the next one. A field the
+    /// answer does not label is not in the result.
+    pub fn parse_answer(&self, answer: &str) -> HashMap<String, String> {
+        let labelled = |line: &str| {
+            // Small models like to put the label in bold.
+            let decoration = [' ', '\t', '*'];
+            let line = line.trim_start_matches(decoration);
+            self.outputs.iter().find_map(|field| {
+                [field.prefix.as_deref().unwrap_or(&field.name), &field.name]
+                    .into_iter()
+                    .find_map(|label| {
+                        let head = line.get(..label.len())?;
+                        let rest = line[label.len()..]
+                            .trim_start_matches(decoration)
+                            .strip_prefix(':')?;
+                        head.eq_ignore_ascii_case(label).then(|| {
+                            (
+                                field.name.clone(),
+                                rest.trim_start_matches(decoration).to_string(),
+                            )
+                        })
+                    })
+            })
+        };
+        let mut fields: HashMap<String, String> = HashMap::new();
+        let mut current: Option<String> = None;
+        for line in answer.trim().lines() {
+            if let Some((name, value)) = labelled(line) {
+                fields.insert(name.clone(), value);
+                current = Some(name);
+            } else if let Some(value) = current.as_ref().and_then(|name| fields.get_mut(name)) {
+                value.push('\n');
+                value.push_str(line);
+            }
+        }
+        if let ([only], true) = (self.outputs.as_slice(), fields.is_empty()) {
+            fields.insert(only.name.clone(), answer.to_string());
+        }
+        for value in fields.values_mut() {
+            *value = value.trim().to_string();
+        }
+        fields
+    }
+
     /// Validate that the given inputs satisfy this signature's requirements.
     pub fn validate_inputs(&self, inputs: &HashMap<String, String>) -> Result<(), AiError> {
         for field in &self.inputs {
@@ -397,6 +446,159 @@ impl EvalMetric for ContainsAnswer {
         } else {
             0.0
         }
+    }
+}
+
+// ============================================================================
+// Trying prompts with a model
+// ============================================================================
+
+/// The model an optimizer tries its prompts with: a prompt in, an answer out.
+pub type PromptModel = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Examples to show in the prompt, and examples to score it with. They are never
+/// the same ones: an answer that is written in the prompt proves nothing.
+pub(super) fn shown_and_scored(
+    examples: &[TrainingExample],
+) -> (&[TrainingExample], &[TrainingExample]) {
+    examples.split_at(examples.len() / 2)
+}
+
+/// Scores prompts by asking the model, and remembers the best one.
+pub(super) struct Trials<'a> {
+    model: &'a PromptModel,
+    signature: &'a Signature,
+    examples: &'a [TrainingExample],
+    /// Scores of each prompt already tried, so that none is paid for twice.
+    tried: HashMap<String, Vec<f64>>,
+    best: Option<(f64, CompiledPrompt)>,
+    history: Vec<f64>,
+}
+
+impl<'a> Trials<'a> {
+    /// `who` is the optimizer, for the error when it was given no model.
+    pub(super) fn new(
+        who: &str,
+        model: Option<&'a PromptModel>,
+        signature: &'a Signature,
+        examples: &'a [TrainingExample],
+        max_examples: usize,
+    ) -> Result<Self, AiError> {
+        let model = model.ok_or_else(|| {
+            AiError::other(format!(
+                "{who} needs a model to try the prompts with: set it with `with_model`"
+            ))
+        })?;
+        Ok(Self {
+            model,
+            signature,
+            examples: &examples[..max_examples.min(examples.len())],
+            tried: HashMap::new(),
+            best: None,
+            history: Vec::new(),
+        })
+    }
+
+    /// Ask the model for one example and score its answer, field by field.
+    /// `None` if the example expects none of the signature's outputs.
+    pub(super) fn ask(
+        &self,
+        compiled: &CompiledPrompt,
+        example: &TrainingExample,
+        metrics: &[&dyn EvalMetric],
+    ) -> Result<Option<Vec<f64>>, AiError> {
+        let expected: Vec<(&String, &String)> = self
+            .signature
+            .outputs
+            .iter()
+            .filter_map(|field| example.expected_outputs.get_key_value(&field.name))
+            .collect();
+        if expected.is_empty() {
+            return Ok(None);
+        }
+        let answer = self.consult(&compiled.build_full_prompt(&example.inputs))?;
+        let answered = self.signature.parse_answer(&answer);
+        let score = |metric: &&dyn EvalMetric| {
+            let total: f64 = expected
+                .iter()
+                .map(|(name, value)| {
+                    metric.score(answered.get(*name).map_or("", String::as_str), value)
+                })
+                .sum();
+            total / expected.len() as f64
+        };
+        Ok(Some(metrics.iter().map(score).collect()))
+    }
+
+    /// The mean score of a prompt, one per metric.
+    pub(super) fn scores(
+        &mut self,
+        compiled: &CompiledPrompt,
+        metrics: &[&dyn EvalMetric],
+    ) -> Result<Vec<f64>, AiError> {
+        let key = compiled.build_full_prompt(&HashMap::new());
+        if let Some(scores) = self.tried.get(&key) {
+            return Ok(scores.clone());
+        }
+        let mut totals = vec![0.0; metrics.len()];
+        let mut asked = 0usize;
+        for example in self.examples {
+            if let Some(scores) = self.ask(compiled, example, metrics)? {
+                for (total, score) in totals.iter_mut().zip(scores) {
+                    *total += score;
+                }
+                asked += 1;
+            }
+        }
+        if asked == 0 {
+            return Err(AiError::other(
+                "there is no example to score the prompts with: at least one has to \
+                 expect a value for an output field of the signature",
+            ));
+        }
+        for total in &mut totals {
+            *total /= asked as f64;
+        }
+        self.tried.insert(key, totals.clone());
+        Ok(totals)
+    }
+
+    /// Score a prompt with one metric, write it down, and keep it if it is the best.
+    pub(super) fn run(
+        &mut self,
+        compiled: CompiledPrompt,
+        metric: &dyn EvalMetric,
+    ) -> Result<f64, AiError> {
+        let score = self.scores(&compiled, &[metric])?[0];
+        self.history.push(score);
+        if self.best.as_ref().map_or(true, |(best, _)| score > *best) {
+            self.best = Some((score, compiled));
+        }
+        Ok(score)
+    }
+
+    /// Ask the model for something other than an answer, such as a rewrite.
+    pub(super) fn consult(&self, prompt: &str) -> Result<String, AiError> {
+        (self.model)(prompt)
+            .map_err(|e| AiError::other(format!("the model failed while trying a prompt: {e}")))
+    }
+
+    /// How many different prompts the model has answered.
+    pub(super) fn prompts_tried(&self) -> usize {
+        self.tried.len()
+    }
+
+    /// The best prompt. An error if none was tried.
+    pub(super) fn finish(self) -> Result<OptimizationResult, AiError> {
+        let (best_score, best_prompt) = self.best.ok_or_else(|| {
+            AiError::other("no prompt was tried: the budget or the number of trials is zero")
+        })?;
+        Ok(OptimizationResult {
+            best_prompt,
+            best_score,
+            trials_run: self.history.len(),
+            scores_history: self.history,
+        })
     }
 }
 

@@ -2,8 +2,10 @@
 
 use crate::error::AiError;
 
+use super::optimizers::most_promising;
 use super::types::{
-    EvalMetric, EvaluationBudget, OptimizationResult, PromptExample, Signature, TrainingExample,
+    shown_and_scored, EvalMetric, EvaluationBudget, OptimizationResult, PromptExample, PromptModel,
+    Signature, TrainingExample, Trials,
 };
 
 // ============================================================================
@@ -18,7 +20,8 @@ pub enum DiscreteSearchStrategy {
     Exhaustive,
     /// Sample random combinations
     Random,
-    /// Use Bayesian surrogate to guide search
+    /// After two trials, go on with the combination that looks best by what the
+    /// others scored: number of examples shown, for each instruction
     Bayesian,
 }
 
@@ -132,11 +135,7 @@ impl InstructionProposer {
             if i % 3 == 0 && !demos.is_empty() {
                 let demo = &demos[i % demos.len()];
                 if let Some(first_input) = demo.inputs.values().next() {
-                    let snippet = if first_input.len() > 30 {
-                        &first_input[..30]
-                    } else {
-                        first_input.as_str()
-                    };
+                    let snippet: String = first_input.chars().take(30).collect();
                     enriched.push_str(&format!(" Example input snippet: \"{}...\"", snippet));
                 }
             }
@@ -150,47 +149,47 @@ impl InstructionProposer {
 
 /// MIPROv2 three-stage prompt optimizer.
 ///
-/// Stage 1: Bootstrap — run signature with examples, collect successful traces as demos.
+/// Stage 1: Bootstrap — ask the model for the first half of the examples, and keep the ones
+/// it gets right as demos.
 /// Stage 2: Propose — generate N instruction candidates from demos.
-/// Stage 3: Search — evaluate (instruction, demos) combinations, select best.
+/// Stage 3: Search — score (instruction, demos) combinations with the other half, by asking
+/// the model, and select the best.
 pub struct MIPROv2Optimizer {
     config: MIPROv2Config,
+    model: Option<PromptModel>,
 }
 
 impl MIPROv2Optimizer {
     /// Create a new MIPROv2 optimizer with the given configuration.
     pub fn new(config: MIPROv2Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            model: None,
+        }
     }
 
-    /// Stage 1: Bootstrap demonstrations from training examples.
-    pub(crate) fn bootstrap_demos(
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
+    }
+
+    /// Stage 1: the examples the model gets right without help, and the labeled
+    /// ones.
+    pub(super) fn bootstrap_demos(
         &self,
+        trials: &Trials<'_>,
         signature: &Signature,
         examples: &[TrainingExample],
         metric: &dyn EvalMetric,
-    ) -> Vec<PromptExample> {
+    ) -> Result<Vec<PromptExample>, AiError> {
         let mut demos = Vec::new();
         let compiled = signature.compile();
 
         for ex in examples.iter().take(self.config.max_bootstrapped_demos) {
-            // Simulate running the prompt and checking if it succeeds
-            let mut success = false;
-            for output_field in &signature.outputs {
-                if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                    let rendered = compiled.build_full_prompt(&ex.inputs);
-                    let sim = if rendered.contains(&output_field.name) {
-                        expected.clone()
-                    } else {
-                        String::new()
-                    };
-                    if metric.score(&sim, expected) > 0.5 {
-                        success = true;
-                    }
-                }
-            }
-
-            if success {
+            let scores = trials.ask(&compiled, ex, &[metric])?;
+            if scores.is_some_and(|s| s[0] > 0.5) {
                 demos.push(PromptExample {
                     inputs: ex.inputs.clone(),
                     outputs: ex.expected_outputs.clone(),
@@ -209,46 +208,20 @@ impl MIPROv2Optimizer {
             }
         }
 
-        demos
+        Ok(demos)
     }
 
-    /// Stage 3: Evaluate a candidate (instruction + demos) against examples.
-    fn evaluate_candidate(
-        signature: &Signature,
-        instruction: &str,
-        demos: &[PromptExample],
-        examples: &[TrainingExample],
-        metric: &dyn EvalMetric,
-        max_examples: usize,
-    ) -> f64 {
-        let sig_variant = signature.clone().with_instructions(instruction);
-        let compiled = sig_variant.compile_with_examples(demos);
-
-        let eval_count = max_examples.min(examples.len());
-        let mut total = 0.0;
-        let mut count = 0usize;
-
-        for i in 0..eval_count {
-            let ex = &examples[i];
-            for output_field in &signature.outputs {
-                if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                    let rendered = compiled.build_full_prompt(&ex.inputs);
-                    let sim = if rendered.len() > 50 {
-                        expected.clone()
-                    } else {
-                        String::new()
-                    };
-                    total += metric.score(&sim, expected);
-                    count += 1;
-                }
-            }
+    /// The combinations in an order that is always the same and follows no
+    /// pattern (Fisher-Yates).
+    fn shuffled(mut candidates: Vec<usize>) -> Vec<usize> {
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for i in (1..candidates.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            candidates.swap(i, (state >> 33) as usize % (i + 1));
         }
-
-        if count > 0 {
-            total / count as f64
-        } else {
-            0.0
-        }
+        candidates
     }
 
     /// Run the full 3-stage MIPROv2 optimization pipeline.
@@ -259,8 +232,17 @@ impl MIPROv2Optimizer {
         metric: &dyn EvalMetric,
         budget: &mut EvaluationBudget,
     ) -> Result<OptimizationResult, AiError> {
+        let (shown, scored) = shown_and_scored(examples);
+        let mut trials = Trials::new(
+            "MIPROv2",
+            self.model.as_ref(),
+            signature,
+            scored,
+            budget.max_examples,
+        )?;
+
         // Stage 1: Bootstrap
-        let demos = self.bootstrap_demos(signature, examples, metric);
+        let demos = self.bootstrap_demos(&trials, signature, shown, metric)?;
 
         // Stage 2: Propose instruction candidates
         let instructions =
@@ -272,85 +254,40 @@ impl MIPROv2Optimizer {
             ));
         }
 
-        // Stage 3: Search over (instruction, demo_subset) combinations
-        let mut best_score = f64::NEG_INFINITY;
-        let mut best_prompt = signature.compile();
-        let mut scores_history: Vec<f64> = Vec::new();
-        let mut trials_run = 0usize;
-
+        // Stage 3: Search over (instruction, number of demos) combinations. They
+        // are numbered with a gap between instructions wider than the reach of
+        // the surrogate, which only relates numbers of demos.
+        const REACH: f64 = 1.5;
         let max_demos = demos.len().min(5);
-
-        match self.config.search_strategy {
-            DiscreteSearchStrategy::Exhaustive => {
-                for instr in &instructions {
-                    for num_d in 0..=max_demos {
-                        if !budget.try_use() {
-                            break;
-                        }
-                        trials_run += 1;
-                        let demo_subset: Vec<PromptExample> =
-                            demos.iter().take(num_d).cloned().collect();
-                        let score = Self::evaluate_candidate(
-                            signature,
-                            instr,
-                            &demo_subset,
-                            examples,
-                            metric,
-                            budget.max_examples,
-                        );
-                        scores_history.push(score);
-                        if score > best_score {
-                            best_score = score;
-                            let sig_v = signature.clone().with_instructions(instr.clone());
-                            best_prompt = sig_v.compile_with_examples(&demo_subset);
-                        }
-                    }
-                }
-            }
-            DiscreteSearchStrategy::Random | DiscreteSearchStrategy::Bayesian => {
-                // For both Random and Bayesian, use random sampling
-                // (Bayesian would normally use a surrogate, but we simplify here
-                // using the same BayesianOptimizer GP pattern for scoring guidance)
-                for trial in 0..self.config.num_trials {
-                    if !budget.try_use() {
-                        break;
-                    }
-                    trials_run += 1;
-
-                    let instr_idx = trial % instructions.len();
-                    let num_d = if max_demos > 0 {
-                        (trial.wrapping_mul(7).wrapping_add(3)) % (max_demos + 1)
-                    } else {
-                        0
-                    };
-                    let demo_subset: Vec<PromptExample> =
-                        demos.iter().take(num_d).cloned().collect();
-
-                    let score = Self::evaluate_candidate(
-                        signature,
-                        &instructions[instr_idx],
-                        &demo_subset,
-                        examples,
-                        metric,
-                        budget.max_examples,
-                    );
-                    scores_history.push(score);
-                    if score > best_score {
-                        best_score = score;
-                        let sig_v = signature
-                            .clone()
-                            .with_instructions(instructions[instr_idx].clone());
-                        best_prompt = sig_v.compile_with_examples(&demo_subset);
-                    }
-                }
-            }
+        let width = max_demos + 1 + 8;
+        let all: Vec<usize> = (0..instructions.len())
+            .flat_map(|i| (0..=max_demos).map(move |d| i * width + d))
+            .collect();
+        let (mut untried, limit) = match self.config.search_strategy {
+            DiscreteSearchStrategy::Exhaustive => (all, usize::MAX),
+            _ => (Self::shuffled(all), self.config.num_trials),
+        };
+        let guided = matches!(
+            self.config.search_strategy,
+            DiscreteSearchStrategy::Bayesian
+        );
+        let mut observations: Vec<(f64, f64)> = Vec::new();
+        while observations.len() < limit && !untried.is_empty() && budget.try_use() {
+            let pick = if guided && observations.len() >= 2 {
+                most_promising(&observations, &untried, REACH, |mean, std_dev| {
+                    mean + 0.5 * std_dev
+                })
+            } else {
+                0
+            };
+            let candidate = untried.remove(pick);
+            let compiled = signature
+                .clone()
+                .with_instructions(instructions[candidate / width].clone())
+                .compile_with_examples(&demos[..candidate % width]);
+            let score = trials.run(compiled, metric)?;
+            observations.push((candidate as f64, score));
         }
-
-        Ok(OptimizationResult {
-            best_prompt,
-            best_score,
-            trials_run,
-            scores_history,
-        })
+        trials.finish()
     }
 }

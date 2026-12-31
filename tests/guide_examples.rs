@@ -3553,9 +3553,10 @@ fn the_guides_104_advanced_prompt_optimization_v5_1_example_runs() -> Result<(),
 use ai_assistant::{
     AssertedSignature, AssertionResult, ContainsAssertion, EvalMetric, EvaluationBudget,
     ExactMatch, F1Score, GEPAConfig, GEPAOptimizer, JsonSchemaAssertion, LengthAssertion,
-    MIPROv2Config, MIPROv2Optimizer, Signature, SignatureField, TrainingExample,
+    MIPROv2Config, MIPROv2Optimizer, PromptModel, Signature, SignatureField, TrainingExample,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // The signature the optimizers and the assertions work on
 let sig = Signature::new("qa", "Answer questions concisely")
@@ -3568,19 +3569,18 @@ let examples = vec![TrainingExample {
     expected_outputs: HashMap::from([("answer".to_string(), "42".to_string())]),
 }];
 
-// Neither optimizer takes a model. `optimize` works from the signature, the
-// examples and the metrics alone, and scores each candidate with a placeholder
-// inside the crate instead of running it through a model.
+// Your model: a prompt in, an answer out. This one always says the same.
+let model: PromptModel = Arc::new(|_prompt| Ok("42".to_string()));
 
 // --- GEPA: multi-objective genetic optimizer ---
 let config = GEPAConfig::default()
-    .with_population_size(50)
-    .with_generations(20)
+    .with_population_size(8)
+    .with_generations(4)
     .with_mutation_rate(0.1);
-let optimizer = GEPAOptimizer::new(config);
+let optimizer = GEPAOptimizer::new(config).with_model(model.clone());
 let metrics: [&dyn EvalMetric; 2] = [&ExactMatch, &F1Score];
 // GEPA spends one trial on the first evaluation and one per generation
-let mut budget = EvaluationBudget::new(25, 10); // max trials, max examples
+let mut budget = EvaluationBudget::new(5, 10); // max trials, max examples
 let pareto_front = optimizer.optimize(&sig, &examples, &metrics, &mut budget)?;
 println!("{} solutions on the first front", pareto_front.get_front(0).len());
 
@@ -3588,7 +3588,7 @@ println!("{} solutions on the first front", pareto_front.get_front(0).len());
 let mipro_config = MIPROv2Config::default()
     .with_num_instruction_candidates(10)
     .with_num_trials(5);
-let mipro = MIPROv2Optimizer::new(mipro_config);
+let mipro = MIPROv2Optimizer::new(mipro_config).with_model(model);
 let mut budget = EvaluationBudget::new(5, 10);
 let best = mipro.optimize(&sig, &examples, &ExactMatch, &mut budget)?;
 println!("best score {:.2} after {} trials", best.best_score, best.trials_run);

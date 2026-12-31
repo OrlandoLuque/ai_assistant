@@ -2,7 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{EvalMetric, OptimizationResult, Signature, TrainingExample};
+use crate::error::AiError;
+
+use super::types::{
+    EvalMetric, OptimizationResult, PromptModel, Signature, TrainingExample, Trials,
+};
 
 // ============================================================================
 // 4.1 SIMBA Optimizer (Simulated Annealing + Multi-Armed Bandit Adaptation)
@@ -55,11 +59,14 @@ impl CoolingSchedule {
 pub enum MutationStrategy {
     /// Randomly perturb instruction text with given strength (0.0..1.0).
     RandomPerturbation { strength: f64 },
-    /// Crossover parts of two instructions with the given rate.
+    /// With the given probability, the first half of an instruction followed by
+    /// the second half of another of the population.
     Crossover { crossover_rate: f64 },
-    /// Use an LLM-guided mutation with a prompt template.
+    /// Ask the model to rewrite the instruction. `{instruction}` in the template
+    /// is replaced by it; without that mark it goes at the end.
     LlmGuided { prompt_template: String },
-    /// Combine multiple strategies with weighted selection.
+    /// One of `strategies` each time, picked by its weight. There has to be a
+    /// weight for each one.
     Combined {
         strategies: Vec<MutationStrategy>,
         weights: Vec<f64>,
@@ -190,6 +197,7 @@ pub struct SimbaOptimizer {
     config: SimbaConfig,
     pub(crate) mutation_strategy: MutationStrategy,
     selector: TournamentSelector,
+    model: Option<PromptModel>,
 }
 
 impl SimbaOptimizer {
@@ -200,6 +208,7 @@ impl SimbaOptimizer {
             mutation_strategy: MutationStrategy::RandomPerturbation { strength: 0.3 },
             config,
             selector,
+            model: None,
         }
     }
 
@@ -210,7 +219,15 @@ impl SimbaOptimizer {
             mutation_strategy: strategy,
             config,
             selector,
+            model: None,
         }
+    }
+
+    /// The model that answers the prompts being tried. Without one there is
+    /// nothing to score, and `optimize` is an error.
+    pub fn with_model(mut self, model: PromptModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     /// Access the configuration.
@@ -289,42 +306,93 @@ impl SimbaOptimizer {
         words.join(" ")
     }
 
-    /// Evaluate a prompt instruction against a mini-batch of examples.
-    fn evaluate_instruction(
-        signature: &Signature,
-        instruction: &str,
-        examples: &[TrainingExample],
-        metric: &dyn EvalMetric,
-        batch_size: usize,
-    ) -> f64 {
-        let sig_variant = signature.clone().with_instructions(instruction);
-        let compiled = sig_variant.compile();
-
-        let eval_count = batch_size.min(examples.len());
-        let mut total = 0.0;
-        let mut count = 0usize;
-
-        for i in 0..eval_count {
-            let ex = &examples[i];
-            for output_field in &signature.outputs {
-                if let Some(expected) = ex.expected_outputs.get(&output_field.name) {
-                    let rendered = compiled.build_full_prompt(&ex.inputs);
-                    let sim_predicted = if rendered.contains(&output_field.name) {
-                        expected.clone()
-                    } else {
-                        String::new()
-                    };
-                    total += metric.score(&sim_predicted, expected);
-                    count += 1;
+    /// A variant of `parent` by `strategy`. `other` is another instruction of the
+    /// population, for the crossover.
+    fn vary(
+        trials: &Trials<'_>,
+        strategy: &MutationStrategy,
+        parent: &str,
+        other: &str,
+        seed: usize,
+    ) -> Result<String, AiError> {
+        // In [0, 1), always the same for the same seed.
+        let chance = (seed.wrapping_mul(2_654_435_761) % 1000) as f64 / 1000.0;
+        match strategy {
+            MutationStrategy::RandomPerturbation { strength } => {
+                Ok(Self::mutate_instruction(parent, *strength, seed))
+            }
+            MutationStrategy::Crossover { crossover_rate } => {
+                if chance >= *crossover_rate {
+                    return Ok(parent.to_string());
+                }
+                let head: Vec<&str> = parent.split_whitespace().collect();
+                let tail: Vec<&str> = other.split_whitespace().collect();
+                let mut words = head[..head.len().div_ceil(2)].to_vec();
+                words.extend(&tail[tail.len() / 2..]);
+                Ok(words.join(" "))
+            }
+            MutationStrategy::LlmGuided { prompt_template } => {
+                let prompt = if prompt_template.contains("{instruction}") {
+                    prompt_template.replace("{instruction}", parent)
+                } else {
+                    format!("{prompt_template}\n\n{parent}")
+                };
+                let rewritten = trials.consult(&prompt)?;
+                let rewritten = rewritten.trim();
+                // Nothing came back: the parent stays, and it is already scored.
+                Ok(if rewritten.is_empty() {
+                    parent
+                } else {
+                    rewritten
+                }
+                .to_string())
+            }
+            MutationStrategy::Combined {
+                strategies,
+                weights,
+            } => {
+                let total: f64 = weights.iter().sum();
+                let valid = strategies.len() == weights.len()
+                    && weights.iter().all(|w| *w >= 0.0)
+                    && total > 0.0
+                    && total.is_finite();
+                if !valid {
+                    return Err(AiError::other(
+                        "MutationStrategy::Combined needs a weight for each strategy, \
+                         none negative and at least one above zero",
+                    ));
+                }
+                let mut left = chance * total;
+                let mut chosen = None;
+                for (strategy, weight) in strategies.iter().zip(weights) {
+                    if *weight > 0.0 {
+                        chosen = Some(strategy);
+                        if left < *weight {
+                            break;
+                        }
+                    }
+                    left -= weight;
+                }
+                match chosen {
+                    // Another seed: this one has already decided who it is.
+                    Some(chosen) => {
+                        Self::vary(trials, chosen, parent, other, seed.wrapping_add(7919))
+                    }
+                    None => Ok(parent.to_string()),
                 }
             }
         }
+    }
 
-        if count > 0 {
-            total / count as f64
-        } else {
-            0.0
-        }
+    /// Score an instruction with the mini-batch, by asking the model.
+    fn evaluate_instruction(
+        trials: &mut Trials<'_>,
+        signature: &Signature,
+        instruction: &str,
+        metric: &dyn EvalMetric,
+    ) -> Result<f64, AiError> {
+        let compiled = signature.clone().with_instructions(instruction).compile();
+        Ok(trials.scores(&compiled, &[metric])?[0])
     }
 
     /// Run the SIMBA optimization loop.
@@ -333,12 +401,22 @@ impl SimbaOptimizer {
     /// 2. For each generation: evaluate on mini-batch, select via tournament,
     ///    mutate offspring, accept/reject via simulated annealing.
     /// 3. Return the best variant found.
+    ///
+    /// The model is asked up to `population_size * (generations + 1)` times
+    /// `mini_batch_size`, less what comes up again: an instruction is asked once.
     pub fn optimize(
         &self,
         signature: &Signature,
         examples: &[TrainingExample],
         metric: &dyn EvalMetric,
-    ) -> OptimizationResult {
+    ) -> Result<OptimizationResult, AiError> {
+        let mut trials = Trials::new(
+            "SIMBA",
+            self.model.as_ref(),
+            signature,
+            examples,
+            self.config.mini_batch_size,
+        )?;
         let base = signature
             .instructions
             .as_deref()
@@ -347,14 +425,13 @@ impl SimbaOptimizer {
         // Step 1: Initialize population
         let mut population: Vec<(String, f64)> = Vec::with_capacity(self.config.population_size);
         for i in 0..self.config.population_size {
-            let variant = Self::mutate_instruction(base, 0.5, i * 7 + 13);
-            let score = Self::evaluate_instruction(
-                signature,
-                &variant,
-                examples,
-                metric,
-                self.config.mini_batch_size,
-            );
+            // The original is one of them: a variant has to beat it.
+            let variant = if i == 0 {
+                base.to_string()
+            } else {
+                Self::mutate_instruction(base, 0.5, i * 7 + 13)
+            };
+            let score = Self::evaluate_instruction(&mut trials, signature, &variant, metric)?;
             population.push((variant, score));
         }
 
@@ -385,21 +462,6 @@ impl SimbaOptimizer {
             let mut new_population: Vec<(String, f64)> =
                 Vec::with_capacity(self.config.population_size);
 
-            // Determine mutation strength from strategy
-            let mutation_strength = match &self.mutation_strategy {
-                MutationStrategy::RandomPerturbation { strength } => *strength,
-                MutationStrategy::Crossover { crossover_rate } => *crossover_rate * 0.5,
-                MutationStrategy::LlmGuided { .. } => 0.3,
-                MutationStrategy::Combined { weights, .. } => {
-                    let sum: f64 = weights.iter().sum();
-                    if sum > 0.0 {
-                        0.3 * (weights.len() as f64 / sum).min(1.0)
-                    } else {
-                        0.3
-                    }
-                }
-            };
-
             for (i, parent_instr) in selected.iter().enumerate() {
                 let seed = gen * 1000 + i * 37 + 7;
 
@@ -408,21 +470,18 @@ impl SimbaOptimizer {
                 let should_mutate = (rng_val as f64 / 1000.0) < self.config.mutation_rate;
 
                 let child_instr = if should_mutate {
-                    Self::mutate_instruction(parent_instr, mutation_strength, seed)
+                    let other = &selected[(i + 1 + gen) % selected.len()];
+                    Self::vary(&trials, &self.mutation_strategy, parent_instr, other, seed)?
                 } else {
                     parent_instr.clone()
                 };
 
-                let child_score = Self::evaluate_instruction(
-                    signature,
-                    &child_instr,
-                    examples,
-                    metric,
-                    self.config.mini_batch_size,
-                );
+                let child_score =
+                    Self::evaluate_instruction(&mut trials, signature, &child_instr, metric)?;
 
                 // Simulated annealing acceptance
-                let parent_score = population.get(i).map(|(_, s)| *s).unwrap_or(0.0);
+                let parent_score =
+                    Self::evaluate_instruction(&mut trials, signature, parent_instr, metric)?;
                 let accept = if child_score >= parent_score {
                     true
                 } else if temperature > 1e-10 {
@@ -458,11 +517,16 @@ impl SimbaOptimizer {
         let best_sig = signature.clone().with_instructions(best_instruction);
         let best_prompt = best_sig.compile();
 
-        OptimizationResult {
+        if trials.prompts_tried() == 0 {
+            return Err(AiError::other(
+                "no prompt was tried: the population is empty",
+            ));
+        }
+        Ok(OptimizationResult {
             best_prompt,
             best_score,
-            trials_run: self.config.generations * self.config.population_size,
+            trials_run: trials.prompts_tried(),
             scores_history,
-        }
+        })
     }
 }

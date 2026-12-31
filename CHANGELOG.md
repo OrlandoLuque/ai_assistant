@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v484 (2026-12-31) - V600: los optimizadores de prompts daban su nota sin preguntar a ningun modelo (0.2.567)
+
+`BootstrapFewShot`, `GridSearch`, `Bayesian`, `GEPA`, `MIPROv2` y `Simba` puntuaban cada
+candidato con una simulacion: a varios se les daba por buena la respuesta esperada. El
+«mejor prompt» no habia contestado nada, y `Bayesian` elegia igual que `Random`.
+
+### Que cambia
+
+- Reciben un modelo con `with_model`, una funcion de prompt a respuesta. **Sin modelo,
+  error.** Si el modelo falla, la busqueda se para con su error.
+- La respuesta se lee campo a campo (`Signature::parse_answer`) y la puntua la metrica.
+- Los ejemplos que se ensenan y los que puntuan nunca son los mismos.
+- Un prompt que vuelve a salir no se pregunta dos veces.
+- `Bayesian` elige por lo observado, con un proceso gaussiano.
+- `Simba` parte de la instruccion original, asi que su resultado no es peor que ella en
+  esos ejemplos, y `optimize` pasa a devolver `Result`.
+
+### Lo que NO es
+
+Las instrucciones de `MIPROv2` salen de plantillas, no de un modelo.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v483 (2026-12-31) - V599: la suite de evaluacion decia que todos los modelos costaban cero (0.2.566)
 
 El coste de cada muestra era un cero escrito a mano. Con el salian el «coste total», la

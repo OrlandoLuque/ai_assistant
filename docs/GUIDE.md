@@ -6701,16 +6701,17 @@ let replayed = runner.resume("run-1", 1)?;
 
 ## 93. DSPy-Style Prompt Signatures
 
-**What**: Declarative prompt signatures inspired by DSPy. You declare the input and output fields of a prompt, and the system compiles them into the actual prompt text. `BootstrapFewShot` attaches few-shot demonstrations from a training set within a trial budget; its scoring is simulated and calls no model, so treat `best_score` as a placeholder. `SelfReflector` applies fixed rules (too few examples, no instructions, missing coverage) and can fold some of them back into the signature.
+**What**: Declarative prompt signatures inspired by DSPy. You declare the input and output fields of a prompt, and the system compiles them into the actual prompt text. `BootstrapFewShot` looks for the few-shot demonstrations that help most: it asks your model with each set and scores the answers with your metric, within a trial budget. The first half of the training set is what can be shown and the other half is what scores, so that no answer is written in the prompt that asks for it. An optimizer without a model (`with_model`) is an error. `SelfReflector` applies fixed rules (too few examples, no instructions, missing coverage) and can fold some of them back into the signature.
 
 **Why**: Hand-tuning prompts is tedious and brittle. Signatures separate *what* you want from *how* to ask for it, and optimizers search the space systematically.
 
 ```rust
 use ai_assistant::{
-    BootstrapFewShot, EvaluationBudget, ExactMatch, FieldType, SelfReflector, Signature,
-    SignatureField, TrainingExample,
+    BootstrapFewShot, EvaluationBudget, ExactMatch, FieldType, PromptModel, SelfReflector,
+    Signature, SignatureField, TrainingExample,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // Declare a signature
 let sig = Signature::new("question_answering", "Answer the question from the context")
@@ -6729,7 +6730,12 @@ let inputs = HashMap::from([
 ]);
 let prompt = compiled.build_full_prompt(&inputs);
 
-// Attach few-shot demonstrations from a training set
+// Your model: a prompt in, an answer out. This one always says the same.
+let model: PromptModel =
+    Arc::new(|_prompt| Ok("answer: Aegis Dynamics\nconfidence: 0.9".to_string()));
+
+// Attach few-shot demonstrations from a training set. With a single example it
+// scores, and there is none left to show.
 let training_set = vec![TrainingExample {
     inputs: inputs.clone(),
     expected_outputs: HashMap::from([
@@ -6737,7 +6743,8 @@ let training_set = vec![TrainingExample {
         ("confidence".to_string(), "0.9".to_string()),
     ]),
 }];
-let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch)); // up to 3 demonstrations
+let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch)) // up to 3 demonstrations
+    .with_model(model);
 let mut budget = EvaluationBudget::new(5, 10); // trials, examples per trial
 let optimized = optimizer.optimize(&sig, &training_set, &mut budget)?;
 // optimized.best_prompt, optimized.best_score, optimized.trials_run
@@ -7435,7 +7442,9 @@ match flywheel.run_cycle() {
 
 **What**: Two new multi-objective prompt optimizers building on the existing signature system (Section 93). GEPA (Genetic Pareto Optimizer) uses NSGA-II-inspired evolutionary search with crossover, mutation, and Pareto-front selection to jointly optimize multiple metrics. MIPROv2 runs a three-stage pipeline: bootstrap of demonstrations, instruction proposal, and search. Additionally, prompt assertions let you attach hard constraints (length, required keywords, a required substring, JSON validity, custom predicates) to any signature, and the adapter router reformats prompts per provider.
 
-**What they do not do yet**: neither optimizer calls a model. `optimize` takes the signature, the examples and the metrics, and scores each candidate with a placeholder: if the rendered prompt mentions the output field, the candidate is credited with the expected answer. Every candidate therefore scores the same, and the Pareto front and `best_score` say nothing about prompt quality. MIPROv2's `Bayesian` search strategy runs the same random sampling as `Random`. `FormatAssertion` is a substring test, not a regex, and `JsonSchemaAssertion` checks that the text parses as JSON; there is no schema.
+**What it costs**: both ask your model (`with_model`), and without one they return an error. GEPA asks for each prompt of each generation once per example, up to `population_size * (generations + 1) * max_examples` calls; a prompt that comes up again is not asked again. MIPROv2 asks once per bootstrapped demonstration, and then once per trial and example. If the model fails, the search stops with its error.
+
+**What they do not do**: MIPROv2's instructions come from fixed templates filled in with the signature, not from a model. `FormatAssertion` is a substring test, not a regex, and `JsonSchemaAssertion` checks that the text parses as JSON; there is no schema.
 
 **Why**: Single-metric optimization misses trade-offs (e.g., accuracy vs. conciseness). GEPA explores the Pareto front across multiple objectives simultaneously. MIPROv2 automates the tedious manual cycle of proposing, testing, and refining instructions. Assertions catch regressions before they reach users.
 
@@ -7443,9 +7452,10 @@ match flywheel.run_cycle() {
 use ai_assistant::{
     AssertedSignature, AssertionResult, ContainsAssertion, EvalMetric, EvaluationBudget,
     ExactMatch, F1Score, GEPAConfig, GEPAOptimizer, JsonSchemaAssertion, LengthAssertion,
-    MIPROv2Config, MIPROv2Optimizer, Signature, SignatureField, TrainingExample,
+    MIPROv2Config, MIPROv2Optimizer, PromptModel, Signature, SignatureField, TrainingExample,
 };
 use std::collections::HashMap;
+use std::sync::Arc;
 
 // The signature the optimizers and the assertions work on
 let sig = Signature::new("qa", "Answer questions concisely")
@@ -7458,19 +7468,18 @@ let examples = vec![TrainingExample {
     expected_outputs: HashMap::from([("answer".to_string(), "42".to_string())]),
 }];
 
-// Neither optimizer takes a model. `optimize` works from the signature, the
-// examples and the metrics alone, and scores each candidate with a placeholder
-// inside the crate instead of running it through a model.
+// Your model: a prompt in, an answer out. This one always says the same.
+let model: PromptModel = Arc::new(|_prompt| Ok("42".to_string()));
 
 // --- GEPA: multi-objective genetic optimizer ---
 let config = GEPAConfig::default()
-    .with_population_size(50)
-    .with_generations(20)
+    .with_population_size(8)
+    .with_generations(4)
     .with_mutation_rate(0.1);
-let optimizer = GEPAOptimizer::new(config);
+let optimizer = GEPAOptimizer::new(config).with_model(model.clone());
 let metrics: [&dyn EvalMetric; 2] = [&ExactMatch, &F1Score];
 // GEPA spends one trial on the first evaluation and one per generation
-let mut budget = EvaluationBudget::new(25, 10); // max trials, max examples
+let mut budget = EvaluationBudget::new(5, 10); // max trials, max examples
 let pareto_front = optimizer.optimize(&sig, &examples, &metrics, &mut budget)?;
 println!("{} solutions on the first front", pareto_front.get_front(0).len());
 
@@ -7478,7 +7487,7 @@ println!("{} solutions on the first front", pareto_front.get_front(0).len());
 let mipro_config = MIPROv2Config::default()
     .with_num_instruction_candidates(10)
     .with_num_trials(5);
-let mipro = MIPROv2Optimizer::new(mipro_config);
+let mipro = MIPROv2Optimizer::new(mipro_config).with_model(model);
 let mut budget = EvaluationBudget::new(5, 10);
 let best = mipro.optimize(&sig, &examples, &ExactMatch, &mut budget)?;
 println!("best score {:.2} after {} trials", best.best_score, best.trials_run);
@@ -8473,14 +8482,15 @@ assert_eq!(engine.evaluate(&request), PolicyAction::RequireHumanApproval);
 
 ## 116. Advanced Prompt Optimization v2
 
-**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, adaptive) that control exploration vs. exploitation over generations; it scores each variant with a simulation and calls no model, so today it cannot tell a good instruction from a bad one. `ReasoningTrace` stores reasoning steps you record, or that `TraceExtractor` splits out of a model's text, and `TraceAnalyzer` computes statistics over them. `JudgeMetric` grades an output against a weighted rubric: you supply the function that scores one criterion (typically a model call) and it returns the per-criterion grades, their weighted mean normalised to 0-1, and how much the criteria agree. It does not call a model itself, and per-criterion justifications are not produced (`reasoning` is `None`).
+**What**: Evolutionary prompt optimization inspired by research on automated prompt engineering. `SimbaOptimizer` applies population-based evolutionary search over prompt templates with configurable cooling schedules (linear, exponential, adaptive) that control exploration vs. exploitation over generations; it scores each variant by asking your model (`with_model`; without one it is an error) up to `population_size * (generations + 1)` times `mini_batch_size`, less the variants that come up again. The original instruction is one of the variants, so the result is never worse than it on those examples. `ReasoningTrace` stores reasoning steps you record, or that `TraceExtractor` splits out of a model's text, and `TraceAnalyzer` computes statistics over them. `JudgeMetric` grades an output against a weighted rubric: you supply the function that scores one criterion (typically a model call) and it returns the per-criterion grades, their weighted mean normalised to 0-1, and how much the criteria agree. It does not call a model itself, and per-criterion justifications are not produced (`reasoning` is `None`).
 
 **Why**: Manual prompt engineering does not scale. Evolutionary optimization explores the prompt space systematically, finding high-performing templates that a human might miss. Cooling schedules prevent premature convergence. Reasoning traces make prompt behavior transparent, and LLM-as-Judge provides scalable evaluation without human annotation.
 
 ```rust
 use std::collections::HashMap;
+use std::sync::Arc;
 use ai_assistant::prompt_signature::{
-    SimbaOptimizer, SimbaConfig, CoolingSchedule,
+    SimbaOptimizer, SimbaConfig, CoolingSchedule, PromptModel,
     Signature, SignatureField, TrainingExample, ExactMatch,
     ReasoningTrace, ReasoningStep, TraceAnalyzer,
     JudgeMetric, JudgeConfig, JudgeRubric, JudgeCriterion, PromptJudgeResult,
@@ -8489,14 +8499,16 @@ use ai_assistant::prompt_signature::{
 // --- Evolutionary optimization with SimbaOptimizer ---
 // `SimbaConfig` is #[non_exhaustive]: start from the default and use the setters.
 let config = SimbaConfig::default()
-    .with_population_size(20)
-    .with_generations(50)
+    .with_population_size(6)
+    .with_generations(5)
     .with_mutation_rate(0.15)
     .with_cooling_schedule(CoolingSchedule::Exponential {
         initial_temp: 1.0,
         decay_rate: 0.95,
     });
-let optimizer = SimbaOptimizer::new(config);
+// Your model: a prompt in, an answer out. This one always says the same.
+let model: PromptModel = Arc::new(|_prompt| Ok("positive".to_string()));
+let optimizer = SimbaOptimizer::new(config).with_model(model);
 
 let signature = Signature::new("sentiment", "Classify the sentiment of a review")
     .add_input(SignatureField::new("review", "The review text"))
@@ -8508,8 +8520,7 @@ let examples = vec![TrainingExample {
 }];
 
 // The seed is the signature's own instructions; variants are mutations of it.
-// `optimize` does not call a model: it scores each variant with a simulation.
-let best = optimizer.optimize(&signature, &examples, &ExactMatch);
+let best = optimizer.optimize(&signature, &examples, &ExactMatch)?;
 println!("Best prompt: {} (score: {:.3})", best.best_prompt.system_prompt, best.best_score);
 
 // --- Reasoning traces ---

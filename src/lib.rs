@@ -2737,7 +2737,7 @@ pub use prompt_signature::{
     FieldType, FormatAssertion, FormattedMessage, FormattedPrompt, FunctionCallingAdapter,
     GEPAConfig, GEPAOptimizer, GridSearchOptimizer, ImprovementRule, InstructionProposer,
     JsonSchemaAssertion, LengthAssertion, LmAdapter, MIPROv2Config, MIPROv2Optimizer,
-    OptimizationResult, ParetoFront, ParetoSolution, PromptAssertion, PromptExample,
+    OptimizationResult, ParetoFront, ParetoSolution, PromptAssertion, PromptExample, PromptModel,
     RandomSearchOptimizer, SelfReflector, Signature, SignatureField, TrainingExample,
 };
 

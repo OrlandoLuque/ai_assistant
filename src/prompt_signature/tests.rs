@@ -536,11 +536,38 @@ fn make_training_examples() -> Vec<TrainingExample> {
     ]
 }
 
+/// A model that knows the answers of `make_training_examples` and of the guide's
+/// examples, whatever the prompt says.
+fn knows_the_answers() -> PromptModel {
+    model(|prompt| {
+        let asked = question_of(prompt);
+        let known = make_training_examples()
+            .into_iter()
+            .find(|ex| ex.inputs["question"] == asked)
+            .map(|ex| ex.expected_outputs["answer"].clone());
+        known.unwrap_or_else(|| "I do not know".to_string())
+    })
+}
+
+fn model(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> PromptModel {
+    std::sync::Arc::new(move |prompt| Ok(answer(prompt)))
+}
+
+/// The question a prompt asks: the last one, after those of its examples.
+fn question_of(prompt: &str) -> &str {
+    prompt
+        .rsplit("question: ")
+        .next()
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or("")
+        .trim()
+}
+
 // --- BootstrapFewShot tests ---
 
 #[test]
 fn test_bootstrap_few_shot_basic() {
-    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch));
+    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(5, 10);
@@ -554,7 +581,8 @@ fn test_bootstrap_few_shot_basic() {
 
 #[test]
 fn test_bootstrap_selects_best() {
-    let optimizer = BootstrapFewShot::new(3, Box::new(ContainsAnswer));
+    let optimizer =
+        BootstrapFewShot::new(3, Box::new(ContainsAnswer)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(10, 10);
@@ -578,7 +606,7 @@ fn test_bootstrap_selects_best() {
 
 #[test]
 fn test_bootstrap_empty_examples_error() {
-    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch));
+    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let mut budget = EvaluationBudget::new(5, 10);
 
@@ -588,7 +616,7 @@ fn test_bootstrap_empty_examples_error() {
 
 #[test]
 fn test_bootstrap_single_example() {
-    let optimizer = BootstrapFewShot::new(1, Box::new(ExactMatch));
+    let optimizer = BootstrapFewShot::new(1, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = vec![make_training_examples().remove(0)];
     let mut budget = EvaluationBudget::new(3, 5);
@@ -599,15 +627,17 @@ fn test_bootstrap_single_example() {
 
 #[test]
 fn test_bootstrap_respects_budget() {
-    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch));
+    let optimizer = BootstrapFewShot::new(2, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
-    let examples = make_training_examples();
+    // Six, so three sets to show: more than the budget allows.
+    let mut examples = make_training_examples();
+    examples.extend(make_training_examples());
     let mut budget = EvaluationBudget::new(2, 5);
 
     let result = optimizer
         .optimize(&sig, &examples, &mut budget)
         .expect("bootstrap optimize in respects_budget");
-    assert!(result.trials_run <= 2);
+    assert_eq!(result.trials_run, 2);
     assert_eq!(budget.remaining(), 0);
 }
 
@@ -616,7 +646,8 @@ fn test_bootstrap_respects_budget() {
 #[test]
 fn test_grid_search_basic() {
     let variants = vec!["Be concise.".to_string(), "Think step by step.".to_string()];
-    let optimizer = GridSearchOptimizer::new(variants, Box::new(ExactMatch));
+    let optimizer =
+        GridSearchOptimizer::new(variants, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(5, 10);
@@ -634,7 +665,8 @@ fn test_grid_search_selects_best() {
         "Think step by step and provide a detailed answer.".to_string(),
         "Be precise.".to_string(),
     ];
-    let optimizer = GridSearchOptimizer::new(variants, Box::new(ContainsAnswer));
+    let optimizer = GridSearchOptimizer::new(variants, Box::new(ContainsAnswer))
+        .with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(10, 10);
@@ -655,7 +687,8 @@ fn test_grid_search_selects_best() {
 
 #[test]
 fn test_grid_search_empty_variants_error() {
-    let optimizer = GridSearchOptimizer::new(vec![], Box::new(ExactMatch));
+    let optimizer =
+        GridSearchOptimizer::new(vec![], Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(5, 10);
@@ -672,7 +705,8 @@ fn test_grid_search_respects_budget() {
         "C".to_string(),
         "D".to_string(),
     ];
-    let optimizer = GridSearchOptimizer::new(variants, Box::new(ExactMatch));
+    let optimizer =
+        GridSearchOptimizer::new(variants, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(2, 5);
@@ -684,23 +718,23 @@ fn test_grid_search_respects_budget() {
 }
 
 #[test]
-fn test_grid_search_no_examples() {
+fn grid_search_without_examples_has_nothing_to_score_with() {
     let variants = vec!["A".to_string()];
-    let optimizer = GridSearchOptimizer::new(variants, Box::new(ExactMatch));
+    let optimizer =
+        GridSearchOptimizer::new(variants, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let mut budget = EvaluationBudget::new(5, 10);
 
-    let result = optimizer
-        .optimize(&sig, &[], &mut budget)
-        .expect("grid_search optimize with no examples");
-    assert_eq!(result.trials_run, 1);
+    let error = optimizer.optimize(&sig, &[], &mut budget).unwrap_err();
+    assert!(error.to_string().contains("no example"), "{error}");
 }
 
 // --- RandomSearchOptimizer tests ---
 
 #[test]
 fn test_random_search_basic() {
-    let optimizer = RandomSearchOptimizer::new(5, Box::new(ExactMatch));
+    let optimizer =
+        RandomSearchOptimizer::new(5, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(10, 10);
@@ -714,7 +748,8 @@ fn test_random_search_basic() {
 
 #[test]
 fn test_random_search_respects_budget() {
-    let optimizer = RandomSearchOptimizer::new(100, Box::new(ExactMatch));
+    let optimizer =
+        RandomSearchOptimizer::new(100, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(3, 5);
@@ -743,7 +778,8 @@ fn test_random_search_mutation_with_base() {
 #[test]
 fn test_random_search_with_instructions() {
     let sig = make_qa_signature().with_instructions("Be helpful.");
-    let optimizer = RandomSearchOptimizer::new(3, Box::new(ContainsAnswer));
+    let optimizer =
+        RandomSearchOptimizer::new(3, Box::new(ContainsAnswer)).with_model(knows_the_answers());
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(5, 5);
 
@@ -757,7 +793,8 @@ fn test_random_search_with_instructions() {
 
 #[test]
 fn test_bayesian_optimizer_basic() {
-    let optimizer = BayesianOptimizer::new(5, 1.0, Box::new(ExactMatch));
+    let optimizer =
+        BayesianOptimizer::new(5, 1.0, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(10, 10);
@@ -770,7 +807,8 @@ fn test_bayesian_optimizer_basic() {
 
 #[test]
 fn test_bayesian_optimizer_respects_budget() {
-    let optimizer = BayesianOptimizer::new(100, 1.0, Box::new(ExactMatch));
+    let optimizer =
+        BayesianOptimizer::new(100, 1.0, Box::new(ExactMatch)).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let mut budget = EvaluationBudget::new(3, 5);
@@ -799,7 +837,8 @@ fn test_bayesian_rbf_kernel() {
 
 #[test]
 fn test_bayesian_ucb() {
-    let optimizer = BayesianOptimizer::new(1, 2.0, Box::new(ExactMatch));
+    let optimizer =
+        BayesianOptimizer::new(1, 2.0, Box::new(ExactMatch)).with_model(knows_the_answers());
     let ucb = optimizer.ucb(0.5, 0.3);
     assert!((ucb - 1.1).abs() < 1e-9);
 }
@@ -1128,7 +1167,8 @@ fn test_end_to_end_optimize_and_reflect() {
     let examples = make_training_examples();
 
     // Optimize
-    let optimizer = BootstrapFewShot::new(2, Box::new(ContainsAnswer));
+    let optimizer =
+        BootstrapFewShot::new(2, Box::new(ContainsAnswer)).with_model(knows_the_answers());
     let mut budget = EvaluationBudget::new(5, 5);
     let opt_result = optimizer
         .optimize(&sig, &examples, &mut budget)
@@ -1150,7 +1190,7 @@ fn test_multiple_optimizers_comparison() {
     let examples = make_training_examples();
 
     // Bootstrap
-    let bs = BootstrapFewShot::new(2, Box::new(ContainsAnswer));
+    let bs = BootstrapFewShot::new(2, Box::new(ContainsAnswer)).with_model(knows_the_answers());
     let mut budget1 = EvaluationBudget::new(3, 5);
     let r1 = bs
         .optimize(&sig, &examples, &mut budget1)
@@ -1160,14 +1200,16 @@ fn test_multiple_optimizers_comparison() {
     let gs = GridSearchOptimizer::new(
         vec!["Be precise.".to_string(), "Think carefully.".to_string()],
         Box::new(ContainsAnswer),
-    );
+    )
+    .with_model(knows_the_answers());
     let mut budget2 = EvaluationBudget::new(3, 5);
     let r2 = gs
         .optimize(&sig, &examples, &mut budget2)
         .expect("grid_search in optimizers_comparison");
 
     // Random search
-    let rs = RandomSearchOptimizer::new(3, Box::new(ContainsAnswer));
+    let rs =
+        RandomSearchOptimizer::new(3, Box::new(ContainsAnswer)).with_model(knows_the_answers());
     let mut budget3 = EvaluationBudget::new(3, 5);
     let r3 = rs
         .optimize(&sig, &examples, &mut budget3)
@@ -1435,7 +1477,7 @@ fn test_gepa_population_initialization() {
         population_size: 5,
         ..GEPAConfig::default()
     };
-    let optimizer = GEPAOptimizer::new(config);
+    let optimizer = GEPAOptimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
 
@@ -1474,7 +1516,7 @@ fn test_gepa_tournament_selection() {
         population_size: 2,
         ..GEPAConfig::default()
     };
-    let optimizer = GEPAOptimizer::new(config);
+    let optimizer = GEPAOptimizer::new(config).with_model(knows_the_answers());
     let selected = optimizer.select_parent(&solutions, 0);
     // Should prefer rank 0 over rank 1
     assert_eq!(selected.rank, 0);
@@ -1561,7 +1603,7 @@ fn test_gepa_optimize_basic() {
         elitism_count: 1,
         tournament_size: 2,
     };
-    let optimizer = GEPAOptimizer::new(config);
+    let optimizer = GEPAOptimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric1 = ExactMatch;
@@ -1581,7 +1623,7 @@ fn test_gepa_optimize_basic() {
 
 #[test]
 fn test_gepa_optimize_no_metrics_error() {
-    let optimizer = GEPAOptimizer::new(GEPAConfig::default());
+    let optimizer = GEPAOptimizer::new(GEPAConfig::default()).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metrics: Vec<&dyn EvalMetric> = vec![];
@@ -1592,20 +1634,20 @@ fn test_gepa_optimize_no_metrics_error() {
 }
 
 #[test]
-fn test_gepa_optimize_empty_examples() {
+fn gepa_without_examples_has_nothing_to_score_with() {
     let config = GEPAConfig {
         population_size: 3,
         generations: 1,
         ..GEPAConfig::default()
     };
-    let optimizer = GEPAOptimizer::new(config);
+    let optimizer = GEPAOptimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let metric = ExactMatch;
     let metrics: Vec<&dyn EvalMetric> = vec![&metric];
     let mut budget = EvaluationBudget::new(10, 5);
 
     let result = optimizer.optimize(&sig, &[], &metrics, &mut budget);
-    assert!(result.is_ok());
+    assert!(result.is_err());
 }
 
 // ========================================================================
@@ -1664,16 +1706,28 @@ fn test_instruction_proposer_includes_field_names() {
 }
 
 #[test]
-fn test_miprov2_bootstrap_stage() {
-    let config = MIPROv2Config::default();
-    let optimizer = MIPROv2Optimizer::new(config);
+fn miprov2_shows_the_examples_the_model_gets_right_and_the_labelled_ones() {
+    let config = MIPROv2Config {
+        max_labeled_demos: 0,
+        ..MIPROv2Config::default()
+    };
     let sig = make_qa_signature();
     let examples = make_training_examples();
-    let metric = ContainsAnswer;
-
-    let demos = optimizer.bootstrap_demos(&sig, &examples, &metric);
-    // Should have some demos (bootstrapped + labeled)
-    assert!(!demos.is_empty());
+    let right = examples[0].expected_outputs["answer"].clone();
+    let asked = examples[0].inputs["question"].clone();
+    let only_the_first = model(move |prompt| {
+        if question_of(prompt) == asked {
+            right.clone()
+        } else {
+            "no idea".to_string()
+        }
+    });
+    let trials = Trials::new("test", Some(&only_the_first), &sig, &examples, 10).unwrap();
+    let demos = MIPROv2Optimizer::new(config)
+        .bootstrap_demos(&trials, &sig, &examples, &ExactMatch)
+        .unwrap();
+    assert_eq!(demos.len(), 1);
+    assert_eq!(demos[0].inputs, examples[0].inputs);
 }
 
 #[test]
@@ -1684,7 +1738,7 @@ fn test_miprov2_full_pipeline_random() {
         search_strategy: DiscreteSearchStrategy::Random,
         ..MIPROv2Config::default()
     };
-    let optimizer = MIPROv2Optimizer::new(config);
+    let optimizer = MIPROv2Optimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric = ContainsAnswer;
@@ -1706,7 +1760,7 @@ fn test_miprov2_full_pipeline_exhaustive() {
         max_bootstrapped_demos: 2,
         max_labeled_demos: 2,
     };
-    let optimizer = MIPROv2Optimizer::new(config);
+    let optimizer = MIPROv2Optimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric = ExactMatch;
@@ -1726,7 +1780,7 @@ fn test_miprov2_full_pipeline_bayesian() {
         search_strategy: DiscreteSearchStrategy::Bayesian,
         ..MIPROv2Config::default()
     };
-    let optimizer = MIPROv2Optimizer::new(config);
+    let optimizer = MIPROv2Optimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric = ContainsAnswer;
@@ -1744,7 +1798,7 @@ fn test_miprov2_selects_best() {
         search_strategy: DiscreteSearchStrategy::Random,
         ..MIPROv2Config::default()
     };
-    let optimizer = MIPROv2Optimizer::new(config);
+    let optimizer = MIPROv2Optimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric = ContainsAnswer;
@@ -1774,7 +1828,7 @@ fn test_miprov2_respects_budget() {
         search_strategy: DiscreteSearchStrategy::Random,
         ..MIPROv2Config::default()
     };
-    let optimizer = MIPROv2Optimizer::new(config);
+    let optimizer = MIPROv2Optimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
     let metric = ExactMatch;
@@ -2505,7 +2559,7 @@ fn test_tournament_selector_with_elite_count_zero() {
 #[test]
 fn test_simba_optimizer_new() {
     let config = SimbaConfig::default();
-    let optimizer = SimbaOptimizer::new(config);
+    let optimizer = SimbaOptimizer::new(config).with_model(knows_the_answers());
     assert_eq!(optimizer.config().population_size, 20);
     assert_eq!(optimizer.config().generations, 50);
     match &optimizer.mutation_strategy {
@@ -2523,12 +2577,14 @@ fn test_simba_optimizer_optimize_runs_and_returns_result() {
     config.generations = 3;
     config.mini_batch_size = 2;
 
-    let optimizer = SimbaOptimizer::new(config);
+    let optimizer = SimbaOptimizer::new(config).with_model(knows_the_answers());
 
     let sig = make_qa_signature();
     let examples = make_training_examples();
 
-    let result = optimizer.optimize(&sig, &examples, &ContainsAnswer);
+    let result = optimizer
+        .optimize(&sig, &examples, &ContainsAnswer)
+        .expect("the model answers");
 
     assert!(result.best_score >= 0.0);
     assert!(!result.scores_history.is_empty());
@@ -2546,11 +2602,13 @@ fn test_simba_optimizer_with_exponential_cooling() {
         decay_rate: 0.9,
     };
 
-    let optimizer = SimbaOptimizer::new(config);
+    let optimizer = SimbaOptimizer::new(config).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
 
-    let result = optimizer.optimize(&sig, &examples, &ContainsAnswer);
+    let result = optimizer
+        .optimize(&sig, &examples, &ContainsAnswer)
+        .expect("the model answers");
     assert!(result.best_score >= 0.0);
     assert!(!result.scores_history.is_empty());
 }
@@ -2594,10 +2652,12 @@ fn test_combined_mutation_strategy() {
     config.population_size = 4;
     config.generations = 2;
     config.mini_batch_size = 2;
-    let optimizer = SimbaOptimizer::with_strategy(config, combined);
+    let optimizer = SimbaOptimizer::with_strategy(config, combined).with_model(knows_the_answers());
     let sig = make_qa_signature();
     let examples = make_training_examples();
-    let result = optimizer.optimize(&sig, &examples, &ContainsAnswer);
+    let result = optimizer
+        .optimize(&sig, &examples, &ContainsAnswer)
+        .expect("the model answers");
     assert!(result.best_score >= 0.0);
 }
 
@@ -3497,20 +3557,19 @@ fn the_guides_signature_example_runs() {
             ("confidence".to_string(), "0.9".to_string()),
         ]),
     }];
-    let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch));
+    let optimizer = BootstrapFewShot::new(3, Box::new(ExactMatch)).with_model(model(|_| {
+        "answer: Aegis Dynamics\nconfidence: 0.4".to_string()
+    }));
     let mut budget = EvaluationBudget::new(5, 10);
     let optimized = optimizer
         .optimize(&sig, &training_set, &mut budget)
         .expect("one example is enough");
-    assert_eq!(optimized.trials_run, 5);
-    assert_eq!(optimized.scores_history.len(), 5);
-    assert_eq!(budget.remaining(), 0, "the budget is spent");
-    assert!((0.0..=1.0).contains(&optimized.best_score));
-    assert_eq!(optimized.best_prompt.examples.len(), 1);
-    assert!(optimized
-        .best_prompt
-        .build_full_prompt(&inputs)
-        .contains("answer: Aegis Dynamics"));
+    // One example scores and there is none left to show: one prompt to try.
+    assert_eq!(optimized.trials_run, 1);
+    assert_eq!(budget.remaining(), 4);
+    // The answer is right and the confidence is not: half.
+    assert_eq!(optimized.best_score, 0.5);
+    assert!(optimized.best_prompt.examples.is_empty());
 
     let reflector = SelfReflector::new(5, 0.05);
     let suggestions = reflector.reflect(&sig, &optimized.best_prompt, &training_set);
@@ -3542,7 +3601,7 @@ fn the_guides_prompt_optimization_v2_example_runs() {
             initial_temp: 1.0,
             decay_rate: 0.95,
         });
-    let optimizer = SimbaOptimizer::new(config);
+    let optimizer = SimbaOptimizer::new(config).with_model(model(|_| "positive".to_string()));
 
     let signature = Signature::new("sentiment", "Classify the sentiment of a review")
         .add_input(SignatureField::new("review", "The review text"))
@@ -3556,15 +3615,21 @@ fn the_guides_prompt_optimization_v2_example_runs() {
         expected_outputs: HashMap::from([("sentiment".to_string(), "positive".to_string())]),
     }];
 
-    let best = optimizer.optimize(&signature, &examples, &ExactMatch);
-    assert_eq!(best.trials_run, 15, "generations x population_size");
+    let best = optimizer
+        .optimize(&signature, &examples, &ExactMatch)
+        .expect("the model answers");
+    assert!(
+        (1..=20).contains(&best.trials_run),
+        "population_size x (generations + 1) prompts at most: {}",
+        best.trials_run
+    );
     assert_eq!(
         best.scores_history.len(),
         4,
         "the initial best plus one per generation"
     );
     assert!(best.scores_history.windows(2).all(|w| w[1] >= w[0]));
-    assert!((0.0..=1.0).contains(&best.best_score));
+    assert_eq!(best.best_score, 1.0);
     assert!(best
         .best_prompt
         .system_prompt
@@ -3665,4 +3730,316 @@ fn the_guides_prompt_optimization_v2_example_runs() {
         Box::new(|_: &str, _: &str, _: &JudgeCriterion| -> f64 { 1.0 }),
     )
     .is_err());
+}
+
+// ========================================================================
+// The prompts are tried with a model
+// ========================================================================
+
+#[test]
+fn an_optimizer_without_a_model_is_an_error_and_not_a_simulation() {
+    let sig = make_qa_signature();
+    let examples = make_training_examples();
+    let budget = || EvaluationBudget::new(5, 5);
+    let metric = || Box::new(ExactMatch);
+    let errors = [
+        BootstrapFewShot::new(2, metric())
+            .optimize(&sig, &examples, &mut budget())
+            .unwrap_err(),
+        GridSearchOptimizer::new(vec!["Be brief.".to_string()], metric())
+            .optimize(&sig, &examples, &mut budget())
+            .unwrap_err(),
+        RandomSearchOptimizer::new(2, metric())
+            .optimize(&sig, &examples, &mut budget())
+            .unwrap_err(),
+        BayesianOptimizer::new(2, 1.0, metric())
+            .optimize(&sig, &examples, &mut budget())
+            .unwrap_err(),
+        GEPAOptimizer::new(GEPAConfig::default())
+            .optimize(&sig, &examples, &[&ExactMatch], &mut budget())
+            .map(|_| ())
+            .unwrap_err(),
+        MIPROv2Optimizer::new(MIPROv2Config::default())
+            .optimize(&sig, &examples, &ExactMatch, &mut budget())
+            .unwrap_err(),
+        SimbaOptimizer::new(SimbaConfig::default())
+            .optimize(&sig, &examples, &ExactMatch)
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert!(error.to_string().contains("with_model"), "{error}");
+    }
+}
+
+/// Right only when the prompt carries `needle`, and it writes down what it is asked.
+fn right_if_told(
+    needle: &'static str,
+) -> (PromptModel, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, knows) = (asked.clone(), knows_the_answers());
+    let model: PromptModel = std::sync::Arc::new(move |prompt| {
+        log.lock().unwrap().push(prompt.to_string());
+        if prompt.contains(needle) {
+            knows(prompt)
+        } else {
+            Ok("no idea".to_string())
+        }
+    });
+    (model, asked)
+}
+
+#[test]
+fn the_instruction_that_helps_the_model_wins_and_the_others_score_zero() {
+    let (model, asked) = right_if_told("step by step");
+    let variants = ["Be brief.", "Think step by step.", "Be precise."].map(String::from);
+    let result = GridSearchOptimizer::new(variants.to_vec(), Box::new(ExactMatch))
+        .with_model(model)
+        .optimize(
+            &make_qa_signature(),
+            &make_training_examples(),
+            &mut EvaluationBudget::new(10, 10),
+        )
+        .unwrap();
+    assert_eq!(result.scores_history, [0.0, 1.0, 0.0]);
+    assert_eq!(result.best_score, 1.0);
+    assert!(result.best_prompt.system_prompt.contains("step by step"));
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        3 * make_training_examples().len()
+    );
+}
+
+#[test]
+fn bayesian_tries_each_instruction_once_and_finds_the_good_one() {
+    let (model, asked) = right_if_told("Consider edge cases");
+    let result = BayesianOptimizer::new(50, 1.0, Box::new(ExactMatch))
+        .with_model(model)
+        .optimize(
+            &make_qa_signature(),
+            &make_training_examples(),
+            &mut EvaluationBudget::new(50, 1),
+        )
+        .unwrap();
+    assert_eq!(result.trials_run, 10, "there are ten instructions");
+    assert_eq!(result.best_score, 1.0);
+    assert_eq!(asked.lock().unwrap().len(), 10);
+}
+
+#[test]
+fn an_example_that_is_shown_is_never_the_one_that_scores() {
+    let sig = make_qa_signature();
+    let examples = make_training_examples();
+    let (model, asked) = right_if_told("");
+    BootstrapFewShot::new(3, Box::new(ExactMatch))
+        .with_model(model.clone())
+        .optimize(&sig, &examples, &mut EvaluationBudget::new(9, 9))
+        .unwrap();
+    MIPROv2Optimizer::new(MIPROv2Config::default())
+        .with_model(model.clone())
+        .optimize(
+            &sig,
+            &examples,
+            &ExactMatch,
+            &mut EvaluationBudget::new(9, 9),
+        )
+        .unwrap();
+    GEPAOptimizer::new(GEPAConfig::default())
+        .with_model(model)
+        .optimize(
+            &sig,
+            &examples,
+            &[&ExactMatch],
+            &mut EvaluationBudget::new(4, 9),
+        )
+        .unwrap();
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().any(|p| p.contains("--- Examples ---")));
+    for prompt in asked.iter() {
+        assert_eq!(
+            prompt.matches(question_of(prompt)).count(),
+            1,
+            "the question is also in the examples: {prompt}"
+        );
+    }
+}
+
+#[test]
+fn a_model_that_fails_stops_the_search_with_its_error() {
+    let broken: PromptModel = std::sync::Arc::new(|_| Err("connection refused".to_string()));
+    let error = RandomSearchOptimizer::new(3, Box::new(ExactMatch))
+        .with_model(broken)
+        .optimize(
+            &make_qa_signature(),
+            &make_training_examples(),
+            &mut EvaluationBudget::new(5, 5),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("connection refused"), "{error}");
+}
+
+#[test]
+fn a_budget_of_zero_is_an_error_and_not_a_best_score() {
+    let result = GridSearchOptimizer::new(vec!["Be brief.".to_string()], Box::new(ExactMatch))
+        .with_model(knows_the_answers())
+        .optimize(
+            &make_qa_signature(),
+            &make_training_examples(),
+            &mut EvaluationBudget::new(0, 5),
+        );
+    assert!(result.is_err());
+}
+
+#[test]
+fn gepa_scores_each_prompt_with_the_model_and_asks_for_each_once() {
+    let (model, asked) = right_if_told("--- Examples ---");
+    let config = GEPAConfig {
+        population_size: 6,
+        generations: 3,
+        ..GEPAConfig::default()
+    };
+    let front = GEPAOptimizer::new(config)
+        .with_model(model)
+        .optimize(
+            &make_qa_signature(),
+            &make_training_examples(),
+            &[&ExactMatch, &F1Score],
+            &mut EvaluationBudget::new(9, 9),
+        )
+        .unwrap();
+    for solution in &front.solutions {
+        let shows = !solution.compiled.examples.is_empty();
+        assert_eq!(solution.scores[0], if shows { 1.0 } else { 0.0 });
+    }
+    let asked = asked.lock().unwrap();
+    let mut different = asked.clone();
+    different.sort();
+    different.dedup();
+    assert_eq!(asked.len(), different.len(), "a prompt was paid for twice");
+}
+
+#[test]
+fn miprov2_bayesian_follows_the_scores_and_random_does_not() {
+    let search = |strategy, needle| {
+        let (model, _) = right_if_told(needle);
+        let mut examples = make_training_examples();
+        examples.extend(make_training_examples());
+        examples.extend(make_training_examples());
+        let config = MIPROv2Config {
+            num_trials: 8,
+            num_instruction_candidates: 4,
+            search_strategy: strategy,
+            ..MIPROv2Config::default()
+        };
+        MIPROv2Optimizer::new(config)
+            .with_model(model)
+            .optimize(
+                &make_qa_signature(),
+                &examples,
+                &ExactMatch,
+                &mut EvaluationBudget::new(50, 1),
+            )
+            .unwrap()
+            .scores_history
+    };
+    let total = |scores: Vec<f64>| scores.iter().sum::<f64>();
+    let needle = "You are an expert";
+    let guided = total(search(DiscreteSearchStrategy::Bayesian, needle));
+    let random = total(search(DiscreteSearchStrategy::Random, needle));
+    assert!(
+        guided > random,
+        "it spends more trials where the scores are good: {guided} against {random}"
+    );
+}
+
+#[test]
+fn simba_starts_from_the_original_and_its_best_score_is_that_of_its_best_prompt() {
+    let sig = make_qa_signature().with_instructions("Think step by step before you answer.");
+    let (model, asked) = right_if_told("Think step by step before you answer.");
+    let config = SimbaConfig::default()
+        .with_population_size(6)
+        .with_generations(4)
+        .with_mutation_rate(1.0);
+    let result = SimbaOptimizer::new(config)
+        .with_model(model)
+        .optimize(&sig, &make_training_examples(), &ExactMatch)
+        .unwrap();
+    assert_eq!(result.best_score, 1.0);
+    assert!(result
+        .best_prompt
+        .system_prompt
+        .contains("Think step by step before you answer."));
+    let asked = asked.lock().unwrap();
+    assert_eq!(
+        asked.len(),
+        result.trials_run * make_training_examples().len(),
+        "each prompt once per example"
+    );
+}
+
+#[test]
+fn simba_guided_by_a_model_asks_it_for_the_rewrite() {
+    let knows = knows_the_answers();
+    let model: PromptModel = std::sync::Arc::new(move |prompt| {
+        if let Some(instruction) = prompt.strip_prefix("Improve: ") {
+            Ok(format!("{instruction} Magic."))
+        } else if prompt.contains("Magic.") {
+            knows(prompt)
+        } else {
+            Ok("no idea".to_string())
+        }
+    });
+    let config = SimbaConfig::default()
+        .with_population_size(3)
+        .with_generations(2)
+        .with_mutation_rate(1.0);
+    let strategy = MutationStrategy::LlmGuided {
+        prompt_template: "Improve: {instruction}".to_string(),
+    };
+    let result = SimbaOptimizer::with_strategy(config, strategy)
+        .with_model(model)
+        .optimize(&make_qa_signature(), &make_training_examples(), &ExactMatch)
+        .unwrap();
+    assert_eq!(result.scores_history[0], 0.0, "no original has the word");
+    assert_eq!(result.best_score, 1.0);
+}
+
+#[test]
+fn simba_refuses_strategies_without_a_weight_each() {
+    let strategy = MutationStrategy::Combined {
+        strategies: vec![MutationStrategy::RandomPerturbation { strength: 0.3 }],
+        weights: vec![],
+    };
+    let config = SimbaConfig::default()
+        .with_population_size(3)
+        .with_generations(1)
+        .with_mutation_rate(1.0);
+    let error = SimbaOptimizer::with_strategy(config, strategy)
+        .with_model(knows_the_answers())
+        .optimize(&make_qa_signature(), &make_training_examples(), &ExactMatch)
+        .unwrap_err();
+    assert!(error.to_string().contains("weight"), "{error}");
+}
+
+#[test]
+fn an_answer_is_read_field_by_field() {
+    let one = Signature::new("qa", "Answer").add_output(SignatureField::new("answer", "a"));
+    assert_eq!(one.parse_answer(" Paris \n")["answer"], "Paris");
+    assert_eq!(one.parse_answer("Answer: Paris")["answer"], "Paris");
+    assert_eq!(one.parse_answer("**Answer:** Paris")["answer"], "Paris");
+    let two = one.add_output(SignatureField::new("why", "w").with_prefix("Reason"));
+    let read = two.parse_answer("answer: Paris\nReason: it is\nthe capital");
+    assert_eq!(read["answer"], "Paris");
+    assert_eq!(read["why"], "it is\nthe capital");
+    // Two fields and no label: nobody knows which one it is.
+    assert!(two.parse_answer("Paris").is_empty());
+}
+
+#[test]
+fn a_proposed_instruction_can_quote_an_input_with_accents() {
+    let demo = PromptExample {
+        inputs: HashMap::from([("question".to_string(), "ñ".repeat(40))]),
+        outputs: HashMap::new(),
+    };
+    let proposed = InstructionProposer::propose(&make_qa_signature(), &[demo], 1);
+    assert!(proposed[0].contains(&"ñ".repeat(30)), "{}", proposed[0]);
 }

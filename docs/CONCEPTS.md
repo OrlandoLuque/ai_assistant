@@ -2702,7 +2702,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `eval`
 
-**In this crate**: the algorithm is there and the evaluation is not: no model is called, and every candidate is credited with the expected answer. The frontier it returns says nothing yet about the quality of a prompt.
+**In this crate**: each candidate is scored by asking the model you give it, and without one it is an error. Metrics score answers, so latency is not one of the objectives. Mutation and crossover work on words and examples, not on meaning.
 
 ---
 
@@ -2714,7 +2714,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `eval`
 
-**In this crate**: no model proposes instructions or runs the prompt: candidates are scored with a placeholder, and the `Bayesian` strategy samples at random like `Random`.
+**In this crate**: your model runs the bootstrap and the search, and without one it is an error. The instructions come from fixed templates, not from a model. The `Bayesian` strategy starts with two combinations picked like `Random` and goes on with the one that looks best by what the others scored; it relates numbers of demonstrations within one instruction, not instructions with each other.
 
 ---
 
@@ -2949,6 +2949,8 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 **The fundamental idea**: SIMBA (Simulated Annealing + Multi-Armed Bandit Adaptation) is a prompt optimization algorithm that combines simulated annealing's ability to escape local optima with multi-armed bandit exploration strategies. Starting from an initial prompt, SIMBA generates mutations (instruction rewording, example substitution, format changes) and evaluates them against a scoring function. A temperature parameter controls exploration: high temperature early on accepts worse-performing mutations to explore broadly, while decreasing temperature later focuses on refining the best-found prompts. Compared to GEPA's genetic approach, SIMBA converges faster on problems with smooth fitness landscapes due to its single-solution trajectory with adaptive step sizes.
 
 **Feature flag**: `analytics`
+
+**In this crate**: variants are scored by asking the model you give it, and without one it is an error. It keeps a population, not a single trajectory, and there is no bandit: parents are picked by tournament. Mutations reword the instruction (words at random, a crossover of two, or a rewrite your model makes); examples and format are not touched.
 
 ---
 

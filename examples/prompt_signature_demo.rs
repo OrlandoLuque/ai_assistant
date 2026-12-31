@@ -6,10 +6,13 @@
 //! and the bootstrap few-shot optimizer.
 
 use ai_assistant::{
-    BootstrapFewShot, CompiledPrompt, ExactMatch, FieldType, Signature, SignatureField,
+    BootstrapFewShot, CompiledPrompt, EvaluationBudget, ExactMatch, FieldType, PromptModel,
+    Signature, SignatureField, TrainingExample,
 };
+use std::collections::HashMap;
+use std::sync::Arc;
 
-fn main() {
+fn main() -> Result<(), ai_assistant::AiError> {
     println!("=== Prompt Signature Demo ===\n");
 
     // 1. Define a signature for sentiment classification
@@ -60,10 +63,38 @@ fn main() {
     println!("\nRendered prompt:");
     println!("{}", &rendered[..rendered.len().min(300)]);
 
-    // 4. Create a BootstrapFewShot optimizer
-    let _optimizer = BootstrapFewShot::new(10, Box::new(ExactMatch));
-    println!("\nBootstrapFewShot optimizer created (max_examples=10)");
-    println!("Metric: ExactMatch");
+    // 4. Look for the examples that help the model. This model is a rule, so
+    // that the demo runs anywhere: put a call to yours in its place.
+    let model: PromptModel = Arc::new(|prompt| {
+        let asked = prompt.rsplit("text: ").next().unwrap_or("");
+        let sentiment = if asked.contains("love") {
+            "positive"
+        } else {
+            "negative"
+        };
+        Ok(format!("sentiment: {sentiment}\nconfidence: 0.9"))
+    });
+    let example = |text: &str, sentiment: &str| TrainingExample {
+        inputs: HashMap::from([("text".to_string(), text.to_string())]),
+        expected_outputs: HashMap::from([("sentiment".to_string(), sentiment.to_string())]),
+    };
+    let examples = [
+        example("I love it", "positive"),
+        example("It broke on the first day", "negative"),
+        example("My sister would love this", "positive"),
+        example("It arrived on Tuesday", "neutral"),
+    ];
+    let mut budget = EvaluationBudget::new(5, 10);
+    let best = BootstrapFewShot::new(2, Box::new(ExactMatch))
+        .with_model(model)
+        .optimize(&sig, &examples, &mut budget)?;
+    println!(
+        "\nBootstrapFewShot: best score {:.2} after {} trials, showing {} examples",
+        best.best_score,
+        best.trials_run,
+        best.best_prompt.examples.len()
+    );
 
     println!("\n=== Done ===");
+    Ok(())
 }
