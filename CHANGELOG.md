@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v560 (2026-12-31) - V676: las fichas de conceptos contaban cosas que el codigo no hace (0.2.643)
+
+Leidas una a una contra el codigo.
+
+### Que cambia
+
+- Cada ficha dice lo que hace la biblioteca, y las que hacen menos de lo que dice su nombre lo dicen.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v559 (2026-12-31) - V675: los ejemplos de README y de las demas guias no los compilaba nadie (0.2.642)
 
 La puerta miraba solo `GUIDE.md`.
