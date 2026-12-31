@@ -44,11 +44,12 @@ pub struct ChunkingConfig {
     pub min_tokens: usize,
     /// Maximum chunk size
     pub max_tokens: usize,
-    /// Overlap between chunks (in tokens)
+    /// Overlap between chunks (in tokens), of the `FixedSize` strategy
     pub overlap_tokens: usize,
-    /// Preserve markdown structure
+    /// Whether `Adaptive` divides a document that has markdown headings by them
     pub preserve_markdown: bool,
-    /// Preserve code blocks
+    /// Never divide a block between two lines of three backticks, even if its chunk
+    /// is larger than `max_tokens`
     pub preserve_code_blocks: bool,
 }
 
@@ -174,55 +175,128 @@ impl SmartChunker {
         }
     }
 
+    /// The chunk that goes from `start` to `end`, if there is something in it.
+    fn push(
+        chunks: &mut Vec<SmartChunk>,
+        document: &str,
+        (start, end): (usize, usize),
+        section: Option<String>,
+    ) {
+        let content = document[start..end].trim();
+        if content.is_empty() {
+            return;
+        }
+        let mut fences = content
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("```"));
+        let fence = fences.next();
+        let language = fence.map(str::trim).filter(|l| !l.is_empty());
+        chunks.push(SmartChunk {
+            content: content.to_string(),
+            tokens: Self::estimate_tokens(content),
+            start_offset: start,
+            end_offset: end,
+            index: chunks.len(),
+            section,
+            is_code: fence.is_some(),
+            language: language.map(str::to_string),
+        });
+    }
+
+    /// Where the code blocks that cannot be divided start and end.
+    fn whole_blocks(&self, document: &str) -> Vec<(usize, usize)> {
+        let mut blocks = Vec::new();
+        if !self.config.preserve_code_blocks {
+            return blocks;
+        }
+        let mut open = None;
+        let mut offset = 0;
+        for line in document.split_inclusive('\n') {
+            let next = offset + line.len();
+            if line.trim_start().starts_with("```") {
+                match open.take() {
+                    Some(start) => blocks.push((start, next)),
+                    None => open = Some(offset),
+                }
+            }
+            offset = next;
+        }
+        // One that nobody closes goes to the end
+        blocks.extend(open.map(|start| (start, document.len())));
+        blocks
+    }
+
+    /// The pieces of a document that end at each of `cuts`, without the cuts that
+    /// divide a code block.
+    fn units(&self, document: &str, cuts: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
+        let blocks = self.whole_blocks(document);
+        let mut units = Vec::new();
+        let mut start = 0;
+        for cut in cuts.chain([document.len()]) {
+            let inside = blocks.iter().any(|(from, to)| *from < cut && cut < *to);
+            if cut > start && !inside {
+                units.push((start, cut));
+                start = cut;
+            }
+        }
+        units
+    }
+
+    /// The end of each sentence: a sign that has a space after it.
+    fn sentence_ends(document: &str) -> impl Iterator<Item = usize> + '_ {
+        let mut chars = document.char_indices().peekable();
+        std::iter::from_fn(move || loop {
+            let (at, c) = chars.next()?;
+            let ends = chars.peek().map_or(true, |(_, next)| next.is_whitespace());
+            if matches!(c, '.' | '!' | '?') && ends {
+                return Some(at + c.len_utf8());
+            }
+        })
+    }
+
+    /// The end of each paragraph, with its empty line.
+    fn paragraph_ends(document: &str) -> impl Iterator<Item = usize> + '_ {
+        let mut offset = 0;
+        document.split_inclusive('\n').filter_map(move |line| {
+            offset += line.len();
+            line.trim().is_empty().then_some(offset)
+        })
+    }
+
     /// Fixed size chunking
     fn chunk_fixed_size(&self, document: &str) -> Vec<SmartChunk> {
-        let target_chars = self.config.target_tokens * 4;
-        let overlap_chars = self.config.overlap_tokens * 4;
-
+        let target = self.config.target_tokens.max(1) * 4;
+        let overlap = self.config.overlap_tokens * 4;
+        let blocks = self.whole_blocks(document);
         let mut chunks = Vec::new();
         let mut start = 0;
-        let mut index = 0;
 
         while start < document.len() {
-            // `start`/`end` are byte budgets (token-count * 4) that can land
-            // inside a multi-byte UTF-8 char; snap to char boundaries before
-            // slicing to avoid panics on accented / CJK documents. `start_b` is
-            // the boundary-safe cursor; `start` stays the mutable loop cursor.
-            let start_b = crate::text_util::floor_char_boundary(document, start);
-            let end = crate::text_util::floor_char_boundary(
+            // A number of bytes can fall inside a character
+            let mut end = crate::text_util::floor_char_boundary(
                 document,
-                (start_b + target_chars).min(document.len()),
+                start.saturating_add(target).min(document.len()),
             );
-
-            // Try to break at word boundary
-            let actual_end = if end < document.len() {
-                document[start_b..end]
-                    .rfind(char::is_whitespace)
-                    .map(|p| start_b + p)
-                    .unwrap_or(end)
-            } else {
-                end
-            };
-
-            let content = document[start_b..actual_end].trim().to_string();
-            if !content.is_empty() {
-                chunks.push(SmartChunk {
-                    content: content.clone(),
-                    tokens: Self::estimate_tokens(&content),
-                    start_offset: start_b,
-                    end_offset: actual_end,
-                    index,
-                    section: None,
-                    is_code: false,
-                    language: None,
-                });
-                index += 1;
+            if end < document.len() {
+                let space = document[start..end].rfind(char::is_whitespace);
+                end = space.filter(|p| *p > 0).map_or(end, |p| start + p);
+            }
+            if end <= start {
+                let first = document[start..].chars().next();
+                end = start + first.map_or(1, char::len_utf8);
+            }
+            if let Some((from, to)) = blocks.iter().find(|(from, to)| *from < end && end < *to) {
+                end = if *from > start { *from } else { *to };
+            }
+            Self::push(&mut chunks, document, (start, end), None);
+            if end >= document.len() {
+                break;
             }
 
-            start = actual_end.saturating_sub(overlap_chars);
-            if start >= actual_end {
-                start = actual_end;
-            }
+            // It always goes on: the overlap is never the whole chunk
+            let back = crate::text_util::floor_char_boundary(document, end.saturating_sub(overlap));
+            let inside = blocks.iter().any(|(from, to)| *from < back && back < *to);
+            start = if back > start && !inside { back } else { end };
         }
 
         chunks
@@ -230,246 +304,74 @@ impl SmartChunker {
 
     /// Chunk by sentences
     fn chunk_by_sentences(&self, document: &str) -> Vec<SmartChunk> {
-        let sentences: Vec<&str> = document
-            .split(|c| c == '.' || c == '!' || c == '?')
-            .filter(|s| !s.trim().is_empty())
-            .collect();
+        let units = self.units(document, Self::sentence_ends(document));
+        self.pack(document, units)
+    }
 
+    /// Put as many units in each chunk as `target_tokens` lets, not `max_tokens`:
+    /// that one is the limit of a unit that cannot be divided.
+    fn pack(&self, document: &str, units: Vec<(usize, usize)>) -> Vec<SmartChunk> {
         let mut chunks = Vec::new();
-        let mut current = String::new();
-        let mut current_start = 0;
-        let mut index = 0;
-
-        for sentence in sentences {
-            let trimmed = sentence.trim();
-            let sentence_tokens = Self::estimate_tokens(trimmed);
-
-            // Pack toward target_tokens (the desired chunk size), mirroring
-            // chunk_fixed_size. max_tokens is the hard cap for single units
-            // that cannot be subdivided, not the packing bound — packing to
-            // max produced chunks ~2.5x larger than the caller asked for.
-            if Self::estimate_tokens(&current) + sentence_tokens > self.config.target_tokens
-                && !current.is_empty()
-            {
-                // Save current chunk
-                let content = current.trim().to_string();
-                chunks.push(SmartChunk {
-                    content: content.clone(),
-                    tokens: Self::estimate_tokens(&content),
-                    start_offset: current_start,
-                    end_offset: current_start + current.len(),
-                    index,
-                    section: None,
-                    is_code: false,
-                    language: None,
-                });
-                index += 1;
-                current_start += current.len();
-                current.clear();
+        let mut start = units.first().map_or(0, |unit| unit.0);
+        let mut last = start;
+        for (from, to) in units {
+            let tokens = Self::estimate_tokens(document[start..to].trim());
+            if tokens > self.config.target_tokens && from > start {
+                Self::push(&mut chunks, document, (start, from), None);
+                start = from;
             }
-
-            current.push_str(trimmed);
-            current.push_str(". ");
+            last = to;
         }
-
-        // Add remaining content
-        if !current.trim().is_empty() {
-            let content = current.trim().to_string();
-            chunks.push(SmartChunk {
-                content: content.clone(),
-                tokens: Self::estimate_tokens(&content),
-                start_offset: current_start,
-                end_offset: document.len(),
-                index,
-                section: None,
-                is_code: false,
-                language: None,
-            });
-        }
-
+        Self::push(&mut chunks, document, (start, last), None);
         chunks
     }
 
     /// Chunk by paragraphs
     fn chunk_by_paragraphs(&self, document: &str) -> Vec<SmartChunk> {
-        let paragraphs: Vec<&str> = document
-            .split("\n\n")
-            .filter(|p| !p.trim().is_empty())
-            .collect();
-
-        let mut chunks = Vec::new();
-        let mut current = String::new();
-        let mut current_start = 0;
-        let mut index = 0;
-
-        for para in paragraphs {
-            let para_tokens = Self::estimate_tokens(para);
-
-            // If paragraph alone is too large, split it
-            if para_tokens > self.config.max_tokens {
-                // Save current first
-                if !current.trim().is_empty() {
-                    let content = current.trim().to_string();
-                    chunks.push(SmartChunk {
-                        content: content.clone(),
-                        tokens: Self::estimate_tokens(&content),
-                        start_offset: current_start,
-                        end_offset: current_start + current.len(),
-                        index,
-                        section: None,
-                        is_code: false,
-                        language: None,
-                    });
-                    index += 1;
-                    current_start += current.len();
-                    current.clear();
-                }
-
-                // Split large paragraph
-                let sub_chunks = self.chunk_by_sentences(para);
-                for sub in sub_chunks {
-                    chunks.push(SmartChunk {
-                        index,
-                        start_offset: current_start + sub.start_offset,
-                        end_offset: current_start + sub.end_offset,
-                        ..sub
-                    });
-                    index += 1;
-                }
+        let sentences = self.units(document, Self::sentence_ends(document));
+        let mut units = Vec::new();
+        for (from, to) in self.units(document, Self::paragraph_ends(document)) {
+            let tokens = Self::estimate_tokens(document[from..to].trim());
+            if tokens <= self.config.max_tokens {
+                units.push((from, to));
                 continue;
             }
-
-            // Pack toward target_tokens (see chunk_by_sentences).
-            if Self::estimate_tokens(&current) + para_tokens > self.config.target_tokens
-                && !current.is_empty()
-            {
-                let content = current.trim().to_string();
-                chunks.push(SmartChunk {
-                    content: content.clone(),
-                    tokens: Self::estimate_tokens(&content),
-                    start_offset: current_start,
-                    end_offset: current_start + current.len(),
-                    index,
-                    section: None,
-                    is_code: false,
-                    language: None,
-                });
-                index += 1;
-                current_start += current.len();
-                current.clear();
-            }
-
-            current.push_str(para);
-            current.push_str("\n\n");
+            // One that is too large goes by sentences
+            let inside = sentences.iter().filter(|(a, b)| *b > from && *a < to);
+            units.extend(inside.map(|(a, b)| ((*a).max(from), (*b).min(to))));
         }
-
-        if !current.trim().is_empty() {
-            let content = current.trim().to_string();
-            chunks.push(SmartChunk {
-                content: content.clone(),
-                tokens: Self::estimate_tokens(&content),
-                start_offset: current_start,
-                end_offset: document.len(),
-                index,
-                section: None,
-                is_code: false,
-                language: None,
-            });
-        }
-
-        chunks
+        self.pack(document, units)
     }
 
     /// Chunk by markdown sections
     fn chunk_by_markdown(&self, document: &str) -> Vec<SmartChunk> {
         let mut chunks = Vec::new();
-        let mut current = String::new();
-        let mut current_section: Option<String> = None;
-        let mut current_start = 0;
-        let mut index = 0;
-        let mut in_code_block = false;
-        let mut code_language: Option<String> = None;
+        let mut section: Option<String> = None;
+        let mut start = 0;
+        let mut offset = 0;
+        let mut in_code = false;
 
-        for line in document.lines() {
-            // Track code blocks
-            if line.starts_with("```") {
-                if !in_code_block {
-                    in_code_block = true;
-                    code_language = line.strip_prefix("```").map(|s| s.trim().to_string());
-                } else {
-                    in_code_block = false;
+        for line in document.split_inclusive('\n') {
+            let next = offset + line.len();
+            if line.trim_start().starts_with("```") {
+                in_code = !in_code;
+            } else if !in_code && line.starts_with('#') {
+                let before = document[start..offset].trim();
+                if !before.is_empty() && Self::estimate_tokens(before) >= self.config.min_tokens {
+                    Self::push(&mut chunks, document, (start, offset), section.clone());
+                    start = offset;
                 }
-                current.push_str(line);
-                current.push('\n');
-                continue;
+                section = Some(line.trim_start_matches('#').trim().to_string());
             }
+            offset = next;
 
-            // Check for headers (only outside code blocks)
-            if !in_code_block && line.starts_with('#') {
-                // Save previous section
-                if !current.trim().is_empty()
-                    && Self::estimate_tokens(&current) >= self.config.min_tokens
-                {
-                    let content = current.trim().to_string();
-                    let is_code = content.contains("```");
-                    chunks.push(SmartChunk {
-                        content: content.clone(),
-                        tokens: Self::estimate_tokens(&content),
-                        start_offset: current_start,
-                        end_offset: current_start + current.len(),
-                        index,
-                        section: current_section.clone(),
-                        is_code,
-                        language: if is_code { code_language.clone() } else { None },
-                    });
-                    index += 1;
-                    current_start += current.len();
-                    current.clear();
-                }
-
-                // Extract section name
-                current_section = Some(line.trim_start_matches('#').trim().to_string());
-            }
-
-            current.push_str(line);
-            current.push('\n');
-
-            // Check if current chunk is getting too large
-            if Self::estimate_tokens(&current) > self.config.max_tokens && !in_code_block {
-                let content = current.trim().to_string();
-                let is_code = content.contains("```");
-                chunks.push(SmartChunk {
-                    content: content.clone(),
-                    tokens: Self::estimate_tokens(&content),
-                    start_offset: current_start,
-                    end_offset: current_start + current.len(),
-                    index,
-                    section: current_section.clone(),
-                    is_code,
-                    language: if is_code { code_language.clone() } else { None },
-                });
-                index += 1;
-                current_start += current.len();
-                current.clear();
+            let too_large = Self::estimate_tokens(&document[start..next]) > self.config.max_tokens;
+            if too_large && !(in_code && self.config.preserve_code_blocks) {
+                Self::push(&mut chunks, document, (start, next), section.clone());
+                start = next;
             }
         }
-
-        // Add remaining content
-        if !current.trim().is_empty() {
-            let content = current.trim().to_string();
-            let is_code = content.contains("```");
-            chunks.push(SmartChunk {
-                content: content.clone(),
-                tokens: Self::estimate_tokens(&content),
-                start_offset: current_start,
-                end_offset: document.len(),
-                index,
-                section: current_section,
-                is_code,
-                language: if is_code { code_language } else { None },
-            });
-        }
-
+        Self::push(&mut chunks, document, (start, document.len()), section);
         chunks
     }
 
@@ -492,186 +394,60 @@ impl SmartChunker {
     /// 3. Compute cosine similarity between consecutive sentences
     /// 4. Split where similarity drops below threshold (0.5)
     fn chunk_semantic_embedding(&self, document: &str, embed_fn: &EmbeddingFn) -> Vec<SmartChunk> {
-        let sentences = Self::split_sentences(document);
-        if sentences.is_empty() {
-            return Vec::new();
-        }
-        if sentences.len() == 1 {
-            return vec![SmartChunk {
-                content: sentences[0].to_string(),
-                tokens: Self::estimate_tokens(sentences[0]),
-                start_offset: 0,
-                end_offset: document.len(),
-                index: 0,
-                section: None,
-                is_code: false,
-                language: None,
-            }];
-        }
-
-        // Embed all sentences
-        let embeddings: Vec<Vec<f32>> = sentences.iter().map(|s| embed_fn(s)).collect();
-
-        // Compute consecutive cosine similarities
-        let mut similarities = Vec::new();
-        for i in 0..embeddings.len() - 1 {
-            similarities.push(Self::cosine_similarity(&embeddings[i], &embeddings[i + 1]));
-        }
-
-        // Build chunks by splitting at low-similarity boundaries
+        let units = self.units(document, Self::sentence_ends(document));
+        let texts = units.iter().map(|(from, to)| document[*from..*to].trim());
+        let embeddings: Vec<Vec<f32>> = texts.map(|text| embed_fn(text)).collect();
         let threshold = 0.5;
         let mut chunks = Vec::new();
-        let mut current = String::new();
-        let mut current_start = 0;
-        let mut index = 0;
-
-        for (i, sentence) in sentences.iter().enumerate() {
-            current.push_str(sentence);
-            current.push(' ');
-
-            let at_boundary = if i < similarities.len() {
-                similarities[i] < threshold
-            } else {
-                false
-            };
-
-            let too_large = Self::estimate_tokens(&current) > self.config.target_tokens;
-
-            if (at_boundary || too_large)
-                && Self::estimate_tokens(&current) >= self.config.min_tokens
-            {
-                let content = current.trim().to_string();
-                if !content.is_empty() {
-                    chunks.push(SmartChunk {
-                        content: content.clone(),
-                        tokens: Self::estimate_tokens(&content),
-                        start_offset: current_start,
-                        end_offset: current_start + current.len(),
-                        index,
-                        section: None,
-                        is_code: false,
-                        language: None,
-                    });
-                    index += 1;
-                    current_start += current.len();
-                    current.clear();
-                }
+        let mut start = 0;
+        for (i, (_, end)) in units.iter().enumerate() {
+            let another_topic = embeddings
+                .get(i + 1)
+                .is_some_and(|next| Self::cosine_similarity(&embeddings[i], next) < threshold);
+            let tokens = Self::estimate_tokens(document[start..*end].trim());
+            let too_large = tokens > self.config.target_tokens;
+            if (another_topic || too_large) && tokens >= self.config.min_tokens {
+                Self::push(&mut chunks, document, (start, *end), None);
+                start = *end;
             }
         }
-
-        // Final chunk
-        if !current.trim().is_empty() {
-            let content = current.trim().to_string();
-            chunks.push(SmartChunk {
-                content: content.clone(),
-                tokens: Self::estimate_tokens(&content),
-                start_offset: current_start,
-                end_offset: document.len(),
-                index,
-                section: None,
-                is_code: false,
-                language: None,
-            });
-        }
-
+        Self::push(&mut chunks, document, (start, document.len()), None);
         chunks
     }
 
     /// Keyword-based (Jaccard) semantic chunking — the original fallback.
     fn chunk_semantic_keyword(&self, document: &str) -> Vec<SmartChunk> {
         let mut chunks = Vec::new();
-        let paragraphs: Vec<&str> = document.split("\n\n").collect();
+        let mut start = 0;
+        let mut known: HashSet<String> = HashSet::new();
 
-        let mut current = String::new();
-        let mut current_start = 0;
-        let mut index = 0;
-        let mut prev_keywords: HashSet<String> = HashSet::new();
-
-        for para in paragraphs {
-            if para.trim().is_empty() {
+        for (from, to) in self.units(document, Self::paragraph_ends(document)) {
+            let paragraph = document[from..to].trim();
+            if paragraph.is_empty() {
                 continue;
             }
+            let keywords = self.extract_keywords(paragraph);
+            let similarity = self.keyword_similarity(&known, &keywords);
+            let before = document[start..from].trim();
+            let tokens = Self::estimate_tokens(before);
 
-            let para_keywords = self.extract_keywords(para);
-            let similarity = self.keyword_similarity(&prev_keywords, &para_keywords);
-
-            // Start new chunk if:
-            // 1. Current is too large, or
-            // 2. Topic shift detected (low similarity), or
-            // 3. Structural boundary (code block, list start, etc.)
-            let is_structural_boundary = para.starts_with("```")
-                || para.starts_with("- ")
-                || para.starts_with("* ")
-                || para.starts_with("1. ");
-
-            let should_split = Self::estimate_tokens(&current) > self.config.target_tokens
-                || (similarity < 0.2
-                    && !current.is_empty()
-                    && Self::estimate_tokens(&current) > self.config.min_tokens)
-                || (is_structural_boundary && !current.is_empty());
-
-            if should_split {
-                let content = current.trim().to_string();
-                if !content.is_empty() {
-                    chunks.push(SmartChunk {
-                        content: content.clone(),
-                        tokens: Self::estimate_tokens(&content),
-                        start_offset: current_start,
-                        end_offset: current_start + current.len(),
-                        index,
-                        section: None,
-                        is_code: content.contains("```"),
-                        language: None,
-                    });
-                    index += 1;
-                    current_start += current.len();
-                    current.clear();
-                    prev_keywords.clear();
-                }
+            // It is too large, or another topic starts, or a list or a block of code
+            let structural = ["```", "- ", "* ", "1. "]
+                .iter()
+                .any(|s| paragraph.starts_with(s));
+            let should_split = tokens > self.config.target_tokens
+                || (similarity < 0.2 && tokens > self.config.min_tokens)
+                || structural;
+            if should_split && !before.is_empty() {
+                Self::push(&mut chunks, document, (start, from), None);
+                start = from;
+                known.clear();
             }
-
-            current.push_str(para);
-            current.push_str("\n\n");
-            prev_keywords.extend(para_keywords);
+            known.extend(keywords);
         }
 
-        if !current.trim().is_empty() {
-            let content = current.trim().to_string();
-            chunks.push(SmartChunk {
-                content: content.clone(),
-                tokens: Self::estimate_tokens(&content),
-                start_offset: current_start,
-                end_offset: document.len(),
-                index,
-                section: None,
-                is_code: content.contains("```"),
-                language: None,
-            });
-        }
-
+        Self::push(&mut chunks, document, (start, document.len()), None);
         chunks
-    }
-
-    /// Split text into sentences (at '.', '!', '?').
-    fn split_sentences(text: &str) -> Vec<&str> {
-        let mut sentences = Vec::new();
-        let mut start = 0;
-        for (i, c) in text.char_indices() {
-            if c == '.' || c == '!' || c == '?' {
-                let end = i + c.len_utf8();
-                let sentence = text[start..end].trim();
-                if !sentence.is_empty() {
-                    sentences.push(sentence);
-                }
-                start = end;
-            }
-        }
-        // Add trailing text
-        let remainder = text[start..].trim();
-        if !remainder.is_empty() {
-            sentences.push(remainder);
-        }
-        sentences
     }
 
     /// Cosine similarity between two f32 vectors.
@@ -695,7 +471,7 @@ impl SmartChunker {
         let has_code_blocks = document.contains("```");
         let paragraph_count = document.split("\n\n").count();
 
-        if has_markdown_headers {
+        if has_markdown_headers && self.config.preserve_markdown {
             self.chunk_by_markdown(document)
         } else if has_code_blocks || paragraph_count < 3 {
             self.chunk_semantic(document)
@@ -1087,13 +863,17 @@ mod tests {
     }
 
     #[test]
-    fn test_split_sentences() {
-        let text = "Hello world. How are you? I am fine!";
-        let sentences = SmartChunker::split_sentences(text);
-        assert_eq!(sentences.len(), 3);
-        assert!(sentences[0].contains("Hello"));
-        assert!(sentences[1].contains("How"));
-        assert!(sentences[2].contains("fine"));
+    fn a_sentence_ends_at_a_sign_with_a_space() {
+        let text = "Pi is 3.14. Really? Yes! And more";
+        let ends: Vec<usize> = SmartChunker::sentence_ends(text).collect();
+        let mut start = 0;
+        let sentences = ends
+            .iter()
+            .map(|end| text[std::mem::replace(&mut start, *end)..*end].trim());
+        assert_eq!(
+            sentences.collect::<Vec<_>>(),
+            ["Pi is 3.14.", "Really?", "Yes!"]
+        );
     }
 
     #[test]
@@ -1221,5 +1001,73 @@ mod tests {
         assert!(!ranked.is_empty());
         // "Dogs are great pets" should rank higher
         assert!(ranked[0].chunk.contains("dogs") || ranked[0].chunk.contains("Dogs"));
+    }
+
+    const EVERY_STRATEGY: [ChunkingStrategy; 6] = [
+        ChunkingStrategy::FixedSize,
+        ChunkingStrategy::Sentence,
+        ChunkingStrategy::Paragraph,
+        ChunkingStrategy::MarkdownSection,
+        ChunkingStrategy::Semantic,
+        ChunkingStrategy::Adaptive,
+    ];
+
+    fn small(strategy: ChunkingStrategy) -> ChunkingConfig {
+        ChunkingConfig::default()
+            .with_strategy(strategy)
+            .with_min_tokens(1)
+            .with_target_tokens(12)
+            .with_max_tokens(20)
+    }
+
+    #[test]
+    fn a_chunk_is_what_the_document_says_there() {
+        let text =
+            "# T\u{ed}tulo\r\n\r\n\u{bf}Qu\u{e9} pasa? \u{a1}Nada! Son 3.14 euros. ".repeat(12);
+        for strategy in EVERY_STRATEGY {
+            for overlap in [0, 3] {
+                let config = small(strategy).with_overlap_tokens(overlap);
+                let chunks = SmartChunker::new(config).chunk(&text);
+                assert!(chunks.len() > 3, "{strategy:?}");
+                for (i, chunk) in chunks.iter().enumerate() {
+                    assert_eq!(chunk.index, i);
+                    let there = &text[chunk.start_offset..chunk.end_offset];
+                    assert_eq!(chunk.content, there.trim(), "{strategy:?}");
+                }
+                let words = |t: &str| t.split_whitespace().count();
+                let all: usize = chunks.iter().map(|c| words(&c.content)).sum();
+                let repeats = overlap > 0 && strategy == ChunkingStrategy::FixedSize;
+                assert_eq!(all > words(&text), repeats, "{strategy:?} {overlap}");
+                assert!(all >= words(&text), "{strategy:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_of_code_is_divided_only_if_the_configuration_lets_it() {
+        let code = format!("```rust\n{}```", "let a = f(1). Then. x;\n\n".repeat(12));
+        let text = format!("Some words before it. More words.\n\n{code}\n\nThe end of it. Bye.");
+        for strategy in EVERY_STRATEGY {
+            for whole in [true, false] {
+                let config = small(strategy).with_preserve_code_blocks(whole);
+                let chunks = SmartChunker::new(config).chunk(&text);
+                let has_it = chunks.iter().find(|c| c.content.contains(&code));
+                assert_eq!(has_it.is_some(), whole, "{strategy:?}");
+                if let Some(chunk) = has_it {
+                    assert!(chunk.is_code && chunk.language.as_deref() == Some("rust"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_headings_count_only_if_the_markdown_is_preserved() {
+        let text = "# One\nSome words here.\n# Two\nOther words there.";
+        let sections = |preserve: bool| {
+            let config = small(ChunkingStrategy::Adaptive).with_preserve_markdown(preserve);
+            let chunks = SmartChunker::new(config).chunk(text);
+            chunks.iter().filter(|c| c.section.is_some()).count()
+        };
+        assert_eq!((sections(true), sections(false)), (2, 0));
     }
 }

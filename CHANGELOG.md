@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v626 (2026-12-31) - V742: un trozo podia partir una frase o un bloque de codigo (0.2.709)
+
+Y perdia los signos del final y el sitio que ocupaba en el documento.
+
+### Que cambia
+
+- Una frase acaba en un signo con un espacio, y un bloque de codigo no se parte salvo que se permita.
+- Un trozo es lo que dice el documento en esa posicion.
+
+**Verificacion:** 2 mutaciones (`cut_without_breaking`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v625 (2026-12-31) - V741: medir la memoria daba cero y mudar las sesiones no hacia lo que decia (0.2.708)
 
 `measure_memory`, `vacuum_after` y otras se leian y no hacian nada.

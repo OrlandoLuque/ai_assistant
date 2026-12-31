@@ -1,0 +1,24 @@
+# Un trozo no parte una frase ni un bloque de codigo.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/cut_without_breaking.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/rag_advanced.rs"
+invariant = "el codigo entero"
+before = '''if too_large && !(in_code && self.config.preserve_code_blocks) {'''
+after = '''if too_large {'''
+occurrences = 1
+filter = "a_block_of_code"
+
+[[mutation]]
+id = "M2"
+file = "src/rag_advanced.rs"
+invariant = "los titulos, si se conserva el markdown"
+before = '''if has_markdown_headers && self.config.preserve_markdown {'''
+after = '''if has_markdown_headers {'''
+occurrences = 1
+filter = "the_headings_count"
