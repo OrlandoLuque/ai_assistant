@@ -104,8 +104,12 @@ impl OllamaProvider {
 
     /// Check if Ollama is running
     pub fn check_health(&self) -> bool {
+        self.answers_within(Duration::from_secs(5))
+    }
+
+    fn answers_within(&self, wait: Duration) -> bool {
         let url = format!("{}/api/tags", self.base_url);
-        match UreqClient.send(&HttpRequest::get(&url).timeout(Duration::from_secs(5))) {
+        match UreqClient.send(&HttpRequest::get(&url).timeout(wait)) {
             Ok(resp) => {
                 let is_ok = resp.status == 200;
                 self.available
@@ -442,8 +446,12 @@ impl LmStudioProvider {
 
     /// Check if LM Studio is running
     pub fn check_health(&self) -> bool {
+        self.answers_within(Duration::from_secs(5))
+    }
+
+    fn answers_within(&self, wait: Duration) -> bool {
         let url = format!("{}/v1/models", self.base_url);
-        match UreqClient.send(&HttpRequest::get(&url).timeout(Duration::from_secs(5))) {
+        match UreqClient.send(&HttpRequest::get(&url).timeout(wait)) {
             Ok(resp) => {
                 let is_ok = resp.status == 200;
                 self.available
@@ -649,8 +657,12 @@ impl TextGenWebUIProvider {
 
     /// Check if text-generation-webui is running
     pub fn check_health(&self) -> bool {
+        self.answers_within(Duration::from_secs(5))
+    }
+
+    fn answers_within(&self, wait: Duration) -> bool {
         let url = format!("{}/v1/models", self.base_url);
-        match UreqClient.send(&HttpRequest::get(&url).timeout(Duration::from_secs(5))) {
+        match UreqClient.send(&HttpRequest::get(&url).timeout(wait)) {
             Ok(resp) => {
                 let is_ok = resp.status == 200;
                 self.available
@@ -986,8 +998,12 @@ impl KoboldCppProvider {
 
     /// Check if Kobold.cpp is running
     pub fn check_health(&self) -> bool {
+        self.answers_within(Duration::from_secs(5))
+    }
+
+    fn answers_within(&self, wait: Duration) -> bool {
         let url = format!("{}/api/v1/model", self.base_url);
-        match UreqClient.send(&HttpRequest::get(&url).timeout(Duration::from_secs(5))) {
+        match UreqClient.send(&HttpRequest::get(&url).timeout(wait)) {
             Ok(resp) => {
                 let is_ok = resp.status == 200;
                 self.available
@@ -1198,8 +1214,12 @@ impl OpenAICompatibleProvider {
 
     /// Check if the provider is running
     pub fn check_health(&self) -> bool {
+        self.answers_within(Duration::from_secs(5))
+    }
+
+    fn answers_within(&self, wait: Duration) -> bool {
         let url = format!("{}/v1/models", self.base_url);
-        let mut req = HttpRequest::get(&url).timeout(Duration::from_secs(5));
+        let mut req = HttpRequest::get(&url).timeout(wait);
 
         if let Some(ref key) = self.api_key {
             req = req.header("Authorization", &format!("Bearer {}", key));
@@ -1520,9 +1540,22 @@ pub struct DiscoveryConfig {
     pub check_kobold_cpp: bool,
     /// Kobold.cpp URL
     pub kobold_cpp_url: String,
-    /// Timeout for health checks
+    /// How long each one has to answer that it is there. What it generates later
+    /// has the timeout of its own provider.
     pub timeout: Duration,
 }
+
+with_setters!(DiscoveryConfig {
+    with_check_ollama -> check_ollama: bool,
+    with_ollama_url -> ollama_url: String,
+    with_check_lm_studio -> check_lm_studio: bool,
+    with_lm_studio_url -> lm_studio_url: String,
+    with_check_text_gen_webui -> check_text_gen_webui: bool,
+    with_text_gen_webui_url -> text_gen_webui_url: String,
+    with_check_kobold_cpp -> check_kobold_cpp: bool,
+    with_kobold_cpp_url -> kobold_cpp_url: String,
+    with_timeout -> timeout: Duration,
+});
 
 impl Default for DiscoveryConfig {
     fn default() -> Self {
@@ -1546,33 +1579,32 @@ pub fn discover_providers(config: &DiscoveryConfig) -> Vec<Box<dyn ProviderPlugi
 
     // Check Ollama
     if config.check_ollama {
-        let provider = OllamaProvider::new(&config.ollama_url).with_timeout(config.timeout);
-        if provider.check_health() {
+        let provider = OllamaProvider::new(&config.ollama_url);
+        if provider.answers_within(config.timeout) {
             providers.push(Box::new(provider));
         }
     }
 
     // Check LM Studio
     if config.check_lm_studio {
-        let provider = LmStudioProvider::new(&config.lm_studio_url).with_timeout(config.timeout);
-        if provider.check_health() {
+        let provider = LmStudioProvider::new(&config.lm_studio_url);
+        if provider.answers_within(config.timeout) {
             providers.push(Box::new(provider));
         }
     }
 
     // Check text-generation-webui
     if config.check_text_gen_webui {
-        let provider =
-            TextGenWebUIProvider::new(&config.text_gen_webui_url).with_timeout(config.timeout);
-        if provider.check_health() {
+        let provider = TextGenWebUIProvider::new(&config.text_gen_webui_url);
+        if provider.answers_within(config.timeout) {
             providers.push(Box::new(provider));
         }
     }
 
     // Check Kobold.cpp
     if config.check_kobold_cpp {
-        let provider = KoboldCppProvider::new(&config.kobold_cpp_url).with_timeout(config.timeout);
-        if provider.check_health() {
+        let provider = KoboldCppProvider::new(&config.kobold_cpp_url);
+        if provider.answers_within(config.timeout) {
             providers.push(Box::new(provider));
         }
     }
@@ -3048,6 +3080,21 @@ And also:
     // ====================================================================
     // NEW: discover_providers with all checks disabled
     // ====================================================================
+
+    #[test]
+    fn looking_for_a_provider_waits_as_long_as_it_was_told() {
+        // It takes the connection and says nothing
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let wait = Duration::from_millis(200);
+        let since = std::time::Instant::now();
+        assert!(!OllamaProvider::new(&url).answers_within(wait));
+        assert!(!LmStudioProvider::new(&url).answers_within(wait));
+        assert!(!TextGenWebUIProvider::new(&url).answers_within(wait));
+        assert!(!KoboldCppProvider::new(&url).answers_within(wait));
+        assert!(!OpenAICompatibleProvider::new("mine", &url).answers_within(wait));
+        assert!(since.elapsed() < Duration::from_secs(3));
+    }
 
     #[test]
     fn test_discover_providers_all_disabled() {

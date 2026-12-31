@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v610 (2026-12-31) - V726: los proveedores descubiertos tenian cinco segundos para contestar (0.2.693)
+
+El plazo para ver si estan se quedaba como plazo para generar.
+
+### Que cambia
+
+- Cada uno conserva el suyo.
+- Transmitir desde un proveedor sincrono ya no para un hilo de tokio, que podia ser el unico.
+- `DiscoveryConfig`, `ImageEditConfig` y `FlywheelConfig` se pueden configurar desde fuera de la biblioteca.
+
+**Verificacion:** 1 mutaciones (`wait_what_was_told`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v609 (2026-12-31) - V725: un dato oculto partido entre dos trozos llegaba sin restaurar (0.2.692)
 
 Al transmitir se restauraba cada trozo por su cuenta.

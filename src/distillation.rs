@@ -1087,6 +1087,15 @@ mod inner {
         pub max_examples_per_cycle: Option<usize>,
     }
 
+    with_setters!(FlywheelConfig {
+        with_collection_window_hours -> collection_window_hours: u64,
+        with_min_trajectories -> min_trajectories: usize,
+        with_score_threshold -> score_threshold: f64,
+        with_format -> format: DatasetFormat,
+        with_output_path -> output_path: String,
+        with_max_examples_per_cycle -> max_examples_per_cycle: Option<usize>,
+    });
+
     impl FlywheelConfig {
         pub fn new(output_path: &str) -> Self {
             Self {

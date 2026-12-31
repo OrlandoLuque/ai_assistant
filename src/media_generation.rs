@@ -1099,6 +1099,14 @@ mod inner {
         pub guidance_scale: f32,
     }
 
+    with_setters!(ImageEditConfig {
+        with_operation -> operation: ImageEditOperation,
+        with_prompt -> prompt: String,
+        with_mask -> mask: Option<Vec<u8>>,
+        with_strength -> strength: f32,
+        with_guidance_scale -> guidance_scale: f32,
+    });
+
     impl Default for ImageEditConfig {
         fn default() -> Self {
             Self {

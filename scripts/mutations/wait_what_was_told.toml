@@ -1,0 +1,15 @@
+# Buscar un proveedor espera lo que se le dice, y nadie para el hilo de los demas.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/wait_what_was_told.toml
+
+features = "full,async-runtime"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/provider_plugins.rs"
+invariant = "el plazo"
+before = '''.timeout(wait)'''
+after = '''.timeout(wait * 20)'''
+occurrences = 5
+filter = "looking_for_a_provider"

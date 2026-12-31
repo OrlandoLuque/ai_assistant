@@ -180,9 +180,11 @@ impl AsyncProviderPlugin for SyncToAsyncAdapter {
 
             // Forward received chunks while the blocking task runs.
             // We must poll both the blocking task and the std_rx receiver.
-            let forward_handle = tokio::spawn(async move {
+            // It waits in a thread of its own: `recv` would stop one of the runtime,
+            // which may have no other.
+            let forward_handle = tokio::task::spawn_blocking(move || {
                 while let Ok(response) = std_rx.recv() {
-                    if tx.send(response).await.is_err() {
+                    if tx.blocking_send(response).is_err() {
                         break; // receiver dropped
                     }
                 }
@@ -475,6 +477,7 @@ mod tests {
             _system_prompt: &str,
             tx: &std::sync::mpsc::Sender<AiResponse>,
         ) -> Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(400));
             let _ = tx.send(AiResponse::Complete("mock stream".to_string()));
             Ok(())
         }
@@ -492,6 +495,23 @@ mod tests {
         fn generate_embeddings(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>> {
             anyhow::bail!("not supported")
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_runtime_goes_on_while_a_provider_thinks() {
+        let provider = SyncToAsyncAdapter::new(Arc::new(MockSyncProvider));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let config = AiConfig::default();
+        let since = std::time::Instant::now();
+        let other_work = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            since.elapsed()
+        };
+        let answer = provider.generate_streaming_async(&config, &[], "", tx);
+        let (result, waited, heard) = tokio::join!(answer, other_work, rx.recv());
+        result.unwrap();
+        assert!(matches!(heard, Some(AiResponse::Complete(_))));
+        assert!(waited < std::time::Duration::from_millis(300), "{waited:?}");
     }
 
     // ---- Mock async provider -----------------------------------------------
