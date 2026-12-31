@@ -1,0 +1,24 @@
+# El registro y los vectores guardados son los que se dicen.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/kept_vectors.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/embedding_cache.rs"
+invariant = "se guarda si se dice"
+before = '''        if self.config.persist {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "a_cache_that_persists"
+
+[[mutation]]
+id = "M2"
+file = "src/debug.rs"
+invariant = "la hora, si se pide"
+before = '''if config.include_timestamps {'''
+after = '''if true {'''
+occurrences = 1
+filter = "a_line_says"

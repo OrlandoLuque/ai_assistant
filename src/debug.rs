@@ -106,12 +106,15 @@ impl DebugEntry {
 
     /// Format as string
     pub fn format(&self) -> String {
-        let mut s = format!(
-            "[{:>5}] {} - {}",
-            self.level.as_str(),
-            self.component,
-            self.message
-        );
+        self.format_with(true)
+    }
+
+    fn format_with(&self, component: bool) -> String {
+        let mut s = format!("[{:>5}] ", self.level.as_str());
+        if component {
+            write!(s, "{} - ", self.component).ok();
+        }
+        s.push_str(&self.message);
 
         if let Some(ref ctx) = self.context {
             write!(s, " | {}", ctx).ok();
@@ -137,13 +140,14 @@ pub struct DebugConfig {
     pub log_to_stderr: bool,
     /// Include timestamps
     pub include_timestamps: bool,
-    /// Include component names
+    /// Include component names in what goes to stderr
     pub include_components: bool,
     /// Components to filter (empty = all)
     pub component_filter: Vec<String>,
-    /// Enable request/response logging
+    /// Whether a [`RequestInspector`] writes a line for each request and response.
+    /// It keeps them, and writes the failures, in any case.
     pub log_requests: bool,
-    /// Enable token counting in logs
+    /// Whether those lines say the tokens, as an estimate
     pub log_tokens: bool,
     /// Enable timing for all operations
     pub enable_timing: bool,
@@ -250,16 +254,8 @@ impl DebugLogger {
 
         // Log to stderr if enabled
         if config.log_to_stderr {
-            let formatted = if config.include_timestamps {
-                format!(
-                    "[{:.3}s] {}",
-                    self.start_time.elapsed().as_secs_f64(),
-                    entry.format()
-                )
-            } else {
-                entry.format()
-            };
-            log::debug!("{}", formatted);
+            let seconds = self.start_time.elapsed().as_secs_f64();
+            log::debug!("{}", log_line(&config, &entry, seconds));
         }
 
         drop(config);
@@ -520,6 +516,30 @@ impl RequestInspector {
         self.capture_responses
     }
 
+    /// Write a line of the conversation with the provider, if the configuration of
+    /// the logger says so.
+    fn note(&self, line: String, tokens: Option<usize>) {
+        let (requests, with_tokens) = {
+            let config = self.logger.config.read().unwrap_or_else(|e| e.into_inner());
+            (config.log_requests, config.log_tokens)
+        };
+        if requests {
+            let tokens = tokens.filter(|_| with_tokens);
+            let tokens = tokens.map_or(String::new(), |t| format!(" ({t} tokens)"));
+            self.logger.debug("RequestInspector", line + &tokens);
+        }
+    }
+
+    /// The beginning of a text, as long as `max_body_length` says.
+    fn preview(&self, text: &str) -> String {
+        let start = crate::text_util::truncate_str(text, self.max_body_length);
+        if start.len() < text.len() {
+            format!("{start}...")
+        } else {
+            text.to_string()
+        }
+    }
+
     /// Capture a request
     pub fn capture_request(&self, provider: &str, model: &str, prompt: &str) -> RequestHandle<'_> {
         let timestamp = SystemTime::now()
@@ -527,24 +547,11 @@ impl RequestInspector {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let prompt_preview = if prompt.len() > self.max_body_length {
-            format!("{}...", &prompt[..self.max_body_length])
-        } else {
-            prompt.to_string()
-        };
-
-        self.logger.debug(
-            "RequestInspector",
-            format!(
-                "Request to {} ({}): {}",
-                provider,
-                model,
-                if prompt.len() > 100 {
-                    &prompt[..100]
-                } else {
-                    prompt
-                }
-            ),
+        let tokens = crate::context::estimate_tokens(prompt);
+        let start = crate::text_util::truncate_str(prompt, 100);
+        self.note(
+            format!("Request to {provider} ({model}): {start}"),
+            Some(tokens),
         );
 
         RequestHandle {
@@ -553,8 +560,8 @@ impl RequestInspector {
                 timestamp,
                 provider: provider.to_string(),
                 model: model.to_string(),
-                prompt_preview,
-                prompt_tokens: Some(prompt.split_whitespace().count()), // Rough estimate
+                prompt_preview: self.preview(prompt),
+                prompt_tokens: Some(tokens),
                 response_preview: None,
                 response_tokens: None,
                 duration: None,
@@ -602,22 +609,12 @@ impl<'a> RequestHandle<'a> {
     /// Complete with success
     pub fn complete(mut self, response: &str) {
         self.request.duration = Some(self.start.elapsed());
-        self.request.response_preview = Some(if response.len() > self.inspector.max_body_length {
-            format!("{}...", &response[..self.inspector.max_body_length])
-        } else {
-            response.to_string()
-        });
-        self.request.response_tokens = Some(response.split_whitespace().count());
+        self.request.response_preview = Some(self.inspector.preview(response));
+        self.request.response_tokens = Some(crate::context::estimate_tokens(response));
 
-        self.inspector.logger.debug(
-            "RequestInspector",
-            format!(
-                "Response from {} ({:.2}ms): {} tokens",
-                self.request.provider,
-                self.request.duration.unwrap_or_default().as_secs_f64() * 1000.0,
-                self.request.response_tokens.unwrap_or(0)
-            ),
-        );
+        let millis = self.request.duration.unwrap_or_default().as_secs_f64() * 1000.0;
+        let line = format!("Response from {} in {millis:.2}ms", self.request.provider);
+        self.inspector.note(line, self.request.response_tokens);
 
         self.inspector.store_request(self.request);
     }
@@ -749,6 +746,16 @@ macro_rules! debug_trace {
     ($component:expr, $($arg:tt)*) => {
         $crate::debug::global_debug().trace($component, format!($($arg)*))
     };
+}
+
+/// What goes to the log of the program for `entry`.
+fn log_line(config: &DebugConfig, entry: &DebugEntry, seconds: f64) -> String {
+    let line = entry.format_with(config.include_components);
+    if config.include_timestamps {
+        format!("[{seconds:.3}s] {line}")
+    } else {
+        line
+    }
 }
 
 #[cfg(test)]
@@ -886,5 +893,41 @@ mod tests {
         assert_eq!(logger.entry_count(), 2);
         logger.clear();
         assert_eq!(logger.entry_count(), 0);
+    }
+
+    #[test]
+    fn the_requests_are_written_as_the_configuration_says() {
+        let lines = |requests: bool, tokens: bool| {
+            let config = DebugConfig::default()
+                .with_level(DebugLevel::Debug)
+                .with_log_requests(requests)
+                .with_log_tokens(tokens);
+            let logger = Arc::new(DebugLogger::new(config));
+            let inspector = RequestInspector::new(Arc::clone(&logger));
+            // An accent where the text is cut
+            let long = "\u{f1}and\u{fa} ".repeat(200);
+            inspector.capture_request("p", "m", &long).complete(&long);
+            assert_eq!(inspector.get_requests().len(), 1);
+            let entries = logger.all_entries();
+            entries.into_iter().map(|e| e.message).collect::<Vec<_>>()
+        };
+        assert!(lines(false, true).is_empty());
+        let plain = lines(true, false);
+        assert_eq!(plain.len(), 2);
+        assert!(plain.iter().all(|l| !l.contains("tokens")), "{plain:?}");
+        assert!(lines(true, true).iter().all(|l| l.contains("tokens)")));
+    }
+
+    #[test]
+    fn a_line_says_its_component_only_if_asked() {
+        let entry = DebugEntry::new(DebugLevel::Info, "engine", "started");
+        let line = |time| {
+            let config = DebugConfig::default().with_include_timestamps(time);
+            log_line(&config, &entry, 1.5)
+        };
+        assert_eq!(line(true), "[1.500s] [ INFO] engine - started");
+        assert_eq!(line(false), "[ INFO] engine - started");
+        assert_eq!(entry.format_with(true), "[ INFO] engine - started");
+        assert_eq!(entry.format_with(false), "[ INFO] started");
     }
 }

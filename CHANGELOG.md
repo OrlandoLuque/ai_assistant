@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v629 (2026-12-31) - V745: los vectores guardados no se guardaban (0.2.712)
+
+`persist` no escribia nada, y el registro de peticiones no respetaba lo que se le pedia.
+
+### Que cambia
+
+- La cache empieza con lo que tenia, y mide la memoria de lo que hay.
+- El registro lleva la hora y el componente si se piden, y las peticiones con `log_requests`.
+- Un nodo callado pierde su sitio en la DHT cuando lo dice `node_timeout`.
+
+**Verificacion:** 2 mutaciones (`kept_vectors`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v628 (2026-12-31) - V744: las muestras de la autoconsistencia iban una a una (0.2.711)
 
 Y sin plazo, y una respuesta se revisaba una sola vez pidieran las que pidieran.

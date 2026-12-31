@@ -135,8 +135,14 @@ impl KBucket {
         }
     }
 
-    /// Try to add a node to the bucket
+    /// Try to add a node to the bucket. If it is full, the oldest one leaves its
+    /// place when it has been silent for five minutes.
     pub fn add(&mut self, node: DhtNode) -> bool {
+        self.add_or_replace(node, Duration::from_secs(300))
+    }
+
+    /// Like [`add`](Self::add), with how long the oldest one may be silent.
+    pub fn add_or_replace(&mut self, node: DhtNode, node_timeout: Duration) -> bool {
         // Check if node already exists
         if let Some(pos) = self.nodes.iter().position(|n| n.id == node.id) {
             // Move to end (most recently seen)
@@ -152,7 +158,7 @@ impl KBucket {
         }
 
         // Bucket full - check if oldest is stale
-        if self.nodes[0].is_stale(Duration::from_secs(300)) {
+        if self.nodes[0].is_stale(node_timeout) {
             self.nodes.remove(0);
             self.nodes.push(node);
             return true;
@@ -193,13 +199,18 @@ impl RoutingTable {
         zeros.min(159)
     }
 
-    /// Add a node to the routing table
+    /// Add a node to the routing table, as [`KBucket::add`] does
     pub fn add(&mut self, node: DhtNode) -> bool {
+        self.add_or_replace(node, Duration::from_secs(300))
+    }
+
+    /// Add a node to the routing table, as [`KBucket::add_or_replace`] does
+    pub fn add_or_replace(&mut self, node: DhtNode, node_timeout: Duration) -> bool {
         if node.id == self.local_id {
             return false;
         }
         let idx = self.bucket_index(&node.id);
-        self.buckets[idx].add(node)
+        self.buckets[idx].add_or_replace(node, node_timeout)
     }
 
     /// Find the K closest nodes to a target
@@ -423,7 +434,8 @@ pub struct DhtConfig {
     pub replication_factor: usize,
     /// Lookup parallelism (alpha)
     pub alpha: usize,
-    /// Node timeout
+    /// How long the oldest node of a full bucket may be silent before a new one takes
+    /// its place
     pub node_timeout: Duration,
     /// Value expiration check interval
     pub cleanup_interval: Duration,
@@ -600,7 +612,7 @@ impl Dht {
             .routing_table
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        rt.add(node)
+        rt.add_or_replace(node, self.config.node_timeout)
     }
 
     /// Record that a node holds a replica of a key.
@@ -3056,5 +3068,24 @@ mod tests {
         assert!(job.execute_with_mapped(mapped).unwrap_err().contains("c3"));
         // Without results from outside there is nothing to confuse.
         assert_eq!(total(job.execute().unwrap()), "15");
+    }
+
+    #[test]
+    fn a_silent_node_loses_its_place_when_the_configuration_says() {
+        let node = || DhtNode::new(NodeId::random(), "127.0.0.1:1".parse().unwrap());
+        for (timeout, replaced) in [(Duration::ZERO, true), (Duration::from_secs(60), false)] {
+            let config = DhtConfig::default().with_k(1).with_node_timeout(timeout);
+            let dht = Dht::new(config);
+            let first = node();
+            let mut other = node();
+            // One that goes to the same bucket
+            let table = RoutingTable::new(dht.local_id, 1);
+            while table.bucket_index(&other.id) != table.bucket_index(&first.id) {
+                other = node();
+            }
+            assert!(dht.add_node(first));
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(dht.add_node(other), replaced);
+        }
     }
 }

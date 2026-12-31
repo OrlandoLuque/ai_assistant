@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Cache configuration
 #[derive(Debug, Clone)]
@@ -21,7 +21,8 @@ pub struct EmbeddingCacheConfig {
     pub ttl: Duration,
     /// Enable LRU eviction
     pub enable_lru: bool,
-    /// Persist to disk
+    /// Read the entries of `cache_path` when the cache is made, and write them there
+    /// when it goes away or [`EmbeddingCache::save`] is called
     pub persist: bool,
     /// Cache file path (if persist is true)
     pub cache_path: Option<String>,
@@ -49,14 +50,24 @@ impl Default for EmbeddingCacheConfig {
     }
 }
 
+/// The file of a cache.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CacheFile {
+    /// The key of a known text. If it is another one, the keys were made in another
+    /// way and none of them would be found.
+    probe: u64,
+    entries: Vec<(u64, CacheEntry)>,
+}
+
 /// A cached embedding entry
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CacheEntry {
     /// The embedding vector
     embedding: Vec<f32>,
     /// When this entry was created
-    created_at: Instant,
+    created_at: SystemTime,
     /// Last access time (for LRU)
+    #[serde(skip, default = "Instant::now")]
     last_accessed: Instant,
     /// Access count
     access_count: usize,
@@ -66,11 +77,10 @@ struct CacheEntry {
 
 impl CacheEntry {
     fn new(embedding: Vec<f32>, model: String) -> Self {
-        let now = Instant::now();
         Self {
             embedding,
-            created_at: now,
-            last_accessed: now,
+            created_at: SystemTime::now(),
+            last_accessed: Instant::now(),
             access_count: 1,
             model,
         }
@@ -82,7 +92,7 @@ impl CacheEntry {
     }
 
     fn is_expired(&self, ttl: Duration) -> bool {
-        self.created_at.elapsed() > ttl
+        self.created_at.elapsed().unwrap_or_default() > ttl
     }
 }
 
@@ -124,13 +134,107 @@ pub struct EmbeddingCache {
 }
 
 impl EmbeddingCache {
-    /// Create a new embedding cache
+    /// Create a new embedding cache.
+    ///
+    /// With `persist` it starts with what its file has. If the file cannot be read
+    /// it starts empty, and a line of the log says why.
     pub fn new(config: EmbeddingCacheConfig) -> Self {
-        Self {
+        let mut cache = Self {
             config,
             entries: HashMap::new(),
             stats: EmbeddingCacheStats::default(),
+        };
+        if cache.config.persist {
+            if let Err(e) = cache.load() {
+                log::warn!("the embedding cache starts empty: {e}");
+            }
         }
+        cache
+    }
+
+    fn file(&self) -> std::io::Result<&std::path::Path> {
+        let path = self.config.cache_path.as_deref().map(std::path::Path::new);
+        path.ok_or_else(|| std::io::Error::other("it persists and has no cache_path"))
+    }
+
+    fn probe() -> u64 {
+        Self::compute_key("a known text", "a known model")
+    }
+
+    fn load(&mut self) -> std::io::Result<()> {
+        let bytes = match std::fs::read(self.file()?) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let file: CacheFile = serde_json::from_slice(&bytes)?;
+        if file.probe != Self::probe() {
+            return Err(std::io::Error::other("its file has keys of another kind"));
+        }
+        self.entries = file.entries.into_iter().collect();
+        self.entries
+            .retain(|_, entry| !entry.is_expired(self.config.ttl));
+        self.count();
+        self.make_room();
+        Ok(())
+    }
+
+    /// Write the entries in the file of the cache. It is an error if the cache does
+    /// not persist.
+    pub fn save(&self) -> std::io::Result<()> {
+        if !self.config.persist {
+            return Err(std::io::Error::other("this cache does not persist"));
+        }
+        let path = self.file()?;
+        let entries = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (*key, entry.clone()));
+        let file = CacheFile {
+            probe: Self::probe(),
+            entries: entries.collect(),
+        };
+        // In another file first: what is there is whole until the new one is
+        let tag = crate::unique_name::tag_at(crate::unique_name::now_nanos());
+        let mut new = path.as_os_str().to_owned();
+        new.push(format!(".{tag}.tmp"));
+        std::fs::write(&new, serde_json::to_vec(&file)?)?;
+        std::fs::rename(&new, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
+    }
+
+    /// Count again the entries and their memory.
+    fn count(&mut self) {
+        let sizes = self
+            .entries
+            .values()
+            .map(|e| std::mem::size_of_val(&e.embedding[..]));
+        self.stats.memory_bytes = sizes.sum();
+        self.stats.entries = self.entries.len();
+    }
+
+    /// Evict what does not fit.
+    fn make_room(&mut self) {
+        let limit = self.config.max_memory_bytes;
+        while self.entries.len() > self.config.max_entries
+            || (limit > 0 && self.stats.memory_bytes > limit)
+        {
+            if !self.evict_one() {
+                break;
+            }
+        }
+        self.stats.entries = self.entries.len();
+    }
+
+    /// Keep an entry, instead of the one that had its key.
+    fn keep(&mut self, key: u64, entry: CacheEntry) {
+        let size = |entry: &CacheEntry| std::mem::size_of_val(&entry.embedding[..]);
+        self.stats.memory_bytes += size(&entry);
+        if let Some(old) = self.entries.insert(key, entry) {
+            self.stats.memory_bytes = self.stats.memory_bytes.saturating_sub(size(&old));
+        }
+        self.make_room();
     }
 
     /// Create with default config
@@ -168,7 +272,7 @@ impl EmbeddingCache {
             if entry.is_expired(self.config.ttl) {
                 self.entries.remove(&key);
                 self.stats.misses += 1;
-                self.stats.entries = self.entries.len();
+                self.count();
                 return None;
             }
             entry.touch();
@@ -182,11 +286,7 @@ impl EmbeddingCache {
 
     /// Insert an embedding under a raw key (for image-keyed entries).
     pub fn put_by_key(&mut self, key: u64, embedding: Vec<f32>, model: String) {
-        if self.entries.len() >= self.config.max_entries && !self.entries.contains_key(&key) {
-            self.evict_one();
-        }
-        self.entries.insert(key, CacheEntry::new(embedding, model));
-        self.stats.entries = self.entries.len();
+        self.keep(key, CacheEntry::new(embedding, model));
     }
 
     /// Get an embedding from cache
@@ -198,7 +298,7 @@ impl EmbeddingCache {
             if entry.is_expired(self.config.ttl) {
                 self.entries.remove(&key);
                 self.stats.misses += 1;
-                self.stats.entries = self.entries.len();
+                self.count();
                 return None;
             }
 
@@ -216,20 +316,7 @@ impl EmbeddingCache {
     pub fn set(&mut self, text: &str, model: &str, embedding: Vec<f32>) {
         let key = Self::compute_key(text, model);
 
-        // Check if we need to evict (by entry count or memory)
-        while self.entries.len() >= self.config.max_entries
-            || (self.config.max_memory_bytes > 0
-                && self.stats.memory_bytes > self.config.max_memory_bytes)
-        {
-            if !self.evict_one() {
-                break;
-            }
-        }
-
-        let entry = CacheEntry::new(embedding, model.to_string());
-        self.stats.memory_bytes += entry.embedding.len() * std::mem::size_of::<f32>();
-        self.entries.insert(key, entry);
-        self.stats.entries = self.entries.len();
+        self.keep(key, CacheEntry::new(embedding, model.to_string()));
 
         #[cfg(feature = "analytics")]
         crate::scalability_monitor::check_scalability(
@@ -281,15 +368,8 @@ impl EmbeddingCache {
         self.entries.retain(|_, entry| !entry.is_expired(ttl));
 
         let removed = before_len - self.entries.len();
-        self.stats.entries = self.entries.len();
         self.stats.evictions += removed;
-
-        // Recalculate memory
-        self.stats.memory_bytes = self
-            .entries
-            .values()
-            .map(|e| e.embedding.len() * std::mem::size_of::<f32>())
-            .sum();
+        self.count();
 
         removed
     }
@@ -312,6 +392,16 @@ impl EmbeddingCache {
     /// Get all cached texts (for debugging)
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+}
+
+impl Drop for EmbeddingCache {
+    fn drop(&mut self) {
+        if self.config.persist {
+            if let Err(e) = self.save() {
+                log::warn!("the embedding cache was not saved: {e}");
+            }
+        }
     }
 }
 
@@ -350,6 +440,12 @@ impl SharedEmbeddingCache {
         if let Ok(mut cache) = self.inner.write() {
             cache.clear();
         }
+    }
+
+    /// Write the entries in the file of the cache, as [`EmbeddingCache::save`] does.
+    /// The last copy of the cache does it when it goes away.
+    pub fn save(&self) -> std::io::Result<()> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).save()
     }
 
     /// Cleanup expired entries
@@ -764,5 +860,55 @@ mod tests {
             .get_by_key(key)
             .expect("inserted entry must round-trip");
         assert_eq!(got, vec![0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn a_cache_that_persists_starts_with_what_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let config = EmbeddingCacheConfig::default()
+            .with_persist(true)
+            .with_cache_path(Some(path.to_string_lossy().into_owned()));
+        let mut first = EmbeddingCache::new(config.clone());
+        first.set("a", "m", vec![0.1, 0.2]);
+        first.set("b", "m", vec![0.3]);
+        drop(first);
+
+        let mut second = EmbeddingCache::new(config.clone());
+        assert_eq!(second.get("a", "m"), Some(vec![0.1, 0.2]));
+        assert_eq!(
+            (second.stats().entries, second.stats().memory_bytes),
+            (2, 12)
+        );
+        drop(second);
+        let one = EmbeddingCache::new(config.clone().with_max_entries(1));
+        assert_eq!(one.entry_count(), 1);
+        std::mem::forget(one);
+        let old = EmbeddingCache::new(config.clone().with_ttl(Duration::ZERO));
+        assert_eq!(old.entry_count(), 0);
+        std::mem::forget(old);
+
+        // Keys that this program would never look for
+        let text = std::fs::read_to_string(&path).unwrap();
+        let probe = EmbeddingCache::probe().to_string();
+        std::fs::write(&path, text.replace(&probe, "1")).unwrap();
+        assert_eq!(EmbeddingCache::new(config).entry_count(), 0);
+
+        let quiet = EmbeddingCache::new(EmbeddingCacheConfig::default());
+        assert!(quiet.save().is_err());
+    }
+
+    #[test]
+    fn the_memory_is_the_one_of_what_is_there() {
+        let config = EmbeddingCacheConfig::default().with_max_memory_bytes(16);
+        let mut cache = EmbeddingCache::new(config);
+        for _ in 0..5 {
+            cache.set("a", "m", vec![0.0; 2]);
+        }
+        assert_eq!((cache.entry_count(), cache.stats().memory_bytes), (1, 8));
+        cache.put_by_key(7, vec![0.0; 2], "m".to_string());
+        assert_eq!((cache.entry_count(), cache.stats().memory_bytes), (2, 16));
+        cache.set("b", "m", vec![0.0; 2]);
+        assert_eq!((cache.entry_count(), cache.stats().memory_bytes), (2, 16));
     }
 }
