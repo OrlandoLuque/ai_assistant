@@ -1238,19 +1238,6 @@ fn test_oauth_token_serde() {
 // --- Authorization Server Metadata ---
 
 #[test]
-fn test_authorization_server_metadata_discover() {
-    let metadata = AuthorizationServerMetadata::discover("https://auth.example.com").unwrap();
-    assert_eq!(metadata.issuer, "https://auth.example.com");
-    assert_eq!(
-        metadata.authorization_endpoint,
-        "https://auth.example.com/authorize"
-    );
-    assert_eq!(metadata.token_endpoint, "https://auth.example.com/token");
-    assert!(metadata.registration_endpoint.is_some());
-    assert!(!metadata.scopes_supported.is_empty());
-}
-
-#[test]
 fn test_authorization_server_metadata_serde() {
     let metadata = AuthorizationServerMetadata {
         issuer: "https://example.com".to_string(),
@@ -1267,18 +1254,6 @@ fn test_authorization_server_metadata_serde() {
 }
 
 // --- Dynamic Client Registration ---
-
-#[test]
-fn test_dynamic_client_registration() {
-    let (client_id, client_secret) = DynamicClientRegistration::register(
-        "https://auth.example.com/register",
-        "my-app",
-        &["http://localhost:8080/callback".to_string()],
-    )
-    .unwrap();
-    assert!(client_id.contains("my-app"));
-    assert!(client_secret.is_some());
-}
 
 #[test]
 fn test_dynamic_client_registration_empty_endpoint() {

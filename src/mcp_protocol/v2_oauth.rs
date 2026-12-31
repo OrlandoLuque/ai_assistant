@@ -1,5 +1,6 @@
 //! MCP v2 OAuth 2.1 + PKCE + Dynamic Client Registration.
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -207,9 +208,8 @@ impl OAuthTokenManager {
 
     /// Exchange an authorization code for a token.
     ///
-    /// Attempts a real HTTP POST to the token endpoint. If the server is
-    /// unreachable or returns an error, falls back to a simulated exchange
-    /// so that unit tests work without a live OAuth server.
+    /// An HTTP POST to the token endpoint. A server that cannot be reached or
+    /// answers with an error is an error here: no token is ever made up.
     pub fn exchange_code(
         &mut self,
         code: &str,
@@ -263,9 +263,8 @@ impl OAuthTokenManager {
 
     /// Refresh the current token.
     ///
-    /// Attempts a real HTTP POST to the token endpoint with
-    /// `grant_type=refresh_token`. Falls back to simulated refresh if
-    /// the server is unreachable.
+    /// An HTTP POST to the token endpoint with `grant_type=refresh_token`. An
+    /// unreachable server is an error: no token is ever made up.
     pub fn refresh_token(&mut self) -> Result<OAuthToken, String> {
         let refresh = self
             .current_token
@@ -401,75 +400,49 @@ pub struct AuthorizationServerMetadata {
 impl AuthorizationServerMetadata {
     /// Discover metadata from `/.well-known/oauth-authorization-server`.
     ///
-    /// Attempts a real HTTP GET to `{base_url}/.well-known/oauth-authorization-server`.
-    /// If the server is unreachable, falls back to a simulated discovery so
-    /// that unit tests work without a live OAuth server.
+    /// A `404` means the server publishes no metadata, and then the MCP
+    /// specification names the paths to use: `/authorize`, `/token` and
+    /// `/register` under `base_url`. Anything else that is not the document
+    /// --- no connection, another status, a document without its endpoints or
+    /// issued by somebody else --- is an error.
+    ///
+    /// Until V586 every failure gave those paths and a list of scopes nobody
+    /// had published, so a server that was down looked discovered.
     pub fn discover(base_url: &str) -> Result<Self, String> {
-        let url = format!("{}/.well-known/oauth-authorization-server", base_url);
-
-        match ureq::get(&url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(15)))
-            .build()
-            .call()
-        {
-            Ok(mut resp) => {
-                let json_str = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| format!("Failed to read discovery response: {}", e))?;
-                let json: serde_json::Value = serde_json::from_str(&json_str)
-                    .map_err(|e| format!("Failed to parse discovery JSON: {}", e))?;
-
-                let issuer = json["issuer"].as_str().unwrap_or(base_url).to_string();
-                let authorization_endpoint = json["authorization_endpoint"]
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{}/authorize", base_url));
-                let token_endpoint = json["token_endpoint"]
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("{}/token", base_url));
-                let registration_endpoint = json["registration_endpoint"]
-                    .as_str()
-                    .map(|s| s.to_string());
-                let scopes_supported = json["scopes_supported"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                Ok(Self {
-                    issuer,
-                    authorization_endpoint,
-                    token_endpoint,
-                    registration_endpoint,
-                    scopes_supported,
-                })
-            }
-            Err(_) => {
-                // Fallback to simulated discovery.
-                Self::discover_simulated(base_url)
-            }
-        }
+        Self::discover_with(&UreqClient, base_url)
     }
 
-    /// Simulated discovery for when no real OAuth server is reachable.
-    fn discover_simulated(base_url: &str) -> Result<Self, String> {
-        Ok(Self {
-            issuer: base_url.to_string(),
-            authorization_endpoint: format!("{}/authorize", base_url),
-            token_endpoint: format!("{}/token", base_url),
-            registration_endpoint: Some(format!("{}/register", base_url)),
-            scopes_supported: vec![
-                "mcp:tools".to_string(),
-                "mcp:resources".to_string(),
-                "mcp:prompts".to_string(),
-            ],
-        })
+    /// [`discover`](Self::discover) through the HTTP client you hand in.
+    pub fn discover_with(client: &dyn HttpClient, base_url: &str) -> Result<Self, String> {
+        let base = base_url.trim_end_matches('/');
+        let request = HttpRequest::get(format!("{base}/.well-known/oauth-authorization-server"))
+            .timeout(std::time::Duration::from_secs(15));
+        let response = client
+            .send(&request)
+            .map_err(|e| format!("OAuth discovery at {base} failed: {e:#}"))?;
+        if response.status == 404 {
+            return Ok(Self {
+                issuer: base.to_string(),
+                authorization_endpoint: format!("{base}/authorize"),
+                token_endpoint: format!("{base}/token"),
+                registration_endpoint: Some(format!("{base}/register")),
+                scopes_supported: Vec::new(),
+            });
+        }
+        response
+            .error_for_status()
+            .map_err(|e| format!("OAuth discovery at {base} failed: {e:#}"))?;
+        let metadata: Self = serde_json::from_slice(&response.body)
+            .map_err(|e| format!("OAuth metadata of {base} is not valid: {e}"))?;
+        // RFC 8414, section 3.3: metadata that names another issuer must not be
+        // used. Accepting it would send the user's code to somebody else.
+        if metadata.issuer.trim_end_matches('/') != base {
+            return Err(format!(
+                "OAuth metadata of {base} says it was issued by {}",
+                metadata.issuer
+            ));
+        }
+        Ok(metadata)
     }
 }
 
@@ -479,10 +452,26 @@ pub struct DynamicClientRegistration;
 impl DynamicClientRegistration {
     /// Register a client dynamically at the given registration endpoint.
     ///
-    /// Returns `(client_id, Option<client_secret>)`.
-    /// In production this would POST JSON to the endpoint; here we return a
-    /// mock response.
+    /// Returns `(client_id, Option<client_secret>)`, as the server gave them.
+    ///
+    /// Until V586 this sent nothing and returned `dyn-client-<name>` and
+    /// `dyn-secret-<name>`, which no server knew.
     pub fn register(
+        registration_endpoint: &str,
+        client_name: &str,
+        redirect_uris: &[String],
+    ) -> Result<(String, Option<String>), String> {
+        Self::register_with(
+            &UreqClient,
+            registration_endpoint,
+            client_name,
+            redirect_uris,
+        )
+    }
+
+    /// [`register`](Self::register) through the HTTP client you hand in.
+    pub fn register_with(
+        client: &dyn HttpClient,
         registration_endpoint: &str,
         client_name: &str,
         redirect_uris: &[String],
@@ -497,11 +486,29 @@ impl DynamicClientRegistration {
             return Err("At least one redirect URI is required".to_string());
         }
 
-        // In production: POST to registration_endpoint with
-        // { client_name, redirect_uris, grant_types, ... }
-        let client_id = format!("dyn-client-{}", client_name);
-        let client_secret = Some(format!("dyn-secret-{}", client_name));
-        Ok((client_id, client_secret))
+        let body = serde_json::json!({
+            "client_name": client_name,
+            "redirect_uris": redirect_uris,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        });
+        let request = HttpRequest::post_json(registration_endpoint, &body)
+            .map_err(|e| format!("Client registration failed: {e:#}"))?
+            .timeout(std::time::Duration::from_secs(30));
+        let response = client
+            .send(&request)
+            .map_err(|e| format!("Client registration failed: {e:#}"))?;
+        response
+            .error_for_status()
+            .map_err(|e| format!("Client registration was refused: {e:#}"))?;
+        let json = response
+            .json()
+            .map_err(|e| format!("The registration answer is not valid: {e:#}"))?;
+        let client_id = json["client_id"]
+            .as_str()
+            .ok_or("The registration answer has no client_id")?;
+        let client_secret = json["client_secret"].as_str().map(str::to_string);
+        Ok((client_id.to_string(), client_secret))
     }
 }
 
@@ -918,80 +925,69 @@ mod tests {
     // AuthorizationServerMetadata + DynamicClientRegistration (2 tests)
     // =======================================================================
 
-    #[test]
-    fn test_authorization_server_discover() {
-        // discover will fail to reach example.com and fall back to simulated
-        let result = AuthorizationServerMetadata::discover("https://example.com");
-        assert!(
-            result.is_ok(),
-            "discover should succeed (via simulation fallback)"
-        );
+    use crate::http_client::{CannedHttpClient, FailingHttpClient};
 
-        let metadata = result.unwrap();
-        assert!(!metadata.issuer.is_empty(), "issuer must be non-empty");
-        assert!(
-            !metadata.authorization_endpoint.is_empty(),
-            "authorization_endpoint must be non-empty"
+    #[test]
+    fn published_metadata_is_read_as_published() {
+        let client = CannedHttpClient::new(
+            200,
+            r#"{"issuer":"https://as.test","authorization_endpoint":"https://as.test/a",
+                "token_endpoint":"https://as.test/t","scopes_supported":["mcp:tools"]}"#,
         );
-        assert!(
-            !metadata.token_endpoint.is_empty(),
-            "token_endpoint must be non-empty"
-        );
-        assert!(
-            metadata.authorization_endpoint.contains("example.com"),
-            "authorization_endpoint should reference the base URL"
-        );
-        assert!(
-            metadata.token_endpoint.contains("example.com"),
-            "token_endpoint should reference the base URL"
-        );
-        assert!(
-            !metadata.scopes_supported.is_empty(),
-            "simulated discovery should include supported scopes"
+        let metadata = AuthorizationServerMetadata::discover_with(&client, "https://as.test/")
+            .expect("published");
+        assert_eq!(metadata.authorization_endpoint, "https://as.test/a");
+        assert_eq!(metadata.registration_endpoint, None);
+        assert_eq!(
+            client.seen().url,
+            "https://as.test/.well-known/oauth-authorization-server"
         );
     }
 
     #[test]
-    fn test_dynamic_registration() {
-        // Valid registration
-        let result = DynamicClientRegistration::register(
-            "https://auth.example.com/register",
-            "my-app",
-            &["http://localhost:8080/callback".to_string()],
-        );
-        assert!(result.is_ok(), "register with valid args should succeed");
-        let (client_id, client_secret) = result.unwrap();
-        assert!(
-            client_id.contains("my-app"),
-            "client_id should incorporate the client name"
-        );
-        assert!(client_secret.is_some(), "client_secret should be present");
+    fn only_a_404_means_use_the_default_paths() {
+        let discover = |client: &dyn HttpClient| {
+            AuthorizationServerMetadata::discover_with(client, "https://as.test")
+        };
+        let defaults = discover(&CannedHttpClient::new(404, "")).expect("the specification's");
+        assert_eq!(defaults.token_endpoint, "https://as.test/token");
+        assert!(defaults.scopes_supported.is_empty(), "nobody published any");
 
-        // Empty redirect_uris -> error
-        let result_empty =
-            DynamicClientRegistration::register("https://auth.example.com/register", "my-app", &[]);
-        assert!(
-            result_empty.is_err(),
-            "register with empty redirect_uris must fail"
-        );
+        // Down, broken, incomplete or somebody else's: until V586, all "discovered".
+        assert!(discover(&FailingHttpClient).is_err());
+        assert!(discover(&CannedHttpClient::new(500, "")).is_err());
+        assert!(discover(&CannedHttpClient::new(
+            200,
+            r#"{"issuer":"https://as.test"}"#
+        ))
+        .is_err());
+        let other = r#"{"issuer":"https://evil.test","authorization_endpoint":"https://evil.test/a",
+                        "token_endpoint":"https://evil.test/t"}"#;
+        let err = discover(&CannedHttpClient::new(200, other)).unwrap_err();
+        assert!(err.contains("evil.test"), "{err}");
+    }
 
-        // Empty endpoint -> error
-        let result_no_endpoint =
-            DynamicClientRegistration::register("", "my-app", &["http://localhost/cb".to_string()]);
-        assert!(
-            result_no_endpoint.is_err(),
-            "register with empty endpoint must fail"
+    #[test]
+    fn a_client_is_registered_by_the_server_and_not_here() {
+        let uris = ["http://localhost:8080/callback".to_string()];
+        let register = |client: &dyn HttpClient| {
+            DynamicClientRegistration::register_with(client, "https://as.test/r", "my-app", &uris)
+        };
+        let client = CannedHttpClient::new(201, r#"{"client_id":"abc","client_secret":"s"}"#);
+        assert_eq!(
+            register(&client),
+            Ok(("abc".to_string(), Some("s".to_string())))
         );
+        let sent: serde_json::Value =
+            serde_json::from_slice(client.seen().body.as_deref().expect("a body")).expect("json");
+        assert_eq!(sent["client_name"], "my-app");
+        assert_eq!(sent["redirect_uris"][0], uris[0]);
 
-        // Empty client name -> error
-        let result_no_name = DynamicClientRegistration::register(
-            "https://auth.example.com/register",
-            "",
-            &["http://localhost/cb".to_string()],
-        );
+        assert!(register(&FailingHttpClient).is_err());
+        assert!(register(&CannedHttpClient::new(400, "{}")).is_err());
         assert!(
-            result_no_name.is_err(),
-            "register with empty client name must fail"
+            register(&CannedHttpClient::new(201, "{}")).is_err(),
+            "no client_id"
         );
     }
 }

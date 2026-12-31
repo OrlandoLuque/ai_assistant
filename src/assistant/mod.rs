@@ -2560,12 +2560,16 @@ ws ::= " "*"#;
     }
 
     #[test]
-    fn test_connect_mcp_server_simulated_connect() {
+    fn a_server_that_does_not_answer_is_not_connected() {
         let mut ai = AiAssistant::new();
-        // This URL won't resolve but RemoteMcpClient falls back to simulated mode
-        let result = ai.connect_mcp_server("http://localhost:19999/mcp");
-        // Should succeed (falls back to simulated mode)
-        assert!(result.is_ok());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        // Until V586 this was `Ok`: a simulated session, noted down as a server.
+        let result = ai.connect_mcp_server(&format!("http://127.0.0.1:{port}/mcp"));
+        assert!(result.is_err());
+        assert!(!ai.knowledge_context.contains("MCP Server connected"));
     }
 
     #[test]

@@ -8293,7 +8293,7 @@ assert_eq!(result.suggestions[0].value, "rust");
 
 ## 114. Remote MCP Client
 
-**What**: Connects to external MCP servers over HTTP/SSE, enabling your agent to consume tools hosted by third-party services. `RemoteMcpClient` manages the lifecycle of a single server connection using `McpClientConfig` (url, auth, timeout, retries); it is synchronous, and when the server cannot be reached `connect` does not fail but falls back to a simulated session, which `is_simulated()` reports. `RemoteToolRegistry` connects the servers you add, lists their tools as `RemoteTool` values and tells you which server owns a tool; it does not call tools itself, so calls go through a `RemoteMcpClient`. `McpClientPool` keeps named configurations and connects each one lazily on first use, up to a maximum number of connections; you pick the server by name, and there is no shared tool namespace or automatic reconnection.
+**What**: Connects to external MCP servers over HTTP/SSE, enabling your agent to consume tools hosted by third-party services. `RemoteMcpClient` manages the lifecycle of a single server connection using `McpClientConfig` (url, auth, timeout, retries); it is synchronous, and a server that cannot be reached is an error of `connect`. For a test or a demo without a server, `connect_simulated()` starts a session that talks to nobody: tool calls echo their arguments and `is_simulated()` says so. `RemoteToolRegistry` connects the servers you add, lists their tools as `RemoteTool` values and tells you which server owns a tool; it does not call tools itself, so calls go through a `RemoteMcpClient`. `McpClientPool` keeps named configurations and connects each one lazily on first use, up to a maximum number of connections; you pick the server by name, and there is no shared tool namespace or automatic reconnection.
 
 **Why**: MCP's value increases with interoperability. While the existing MCP support (Sections 61, 105) focuses on hosting a server, production agents also need to be MCP *clients* -- calling tools on remote servers for web search, database access, or third-party integrations without reimplementing each tool locally.
 
@@ -8311,12 +8311,7 @@ let config = McpClientConfig::default()
     .with_auth(McpClientAuth::BearerToken("sk-abc123".to_string()))
     .with_timeout_ms(30_000);
 let mut client = RemoteMcpClient::new(config);
-client.connect()?;
-// If the server cannot be reached, `connect` does NOT fail: it falls back to a
-// simulated session that lists no tools and echoes every tool call. Check it.
-if client.is_simulated() {
-    eprintln!("MCP server unreachable: this session is simulated");
-}
+client.connect()?; // a server that cannot be reached is an error
 
 // --- Discover and call remote tools ---
 for tool in client.list_tools()? {

@@ -1,0 +1,37 @@
+# Un servidor MCP u OAuth que no responde es un error (V586).
+#
+# Antes: una sesion simulada que repetia las llamadas, y metadatos inventados.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/mcp_unreachable.toml
+
+features = "full"
+filter = "mcp_protocol"
+
+[[mutation]]
+id = "M1"
+file = "src/mcp_client.rs"
+filter = "mcp_client::tests::a_server_nobody_answers_for_is_an_error_and_not_a_simulation"
+invariant = "no hay simulacion si no se pide"
+before = '''        self.try_real_connect()
+    }'''
+after = '''        self.try_real_connect().or_else(|_| self.connect_simulated())
+    }'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/mcp_protocol/v2_oauth.rs"
+filter = "only_a_404_means_use_the_default_paths"
+invariant = "metadatos emitidos por otro no se usan"
+before = '''        if metadata.issuer.trim_end_matches('/') != base {'''
+after = '''        if metadata.issuer.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/mcp_protocol/v2_oauth.rs"
+filter = "only_a_404_means_use_the_default_paths"
+invariant = "solo un 404 da las rutas por defecto"
+before = '''        if response.status == 404 {'''
+after = '''        if response.status >= 404 {'''
+occurrences = 1

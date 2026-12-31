@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v470 (2026-12-31) - V586: un servidor MCP que no respondia dejaba al cliente «conectado» a una simulacion que daba por hecha cada llamada (0.2.553)
+
+`RemoteMcpClient::connect` caia a un modo simulado si no habia nadie al otro lado,
+y desde ahi `call_tool` devolvia los argumentos como si la herramienta hubiera
+funcionado. El unico aviso era una linea en el log.
+
+En OAuth pasaba lo mismo dos veces: `AuthorizationServerMetadata::discover`
+convertia cualquier fallo en unos metadatos con permisos que nadie habia
+publicado, y `DynamicClientRegistration::register` no enviaba nada y devolvia
+`dyn-client-<nombre>` y `dyn-secret-<nombre>`, que ningun servidor conocia.
+
+### Que cambia
+
+- `connect` devuelve el error. Quien quiera la simulacion la pide con
+  `connect_simulated()`.
+- `discover` solo usa las rutas por defecto con un 404, que es lo que dice la
+  especificacion de MCP. Y rechaza unos metadatos emitidos por otro (RFC 8414,
+  seccion 3.3).
+- `register` hace el registro de verdad.
+- `discover_with` y `register_with` reciben el cliente HTTP.
+
+### Cambio que rompe
+
+Quien contara con que `connect` no fallaba nunca recibe ahora un error. Varias
+pruebas del propio crate contaban con ello.
+
+**Verificacion:** pruebas nuevas para cada caso; las 3 mutaciones de `scripts/mutations/mcp_unreachable.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v469 (2026-12-31) - V585: las herramientas de navegador actuaban en cualquier pagina sin preguntar a la politica (0.2.552)
 
 Solo `browser_navigate` preguntaba. Las otras cinco (clic, escribir, leer el texto,

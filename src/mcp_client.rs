@@ -4,9 +4,9 @@
 //! including tool discovery, resource reading, connection pooling, and a
 //! multi-server tool registry.
 //!
-//! Uses real HTTP via `ureq` for JSON-RPC 2.0 communication. Falls back to
-//! simulated mode when the server is unreachable (for backwards compatibility
-//! with tests that do not run a real MCP server).
+//! Uses real HTTP via `ureq` for JSON-RPC 2.0 communication. A server that
+//! cannot be reached is an error. For tests and demos without a server there is
+//! a simulated mode, which only [`RemoteMcpClient::connect_simulated`] turns on.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -190,8 +190,7 @@ pub enum ToolResultContent {
 
 /// Primary client for connecting to a single remote MCP server via Streamable HTTP.
 ///
-/// Uses real HTTP via `ureq` for JSON-RPC 2.0 communication. Falls back to
-/// simulated mode when the server is unreachable (for backwards compatibility).
+/// Uses real HTTP via `ureq` for JSON-RPC 2.0 communication.
 ///
 /// Usage:
 /// ```ignore
@@ -233,17 +232,18 @@ impl RemoteMcpClient {
         }
     }
 
-    /// Returns `true` if the client is operating in simulated mode (i.e. no
-    /// real MCP server was reachable during [`connect`](Self::connect)).
+    /// Returns `true` if the client is operating in simulated mode, which only
+    /// [`connect_simulated`](Self::connect_simulated) starts.
     pub fn is_simulated(&self) -> bool {
         self.simulated
     }
 
     /// Perform the MCP initialize handshake with the remote server.
     ///
-    /// First attempts a real HTTP connection. If the server is unreachable
-    /// (connection refused, DNS failure, etc.) the client falls back to
-    /// simulated mode for backwards compatibility with tests.
+    /// A server that cannot be reached, or that refuses the handshake, is an
+    /// error and leaves the client disconnected. Until V586 it left it
+    /// "connected" to a simulation that echoed every tool call back as a
+    /// success, with a line in the log as the only sign.
     ///
     /// Returns [`McpClientError::ConnectionFailed`] when the configured URL
     /// is empty.
@@ -256,19 +256,7 @@ impl RemoteMcpClient {
             });
         }
 
-        match self.try_real_connect() {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // SECURITY: Log a warning when falling back to simulated mode.
-                // Simulated mode returns fake data and should only be used in tests.
-                log::warn!(
-                    "MCP client falling back to simulated mode (server unreachable: {}). \
-                     Tool calls will return synthetic/fake responses.",
-                    e
-                );
-                self.connect_simulated()
-            }
-        }
+        self.try_real_connect()
     }
 
     /// Attempt a real MCP initialize handshake over HTTP.
@@ -389,8 +377,9 @@ impl RemoteMcpClient {
         Ok(())
     }
 
-    /// Fallback simulated connect for when no real server is reachable.
-    fn connect_simulated(&mut self) -> Result<(), McpClientError> {
+    /// Connect to nothing: no request is sent, tool calls echo their arguments
+    /// back and lists are empty. For tests and demos without a server.
+    pub fn connect_simulated(&mut self) -> Result<(), McpClientError> {
         // Generate a deterministic but unique-looking session id based on the
         // URL so that tests are reproducible.
         let session_hash = self
@@ -1468,12 +1457,31 @@ mod tests {
     }
 
     #[test]
+    fn a_server_nobody_answers_for_is_an_error_and_not_a_simulation() {
+        // A port that was free a moment ago: nothing listens there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("a free port")
+            .port();
+        let mut client = RemoteMcpClient::new(
+            McpClientConfig::default()
+                .with_url(format!("http://127.0.0.1:{port}/mcp"))
+                .with_timeout_ms(2_000),
+        );
+        client.connect().expect_err("nobody is there");
+        assert!(!client.is_connected());
+        assert!(!client.is_simulated());
+        // And nothing can be "called" on it afterwards.
+        assert!(client.call_tool("rm", &HashMap::new()).is_err());
+    }
+
+    #[test]
     fn test_connect_success() {
         let mut client = RemoteMcpClient::new(McpClientConfig {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_connected());
         assert!(client.session_id().is_some());
         assert!(client.server_capabilities().is_some());
@@ -1485,7 +1493,7 @@ mod tests {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_connected());
 
         client.disconnect();
@@ -1536,7 +1544,7 @@ mod tests {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         let tools = client.list_tools().unwrap();
         // Simulated server returns no tools, but the call must succeed.
         assert!(tools.is_empty());
@@ -1548,7 +1556,7 @@ mod tests {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
 
         let mut args = HashMap::new();
         args.insert("query".to_string(), serde_json::json!("hello"));
@@ -1563,7 +1571,7 @@ mod tests {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         let content = client.read_resource("file:///readme.md").unwrap();
         assert_eq!(content.uri, "file:///readme.md");
         assert!(content.mime_type.is_some());
@@ -1575,7 +1583,7 @@ mod tests {
             url: "http://localhost:3000/mcp".into(),
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         // Should not error even though no real server is present.
         client.refresh_tools().unwrap();
     }
@@ -1636,17 +1644,36 @@ mod tests {
         assert!(names.contains(&"beta"));
     }
 
+    /// A server that accepts `connections` clients and has no tools.
+    fn a_server_for(connections: usize) -> crate::http_client::MockHttpServer {
+        let server = crate::http_client::MockHttpServer::start();
+        for _ in 0..connections {
+            server.enqueue_json(
+                200,
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": { "capabilities": { "tools": {} } }
+                }),
+            );
+        }
+        server
+    }
+
     #[test]
     fn test_registry_discover_all() {
+        let server = a_server_for(1);
+        server.enqueue_json(
+            200,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "result": { "tools": [] } }),
+        );
         let mut registry = RemoteToolRegistry::new();
         let c1 = RemoteMcpClient::new(McpClientConfig {
-            url: "http://a:3000/mcp".into(),
+            url: server.url(),
             ..Default::default()
         });
         registry.add_server("alpha".to_string(), c1);
         // discover_all connects the servers and lists tools.
         let count = registry.discover_all().unwrap();
-        // Simulated server returns 0 tools, but the flow must succeed.
         assert_eq!(count, 0);
     }
 
@@ -1688,11 +1715,12 @@ mod tests {
 
     #[test]
     fn test_pool_get_or_connect_success() {
+        let server = a_server_for(1);
         let mut pool = McpClientPool::new(5);
         pool.register(
             "srv1".to_string(),
             McpClientConfig {
-                url: "http://srv1:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
@@ -1703,11 +1731,12 @@ mod tests {
 
     #[test]
     fn test_pool_disconnect_all() {
+        let server = a_server_for(1);
         let mut pool = McpClientPool::new(5);
         pool.register(
             "srv1".to_string(),
             McpClientConfig {
-                url: "http://srv1:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
@@ -1720,20 +1749,21 @@ mod tests {
 
     #[test]
     fn test_pool_connected_count() {
+        let server = a_server_for(2);
         let mut pool = McpClientPool::new(10);
         assert_eq!(pool.connected_count(), 0);
 
         pool.register(
             "a".to_string(),
             McpClientConfig {
-                url: "http://a:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
         pool.register(
             "b".to_string(),
             McpClientConfig {
-                url: "http://b:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
@@ -1747,18 +1777,19 @@ mod tests {
 
     #[test]
     fn test_pool_capacity_limit() {
+        let server = a_server_for(1);
         let mut pool = McpClientPool::new(1);
         pool.register(
             "a".to_string(),
             McpClientConfig {
-                url: "http://a:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
         pool.register(
             "b".to_string(),
             McpClientConfig {
-                url: "http://b:3000/mcp".into(),
+                url: server.url(),
                 ..Default::default()
             },
         );
@@ -1898,7 +1929,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_connected());
         assert!(client.is_simulated());
         assert!(client.session_id().is_some());
@@ -1914,7 +1945,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
 
         let mut args = HashMap::new();
@@ -1940,7 +1971,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
 
         let content = client.read_resource("file:///test.txt").unwrap();
@@ -1957,7 +1988,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
 
         let tools = client.list_tools().unwrap();
@@ -1971,7 +2002,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
 
         let resources = client.list_resources().unwrap();
@@ -2113,7 +2144,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
 
         // Session ID should be present after connect.
         let session_id = client.session_id().unwrap();
@@ -2265,7 +2296,7 @@ mod tests {
             timeout_ms: 1000,
             ..Default::default()
         });
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
 
         client.disconnect();
@@ -2287,7 +2318,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!client.is_simulated());
-        client.connect().unwrap();
+        client.connect_simulated().unwrap();
         assert!(client.is_simulated());
         assert!(client.is_connected());
     }
