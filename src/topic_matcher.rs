@@ -10,6 +10,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+use crate::llm_enhance::LlmEnhancer;
+
 // ============================================================================
 // Configuration
 // ============================================================================
@@ -166,7 +168,7 @@ impl TopicMatcher {
 
         // Sort by frequency descending, take top N
         let mut words: Vec<(String, usize)> = freq.into_iter().collect();
-        words.sort_by_key(|e| std::cmp::Reverse(e.1));
+        words.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         words
             .into_iter()
             .take(self.config.max_keywords)
@@ -234,10 +236,153 @@ impl TopicMatcher {
         }
     }
 
+    /// Order the chunks of a search by their score and by how much they are about
+    /// what is asked, with all that the configuration has on:
+    ///
+    /// 1. `enabled`: the score of each one, times the factor of its topic.
+    /// 2. `llm_enabled`: the model says it instead, `llm_batch_size` chunks a time.
+    /// 3. `autocut_enabled`: what is after the big step of the scores is left out.
+    /// 4. `granular_scoring_enabled`: of each chunk that is left, only the sentences
+    ///    that the model finds relevant, `granular_batch_size` a time. One without any
+    ///    is left out.
+    ///
+    /// The model is asked `max_llm_calls_per_query` times at most. A chunk that it was
+    /// not asked about, or an answer that says nothing, stays as it was; `notes` has
+    /// what was not done and why.
+    pub fn rank(
+        &self,
+        query: &str,
+        chunks: Vec<TopicChunk>,
+        llm: Option<&dyn LlmEnhancer>,
+    ) -> TopicRanking {
+        let mut notes = Vec::new();
+        let mut calls = 0;
+        let mut ask = |what: &str, prompt: &str, answers: usize| {
+            let model = llm.filter(|llm| llm.is_available());
+            let answer = match model {
+                None => Err("there is no model".to_string()),
+                Some(_) if calls >= self.config.max_llm_calls_per_query => {
+                    Err(format!("the {calls} calls of the query are made"))
+                }
+                Some(llm) => {
+                    calls += 1;
+                    llm.generate(prompt, answers * 8 + 16)
+                }
+            };
+            answer.map_err(|e| notes.push(format!("{what}: {e}"))).ok()
+        };
+
+        let topics = self.extract_topics(query);
+        let mut ranked: Vec<(TopicChunk, f32)> = Vec::new();
+        for chunk in chunks {
+            let factor = if self.config.enabled {
+                self.score_chunk(&topics, &chunk.content).score_factor
+            } else {
+                1.0
+            };
+            ranked.push((chunk, factor));
+        }
+
+        if self.config.llm_enabled {
+            for batch in ranked.chunks_mut(self.config.llm_batch_size.max(1)) {
+                let texts: Vec<(String, String)> = batch
+                    .iter()
+                    .map(|(chunk, _)| (chunk.id.clone(), chunk.content.clone()))
+                    .collect();
+                let prompt = build_topic_classify_prompt(query, &texts);
+                let Some(answer) = ask("topics", &prompt, batch.len()) else {
+                    break;
+                };
+                let verdicts = parse_topic_classify_response(&answer);
+                // With one missing, nobody knows which one
+                if verdicts.len() == batch.len() {
+                    for ((_, factor), verdict) in batch.iter_mut().zip(verdicts) {
+                        *factor = match verdict {
+                            LlmTopicVerdict::OnTopic => 1.0,
+                            LlmTopicVerdict::Partial => self.config.partial_match_factor,
+                            LlmTopicVerdict::OffTopic => self.config.off_topic_penalty,
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut chunks: Vec<TopicChunk> = ranked
+            .into_iter()
+            .map(|(mut chunk, factor)| {
+                chunk.score *= factor;
+                chunk
+            })
+            .collect();
+        chunks.sort_by(|a, b| b.score.total_cmp(&a.score));
+        if self.config.autocut_enabled {
+            let scores: Vec<f32> = chunks.iter().map(|chunk| chunk.score).collect();
+            chunks.truncate(autocut_scores(&scores, self.config.autocut_min_gap_ratio));
+        }
+
+        if self.config.granular_scoring_enabled {
+            chunks.retain_mut(|chunk| {
+                let sentences = split_sentences(&chunk.content);
+                if sentences.is_empty() {
+                    return true;
+                }
+                let mut relevant = Vec::new();
+                for batch in sentences.chunks(self.config.granular_batch_size.max(1)) {
+                    let prompt = build_granular_scoring_prompt(query, batch);
+                    let Some(answer) = ask("sentences", &prompt, batch.len()) else {
+                        return true;
+                    };
+                    relevant.extend(parse_granular_response(&answer, batch).relevant_sentences);
+                }
+                chunk.content = relevant.join(" ");
+                !relevant.is_empty()
+            });
+        }
+        notes.dedup();
+        TopicRanking {
+            chunks,
+            llm_calls: calls,
+            notes,
+        }
+    }
+
     /// Get the config.
     pub fn config(&self) -> &TopicMatchConfig {
         &self.config
     }
+}
+
+/// A chunk for [`TopicMatcher::rank`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopicChunk {
+    /// Whatever tells it from the others.
+    pub id: String,
+    /// Its text.
+    pub content: String,
+    /// How relevant it is for who found it. More is better.
+    pub score: f32,
+}
+
+impl TopicChunk {
+    /// A chunk with its score.
+    pub fn new(id: impl Into<String>, content: impl Into<String>, score: f32) -> Self {
+        Self {
+            id: id.into(),
+            content: content.into(),
+            score,
+        }
+    }
+}
+
+/// What [`TopicMatcher::rank`] leaves.
+#[derive(Debug, Clone, Default)]
+pub struct TopicRanking {
+    /// The chunks that are about what is asked, the best one first.
+    pub chunks: Vec<TopicChunk>,
+    /// How many times the model was asked.
+    pub llm_calls: usize,
+    /// What could not be done, and why.
+    pub notes: Vec<String>,
 }
 
 // ============================================================================
@@ -495,7 +640,9 @@ pub fn parse_granular_response(response: &str, sentences: &[String]) -> Granular
         trimmed
     };
 
-    if let Ok(arr) = serde_json::from_str::<Vec<String>>(json_str) {
+    let arr = serde_json::from_str::<Vec<String>>(json_str).ok();
+    // With one missing, nobody knows which one
+    if let Some(arr) = arr.filter(|arr| arr.len() == sentences.len()) {
         let relevant: Vec<String> = arr
             .iter()
             .zip(sentences.iter())
@@ -785,5 +932,88 @@ mod tests {
         let result = parse_granular_response(response, &sentences);
         assert_eq!(result.relevant_sentences.len(), 2);
         assert!((result.relevance_ratio - 1.0).abs() < 0.01);
+    }
+
+    /// A model that finds the mountains.
+    struct Hiker(std::sync::Mutex<usize>);
+    impl LlmEnhancer for Hiker {
+        fn generate(&self, prompt: &str, _: usize) -> Result<String, String> {
+            *self.0.lock().unwrap() += 1;
+            let yes_no = match prompt.contains("ON_TOPIC") {
+                true => ["\"ON_TOPIC\"", "\"OFF_TOPIC\""],
+                false => ["\"RELEVANT\"", "\"IRRELEVANT\""],
+            };
+            let list = prompt
+                .lines()
+                .filter(|l| l.starts_with(|c: char| c.is_ascii_digit()));
+            let said: Vec<&str> = list
+                .map(|l| yes_no[usize::from(!l.contains("Alps"))])
+                .collect();
+            Ok(format!("[{}]", said.join(", ")))
+        }
+        fn model_name(&self) -> &str {
+            "hiker"
+        }
+    }
+
+    #[test]
+    fn a_search_is_ordered_by_topic_with_what_is_on() {
+        let rank = |config: TopicMatchConfig, llm: bool| {
+            let chunks = vec![
+                TopicChunk::new("mordor", "One does not walk into Mordor.", 0.9),
+                TopicChunk::new(
+                    "alps",
+                    "Hiking in the Alps is great. Bring your own water.",
+                    0.8,
+                ),
+                TopicChunk::new("alps2", "The Alps have snow in winter.", 0.7),
+            ];
+            let hiker = Hiker(Default::default());
+            let llm = llm.then_some(&hiker as &dyn LlmEnhancer);
+            let done = TopicMatcher::new(config).rank("hiking routes alps", chunks, llm);
+            assert_eq!(done.llm_calls, *hiker.0.lock().unwrap());
+            let ids: Vec<String> = done.chunks.iter().map(|c| c.id.clone()).collect();
+            (ids.join(" "), done.llm_calls, done.notes.len(), done.chunks)
+        };
+        let off = || {
+            TopicMatchConfig::default()
+                .with_enabled(false)
+                .with_autocut_enabled(false)
+        };
+        let brief = |config, llm| {
+            let (ids, calls, notes, _) = rank(config, llm);
+            (ids, calls, notes)
+        };
+        let is = |ids: &str, calls, notes| (ids.to_string(), calls, notes);
+        assert_eq!(brief(off(), true), is("mordor alps alps2", 0, 0));
+        assert_eq!(
+            brief(off().with_enabled(true), true),
+            is("alps alps2 mordor", 0, 0)
+        );
+        let cut = off().with_enabled(true).with_autocut_enabled(true);
+        assert_eq!(brief(cut.clone(), true), is("alps alps2", 0, 0));
+        assert_eq!(
+            brief(cut.with_autocut_min_gap_ratio(0.9), true),
+            is("alps alps2 mordor", 0, 0)
+        );
+
+        let ask = off().with_llm_enabled(true);
+        assert_eq!(brief(ask.clone(), true), is("alps alps2 mordor", 1, 0));
+        assert_eq!(brief(ask.clone(), false), is("mordor alps alps2", 0, 1));
+        let one = ask.with_llm_batch_size(1);
+        assert_eq!(brief(one.clone(), true).1, 3);
+        assert_eq!(
+            brief(one.with_max_llm_calls_per_query(1), true),
+            is("alps alps2 mordor", 1, 1)
+        );
+
+        let granular = off().with_granular_scoring_enabled(true);
+        let (ids, calls, _, chunks) = rank(granular.clone(), true);
+        assert_eq!((ids.as_str(), calls), ("alps alps2", 3));
+        assert_eq!(chunks[0].content, "Hiking in the Alps is great.");
+        let one = granular
+            .with_granular_batch_size(1)
+            .with_max_llm_calls_per_query(10);
+        assert_eq!(rank(one, true).1, 4);
     }
 }

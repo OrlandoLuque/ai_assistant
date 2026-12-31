@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v637 (2026-12-31) - V753: las opciones de ordenar por tema no las usaba nadie (0.2.720)
+
+Tampoco la emocion de la voz, ni la vista de los fotogramas, ni la seleccion multiple.
+
+### Que cambia
+
+- `TopicMatcher::rank` ordena con lo que esta encendido, y no pasa del limite de llamadas.
+- La voz sale en el formato pedido y con el tono pedido.
+- Un fotograma se manda cuando dice la estrategia.
+
+### Lo que NO es
+
+Ningun camino de RAG usa todavia `TopicMatcher`.
+
+**Verificacion:** 2 mutaciones (`order_by_topic`): todas se notan. El lote V729-V775 se midio junto: 9.933 pruebas (`FEATURES_STD --lib`), 8.004 con `full`, 8.505 con `FEATURES_NETWORK` y 5.705 en el minimo; el arnes, 694 de 694; las 43 puertas en verde. Las de la documentacion, 101. Medido el 2026-12-31.
+
 ## [Unreleased] - v636 (2026-12-31) - V752: comprobar una respuesta no miraba las fuentes, las citas ni la fecha (0.2.719)
 
 Y las opciones de buscar en el codigo no se aplicaban.

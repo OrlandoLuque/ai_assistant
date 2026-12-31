@@ -1,0 +1,24 @@
+# Se ordena por tema con lo que esta encendido.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/order_by_topic.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/topic_matcher.rs"
+invariant = "no se llama mas de lo dicho"
+before = '''Some(_) if calls >= self.config.max_llm_calls_per_query'''
+after = '''Some(_) if false'''
+occurrences = 1
+filter = "a_search_is_ordered"
+
+[[mutation]]
+id = "M2"
+file = "src/topic_matcher.rs"
+invariant = "se corta si se dice"
+before = '''if self.config.autocut_enabled {'''
+after = '''if false {'''
+occurrences = 1
+filter = "a_search_is_ordered"

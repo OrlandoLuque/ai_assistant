@@ -1471,6 +1471,13 @@ mod inner {
                     .into());
                 }
             }
+            if self.image_prompt.as_ref().is_some_and(Vec::is_empty) {
+                return Err(MediaGenerationError::InvalidParams {
+                    param: "image_prompt".to_string(),
+                    reason: "the image has no bytes".to_string(),
+                }
+                .into());
+            }
             Ok(())
         }
     }
@@ -1829,7 +1836,7 @@ mod inner {
         pub extraction_strategy: FrameExtractionStrategy,
         /// Maximum number of frames to analyse regardless of strategy.
         pub max_frames: usize,
-        /// Prompt sent to the vision model for each frame.
+        /// What [`VideoAnalyzer::analyze`] asks about each frame.
         pub analysis_prompt: String,
         /// Whether to include timestamps in frame descriptions.
         pub include_timestamps: bool,
@@ -1981,6 +1988,36 @@ mod inner {
             // Enforce the max_frames cap.
             let max = self.config.max_frames.max(1);
             Ok(raw_timestamps.into_iter().take(max).collect())
+        }
+
+        /// Analyse a video with a vision model: `ask` gets the moment of each frame in
+        /// milliseconds and the `analysis_prompt`, and gives what the model says of the
+        /// frame, and how sure it is (0-1).
+        ///
+        /// # Errors
+        /// The one of [`compute_frame_timestamps`](Self::compute_frame_timestamps), or
+        /// the first one of `ask`.
+        pub fn analyze(
+            &self,
+            video_duration_ms: u64,
+            mut ask: impl FnMut(u64, &str) -> Result<(String, f64), AiError>,
+        ) -> Result<VideoAnalysisResult, AiError> {
+            let mut frames = Vec::new();
+            for (frame_index, timestamp_ms) in self
+                .compute_frame_timestamps(video_duration_ms)?
+                .into_iter()
+                .enumerate()
+            {
+                let (description, confidence) = ask(timestamp_ms, &self.config.analysis_prompt)?;
+                frames.push(FrameDescription {
+                    frame_index,
+                    timestamp_ms,
+                    description,
+                    objects_detected: Vec::new(),
+                    confidence,
+                });
+            }
+            Ok(self.analyze_frames(frames, video_duration_ms))
         }
 
         /// Build a full [`VideoAnalysisResult`] from a set of per-frame
@@ -3022,6 +3059,33 @@ mod inner {
         // ====================================================================
         // 9.3 Video Frame Analysis Tests
         // ====================================================================
+
+        #[test]
+        fn each_frame_is_asked_about_with_the_prompt_of_the_configuration() {
+            let config = VideoAnalysisConfig::default()
+                .with_extraction_strategy(FrameExtractionStrategy::FixedInterval {
+                    interval_ms: 50,
+                })
+                .with_analysis_prompt("What is moving?".to_string());
+            let analyzer = VideoAnalyzer::new(config);
+            let mut asked = Vec::new();
+            let done = analyzer.analyze(100, |moment, prompt| {
+                asked.push((moment, prompt.to_string()));
+                Ok((format!("a cat at {moment}"), 0.9))
+            });
+            let prompt = "What is moving?".to_string();
+            assert_eq!(asked, [0, 50, 100].map(|moment| (moment, prompt.clone())));
+            let done = done.unwrap();
+            assert_eq!(done.key_moments.len(), 3);
+            assert!(done.summary.contains("a cat at 50"));
+
+            let empty = VideoGenConfig::default().with_image_prompt(Some(Vec::new()));
+            assert!(empty
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("image_prompt"));
+        }
 
         #[test]
         fn test_video_analysis_config_defaults() {

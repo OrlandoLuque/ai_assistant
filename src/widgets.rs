@@ -3808,7 +3808,7 @@ pub struct KnowledgeSelectorConfig {
     pub allow_none: bool,
     /// Whether to allow "All" selection
     pub allow_all: bool,
-    /// Whether to allow multi-select
+    /// Whether several sources can be chosen. If not, choosing one leaves the others.
     pub allow_multi: bool,
     /// Width of the combo box
     pub width: f32,
@@ -4004,6 +4004,9 @@ pub fn knowledge_source_multi_selector(
                 if ui.checkbox(&mut selected, &label).changed() {
                     // Update selection
                     let mut current = state.selection.to_sources(available_sources);
+                    if selected && !config.allow_multi {
+                        current.clear();
+                    }
 
                     if selected && !current.contains(source) {
                         current.push(source.clone());
@@ -4111,6 +4114,9 @@ pub fn knowledge_source_chips(
                 if is_selected {
                     current.retain(|s| s != source);
                 } else {
+                    if !config.allow_multi {
+                        current.clear();
+                    }
                     current.push(source.clone());
                 }
 

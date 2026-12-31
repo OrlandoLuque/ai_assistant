@@ -170,7 +170,8 @@ mod inner {
         EveryNthFrame(u32),
         /// Send one frame at the start of each user utterance.
         OnUtteranceBoundary,
-        /// Only send when the LLM-callback explicitly requests one.
+        /// Only send when the LLM-callback explicitly requests one, by setting the flag
+        /// of `VoiceAgent::video_frame_request`.
         OnDemand,
     }
 
@@ -898,15 +899,17 @@ mod inner {
         /// When enabled, detected emotion is injected into the LLM prompt
         /// and used to select appropriate TTS tone.
         pub emotion_enabled: bool,
-        /// TTS instruction override for emotion-adaptive responses.
-        /// If empty, uses EmotionState::suggest_tts_instruction() automatically.
+        /// How the answers are said when `emotion_enabled` is on. If it is empty, as
+        /// `EmotionState::suggest_tts_instruction` says for what the user feels.
+        /// It reaches the providers that take instructions, such as
+        /// `ExpressiveOpenAiTtsProvider`, and not a callback.
         pub emotion_tts_instruction: String,
         /// Language hint for STT (e.g. "en", "es"). None = auto-detect.
         pub language: Option<String>,
         /// Maximum audio duration in seconds before forced STT (prevents DoS).
         /// Default: 60 seconds. Set lower for stricter limits.
         pub max_audio_duration_secs: u32,
-        /// Strategy for forwarding video frames to the model alongside audio.
+        /// Which of the frames that `VoiceAgent::offer_video_frame` gets are sent.
         /// Defaults to `Off` so vision-capable voice agents must opt in.
         #[cfg(feature = "vision")]
         pub video_frame_strategy: VideoFrameStrategy,
@@ -1106,6 +1109,14 @@ mod inner {
         llm_callback: Option<VoiceLlmCallback>,
         /// Latency measurements from the last pipeline cycle.
         pub last_latency: Option<PipelineLatency>,
+        /// How many frames have been offered.
+        #[cfg(feature = "vision")]
+        frames_offered: u32,
+        /// Whether an utterance has begun, and no frame has been sent for it.
+        #[cfg(feature = "vision")]
+        frame_for_utterance: bool,
+        #[cfg(feature = "vision")]
+        frame_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl fmt::Debug for VoiceAgent {
@@ -1153,7 +1164,48 @@ mod inner {
                 tts_callback: None,
                 llm_callback: None,
                 last_latency: None,
+                #[cfg(feature = "vision")]
+                frames_offered: 0,
+                #[cfg(feature = "vision")]
+                frame_for_utterance: false,
+                #[cfg(feature = "vision")]
+                frame_requested: Default::default(),
             })
+        }
+
+        /// Send a frame of the camera or of the screen, if it is the turn of one by the
+        /// `video_frame_strategy` of the configuration. Says whether it was sent.
+        ///
+        /// # Errors
+        /// The one of a transport without video, for example.
+        #[cfg(feature = "vision")]
+        pub fn offer_video_frame(
+            &mut self,
+            transport: &dyn VoiceTransport,
+            frame: &crate::vision::ImageInput,
+        ) -> Result<bool, AiError> {
+            use std::sync::atomic::Ordering;
+            let offered = self.frames_offered;
+            self.frames_offered = offered.wrapping_add(1);
+            let send = match self.config.video_frame_strategy {
+                VideoFrameStrategy::Off => false,
+                VideoFrameStrategy::EveryNthFrame(n) => offered % n.max(1) == 0,
+                VideoFrameStrategy::OnUtteranceBoundary => self.frame_for_utterance,
+                VideoFrameStrategy::OnDemand => self.frame_requested.load(Ordering::Acquire),
+            };
+            if send {
+                transport.send_video_frame(frame)?;
+                self.frame_for_utterance = false;
+                self.frame_requested.store(false, Ordering::Release);
+            }
+            Ok(send)
+        }
+
+        /// What the callback of the model sets to `true` to see the next frame, with
+        /// [`VideoFrameStrategy::OnDemand`].
+        #[cfg(feature = "vision")]
+        pub fn video_frame_request(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            std::sync::Arc::clone(&self.frame_requested)
         }
 
         /// Create a voice agent with default configuration.
@@ -1289,6 +1341,10 @@ mod inner {
 
                 match event {
                     VadEvent::SpeechStart { .. } => {
+                        #[cfg(feature = "vision")]
+                        {
+                            self.frame_for_utterance = true;
+                        }
                         self.audio_buffer.clear();
                         self.audio_buffer.extend_from_slice(frame);
                     }
@@ -1465,6 +1521,8 @@ mod inner {
         /// Run emotion detection on transcript text.
         /// Returns emotion context string (empty if disabled or unavailable).
         fn run_emotion_detection(&mut self, transcript: &str) -> String {
+            // The one of the last utterance says nothing of this one
+            self.last_emotion = None;
             if !self.config.emotion_enabled {
                 return String::new();
             }
@@ -1501,7 +1559,6 @@ mod inner {
             #[cfg(feature = "audio")]
             if let Some(ref tts) = self.tts_provider {
                 if tts.supports_tts() {
-                    // Build TTS instruction from emotion if available
                     let voice = if self.config.voice_id.is_empty() {
                         None
                     } else {
@@ -1514,17 +1571,34 @@ mod inner {
                         speed: 1.0,
                         sample_rate: Some(self.config.sample_rate),
                     };
-                    let result = tts.synthesize(text, &options).map_err(|e| {
-                        VoiceAgentError::StreamFailed {
-                            reason: format!("TTS failed: {}", e),
-                        }
+                    let suggested = self.last_emotion.as_ref();
+                    let suggested = suggested.map(|emotion| emotion.suggest_tts_instruction());
+                    let instruction = match self.config.emotion_tts_instruction.as_str() {
+                        _ if !self.config.emotion_enabled => None,
+                        "" => suggested,
+                        instruction => Some(instruction),
+                    };
+                    let result = match instruction {
+                        Some(how) => tts.synthesize_with_instruction(text, how, &options),
+                        None => tts.synthesize(text, &options),
+                    };
+                    let result = result.map_err(|e| VoiceAgentError::StreamFailed {
+                        reason: format!("TTS failed: {}", e),
                     })?;
-                    return Ok(AudioChunk::new(
-                        result.audio,
-                        result.sample_rate,
-                        1,
-                        AudioFormat::Pcm16,
-                    ));
+                    // Some give the format they have, and not the one asked for
+                    let format = match result.format {
+                        SpeechAudioFormat::Pcm => AudioFormat::Pcm16,
+                        SpeechAudioFormat::Wav => AudioFormat::Wav,
+                        SpeechAudioFormat::Ogg => AudioFormat::Ogg,
+                        SpeechAudioFormat::Mp3 => AudioFormat::Mp3,
+                        other => {
+                            return Err(VoiceAgentError::UnsupportedFormat {
+                                format: format!("{other:?}, that is what the voice gives"),
+                            }
+                            .into())
+                        }
+                    };
+                    return Ok(AudioChunk::new(result.audio, result.sample_rate, 1, format));
                 }
             }
             let Some(callback) = &self.tts_callback else {
@@ -3971,6 +4045,129 @@ mod inner {
             assert_eq!(reply.bytes.len(), 6_400);
             // 3,200 bytes of PCM16 at 16 kHz are 100 ms, and not half of what was said.
             assert_eq!(agent.get_transcript(&session)[1].audio_duration_ms, 100);
+        }
+
+        /// A voice whose audio is how it was told to speak.
+        #[cfg(feature = "audio")]
+        struct Actor;
+        #[cfg(feature = "audio")]
+        impl SpeechProvider for Actor {
+            fn name(&self) -> &str {
+                "actor"
+            }
+            fn supports_stt(&self) -> bool {
+                false
+            }
+            fn supports_tts(&self) -> bool {
+                true
+            }
+            fn tts_voices(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn transcribe(
+                &self,
+                _: &[u8],
+                _: SpeechAudioFormat,
+                _: Option<&str>,
+            ) -> anyhow::Result<crate::speech::TranscriptionResult> {
+                anyhow::bail!("deaf")
+            }
+            fn synthesize(
+                &self,
+                text: &str,
+                options: &SynthesisOptions,
+            ) -> anyhow::Result<crate::speech::SynthesisResult> {
+                self.synthesize_with_instruction(text, "as always", options)
+            }
+            fn synthesize_with_instruction(
+                &self,
+                _: &str,
+                instruction: &str,
+                _: &SynthesisOptions,
+            ) -> anyhow::Result<crate::speech::SynthesisResult> {
+                Ok(crate::speech::SynthesisResult {
+                    audio: instruction.as_bytes().to_vec(),
+                    format: SpeechAudioFormat::Wav,
+                    duration_secs: 1.0,
+                    sample_rate: 16_000,
+                })
+            }
+        }
+
+        #[cfg(feature = "audio")]
+        #[test]
+        fn the_voice_is_told_how_to_speak_if_emotions_are_on() {
+            let said = |enabled: bool, instruction: &str, felt: bool| {
+                let config = VoiceAgentConfig::default()
+                    .with_emotion_enabled(enabled)
+                    .with_emotion_tts_instruction(instruction);
+                let mut agent = VoiceAgent::new(config).unwrap();
+                agent.set_tts_provider(Box::new(Actor));
+                agent.last_emotion = felt.then(|| crate::emotion_detection::EmotionState {
+                    category: crate::emotion_detection::EmotionCategory::Sad,
+                    confidence: 0.9,
+                    ..Default::default()
+                });
+                let audio = agent.run_tts("hello").unwrap();
+                assert_eq!(audio.format, AudioFormat::Wav);
+                String::from_utf8(audio.bytes).unwrap()
+            };
+            assert!(said(true, "", true).contains("gently"));
+            assert_eq!(said(true, "like a pirate", true), "like a pirate");
+            assert_eq!(said(true, "", false), "as always");
+            assert_eq!(said(false, "like a pirate", true), "as always");
+        }
+
+        #[cfg(feature = "vision")]
+        #[test]
+        fn a_video_frame_is_sent_when_the_strategy_says() {
+            struct Camera;
+            impl VoiceTransport for Camera {
+                fn send_audio(&self, _: &AudioChunk) -> Result<(), AiError> {
+                    Ok(())
+                }
+                fn receive_audio(&mut self) -> Result<Option<AudioChunk>, AiError> {
+                    Ok(None)
+                }
+                fn close(&mut self) -> Result<(), AiError> {
+                    Ok(())
+                }
+                fn send_video_frame(&self, _: &crate::vision::ImageInput) -> Result<(), AiError> {
+                    Ok(())
+                }
+            }
+            let frame = crate::vision::ImageInput::from_url("http://localhost/frame.png");
+            let agent = |strategy| {
+                let config = VoiceAgentConfig::default().with_video_frame_strategy(strategy);
+                VoiceAgent::new(config).unwrap()
+            };
+            let offer = |agent: &mut VoiceAgent, times: usize| -> Vec<bool> {
+                let sent = (0..times).map(|_| agent.offer_video_frame(&Camera, &frame));
+                sent.map(|sent| sent.unwrap()).collect()
+            };
+            let mut off = agent(VideoFrameStrategy::Off);
+            assert_eq!(offer(&mut off, 2), [false, false]);
+            let mut some = agent(VideoFrameStrategy::EveryNthFrame(3));
+            assert_eq!(offer(&mut some, 5), [true, false, false, true, false]);
+
+            let mut asked = agent(VideoFrameStrategy::OnDemand);
+            let request = asked.video_frame_request();
+            assert_eq!(offer(&mut asked, 1), [false]);
+            request.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(offer(&mut asked, 2), [true, false]);
+
+            let mut talk = agent(VideoFrameStrategy::OnUtteranceBoundary);
+            assert_eq!(offer(&mut talk, 1), [false]);
+            let mut session = talk.start_session().unwrap();
+            let loud = [0xFF, 0x3F].repeat(16_000 / 2);
+            let loud = AudioChunk::new(loud, 16_000, 1, AudioFormat::Pcm16);
+            talk.process_audio(&mut session, &loud).unwrap();
+            assert_eq!(offer(&mut talk, 2), [true, false]);
+
+            let mut some = agent(VideoFrameStrategy::EveryNthFrame(1));
+            assert!(some
+                .offer_video_frame(&InMemoryTransport::new(), &frame)
+                .is_err());
         }
 
         #[test]

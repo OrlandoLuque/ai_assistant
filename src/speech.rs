@@ -214,6 +214,18 @@ pub trait SpeechProvider: Send + Sync {
     /// * `text` - Text to synthesize
     /// * `options` - Synthesis configuration (voice, format, speed)
     fn synthesize(&self, text: &str, options: &SynthesisOptions) -> Result<SynthesisResult>;
+
+    /// Like [`synthesize`](Self::synthesize), saying how: «Speak calmly». A provider
+    /// that takes no instructions, which is what this does by itself, says the text as
+    /// always.
+    fn synthesize_with_instruction(
+        &self,
+        text: &str,
+        _instruction: &str,
+        options: &SynthesisOptions,
+    ) -> Result<SynthesisResult> {
+        self.synthesize(text, options)
+    }
 }
 
 // ============================================================================
@@ -419,16 +431,7 @@ impl SpeechProvider for OpenAISpeechProvider {
         let voice = options.voice.as_deref().unwrap_or("alloy");
         let model = self.config.model.as_deref().unwrap_or("tts-1");
 
-        // Map AudioFormat to OpenAI response_format parameter
-        let response_format = match options.format {
-            AudioFormat::Mp3 => "mp3",
-            AudioFormat::Opus => "opus",
-            AudioFormat::Aac => "aac",
-            AudioFormat::Flac => "flac",
-            AudioFormat::Wav => "wav",
-            AudioFormat::Pcm => "pcm",
-            AudioFormat::Ogg => "mp3", // OpenAI doesn't support raw ogg; fallback
-        };
+        let (response_format, _) = openai_format(options.format.clone());
 
         let body = serde_json::json!({
             "model": model,
@@ -1329,6 +1332,19 @@ fn base64_decode(data: &str) -> Result<Vec<u8>> {
 // Expressive TTS: OpenAI gpt-4o-mini-tts (steerable voice via instructions)
 // ============================================================================
 
+/// How OpenAI calls a format, and the one that comes: it has no Ogg, and gives MP3.
+fn openai_format(format: AudioFormat) -> (&'static str, AudioFormat) {
+    let name = match format {
+        AudioFormat::Mp3 | AudioFormat::Ogg => return ("mp3", AudioFormat::Mp3),
+        AudioFormat::Opus => "opus",
+        AudioFormat::Aac => "aac",
+        AudioFormat::Flac => "flac",
+        AudioFormat::Wav => "wav",
+        AudioFormat::Pcm => "pcm",
+    };
+    (name, format)
+}
+
 /// OpenAI Expressive TTS provider using gpt-4o-mini-tts model.
 ///
 /// Unlike the standard OpenAI TTS, this model accepts natural language
@@ -1376,12 +1392,14 @@ impl ExpressiveOpenAiTtsProvider {
         options: &SynthesisOptions,
     ) -> Result<SynthesisResult> {
         let voice = options.voice.as_deref().unwrap_or(&self.default_voice);
+        let (response_format, format) = openai_format(options.format.clone());
 
         let body = serde_json::json!({
             "model": "gpt-4o-mini-tts",
             "input": text,
             "voice": voice,
             "instructions": emotion_instruction,
+            "response_format": response_format,
         });
 
         // Detras del puerto (N77), y con un plazo: esta llamada NO tenia
@@ -1406,7 +1424,7 @@ impl ExpressiveOpenAiTtsProvider {
 
         Ok(SynthesisResult {
             audio,
-            format: AudioFormat::Mp3,
+            format,
             duration_secs: 0.0, // OpenAI doesn't return duration
             sample_rate: 24000,
         })
@@ -1425,6 +1443,15 @@ impl SpeechProvider for ExpressiveOpenAiTtsProvider {
 
     fn synthesize(&self, text: &str, options: &SynthesisOptions) -> Result<SynthesisResult> {
         self.synthesize_with_emotion(text, &self.default_instruction, options)
+    }
+
+    fn synthesize_with_instruction(
+        &self,
+        text: &str,
+        instruction: &str,
+        options: &SynthesisOptions,
+    ) -> Result<SynthesisResult> {
+        self.synthesize_with_emotion(text, instruction, options)
     }
 
     fn supports_stt(&self) -> bool {

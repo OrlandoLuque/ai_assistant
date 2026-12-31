@@ -697,8 +697,8 @@ pub use event_source::{
 };
 
 pub use topic_matcher::{
-    autocut_scores, GranularScoringResult, LlmTopicVerdict, SelfQueryFilter, TopicMatchConfig,
-    TopicMatchLevel, TopicMatchResult, TopicMatcher,
+    autocut_scores, GranularScoringResult, LlmTopicVerdict, SelfQueryFilter, TopicChunk,
+    TopicMatchConfig, TopicMatchLevel, TopicMatchResult, TopicMatcher, TopicRanking,
 };
 
 #[cfg(feature = "audio")]
