@@ -35,7 +35,7 @@ pub struct DistributedRateLimitConfig {
     pub local_limit: u64,
     /// Local sliding window duration.
     pub local_window_secs: u64,
-    /// Global cluster-wide rate limit.
+    /// Global cluster-wide rate limit, in the same window as the local one.
     pub global_limit: u64,
     /// How often to sync local counts to the CRDT (seconds).
     pub sync_interval_secs: u64,
@@ -82,16 +82,17 @@ impl LocalCounter {
     /// Record a request and return the count within the window.
     fn record(&mut self) -> u64 {
         let now = Instant::now();
-        let cutoff = now - self.window;
-        self.timestamps.retain(|t| *t > cutoff);
+        self.timestamps
+            .retain(|t| now.duration_since(*t) < self.window);
         self.timestamps.push(now);
         self.timestamps.len() as u64
     }
 
     /// Get the current count without recording.
     fn count(&mut self) -> u64 {
-        let cutoff = Instant::now() - self.window;
-        self.timestamps.retain(|t| *t > cutoff);
+        let now = Instant::now();
+        self.timestamps
+            .retain(|t| now.duration_since(*t) < self.window);
         self.timestamps.len() as u64
     }
 }
@@ -111,6 +112,9 @@ pub struct DistributedRateLimiter {
     local_counters: DashMap<IpAddr, LocalCounter>,
     /// Layer 2: Global CRDT counter (shared with ClusterState).
     global_counter: Arc<RwLock<PNCounter>>,
+    /// When the global window started and what the counter said then: it only
+    /// goes up, and what counts is what it has gone up since.
+    global_window: std::sync::Mutex<Option<(Instant, i64)>>,
     /// Configuration.
     config: DistributedRateLimitConfig,
     /// Local requests since last sync (accumulated for CRDT push).
@@ -124,6 +128,7 @@ impl DistributedRateLimiter {
             node_id,
             local_counters: DashMap::new(),
             global_counter,
+            global_window: std::sync::Mutex::new(None),
             config: DistributedRateLimitConfig::default(),
             local_since_sync: AtomicU64::new(0),
         }
@@ -139,6 +144,7 @@ impl DistributedRateLimiter {
             node_id,
             local_counters: DashMap::new(),
             global_counter,
+            global_window: std::sync::Mutex::new(None),
             config,
             local_since_sync: AtomicU64::new(0),
         }
@@ -170,12 +176,20 @@ impl DistributedRateLimiter {
 
     /// Check the global rate limit (async — reads CRDT).
     ///
-    /// Call this after `check()` passes Layer 1.
+    /// Call this after `check()` passes Layer 1. The window starts with the
+    /// first call, and the first one after it ends starts another.
     pub async fn check_global(&self) -> Result<(), u64> {
-        let counter = self.global_counter.read().await;
-        let global_count = counter.value().max(0) as u64; // Safe: clamp negative to 0
-        if global_count > self.config.global_limit {
-            Err(self.config.sync_interval_secs)
+        let value = self.global_counter.read().await.value();
+        let now = Instant::now();
+        let window = Duration::from_secs(self.config.local_window_secs);
+        let mut current = self.global_window.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, before) = match *current {
+            Some((start, before)) if now.duration_since(start) < window => (start, before),
+            _ => *current.insert((now, value)),
+        };
+        if value.saturating_sub(before).max(0) as u64 > self.config.global_limit {
+            let left = window.saturating_sub(now.duration_since(start));
+            Err(left.as_secs().max(1))
         } else {
             Ok(())
         }
@@ -313,6 +327,35 @@ mod tests {
                 .positive
                 .increment_by("other-node", 20);
             assert!(limiter.check_global().await.is_err());
+        });
+    }
+
+    #[test]
+    fn the_total_is_of_the_window_and_not_of_all_time() {
+        let counter = Arc::new(RwLock::new(PNCounter::new()));
+        let mut config = DistributedRateLimitConfig::default();
+        (config.global_limit, config.local_window_secs) = (10, 60);
+        let node = "test-node".to_string();
+        let limiter = DistributedRateLimiter::with_config(node, counter.clone(), config);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let add = || async { counter.write().await.positive.increment_by("other", 20) };
+            add().await;
+            assert!(limiter.check_global().await.is_ok(), "that was before");
+            add().await;
+            let wait = limiter.check_global().await.unwrap_err();
+            assert!((1..=60).contains(&wait), "{wait}");
+            // The window ends.
+            let Some(ended) = Instant::now().checked_sub(Duration::from_secs(61)) else {
+                return; // The machine has been on for less than that.
+            };
+            limiter.global_window.lock().unwrap().as_mut().unwrap().0 = ended;
+            assert!(limiter.check_global().await.is_ok());
+            add().await;
+            assert!(
+                limiter.check_global().await.is_err(),
+                "and it goes on limiting"
+            );
         });
     }
 

@@ -36,6 +36,11 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// Is `then` still within the last minute?
+fn recent(then: Instant, now: Instant) -> bool {
+    now.duration_since(then) <= Duration::from_secs(60)
+}
+
 /// Rate limiter for controlling request frequency
 #[derive(Debug)]
 pub struct RateLimiter {
@@ -60,7 +65,6 @@ impl RateLimiter {
     /// Check if a request is allowed
     pub fn check_allowed(&mut self) -> RateLimitResult {
         let now = Instant::now();
-        let one_minute_ago = now - Duration::from_secs(60);
 
         // Check cooldown
         if let Some(until) = self.cooldown_until {
@@ -75,19 +79,13 @@ impl RateLimiter {
         }
 
         // Clean old entries
-        while self
-            .request_times
-            .front()
-            .map(|t| *t < one_minute_ago)
-            .unwrap_or(false)
-        {
+        while self.request_times.front().is_some_and(|t| !recent(*t, now)) {
             self.request_times.pop_front();
         }
         while self
             .token_counts
             .front()
-            .map(|(t, _)| *t < one_minute_ago)
-            .unwrap_or(false)
+            .is_some_and(|(t, _)| !recent(*t, now))
         {
             self.token_counts.pop_front();
         }
@@ -105,7 +103,7 @@ impl RateLimiter {
             self.trigger_cooldown();
             return RateLimitResult::Denied {
                 reason: RateLimitReason::TooManyRequests,
-                retry_after_ms: self.config.cooldown_seconds * 1000,
+                retry_after_ms: self.config.cooldown_seconds.saturating_mul(1000),
             };
         }
 
@@ -115,7 +113,7 @@ impl RateLimiter {
             self.trigger_cooldown();
             return RateLimitResult::Denied {
                 reason: RateLimitReason::TooManyTokens,
-                retry_after_ms: self.config.cooldown_seconds * 1000,
+                retry_after_ms: self.config.cooldown_seconds.saturating_mul(1000),
             };
         }
 
@@ -150,17 +148,16 @@ impl RateLimiter {
     /// Get current usage statistics
     pub fn get_usage(&self) -> RateLimitUsage {
         let now = Instant::now();
-        let one_minute_ago = now - Duration::from_secs(60);
 
         let requests = self
             .request_times
             .iter()
-            .filter(|t| **t >= one_minute_ago)
+            .filter(|t| recent(**t, now))
             .count();
         let tokens: usize = self
             .token_counts
             .iter()
-            .filter(|(t, _)| *t >= one_minute_ago)
+            .filter(|(t, _)| recent(*t, now))
             .map(|(_, tok)| *tok)
             .sum();
 
@@ -178,17 +175,16 @@ impl RateLimiter {
     /// Get status for UI display
     pub fn get_status(&self) -> RateLimitStatus {
         let now = Instant::now();
-        let one_minute_ago = now - Duration::from_secs(60);
 
         let requests = self
             .request_times
             .iter()
-            .filter(|t| **t >= one_minute_ago)
+            .filter(|t| recent(**t, now))
             .count();
         let tokens: usize = self
             .token_counts
             .iter()
-            .filter(|(t, _)| *t >= one_minute_ago)
+            .filter(|(t, _)| recent(*t, now))
             .map(|(_, tok)| *tok)
             .sum();
 
@@ -276,6 +272,39 @@ pub struct RateLimitUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_older_than_a_minute_does_not_count_and_what_is_not_does() {
+        let mut limiter = RateLimiter::new(RateLimitConfig {
+            requests_per_minute: 1,
+            tokens_per_minute: 10,
+            max_concurrent: 1,
+            cooldown_seconds: 0,
+        });
+        let Some(old) = Instant::now().checked_sub(Duration::from_secs(61)) else {
+            return; // The machine has been on for less than that.
+        };
+        limiter.request_times.push_back(old);
+        limiter.token_counts.push_back((old, 10));
+        assert!(limiter.check_allowed().is_allowed());
+        let recent = Instant::now() - Duration::from_secs(1);
+        limiter.token_counts.push_back((recent, 10));
+        let reason = |result| match result {
+            RateLimitResult::Denied { reason, .. } => reason,
+            allowed => panic!("{allowed:?}"),
+        };
+        assert_eq!(
+            reason(limiter.check_allowed()),
+            RateLimitReason::TooManyTokens
+        );
+        limiter.request_times.push_back(recent);
+        assert_eq!(
+            reason(limiter.check_allowed()),
+            RateLimitReason::TooManyRequests
+        );
+        let usage = limiter.get_usage();
+        assert_eq!((usage.requests_used, usage.tokens_used), (1, 10));
+    }
 
     #[test]
     fn test_rate_limiter() {

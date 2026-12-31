@@ -1,0 +1,22 @@
+# El limitador del cluster: el total es de la ventana y no de siempre.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/cluster_rate_limit.toml
+
+features = "full,server-axum,distributed-network,server-cluster"
+filter = "cluster::distributed_rate_limit"
+
+[[mutation]]
+id = "M1"
+file = "src/cluster/distributed_rate_limit.rs"
+invariant = "cuenta lo que ha subido en la ventana"
+before = '''value.saturating_sub(before).max(0)'''
+after = '''value.max(0)'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/cluster/distributed_rate_limit.rs"
+invariant = "la ventana acaba"
+before = '''if now.duration_since(start) < window =>'''
+after = '''if now >= start =>'''
+occurrences = 1

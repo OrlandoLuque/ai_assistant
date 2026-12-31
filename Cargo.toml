@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.621"
+version = "0.2.622"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -565,7 +565,7 @@ server-cluster = ["server-axum", "distributed-network"]
 server-openapi = ["server-axum", "dep:utoipa", "dep:utoipa-swagger-ui"]
 
 # Redis backend: alternative to CRDT sync for rate limiting, sessions, caching
-redis-backend = ["dep:redis"]
+redis-backend = ["dep:redis", "dep:tokio"]
 
 # === V96: Self-Learning (Skill Forge + Fragment Synthesis + Feedback Loop) ===
 

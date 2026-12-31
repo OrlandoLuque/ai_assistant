@@ -19,13 +19,21 @@ pub struct RateLimitState {
 /// Backend trait for distributed storage
 pub trait RateLimitBackend: Send + Sync {
     fn get(&self, key: &str) -> Option<RateLimitState>;
+    /// `ttl` later it is as if it had not been set.
     fn set(&self, key: &str, state: RateLimitState, ttl: Duration);
+    /// Adds to what there is and says how it ends up. If there is nothing, a
+    /// window starts now.
     fn increment(&self, key: &str, requests: usize, tokens: usize) -> RateLimitState;
 }
 
 /// In-memory backend (for single instance)
 pub struct InMemoryBackend {
-    data: Arc<Mutex<HashMap<String, (RateLimitState, Instant)>>>,
+    /// Each state, and when it stops being worth anything if it ever does.
+    data: Arc<Mutex<HashMap<String, (RateLimitState, Option<Instant>)>>>,
+}
+
+fn expired(until: Option<Instant>) -> bool {
+    until.is_some_and(|until| Instant::now() >= until)
 }
 
 impl InMemoryBackend {
@@ -45,20 +53,23 @@ impl Default for InMemoryBackend {
 impl RateLimitBackend for InMemoryBackend {
     fn get(&self, key: &str) -> Option<RateLimitState> {
         let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.get(key).map(|(s, _)| s.clone())
+        let (state, until) = data.get(key)?;
+        (!expired(*until)).then(|| state.clone())
     }
 
-    fn set(&self, key: &str, state: RateLimitState, _ttl: Duration) {
+    fn set(&self, key: &str, state: RateLimitState, ttl: Duration) {
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.insert(key.to_string(), (state, Instant::now()));
+        // What was left there by who does not come back goes away too.
+        data.retain(|_, (_, until)| !expired(*until));
+        data.insert(key.to_string(), (state, Instant::now().checked_add(ttl)));
     }
 
     fn increment(&self, key: &str, requests: usize, tokens: usize) -> RateLimitState {
         let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = seconds_now();
+        if data.get(key).is_some_and(|(_, until)| expired(*until)) {
+            data.remove(key);
+        }
 
         let entry = data.entry(key.to_string()).or_insert_with(|| {
             (
@@ -68,7 +79,7 @@ impl RateLimitBackend for InMemoryBackend {
                     window_start: now,
                     last_update: now,
                 },
-                Instant::now(),
+                None,
             )
         });
 
@@ -79,7 +90,18 @@ impl RateLimitBackend for InMemoryBackend {
     }
 }
 
+fn seconds_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// Distributed rate limiter
+///
+/// The window of a key starts with its first request, and the first one after
+/// it ends starts another. Instances that start it at the same time may lose
+/// one another's first request of it.
 pub struct DistributedRateLimiter {
     backend: Box<dyn RateLimitBackend>,
     requests_per_minute: usize,
@@ -98,39 +120,60 @@ impl DistributedRateLimiter {
     }
 
     pub fn check(&self, key: &str) -> DistributedRateLimitResult {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        if let Some(state) = self.backend.get(key) {
-            if now - state.window_start < self.window_seconds {
-                if state.requests >= self.requests_per_minute {
-                    return DistributedRateLimitResult::Denied {
-                        reason: "Too many requests".into(),
-                        retry_after: Duration::from_secs(
-                            self.window_seconds - (now - state.window_start),
-                        ),
-                    };
-                }
-                if state.tokens >= self.tokens_per_minute {
-                    return DistributedRateLimitResult::Denied {
-                        reason: "Token limit exceeded".into(),
-                        retry_after: Duration::from_secs(
-                            self.window_seconds - (now - state.window_start),
-                        ),
-                    };
-                }
-            }
-        }
-
-        DistributedRateLimitResult::Allowed {
-            remaining_requests: self.requests_per_minute,
-            remaining_tokens: self.tokens_per_minute,
-        }
+        self.check_at(key, seconds_now())
     }
 
     pub fn record(&self, key: &str, tokens: usize) {
+        self.record_at(key, tokens, seconds_now());
+    }
+
+    /// How much is left of the window of `state`, if it has not ended.
+    fn left(&self, state: &RateLimitState, now: u64) -> Option<Duration> {
+        let age = now.checked_sub(state.window_start)?;
+        let left = self.window_seconds.checked_sub(age)?;
+        (left > 0).then(|| Duration::from_secs(left))
+    }
+
+    fn check_at(&self, key: &str, now: u64) -> DistributedRateLimitResult {
+        let state = self.backend.get(key);
+        let current = state.and_then(|state| Some((self.left(&state, now)?, state)));
+        let (mut requests, mut tokens) = (0, 0);
+        if let Some((retry_after, state)) = current {
+            let over = if state.requests >= self.requests_per_minute {
+                Some("Too many requests")
+            } else if state.tokens >= self.tokens_per_minute {
+                Some("Token limit exceeded")
+            } else {
+                None
+            };
+            if let Some(reason) = over {
+                let reason = reason.into();
+                return DistributedRateLimitResult::Denied {
+                    reason,
+                    retry_after,
+                };
+            }
+            (requests, tokens) = (state.requests, state.tokens);
+        }
+
+        DistributedRateLimitResult::Allowed {
+            remaining_requests: self.requests_per_minute.saturating_sub(requests),
+            remaining_tokens: self.tokens_per_minute.saturating_sub(tokens),
+        }
+    }
+
+    fn record_at(&self, key: &str, tokens: usize, now: u64) {
+        let state = self.backend.get(key);
+        if state.is_some_and(|state| self.left(&state, now).is_none()) {
+            let fresh = RateLimitState {
+                requests: 0,
+                tokens: 0,
+                window_start: now,
+                last_update: now,
+            };
+            let ttl = Duration::from_secs(self.window_seconds);
+            self.backend.set(key, fresh, ttl);
+        }
         self.backend.increment(key, 1, tokens);
     }
 }
@@ -157,6 +200,44 @@ impl DistributedRateLimitResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn it_goes_on_limiting_after_the_first_window() {
+        let limiter = DistributedRateLimiter::new(Box::new(InMemoryBackend::new()), 2, 1000);
+        let start = seconds_now();
+        for window in 0..3 {
+            // A minute and a second later each time: the first window may have
+            // started a second after `start`.
+            let now = start + window * 62;
+            for used in 0..2 {
+                match limiter.check_at("k", now) {
+                    DistributedRateLimitResult::Allowed {
+                        remaining_requests,
+                        remaining_tokens,
+                    } => assert_eq!(
+                        (remaining_requests, remaining_tokens),
+                        (2 - used, 1000 - 10 * used),
+                        "window {window}"
+                    ),
+                    denied => panic!("window {window}: {denied:?}"),
+                }
+                limiter.record_at("k", 10, now);
+            }
+            let denied = limiter.check_at("k", now + 1);
+            assert!(!denied.is_allowed(), "window {window}");
+        }
+    }
+
+    #[test]
+    fn what_has_expired_is_not_there() {
+        let backend = InMemoryBackend::new();
+        let state = backend.increment("k", 5, 0);
+        backend.set("k", state.clone(), Duration::ZERO);
+        assert!(backend.get("k").is_none());
+        assert_eq!(backend.increment("k", 1, 0).requests, 1);
+        backend.set("k", state, Duration::from_secs(60));
+        assert_eq!(backend.increment("k", 1, 0).requests, 6);
+    }
 
     #[test]
     fn test_in_memory_backend() {

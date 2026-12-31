@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v539 (2026-12-31) - V655: un limite de peticiones dejaba de limitar pasado el primer minuto (0.2.622)
+
+El de varios nodos y el de Redis contaban desde el principio o no volvian a contar.
+
+### Que cambia
+
+- Los tres miran la ventana.
+
+### Lo que NO es
+
+El de Redis no se ha probado contra un Redis.
+
+**Verificacion:** 9 mutaciones (`rate_limiters`, `cluster_rate_limit`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v538 (2026-12-31) - V654: una imagen cortada a mitad de descarga se daba por buena (0.2.621)
 
 Y una negativa de DALL-E parecia un fallo de red.

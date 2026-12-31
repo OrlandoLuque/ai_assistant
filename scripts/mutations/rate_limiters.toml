@@ -1,0 +1,65 @@
+# Los cuatro limitadores: la ventana acaba, y la siguiente limita tambien.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/rate_limiters.toml
+
+features = "full"
+filter = "rate_limit"
+
+[[mutation]]
+id = "M1"
+file = "src/distributed_rate_limit.rs"
+invariant = "una ventana acabada empieza otra"
+before = '''        if state.is_some_and(|state| self.left(&state, now).is_none()) {'''
+after = '''        if state.is_some_and(|state| self.left(&state, now).is_none() && false) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/distributed_rate_limit.rs"
+invariant = "lo que queda se dice"
+before = '''self.requests_per_minute.saturating_sub(requests)'''
+after = '''self.requests_per_minute'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/distributed_rate_limit.rs"
+invariant = "lo caducado no esta"
+before = '''        (!expired(*until)).then(|| state.clone())'''
+after = '''        true.then(|| state.clone())'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/distributed_rate_limit.rs"
+invariant = "contar sobre lo caducado empieza de cero"
+before = '''            data.remove(key);
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/security/rate_limiting.rs"
+invariant = "solo cuenta el ultimo minuto"
+before = '''now.duration_since(then) <= Duration::from_secs(60)'''
+after = '''now.duration_since(then) <= Duration::from_secs(600)'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/security/rate_limiting.rs"
+invariant = "el limite de testigos se cumple"
+before = '''if total_tokens >= self.config.tokens_per_minute {'''
+after = '''if total_tokens > self.config.tokens_per_minute {'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/security/rate_limiting.rs"
+invariant = "tras el limite hay espera"
+before = '''        self.cooldown_until =
+            Some('''
+after = '''        let _ =
+            Some('''
+occurrences = 1

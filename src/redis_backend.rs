@@ -123,7 +123,9 @@ impl RedisBackend {
 impl RedisBackend {
     /// Increment a rate limit counter and check if the limit is exceeded.
     ///
-    /// Uses Redis INCR + EXPIRE for atomic sliding window.
+    /// A window of `window_secs` starts with the first request and ends then,
+    /// however many come after. Until V655 each request put the end off, and
+    /// who kept trying was never let in again.
     /// Returns the current count after increment.
     pub async fn rate_limit_check(
         &mut self,
@@ -133,14 +135,21 @@ impl RedisBackend {
     ) -> Result<RateLimitResult, String> {
         let redis_key = self.prefixed_key(&format!("rl:{}", key));
 
-        let (count,): (u64,) = redis::pipe()
+        // The three together: one that expired between them would leave a count
+        // that never ends.
+        let (count, left): (u64, i64) = redis::pipe()
             .atomic()
+            .cmd("SET")
+            .arg(&redis_key)
+            .arg(0)
+            .arg("EX")
+            .arg(window_secs.max(1))
+            .arg("NX")
+            .ignore()
             .cmd("INCR")
             .arg(&redis_key)
-            .cmd("EXPIRE")
+            .cmd("TTL")
             .arg(&redis_key)
-            .arg(window_secs)
-            .ignore()
             .query_async(&mut self.manager)
             .await
             .map_err(|e| format!("Redis rate limit error: {}", e))?;
@@ -151,7 +160,7 @@ impl RedisBackend {
             limit,
             remaining: if count <= limit { limit - count } else { 0 },
             retry_after_secs: if count > limit {
-                Some(window_secs)
+                Some(u64::try_from(left).unwrap_or(window_secs))
             } else {
                 None
             },
