@@ -1,0 +1,24 @@
+# La cola se atiende.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agent_pool_queue.toml
+
+features = "full"
+filter = "agent_wiring"
+
+[[mutation]]
+id = "M1"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring"
+invariant = "no se pasa del maximo de agentes"
+before = '''        while !self.shutting_down && self.active_agents.len() < self.max_agents {'''
+after = '''        while !self.shutting_down && !self.queue.is_empty() {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/agent_wiring.rs"
+filter = "agent_wiring"
+invariant = "cerrar respeta el plazo"
+before = '''            while !handle.is_finished() && Instant::now() < deadline {'''
+after = '''            while !handle.is_finished() {'''
+occurrences = 1

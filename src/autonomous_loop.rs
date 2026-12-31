@@ -431,7 +431,12 @@ pub struct InterAgentMessage {
     pub timestamp: u64,
 }
 
+/// Called after each iteration of [`AutonomousAgent::run`], on the thread that
+/// runs it, with the agent as it stands and what the iteration ended in.
+pub type IterationHook = Arc<dyn Fn(&AutonomousAgent, &IterationOutcome) + Send + Sync>;
+
 pub struct AutonomousAgent {
+    iteration_hook: Option<IterationHook>,
     config: AutonomousAgentConfig,
     policy: AgentPolicy,
     sandbox: Arc<RwLock<SandboxValidator>>,
@@ -665,6 +670,9 @@ impl AutonomousAgent {
             }
 
             let outcome = self.run_iteration();
+            if let Some(hook) = &self.iteration_hook {
+                hook(self, &outcome);
+            }
 
             match outcome {
                 IterationOutcome::Continue => continue,
@@ -1350,6 +1358,11 @@ impl AutonomousAgent {
         self.iteration
     }
 
+    /// The tools called in this run so far, in order.
+    pub fn tools_called(&self) -> &[String] {
+        &self.tools_called_log
+    }
+
     /// Get accumulated cost.
     pub fn total_cost(&self) -> f64 {
         self.total_cost
@@ -1890,6 +1903,7 @@ fn extract_arguments(val: Option<&serde_json::Value>) -> HashMap<String, String>
 
 /// Builder for constructing an `AutonomousAgent` with a fluent API.
 pub struct AutonomousAgentBuilder {
+    iteration_hook: Option<IterationHook>,
     name: String,
     max_iterations: Option<usize>,
     system_prompt: String,
@@ -1920,6 +1934,7 @@ pub struct AutonomousAgentBuilder {
 impl AutonomousAgentBuilder {
     pub fn new(name: impl Into<String>, response_generator: AgentGenerator) -> Self {
         Self {
+            iteration_hook: None,
             name: name.into(),
             max_iterations: None,
             system_prompt: String::new(),
@@ -1946,6 +1961,12 @@ impl AutonomousAgentBuilder {
             critique_refiner: None,
             inspectors: Vec::new(),
         }
+    }
+
+    /// Watch the run: `hook` is called after each iteration.
+    pub fn iteration_hook(mut self, hook: IterationHook) -> Self {
+        self.iteration_hook = Some(hook);
+        self
     }
 
     /// V123: register an inspector that runs over each parsed tool call
@@ -2115,6 +2136,7 @@ impl AutonomousAgentBuilder {
         });
 
         AutonomousAgent {
+            iteration_hook: self.iteration_hook,
             config: AutonomousAgentConfig {
                 name: self.name,
                 max_iterations: self.max_iterations.unwrap_or(self.policy.max_iterations),

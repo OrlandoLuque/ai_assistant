@@ -478,6 +478,8 @@ pub struct AgentCreateOptions {
     /// behind it passes a
     /// [`InteractionApproval`](crate::user_interaction::InteractionApproval).
     pub approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
+    /// Called after each iteration of the agent.
+    pub iteration_hook: Option<IterationHook>,
 }
 
 /// Create an AutonomousAgent from an AgentDefinition.
@@ -598,6 +600,9 @@ pub fn create_agent_from_definition_with_options(
     }
     if let Some(token) = options.cancellation_token {
         builder = builder.cancellation_token(token);
+    }
+    if let Some(hook) = options.iteration_hook {
+        builder = builder.iteration_hook(hook);
     }
     if let Some(mailbox) = options.mailbox {
         builder = builder.mailbox(mailbox);
@@ -908,8 +913,27 @@ impl Default for SupervisorConfig {
     }
 }
 
-/// Callback invoked at the end of each agent iteration.
-pub type IterationHook = Arc<dyn Fn(&str, usize, &IterationOutcome) + Send + Sync>;
+pub use crate::autonomous_loop::IterationHook;
+
+/// What a running agent says of itself after an iteration.
+struct Progress {
+    agent_id: String,
+    iteration: usize,
+    cost: f64,
+    tools_called: Vec<String>,
+    outcome: IterationOutcome,
+}
+
+/// The new idle streak: iterations in a row that neither called a tool nor
+/// answered.
+fn apply_progress(status: &mut PoolAgentStatus, progress: &Progress) {
+    let called = progress.tools_called.len() > status.tools_called.len();
+    let idle = progress.outcome == IterationOutcome::Continue && !called;
+    status.idle_streak = if idle { status.idle_streak + 1 } else { 0 };
+    status.iteration = progress.iteration;
+    status.cost = progress.cost;
+    status.tools_called.clone_from(&progress.tools_called);
+}
 
 /// Status of a running agent in the pool.
 #[derive(Debug, Clone)]
@@ -943,8 +967,16 @@ pub struct PoolTaskResult {
 
 /// The AgentPool manages multiple concurrent agent executions.
 ///
-/// Agents run in background threads. Tasks are queued by priority.
-/// An optional supervisor monitors for stuck agents and budget overruns.
+/// Agents run in background threads, at most `max_agents` at once.
+/// [`submit_task`](Self::submit_task) queues by priority;
+/// [`dispatch`](Self::dispatch) starts what fits and
+/// [`run_queue`](Self::run_queue) goes on until nothing is left. The same
+/// definition can be running several times: the first is known by its name, and
+/// the next by `name#2`, `name#3`...
+///
+/// With a [`SupervisorConfig`] that is enabled, what the thresholds find goes
+/// to [`trigger_log`](Self::trigger_log). Asking a model about it is up to you:
+/// [`trigger_supervisor`](Self::trigger_supervisor).
 pub struct AgentPool {
     /// Maximum concurrent agents.
     max_agents: usize,
@@ -962,6 +994,12 @@ pub struct AgentPool {
     definitions: HashMap<String, AgentDefinition>,
     /// Completed task results.
     completed: Vec<PoolTaskResult>,
+    /// Of those, the ones `drain_completed` has not returned yet.
+    undrained: Vec<PoolTaskResult>,
+    /// What running agents said and `refresh` has not read yet.
+    progress: Arc<std::sync::Mutex<Vec<Progress>>>,
+    /// Which definition each running agent was made from.
+    made_from: HashMap<String, String>,
     /// Supervisor trigger log.
     trigger_log: Vec<TriggerReason>,
     /// Receiver for completed task notifications.
@@ -999,6 +1037,9 @@ impl AgentPool {
             tool_registry,
             definitions: HashMap::new(),
             completed: Vec::new(),
+            undrained: Vec::new(),
+            progress: Arc::default(),
+            made_from: HashMap::new(),
             trigger_log: Vec::new(),
             result_receiver: Some(rx),
             result_sender: tx,
@@ -1022,7 +1063,8 @@ impl AgentPool {
         self.definitions.insert(def.agent.name.clone(), def);
     }
 
-    /// Submit a task to the pool. Equal-priority tasks dequeue FIFO.
+    /// Queue a task. Equal-priority tasks dequeue FIFO. It starts with
+    /// [`dispatch`](Self::dispatch).
     pub fn submit_task(&mut self, task: PoolTask) {
         let seq = self.sequence_counter;
         self.sequence_counter = self.sequence_counter.wrapping_add(1);
@@ -1039,9 +1081,99 @@ impl AgentPool {
         self.queue.len()
     }
 
-    /// Get status of all active agents.
+    /// Get status of all active agents, as of their last iteration.
     pub fn active_statuses(&self) -> Vec<PoolAgentStatus> {
-        self.active_agents.values().cloned().collect()
+        let mut statuses = self.active_agents.clone();
+        for progress in self.lock_progress().iter() {
+            if let Some(status) = statuses.get_mut(&progress.agent_id) {
+                apply_progress(status, progress);
+            }
+        }
+        statuses.into_values().collect()
+    }
+
+    fn lock_progress(&self) -> std::sync::MutexGuard<'_, Vec<Progress>> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take in what the running agents have done: their progress, the
+    /// thresholds of the supervisor and the results of those that ended.
+    pub fn refresh(&mut self) {
+        // The results first: whatever an agent said, it said it before.
+        let ended: Vec<PoolTaskResult> = self
+            .result_receiver
+            .iter()
+            .flat_map(|rx| rx.try_iter())
+            .collect();
+        let said = std::mem::take(&mut *self.lock_progress());
+        for progress in &said {
+            if let Some(status) = self.active_agents.get_mut(&progress.agent_id) {
+                apply_progress(status, progress);
+                self.watch(&progress.agent_id);
+            }
+        }
+        for result in ended {
+            let id = &result.agent_id;
+            self.active_agents.remove(id);
+            self.cancellation_tokens.remove(id);
+            self.mailbox_senders.remove(id);
+            self.join_handles.remove(id);
+            self.made_from.remove(id);
+            self.completed.push(result.clone());
+            self.undrained.push(result);
+        }
+    }
+
+    /// Start queued tasks, the highest priority first, while there is room.
+    /// Returns how many it started.
+    ///
+    /// Each goes to the agent that [`find_best_agent`](Self::find_best_agent)
+    /// says. A task that cannot start --- there are no definitions, say --- is
+    /// a result with an error, not a task that waits for ever.
+    pub fn dispatch(&mut self) -> usize {
+        self.refresh();
+        let mut started = 0;
+        while !self.shutting_down && self.active_agents.len() < self.max_agents {
+            let Some(QueuedPoolTask { task, .. }) = self.queue.pop() else {
+                break;
+            };
+            let task_id = task.id.clone();
+            let agent = self.find_best_agent(&task);
+            let error = match &agent {
+                Some(name) => self.spawn_agent(name, task).err(),
+                None => Some("the pool has no agent definitions".to_string()),
+            };
+            let Some(error) = error else {
+                started += 1;
+                continue;
+            };
+            let result = PoolTaskResult {
+                task_id,
+                agent_id: agent.unwrap_or_default(),
+                result: Err(error),
+            };
+            self.completed.push(result.clone());
+            self.undrained.push(result);
+        }
+        started
+    }
+
+    /// Run everything that is queued, and wait for it and for the agents that
+    /// were already running, up to `timeout`.
+    ///
+    /// Returns the results not returned before, in the order they ended. After
+    /// a timeout what is running goes on, and what is queued stays there.
+    pub fn run_queue(&mut self, timeout: Duration) -> Vec<PoolTaskResult> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.dispatch();
+            let idle = self.active_agents.is_empty();
+            let stuck = self.queue.is_empty() || self.max_agents == 0 || self.shutting_down;
+            if (idle && stuck) || Instant::now() >= deadline {
+                return std::mem::take(&mut self.undrained);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Get completed results.
@@ -1137,12 +1269,14 @@ impl AgentPool {
     /// Spawn an agent in a background thread with cancellation token and panic recovery.
     ///
     /// The result will be available via `drain_completed()`.
-    /// The agent can be cancelled via `cancel_agent()` and receives messages via `send_message()`.
+    /// The agent can be cancelled via `cancel_agent()` and receives messages via `send_message()`,
+    /// by its id: `agent_name`, or `agent_name#2` and on if that one is running.
     pub fn spawn_agent(&mut self, agent_name: &str, task: PoolTask) -> Result<(), String> {
         if self.shutting_down {
             return Err("Pool is shutting down".to_string());
         }
 
+        self.refresh();
         if self.active_agents.len() >= self.max_agents {
             return Err(format!(
                 "Pool at capacity ({}/{})",
@@ -1165,9 +1299,26 @@ impl AgentPool {
         let factory = Arc::clone(&self.response_generator_factory);
         let tools = self.tool_registry.clone();
         let sender = self.result_sender.clone();
-        let agent_id = agent_name.to_string();
+        let agent_id = std::iter::once(agent_name.to_string())
+            .chain((2..).map(|n| format!("{agent_name}#{n}")))
+            .find(|id| !self.active_agents.contains_key(id))
+            .unwrap_or_default();
         let task_id = task.id.clone();
         let prompt = task.prompt.clone();
+        self.made_from
+            .insert(agent_id.clone(), agent_name.to_string());
+        let progress = Arc::clone(&self.progress);
+        let watched = agent_id.clone();
+        let hook: IterationHook = Arc::new(move |agent, outcome| {
+            let now = Progress {
+                agent_id: watched.clone(),
+                iteration: agent.iteration(),
+                cost: agent.total_cost(),
+                tools_called: agent.tools_called().to_vec(),
+                outcome: outcome.clone(),
+            };
+            progress.lock().unwrap_or_else(|e| e.into_inner()).push(now);
+        });
 
         // Create cancellation token
         let cancel_token = Arc::new(AtomicBool::new(false));
@@ -1193,6 +1344,7 @@ impl AgentPool {
         );
 
         let cancel_token_clone = Arc::clone(&cancel_token);
+        let handle_id = agent_id.clone();
         let handle = std::thread::spawn(move || {
             // Wrap in catch_unwind for panic recovery
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1203,6 +1355,7 @@ impl AgentPool {
                     no_egress: false,
                     adversary_inspector: false,
                     approval_handler: None,
+                    iteration_hook: Some(hook),
                 };
                 match create_agent_from_definition_with_options(&def, gen, &tools, options) {
                     Ok(mut agent) => agent.run(&prompt),
@@ -1235,7 +1388,7 @@ impl AgentPool {
             });
         });
 
-        self.join_handles.insert(agent_name.to_string(), handle);
+        self.join_handles.insert(handle_id, handle);
 
         Ok(())
     }
@@ -1291,16 +1444,18 @@ impl AgentPool {
             self.join_handles.drain().collect();
 
         for (id, handle) in handles {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            // `join` has no timeout, and an agent looks at its token between
+            // iterations, not in the middle of an answer of the model.
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if !handle.is_finished() {
                 eprintln!(
                     "[agent_pool] Shutdown timeout: agent '{}' still running",
                     id
                 );
                 continue;
             }
-            // We can't join with a timeout in std, so we park_timeout and check
-            // The thread should stop because we set the cancellation token
             match handle.join() {
                 Ok(()) => completed += 1,
                 Err(_) => {
@@ -1312,13 +1467,14 @@ impl AgentPool {
             }
         }
 
-        // Drain remaining results
-        self.drain_completed();
+        // The results of those that ended, for `drain_completed`.
+        self.refresh();
 
         // Clean up
         self.cancellation_tokens.clear();
         self.mailbox_senders.clear();
         self.active_agents.clear();
+        self.made_from.clear();
 
         completed
     }
@@ -1383,31 +1539,20 @@ impl AgentPool {
         }
     }
 
-    /// Drain completed results from background threads.
+    /// The results of background agents that this has not returned before.
     ///
     /// Also cleans up cancellation tokens, mailbox senders, and join handles
     /// for completed agents.
     pub fn drain_completed(&mut self) -> Vec<PoolTaskResult> {
-        let mut results = Vec::new();
-
-        if let Some(ref rx) = self.result_receiver {
-            while let Ok(result) = rx.try_recv() {
-                // Clean up per-agent resources
-                self.active_agents.remove(&result.agent_id);
-                self.cancellation_tokens.remove(&result.agent_id);
-                self.mailbox_senders.remove(&result.agent_id);
-                self.join_handles.remove(&result.agent_id);
-                results.push(result);
-            }
-        }
-
-        self.completed.extend(results.iter().cloned());
-        results
+        self.refresh();
+        std::mem::take(&mut self.undrained)
     }
 
-    /// Check thresholds and trigger supervisor if needed.
+    /// Note an iteration of an agent and check the thresholds of the
+    /// supervisor, if it is enabled. What they find goes to the trigger log.
     ///
-    /// Called by the iteration hook. Evaluates numeric thresholds only (no LLM).
+    /// The agents of [`spawn_agent`](Self::spawn_agent) are watched without
+    /// this. `Continue` counts here as an idle iteration.
     pub fn check_thresholds(
         &mut self,
         agent_id: &str,
@@ -1417,45 +1562,62 @@ impl AgentPool {
         if !self.supervisor_config.enabled {
             return;
         }
-
         if let Some(status) = self.active_agents.get_mut(agent_id) {
-            status.iteration = iteration;
+            let progress = Progress {
+                agent_id: agent_id.to_string(),
+                iteration,
+                cost: status.cost,
+                tools_called: status.tools_called.clone(),
+                outcome: outcome.clone(),
+            };
+            apply_progress(status, &progress);
+            self.watch(agent_id);
+        }
+    }
 
-            // Track idle streak
-            match outcome {
-                IterationOutcome::Continue => {
-                    status.idle_streak += 1;
-                }
-                _ => {
-                    status.idle_streak = 0;
-                }
-            }
-
-            // Check idle streak
-            if status.idle_streak >= self.supervisor_config.idle_streak_threshold {
-                self.trigger_log.push(TriggerReason::StuckDetected {
-                    agent_id: agent_id.to_string(),
-                    idle_streak: status.idle_streak,
-                });
-            }
-
-            // Check near iteration limit (get max_iterations from definition)
-            if let Some(def) = self.definitions.get(agent_id) {
-                let max = def
-                    .guardrails
-                    .as_ref()
-                    .and_then(|g| g.max_turns)
-                    .unwrap_or(50);
-                if max > self.supervisor_config.iteration_warning_margin
-                    && iteration >= max - self.supervisor_config.iteration_warning_margin
-                {
-                    self.trigger_log.push(TriggerReason::NearIterationLimit {
-                        agent_id: agent_id.to_string(),
-                        iteration,
-                        max,
-                    });
-                }
-            }
+    /// Compare an agent with the thresholds of the supervisor.
+    fn watch(&mut self, agent_id: &str) {
+        let limits = &self.supervisor_config;
+        let Some(status) = self.active_agents.get(agent_id) else {
+            return;
+        };
+        if !limits.enabled {
+            return;
+        }
+        if status.idle_streak >= limits.idle_streak_threshold {
+            self.trigger_log.push(TriggerReason::StuckDetected {
+                agent_id: agent_id.to_string(),
+                idle_streak: status.idle_streak,
+            });
+        }
+        let made_from = self
+            .made_from
+            .get(agent_id)
+            .map_or(agent_id, |n| n.as_str());
+        let Some(def) = self.definitions.get(made_from) else {
+            return;
+        };
+        let max = def
+            .guardrails
+            .as_ref()
+            .and_then(|g| g.max_turns)
+            .unwrap_or(50);
+        if max > limits.iteration_warning_margin
+            && status.iteration >= max - limits.iteration_warning_margin
+        {
+            self.trigger_log.push(TriggerReason::NearIterationLimit {
+                agent_id: agent_id.to_string(),
+                iteration: status.iteration,
+                max,
+            });
+        }
+        let budget = build_policy(&def.agent, def.guardrails.as_ref()).max_cost_usd;
+        if budget > 0.0 && status.cost >= budget * limits.budget_warning_percent {
+            self.trigger_log.push(TriggerReason::BudgetWarning {
+                agent_id: agent_id.to_string(),
+                cost: status.cost,
+                budget,
+            });
         }
     }
 }
@@ -2565,6 +2727,138 @@ mod tests {
         assert!(result.unwrap_err().contains("capacity"));
     }
 
+    /// A pool whose agents write down their prompt, and wait at a gate if
+    /// their prompt says so.
+    fn gated_pool(
+        max: usize,
+    ) -> (
+        AgentPool,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        mpsc::Sender<()>,
+    ) {
+        let ran = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let log = Arc::clone(&ran);
+        let factory = make_response_generator_factory(move |_| {
+            let (log, gate) = (Arc::clone(&log), Arc::clone(&gate));
+            make_response_generator(move |messages, _| {
+                let prompt = messages
+                    .last()
+                    .map(|m| m.content.clone())
+                    .unwrap_or_default();
+                log.lock().unwrap().push(prompt.clone());
+                if prompt.contains("wait") {
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                format!("did {prompt}")
+            })
+        });
+        let mut pool = AgentPool::new(max, factory, ToolRegistry::new());
+        pool.register_definition(make_test_definition());
+        (pool, ran, open)
+    }
+
+    #[test]
+    fn the_queue_runs_by_priority_and_gives_every_result() {
+        let (mut pool, ran, _open) = gated_pool(1);
+        for (id, priority) in [("low", 1), ("high", 9), ("mid", 5)] {
+            pool.submit_task(PoolTask::new(id, id).with_priority(priority));
+        }
+        let results = pool.run_queue(Duration::from_secs(20));
+        assert_eq!(*ran.lock().unwrap(), ["high", "mid", "low"]);
+        let ids: Vec<&str> = results.iter().map(|r| r.task_id.as_str()).collect();
+        assert_eq!(ids, ["high", "mid", "low"]);
+        assert!(results.iter().all(|r| r.result.is_ok()));
+        assert_eq!((pool.queue_len(), pool.active_count()), (0, 0));
+        assert!(pool.drain_completed().is_empty(), "each result once");
+        assert_eq!(pool.completed_results().len(), 3);
+    }
+
+    #[test]
+    fn one_definition_can_run_twice_and_the_limit_counts_both() {
+        let (mut pool, _ran, open) = gated_pool(2);
+        for id in ["a", "b", "c"] {
+            pool.submit_task(PoolTask::new(id, "wait"));
+        }
+        assert_eq!(pool.dispatch(), 2);
+        assert_eq!((pool.active_count(), pool.queue_len()), (2, 1));
+        let mut ids: Vec<String> = pool
+            .active_statuses()
+            .into_iter()
+            .map(|s| s.agent_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["test-agent", "test-agent#2"]);
+        assert_eq!(pool.dispatch(), 0, "no room yet");
+        for _ in 0..3 {
+            open.send(()).unwrap();
+        }
+        let results = pool.run_queue(Duration::from_secs(20));
+        assert_eq!(results.len(), 3);
+    }
+
+    #[test]
+    fn a_task_that_nobody_can_do_is_an_error_and_not_a_wait() {
+        let mut pool = make_test_pool();
+        pool.submit_task(PoolTask::new("t", "x"));
+        let results = pool.run_queue(Duration::from_secs(20));
+        assert!(results[0]
+            .result
+            .as_ref()
+            .unwrap_err()
+            .contains("definitions"));
+    }
+
+    #[test]
+    fn a_shutdown_does_not_wait_longer_than_it_is_told() {
+        let (mut pool, ran, open) = gated_pool(1);
+        pool.submit_task(PoolTask::new("t", "wait"));
+        pool.dispatch();
+        while ran.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start = Instant::now();
+        assert_eq!(pool.shutdown(Duration::from_millis(50)), 0);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(open);
+    }
+
+    #[test]
+    fn the_status_of_a_running_agent_is_that_of_its_last_iteration() {
+        // Calls a tool, and then waits inside the second answer.
+        let (open, gate) = mpsc::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(gate));
+        let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&turns);
+        let factory = make_response_generator_factory(move |_| {
+            let (gate, seen) = (Arc::clone(&gate), Arc::clone(&seen));
+            make_response_generator(move |_, _| {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return r#"[{"name": "no_such_tool", "arguments": {}}]"#.to_string();
+                }
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                "done".to_string()
+            })
+        });
+        let mut pool = AgentPool::new(1, factory, ToolRegistry::new()).with_supervisor(
+            SupervisorConfig::default()
+                .with_enabled(true)
+                .with_idle_streak_threshold(1),
+        );
+        pool.register_definition(make_test_definition());
+        pool.spawn_agent("test-agent", PoolTask::new("t", "x"))
+            .unwrap();
+        while turns.load(Ordering::SeqCst) < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(pool.active_statuses()[0].iteration, 1);
+        pool.refresh();
+        assert_eq!(pool.active_statuses()[0].iteration, 1);
+        open.send(()).unwrap();
+        assert_eq!(pool.run_queue(Duration::from_secs(20)).len(), 1);
+    }
+
     #[test]
     fn test_pool_supervisor_disabled() {
         let mut pool = make_test_pool();
@@ -3148,6 +3442,7 @@ mod tests {
             no_egress: false,
             adversary_inspector: false,
             approval_handler: None,
+            iteration_hook: None,
         };
 
         let result = create_agent_from_definition_with_options(&def, gen, &registry, options);

@@ -12627,6 +12627,15 @@ let pooled = pool.execute_task_sync(
     &PoolTask::new("audit-1", "Audit src/auth.rs"),
 )?;
 println!("{}", pooled.output);
+
+// Or queue tasks and let it run them, the highest priority first and at most two at a
+// time here. `run_queue` waits for all of them, or until the timeout; `dispatch` only
+// starts what fits, for a caller with a loop of its own.
+pool.submit_task(PoolTask::new("audit-2", "Audit src/db.rs").with_priority(5));
+pool.submit_task(PoolTask::new("audit-3", "Audit src/api.rs").with_priority(9));
+for done in pool.run_queue(std::time::Duration::from_secs(60)) {
+    println!("{}: {:?}", done.task_id, done.result.map(|r| r.output));
+}
 ```
 
 **Feature flags**: `autonomous` (the wiring) and `tools` (the registry); both are in `full`.

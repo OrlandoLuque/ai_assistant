@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v496 (2026-12-31) - V612: la cola de prioridad de AgentPool no la atendia nadie (0.2.579)
+
+Se podian encolar tareas y ajustar umbrales, y nada las sacaba: `active_statuses` era siempre
+la foto del principio, el plazo de `shutdown` no se miraba y el gancho por iteracion no se
+llamaba.
+
+### Que cambia
+
+- `dispatch` y `run_queue` sacan las tareas por prioridad, y cada una corre en un agente con
+  su nombre (`name`, `name#2`).
+- El estado de los que trabajan es el de ahora, y los umbrales se miran tambien mientras.
+- `shutdown` respeta su plazo.
+- El gancho por iteracion se llama, tambien fuera del grupo.
+
+Cambia una firma publica: `IterationHook` recibe el agente y lo que dio la iteracion.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v495 (2026-12-31) - V611: lo que varios agentes contestaban se perdia al juntarlo, y el relevo llegaba sin contexto (0.2.578)
 
 `run_swarm` devolvia la respuesta de la ultima tarea, `run_broadcast` cuantos habian

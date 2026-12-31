@@ -31,7 +31,8 @@ pub fn register_mcp_agent_tools(server: &mut McpServer, pool: Arc<Mutex<AgentPoo
                 open_world_hint: Some(false),
             }),
             move |_args| {
-                let guard = pool.lock().map_err(|e| format!("Lock error: {}", e))?;
+                let mut guard = pool.lock().map_err(|e| format!("Lock error: {}", e))?;
+                guard.refresh();
                 let statuses = guard.active_statuses();
                 let agents: Vec<serde_json::Value> = statuses
                     .iter()
@@ -79,7 +80,8 @@ pub fn register_mcp_agent_tools(server: &mut McpServer, pool: Arc<Mutex<AgentPoo
                     .and_then(|v| v.as_str())
                     .ok_or("Missing required parameter: agent_id")?;
 
-                let guard = pool.lock().map_err(|e| format!("Lock error: {}", e))?;
+                let mut guard = pool.lock().map_err(|e| format!("Lock error: {}", e))?;
+                guard.refresh();
                 let statuses = guard.active_statuses();
                 let status = statuses
                     .iter()
