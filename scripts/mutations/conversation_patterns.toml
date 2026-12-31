@@ -123,8 +123,11 @@ id = "M11"
 file = "src/llm_enhance.rs"
 filter = "llm_enhance::tests::an_answer_that_did_not_copy_the_fence_is_only_trimmed"
 invariant = "solo se quita la valla de datos, no un bloque de codigo que el modelo escribio a proposito"
-before = '''    let Some(rest) = trimmed.strip_prefix("```user_content") else {'''
-after = '''    let Some(rest) = trimmed.strip_prefix("```").map(|r| r.trim_start_matches(|c: char| c != '\n')) else {'''
+before = '''    let Some(rest) = opening
+        .strip_prefix("user_content")
+'''
+after = '''    let Some(rest) = Some(opening.trim_start_matches(|c: char| c != '\n'))
+'''
 occurrences = 1
 
 [[mutation]]
@@ -132,8 +135,8 @@ id = "M12"
 file = "src/llm_enhance.rs"
 filter = "llm_enhance::tests::an_answer_that_copied_the_data_fence_loses_it"
 invariant = "la valla se cierra en la ultima linea que es solo una valla, no en la primera"
-before = '''        if line.trim_end() == "```" {'''
-after = '''        if line.trim_end() == "```" && close.is_none() {'''
+before = '''        if line.trim_end() == fence {'''
+after = '''        if line.trim_end() == fence && close.is_none() {'''
 occurrences = 1
 
 # --- V564: las dos condiciones de parada que no paraban ----------------------

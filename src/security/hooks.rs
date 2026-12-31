@@ -163,11 +163,13 @@ impl HookChainResult {
         matches!(self, HookChainResult::Blocked { .. })
     }
 
+    /// The text to go on with: empty if it was blocked, so that whoever does not
+    /// look at [`is_blocked`](Self::is_blocked) does not send it either.
     pub fn get_content(&self, original: &str) -> String {
         match self {
             HookChainResult::Unchanged => original.to_string(),
             HookChainResult::Modified { content, .. } => content.clone(),
-            HookChainResult::Blocked { .. } => original.to_string(),
+            HookChainResult::Blocked { .. } => String::new(),
         }
     }
 }
@@ -295,7 +297,7 @@ mod tests {
             by_hook: "h".to_string(),
             reason: "r".to_string(),
         };
-        assert_eq!(blocked.get_content("original"), "original");
+        assert_eq!(blocked.get_content("original"), "");
     }
 
     #[test]

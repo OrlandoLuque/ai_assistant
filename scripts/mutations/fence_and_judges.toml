@@ -1,0 +1,42 @@
+# Lo que se juzga llega como datos y no cierra su valla.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/fence_and_judges.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/security/hooks.rs"
+invariant = "lo bloqueado no sale"
+before = '''HookChainResult::Blocked { .. } => String::new(),'''
+after = '''HookChainResult::Blocked { .. } => original.to_string(),'''
+occurrences = 1
+filter = "test_hook_chain_result_get_content"
+
+[[mutation]]
+id = "M2"
+file = "src/llm_enhance.rs"
+invariant = "mas larga que cualquier fila"
+before = '''    let fence = "`".repeat(3.max(longest + 1));'''
+after = '''    let fence = "`".repeat(3.max(longest));'''
+occurrences = 1
+filter = "the_content_cannot_close"
+
+[[mutation]]
+id = "M3"
+file = "src/faithfulness.rs"
+invariant = "un veredicto negado"
+before = '''        _ if denied => NliVerdict::Neutral,'''
+after = '''        _ if denied && false => NliVerdict::Neutral,'''
+occurrences = 1
+filter = "a_verdict_that_is_denied"
+
+[[mutation]]
+id = "M4"
+file = "src/faithfulness.rs"
+invariant = "como datos"
+before = '''            crate::llm_enhance::prompt_wrap(&claim.text)'''
+after = '''            &claim.text'''
+occurrences = 1
+filter = "what_is_judged_reaches"

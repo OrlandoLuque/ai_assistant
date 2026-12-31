@@ -180,7 +180,8 @@ pub struct CoVeResult {
     pub verified_claims: Vec<VerifiedClaimResult>,
     /// Number of corrections applied
     pub corrections_made: usize,
-    /// Overall accuracy estimate (ratio of supported claims)
+    /// Of the claims that were looked at, the part that is supported. It is 1.0
+    /// when the text has no claims: look at `verified_claims` before trusting it.
     pub overall_accuracy: f64,
     /// Number of LLM calls used during verification
     pub llm_calls_used: usize,
@@ -428,19 +429,18 @@ impl ChainOfVerification {
                     "Based on the following reference context, determine if this claim is \
                      supported, contradicted, or unsupported.\n\n\
                      Reference context:\n{}\n\n\
-                     Claim: \"{}\"\n\n\
+                     Claim:\n{}\n\n\
                      Answer with exactly one word: Supported, Contradicted, or Unsupported.",
-                    context_text, claim
+                    crate::llm_enhance::prompt_wrap(&context_text),
+                    crate::llm_enhance::prompt_wrap(claim)
                 );
 
                 if let Some(response) = llm_fn(&prompt) {
-                    let lower = response.to_lowercase();
-                    let status = if lower.contains("contradicted") {
-                        ClaimVerificationStatus::Contradicted
-                    } else if lower.contains("supported") && !lower.contains("unsupported") {
-                        ClaimVerificationStatus::Supported
-                    } else {
-                        ClaimVerificationStatus::Unverifiable
+                    use crate::faithfulness::{verdict_in, NliVerdict};
+                    let status = match verdict_in(&response) {
+                        Some(NliVerdict::Contradicted) => ClaimVerificationStatus::Contradicted,
+                        Some(NliVerdict::Entailed) => ClaimVerificationStatus::Supported,
+                        _ => ClaimVerificationStatus::Unverifiable,
                     };
                     let confidence = match status {
                         ClaimVerificationStatus::Supported => 0.9,

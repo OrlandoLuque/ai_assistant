@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v601 (2026-12-31) - V717: el texto que juzga un modelo podia darle ordenes (0.2.684)
+
+Los jueces lo recibian pegado a sus instrucciones, y con tres comillas invertidas el contenido cerraba su propia valla.
+
+### Que cambia
+
+- La valla es siempre mas larga que cualquier fila de comillas del contenido, y los jueces la usan.
+- «Not entailed» o «does not contradict» ya no cuentan como el veredicto que niegan.
+- El texto de un gancho que bloquea sale vacio, y no el original.
+
+### Lo que NO es
+
+Una valla ayuda al modelo a distinguir los datos; no garantiza que haga caso.
+
+**Verificacion:** 4 mutaciones (`fence_and_judges`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v600 (2026-12-31) - V716: una respuesta cortada por un error contaba como entera (0.2.683)
 
 Si el modelo fallaba a mitad de la transmision, lo que habia llegado se daba por bueno.
