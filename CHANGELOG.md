@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v546 (2026-12-31) - V662: dos agentes que decian lo contrario tenian un consenso (0.2.629)
+
+«Publicar hoy» y «no publicar hoy» comparten casi todas las palabras.
+
+### Que cambia
+
+- Una negacion o una cifra distinta ya no son consenso.
+- `ModelConsensus` se lo pregunta a un modelo, que antes tiene que acertar trece casos. De los modelos locales medidos, `qwen2.5-coder:14b` acierta 99 de 100 sin ningun acuerdo falso, y ninguno de 1 a 8B es de fiar para esto.
+
+### Lo que NO es
+
+Los casos los escribio quien midio. Es una criba, no una garantia.
+
+**Verificacion:** 5 mutaciones (`consensus_by_model`): todas se notan. El lote V618-V673 se midio junto: 9.718 pruebas con las funciones de CI, 7.822 con `full`, 5.568 con el minimo y 8.299 con las de red, cero fallos y clippy limpio. Las puertas de CI en local, las pruebas de la documentacion, los ejemplos y los 694 casos del harness, en verde.
+
 ## [Unreleased] - v545 (2026-12-31) - V661: el agente autonomo no aprendia nada de como le salian las tareas (0.2.628)
 
 Los procedimientos existian y ninguna ejecucion autonoma los consultaba.

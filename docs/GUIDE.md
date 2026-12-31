@@ -7839,7 +7839,7 @@ if mgr.detect_circular_handoff("legal", "general") {
 `max_rounds` always bounds a run. A `TerminationCondition` can end it sooner, checked after every round:
 
 - `MaxRounds(n)` and `JudgeDecision` (the judge has spoken) need nothing else.
-- `Consensus` holds when the last answers of the agents share at least 80% of their words (`CONSENSUS_WORD_OVERLAP`), whatever the case, the punctuation and the order. That is words, not meaning: "yes, ship it" and "I agree, we should release" are not a consensus for it, and two answers one "not" apart are. Give the runner your own comparison with `with_consensus_check` (a model, an embedding) when that matters.
+- `Consensus` holds when the last answers of the agents share at least 80% of their words (`CONSENSUS_WORD_OVERLAP`), whatever the case, the punctuation and the order, and what they do not share is neither a negation nor a number. That is words, not meaning: "yes, ship it" and "I agree, we should release" are not a consensus for it, and "A before B" and "B before A" are. When that matters, let a model decide: `runner.with_model_consensus(ModelConsensus::new(llm)?)`. `new` tries it with thirteen short cases and returns what it got wrong if it took one disagreement for agreement, because most small models do. Of the local ones measured on 2026-12-31, `qwen2.5-coder:14b` got 99 of 100 right with no false agreement, and `qwen2.5:14b-instruct` and `qwen3-coder:30b` had one; those of 1 to 8B are not to be trusted with it (the table is in the documentation of `ModelConsensus`). Anything else goes through `with_consensus_check`.
 - `Custom(text)` is yours: `with_custom_termination` takes the function that decides it, and without one the condition never stops anything.
 
 ```rust

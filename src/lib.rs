@@ -870,12 +870,12 @@ pub mod task_decomposition;
 #[cfg(feature = "multi-agent")]
 pub use multi_agent::{
     Agent, AgentMessage, AgentOrchestrator, AgentRole, AgentStatus, AgentTask, BusMessage,
-    CollaborationSession, ContextEntry, ContextTransferPolicy, ConversationPattern, HandoffManager,
-    HandoffRequest, HandoffResult, LlmPatternResponder, MessageBus, MessageType,
-    OrchestrationError, OrchestrationStatus, OrchestrationStrategy, PatternAgent, PatternConfig,
-    PatternMessage, PatternResponder, PatternResult, PatternRunner, PatternTurn, SharedContext,
-    SimulatedResponder, SynthesisSource, TaskDispatcher, TaskStatus, TerminationCondition,
-    TurnKind, CONSENSUS_WORD_OVERLAP,
+    CollaborationSession, ConsensusAudit, ConsensusCase, ContextEntry, ContextTransferPolicy,
+    ConversationPattern, HandoffManager, HandoffRequest, HandoffResult, LlmPatternResponder,
+    MessageBus, MessageType, ModelConsensus, OrchestrationError, OrchestrationStatus,
+    OrchestrationStrategy, PatternAgent, PatternConfig, PatternMessage, PatternResponder,
+    PatternResult, PatternRunner, PatternTurn, SharedContext, SimulatedResponder, SynthesisSource,
+    TaskDispatcher, TaskStatus, TerminationCondition, TurnKind, CONSENSUS_WORD_OVERLAP,
 };
 
 #[cfg(feature = "multi-agent")]

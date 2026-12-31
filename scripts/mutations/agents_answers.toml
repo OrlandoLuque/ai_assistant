@@ -10,8 +10,10 @@ id = "M1"
 file = "src/multi_agent.rs"
 filter = "multi_agent"
 invariant = "todas y no la ultima"
-before = '''    if answers.len() < 2 {'''
-after = '''    if !answers.is_empty() {'''
+before = '''    if answers.len() < 2 {
+        return answers.pop()'''
+after = '''    if !answers.is_empty() {
+        return answers.pop()'''
 occurrences = 1
 
 [[mutation]]

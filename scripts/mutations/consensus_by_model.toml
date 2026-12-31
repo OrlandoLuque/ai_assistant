@@ -1,0 +1,53 @@
+# El consenso es de significado cuando lo decide un modelo que acierta, y un «no» nunca lo es.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/consensus_by_model.toml
+
+features = "full"
+filter = "multi_agent"
+
+[[mutation]]
+id = "M1"
+file = "src/multi_agent.rs"
+invariant = "una negacion no es consenso"
+before = '''            && !first.symmetric_difference(&other).any(|w| decides(w))
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/multi_agent.rs"
+invariant = "otra cifra no es consenso"
+before = ''' || word.starts_with(|c: char| c.is_numeric())'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/multi_agent.rs"
+invariant = "un acuerdo falso descarta al modelo"
+before = '''            && self.false_agreements == 0
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/multi_agent.rs"
+invariant = "un modelo que no ve ningun acuerdo no sirve"
+before = '''            && self.agreements_seen * 4 >= self.agreements * 3
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/multi_agent.rs"
+invariant = "sin respuesta legible no hay acuerdo"
+before = '''                log::warn!("Nobody could tell whether the agents agree: {why}");
+                false
+'''
+after = '''                log::warn!("Nobody could tell whether the agents agree: {why}");
+                true
+'''
+occurrences = 1
