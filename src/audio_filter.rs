@@ -1131,13 +1131,16 @@ fn now_epoch_ms() -> u64 {
 
 /// Pitch shifter — shifts pitch up (helium/chipmunk) or down (Darth Vader/deep).
 ///
-/// Uses simple resampling with linear interpolation. Positive semitones shift up,
-/// negative shift down. +12 = one octave up, -12 = one octave down.
+/// It reads the last 40 ms at another speed, from two places that cross-fade, so the
+/// sound lasts the same and does not stop between calls. Positive semitones shift
+/// up, negative shift down. +12 = one octave up, -12 = one octave down.
 pub struct PitchShifter {
     shift_semitones: f32,
     enabled: bool,
-    buffer: Vec<f32>,
-    read_pos: f64,
+    /// The last samples, as many as the window has.
+    buffer: std::collections::VecDeque<f32>,
+    /// How far back the first of the two places reads, from 0 to 1 of the window.
+    phase: f64,
 }
 
 impl PitchShifter {
@@ -1145,8 +1148,8 @@ impl PitchShifter {
         Self {
             shift_semitones: semitones,
             enabled: true,
-            buffer: Vec::new(),
-            read_pos: 0.0,
+            buffer: std::collections::VecDeque::new(),
+            phase: 0.0,
         }
     }
 
@@ -1176,47 +1179,33 @@ impl AudioEffect for PitchShifter {
         "Pitch Shifter"
     }
 
-    fn process(&mut self, samples: &mut [i16], _sample_rate: u32) {
+    fn process(&mut self, samples: &mut [i16], sample_rate: u32) {
         if samples.is_empty() || self.shift_semitones.abs() < 0.001 {
             return;
         }
 
         let ratio = 2.0f64.powf(self.shift_semitones as f64 / 12.0);
-
-        // Convert input to f32 buffer
-        self.buffer.clear();
-        self.buffer.extend(samples.iter().map(|&s| s as f32));
-
-        let input_len = self.buffer.len();
-        let mut output = Vec::with_capacity(samples.len());
-
-        // Resample via linear interpolation
-        let mut pos = self.read_pos;
-        for _ in 0..samples.len() {
-            let idx = pos as usize;
-            if idx + 1 < input_len {
-                let frac = (pos - idx as f64) as f32;
-                let interpolated = self.buffer[idx] * (1.0 - frac) + self.buffer[idx + 1] * frac;
-                output.push(interpolated);
-            } else if idx < input_len {
-                output.push(self.buffer[idx]);
-            } else {
-                output.push(0.0);
+        let window = (sample_rate as usize / 25).max(16);
+        for sample in samples.iter_mut() {
+            self.buffer.push_back(f32::from(*sample));
+            while self.buffer.len() > window + 2 {
+                self.buffer.pop_front();
             }
-            pos += ratio;
-        }
-
-        // Track fractional read position for continuity across calls
-        self.read_pos = pos - input_len as f64;
-        if self.read_pos < 0.0 {
-            self.read_pos = 0.0;
-        }
-
-        // Write back to samples
-        for (i, s) in samples.iter_mut().enumerate() {
-            if i < output.len() {
-                *s = output[i].clamp(-32767.0, 32767.0) as i16;
-            }
+            // The sample of `back` samples ago, between the two nearest
+            let newest = self.buffer.len() - 1;
+            let read = |back: f64| {
+                let at = newest as f64 - back.min(newest as f64);
+                let (low, part) = (at as usize, at.fract() as f32);
+                let high = self.buffer[(low + 1).min(newest)];
+                self.buffer[low] * (1.0 - part) + high * part
+            };
+            let other = (self.phase + 0.5).fract();
+            // The place that is about to jump is the one that is not heard
+            let loud = 1.0 - (2.0 * self.phase - 1.0).abs() as f32;
+            let mixed = read(self.phase * window as f64) * loud
+                + read(other * window as f64) * (1.0 - loud);
+            *sample = mixed.clamp(-32767.0, 32767.0) as i16;
+            self.phase = (self.phase + (1.0 - ratio) / window as f64).rem_euclid(1.0);
         }
     }
 
@@ -1233,7 +1222,8 @@ impl AudioEffect for PitchShifter {
     }
 
     fn estimated_latency_us(&self) -> u64 {
-        200
+        // Half of the window, on average
+        20_000
     }
 }
 
@@ -1755,8 +1745,14 @@ impl AudioEffect for IntelligentNoiseReducer {
             // Update running voice RMS average
             let rms = compute_rms_i16(samples);
             if rms > self.min_voice_rms {
-                self.voice_rms_avg = self.voice_rms_avg * (1.0 - self.voice_tracking_alpha)
-                    + rms * self.voice_tracking_alpha;
+                // The first one is the average: from zero, the noise after it would be
+                // cut as if the voice were a whisper
+                self.voice_rms_avg = if self.voice_rms_avg > 0.0 {
+                    self.voice_rms_avg * (1.0 - self.voice_tracking_alpha)
+                        + rms * self.voice_tracking_alpha
+                } else {
+                    rms
+                };
             }
             // Voice frames pass through unmodified
         } else {
@@ -2577,17 +2573,9 @@ mod tests {
         let original = sine_wave(300.0, 16000, 50);
         let mut processed = original.clone();
         shifter.process(&mut processed, 16000);
-        // Helium shifts up: the resampled signal reads faster through the buffer,
-        // so output should differ from original and many trailing samples become zero
-        // (because read position advances past the input).
         assert_ne!(original, processed, "Helium shift should modify the audio");
-        // Trailing samples should be zero (read past end of input buffer)
-        let last_quarter = &processed[processed.len() * 3 / 4..];
-        let trailing_zeros = last_quarter.iter().filter(|&&s| s == 0).count();
-        assert!(
-            trailing_zeros > last_quarter.len() / 4,
-            "Pitch-up should run out of input samples, producing zeros at the end"
-        );
+        let end = &processed[processed.len() * 3 / 4..];
+        assert!(compute_rms_i16(end) > 0.0, "it sounds until the end");
     }
 
     #[test]
@@ -3036,5 +3024,48 @@ mod tests {
         det.peak_times.push_back(8000);
         det.peak_times.push_back(8200);
         assert!(!det.is_periodic(), "irregular peaks should not be periodic");
+    }
+
+    #[test]
+    fn a_voice_whose_pitch_changes_goes_on_sounding() {
+        for (semitones, wanted) in [(12.0, 880.0), (7.0, 659.3), (-12.0, 220.0)] {
+            let mut shifter = PitchShifter::new(semitones);
+            let mut heard = Vec::new();
+            for frame in 0..100 {
+                let mut samples: Vec<i16> = (0..160)
+                    .map(|i| {
+                        let t = (frame * 160 + i) as f32 / 16_000.0;
+                        ((t * 440.0 * std::f32::consts::TAU).sin() * 10_000.0) as i16
+                    })
+                    .collect();
+                shifter.process(&mut samples, 16_000);
+                let loudness = compute_rms_i16(&samples);
+                assert!(
+                    frame < 5 || loudness > 1_000.0,
+                    "{semitones} {frame}: {loudness}"
+                );
+                heard.extend(samples);
+            }
+            let turns = heard.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            let pitch = turns as f32;
+            assert!((pitch / wanted - 1.0).abs() < 0.08, "{semitones}: {pitch}");
+        }
+    }
+
+    #[test]
+    fn the_noise_after_the_first_words_is_not_cut_more_than_asked() {
+        // It gets louder, as a syllable does
+        let mut voice: Vec<i16> = (0..480)
+            .map(|i| ((i as f32 * 0.05).sin() * i as f32 * 30.0) as i16)
+            .collect();
+        let mut reducer = IntelligentNoiseReducer::new(0.5);
+        assert!(IntelligentNoiseReducer::detect_voice(&voice));
+        reducer.process(&mut voice, 16_000);
+        let mut noise: Vec<i16> = (0..480)
+            .map(|i| if i % 2 == 0 { 6_000 } else { -6_000 })
+            .collect();
+        reducer.process(&mut noise, 16_000);
+        let asked = compute_rms_i16(&voice) * 0.5;
+        assert!((compute_rms_i16(&noise) / asked - 1.0).abs() < 0.02);
     }
 }

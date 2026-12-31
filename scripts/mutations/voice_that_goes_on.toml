@@ -1,0 +1,42 @@
+# El tono cambia sin cortar el sonido, y lo que el servicio no da es un error.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/voice_that_goes_on.toml
+
+features = "full,audio"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/audio_filter.rs"
+invariant = "el tono"
+before = '''            self.phase = (self.phase + (1.0 - ratio) / window as f64).rem_euclid(1.0);'''
+after = '''            self.phase = (self.phase + 0.0 * ratio).rem_euclid(1.0);'''
+occurrences = 1
+filter = "a_voice_whose_pitch"
+
+[[mutation]]
+id = "M2"
+file = "src/audio_filter.rs"
+invariant = "el primer nivel es la media"
+before = '''self.voice_rms_avg = if self.voice_rms_avg > 0.0 {'''
+after = '''self.voice_rms_avg = if self.voice_rms_avg >= 0.0 {'''
+occurrences = 1
+filter = "the_noise_after"
+
+[[mutation]]
+id = "M3"
+file = "src/speech.rs"
+invariant = "velocidad fuera de margen"
+before = '''        if !(0.7..=1.2).contains(&options.speed) {'''
+after = '''        if false {'''
+occurrences = 1
+filter = "what_elevenlabs"
+
+[[mutation]]
+id = "M4"
+file = "src/speech.rs"
+invariant = "coqui no tiene velocidad"
+before = '''        if (options.speed - 1.0).abs() > f64::EPSILON || options.sample_rate.is_some() {'''
+after = '''        if options.sample_rate.is_some() {'''
+occurrences = 1
+filter = "what_elevenlabs"

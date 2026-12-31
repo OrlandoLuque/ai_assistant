@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v607 (2026-12-31) - V723: cambiar el tono de la voz la cortaba (0.2.690)
+
+Al subirlo, cada trozo acababa en silencio; y el reductor de ruido apagaba lo que venia detras de las primeras palabras.
+
+### Que cambia
+
+- El tono cambia y el sonido sigue, con unos 20 ms de retraso.
+- El proveedor de OpenAI habla con `tts-1`, y no con el modelo que transcribe; el que transcribe se elige con `with_stt_model`.
+- ElevenLabs y Coqui aplican lo que se les pide o lo rechazan.
+
+### Lo que NO es
+
+ElevenLabs esta escrito segun su documentacion y probado sin llamar a su servicio.
+
+**Verificacion:** 4 mutaciones (`voice_that_goes_on`): todas se notan. El lote V711-V728 se midio junto: 9.834 pruebas con FEATURES_STD, 7.915 con `full` y 5.632 con el minimo, clippy sin avisos en las siete combinaciones del CI. Arnes completo: 694 de 694. Las 43 puertas locales, en verde.
+
 ## [Unreleased] - v606 (2026-12-31) - V722: «very good» puntuaba como «good» (0.2.689)
 
 El intensificador se buscaba en la propia palabra.

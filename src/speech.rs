@@ -226,7 +226,9 @@ pub trait SpeechProvider: Send + Sync {
 /// - TTS: `POST https://api.openai.com/v1/audio/speech`
 #[derive(Debug)]
 pub struct OpenAISpeechProvider {
+    /// Its `model` is the one that speaks.
     config: SpeechConfig,
+    stt_model: String,
 }
 
 impl OpenAISpeechProvider {
@@ -236,9 +238,9 @@ impl OpenAISpeechProvider {
             config: SpeechConfig {
                 api_key: Some(api_key.to_string()),
                 base_url: Some("https://api.openai.com".into()),
-                model: Some("whisper-1".into()),
                 ..Default::default()
             },
+            stt_model: "whisper-1".into(),
         }
     }
 
@@ -246,6 +248,12 @@ impl OpenAISpeechProvider {
     pub fn from_env() -> Result<Self> {
         let key = std::env::var("OPENAI_API_KEY").context("OPENAI_API_KEY not set")?;
         Ok(Self::new(&key))
+    }
+
+    /// Set the model that transcribes (default: "whisper-1").
+    pub fn with_stt_model(mut self, model: &str) -> Self {
+        self.stt_model = model.into();
+        self
     }
 
     /// Set the TTS model (default: "tts-1", also available: "tts-1-hd").
@@ -333,7 +341,8 @@ impl SpeechProvider for OpenAISpeechProvider {
         // Model part
         body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
         body.extend_from_slice(b"Content-Disposition: form-data; name=\"model\"\r\n\r\n");
-        body.extend_from_slice(b"whisper-1\r\n");
+        body.extend_from_slice(self.stt_model.as_bytes());
+        body.extend_from_slice(b"\r\n");
 
         // Response format part (verbose_json gives us segments)
         body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
@@ -918,15 +927,22 @@ impl SpeechProvider for CoquiTtsProvider {
         anyhow::bail!("Coqui TTS does not support speech-to-text")
     }
 
-    fn synthesize(&self, text: &str, _options: &SynthesisOptions) -> Result<SynthesisResult> {
+    /// `voice` is the speaker, instead of the provider's own. It answers a WAV
+    /// whatever `format` says, and the result says so. A speed or a sample rate is an
+    /// error: the server does not take them.
+    fn synthesize(&self, text: &str, options: &SynthesisOptions) -> Result<SynthesisResult> {
         if text.is_empty() {
             anyhow::bail!("Cannot synthesize empty text");
+        }
+        // Its API has no place for these two
+        if (options.speed - 1.0).abs() > f64::EPSILON || options.sample_rate.is_some() {
+            anyhow::bail!("Coqui TTS has no speed nor sample rate to choose");
         }
 
         let encoded_text = urlencoding::encode(text);
         let mut url = format!("{}/api/tts?text={}", self.base_url, encoded_text);
 
-        if let Some(ref speaker) = self.speaker_id {
+        if let Some(speaker) = options.voice.as_ref().or(self.speaker_id.as_ref()) {
             url.push_str(&format!("&speaker_id={}", urlencoding::encode(speaker)));
         }
         if let Some(ref language) = self.language_id {
@@ -1515,6 +1531,22 @@ impl ElevenLabsProvider {
         self
     }
 
+    /// The name the API gives to what `options` asks for, and its sample rate. What it
+    /// does not have is an error, not another thing.
+    fn output(options: &SynthesisOptions) -> Result<(String, u32)> {
+        if !(0.7..=1.2).contains(&options.speed) {
+            anyhow::bail!("ElevenLabs speaks at 0.7 to 1.2, not at {}", options.speed);
+        }
+        let rate = options.sample_rate;
+        let name = match (&options.format, rate.unwrap_or(44_100)) {
+            (AudioFormat::Mp3, 44_100) => "mp3_44100_128".to_string(),
+            (AudioFormat::Mp3, 22_050) => "mp3_22050_32".to_string(),
+            (AudioFormat::Pcm, hz @ (16_000 | 22_050 | 24_000 | 44_100)) => format!("pcm_{hz}"),
+            (format, hz) => anyhow::bail!("ElevenLabs does not give {format:?} at {hz} Hz"),
+        };
+        Ok((name, rate.unwrap_or(44_100)))
+    }
+
     /// Set model ID (eleven_multilingual_v2, eleven_turbo_v2_5, etc.).
     pub fn with_model(mut self, model_id: &str) -> Self {
         self.model_id = model_id.to_string();
@@ -1535,7 +1567,11 @@ impl SpeechProvider for ElevenLabsProvider {
     fn synthesize(&self, text: &str, options: &SynthesisOptions) -> Result<SynthesisResult> {
         let voice_id = options.voice.as_deref().unwrap_or(&self.default_voice_id);
 
-        let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{}", voice_id);
+        let (output, sample_rate) = Self::output(options)?;
+        let url = format!(
+            "https://api.elevenlabs.io/v1/text-to-speech/{}?output_format={output}",
+            urlencoding::encode(voice_id)
+        );
 
         let body = serde_json::json!({
             "text": text,
@@ -1545,12 +1581,12 @@ impl SpeechProvider for ElevenLabsProvider {
                 "similarity_boost": 0.75,
                 "style": 0.5,
                 "use_speaker_boost": true,
+                "speed": options.speed,
             }
         });
 
         let request = HttpRequest::post_json(&url, &body)?
             .header("xi-api-key", &self.api_key)
-            .header("Accept", "audio/mpeg")
             .timeout(Duration::from_secs(120));
         let mut response = UreqClient
             .send_streaming(&request)
@@ -1568,9 +1604,9 @@ impl SpeechProvider for ElevenLabsProvider {
 
         Ok(SynthesisResult {
             audio,
-            format: AudioFormat::Mp3,
+            format: options.format.clone(),
             duration_secs: 0.0,
-            sample_rate: 44100,
+            sample_rate,
         })
     }
 
@@ -3548,5 +3584,34 @@ mod tests {
         for name in ["openai+local", "piper", "coqui"] {
             assert!(create_speech_provider(name).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn what_elevenlabs_does_not_give_is_an_error() {
+        let ask = |format, speed, rate| {
+            ElevenLabsProvider::output(
+                &SynthesisOptions::default()
+                    .with_format(format)
+                    .with_speed(speed)
+                    .with_sample_rate(rate),
+            )
+        };
+        assert_eq!(ask(AudioFormat::Mp3, 1.0, None).unwrap().0, "mp3_44100_128");
+        let pcm = ask(AudioFormat::Pcm, 1.1, Some(16_000)).unwrap();
+        assert_eq!(pcm, ("pcm_16000".to_string(), 16_000));
+        for (format, speed, rate) in [
+            (AudioFormat::Flac, 1.0, None),
+            (AudioFormat::Mp3, 2.0, None),
+            (AudioFormat::Mp3, 1.0, Some(8_000)),
+        ] {
+            assert!(
+                ask(format.clone(), speed, rate).is_err(),
+                "{format:?} {speed} {rate:?}"
+            );
+        }
+        let coqui = CoquiTtsProvider::new("http://127.0.0.1:1");
+        let fast = SynthesisOptions::default().with_speed(1.5);
+        let refused = coqui.synthesize("hola", &fast).unwrap_err().to_string();
+        assert!(refused.contains("no speed"), "{refused}");
     }
 }
