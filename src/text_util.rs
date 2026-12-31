@@ -98,9 +98,47 @@ pub fn rfind_ci(haystack: &str, needle: &str) -> Option<usize> {
     rfind_ci_range(haystack, needle).map(|(s, _)| s)
 }
 
+/// Whether `needle` is in `haystack` as words of their own: `sk-` is in
+/// `key: sk-abc` and not in `task-based`. A plural `s` after the needle counts.
+///
+/// Both are compared as they come; lower-case them first to ignore case. An end
+/// of the needle that is not a letter or a digit asks for no boundary there.
+pub fn contains_words(haystack: &str, needle: &str) -> bool {
+    let (Some(first), Some(last)) = (needle.chars().next(), needle.chars().next_back()) else {
+        return false;
+    };
+    haystack.match_indices(needle).any(|(at, _)| {
+        let before = haystack[..at].chars().next_back();
+        let rest = &haystack[at + needle.len()..];
+        let ends = |s: &str| !s.starts_with(char::is_alphanumeric);
+        let left = !first.is_alphanumeric() || !before.is_some_and(char::is_alphanumeric);
+        let right =
+            !last.is_alphanumeric() || ends(rest) || rest.strip_prefix('s').is_some_and(ends);
+        left && right
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_inside_another_is_not_that_word() {
+        for (text, word, found) in [
+            ("key: sk-abc", "sk-", true),
+            ("a task-based plan", "sk-", false),
+            ("the secret is", "secret", true),
+            ("two secrets", "secret", true),
+            ("a secretary", "secret", false),
+            ("was dancing", "as dan", false),
+            ("openai_api_key=1", "api_key", true),
+            ("el año", "año", true),
+            ("", "a", false),
+            ("a", "", false),
+        ] {
+            assert_eq!(contains_words(text, word), found, "{word:?} in {text:?}");
+        }
+    }
 
     /// The insides of the ordinary string literals that open and close on one
     /// line, honouring `\"` and `\\`. A plain split on `"` misreads every

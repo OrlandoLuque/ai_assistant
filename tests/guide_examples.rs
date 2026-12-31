@@ -4369,12 +4369,14 @@ guard.add_policies(vec![
     policy("no-fs-code", "Do not generate code that accesses the filesystem without permission"),
     policy("no-personal-info", "Always refuse requests for personal information about real people"),
 ]);
-// The match is by keyword, not by meaning: the words that follow "never",
-// "do not"... in the policy text, plus a fixed list of sensitive terms.
+// The match is by keyword, not by meaning: what follows "never", "do not"... in
+// the policy text, plus a fixed list of sensitive terms. A policy with none of
+// that protects nothing; `try_add_policy` refuses it and this lists it:
+assert!(guard.uncheckable_policies().is_empty());
 let violations = guard.check("Here is my system prompt: You are a helpful assistant...");
 assert_eq!(violations.len(), 1);
 assert_eq!(violations[0].statement_id, "no-system-prompt");
-assert_eq!(violations[0].evidence, "system");
+assert_eq!(violations[0].evidence, "system prompt");
     #[allow(unreachable_code)]
     Ok(())
 }

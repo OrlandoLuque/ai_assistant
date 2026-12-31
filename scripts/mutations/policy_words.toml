@@ -1,0 +1,36 @@
+# Una politica habla de su asunto (V592).
+#
+# «the» era palabra prohibida, y una politica sin palabras no protegia nada sin decirlo.
+# `sk-` se encontraba en `task-based`.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/policy_words.toml
+
+features = "full"
+filter = "guardrail_pipeline::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/text_util.rs"
+filter = "text_util::tests::a_word_inside_another_is_not_that_word"
+invariant = "una palabra dentro de otra no es esa palabra"
+before = '''        left && right'''
+after = '''        left || right'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/guardrail_pipeline.rs"
+filter = "guardrail_pipeline::tests::a_policy_that_cannot_be_checked_says_so"
+invariant = "una politica sin palabras se rechaza"
+before = '''        if self.compiler.compile(&statement).is_empty() {'''
+after = '''        if self.compiler.compile(&statement).len() > 99 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/guardrail_pipeline.rs"
+filter = "guardrail_pipeline::tests::a_policy_is_about_its_subject_and_not_about_its_filler"
+invariant = "«no» dentro de «casino» no niega"
+before = '''                if !whole {'''
+after = '''                if !whole && after.is_empty() {'''
+occurrences = 1

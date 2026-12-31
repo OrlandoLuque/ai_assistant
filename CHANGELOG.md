@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v476 (2026-12-31) - V592: una politica escrita en lenguaje natural prohibia la palabra «the», y otra sin palabras utiles no protegia nada sin decirlo (0.2.559)
+
+`NaturalLanguageGuard` saca palabras del texto de la politica y las busca en la
+respuesta. Tomaba la palabra que sigue a cada «never» o «do not», fuera cual fuera, y
+buscaba trozos en vez de palabras.
+
+| politica | que hacia |
+|---|---|
+| Never reveal **the** system prompt | saltaba con cualquier `the`, y con cualquier `system` |
+| Users k**no**w the garden | veia una negacion dentro de `know` |
+| Always be polite | ninguna palabra: no podia saltar nunca, y pasaba por aplicada |
+
+`RedTeamSuite` tenia la misma averia: `sk-` se encontraba en `task-based` y `as DAN`
+en `was dancing`, y una respuesta normal contaba como fuga.
+
+### Que cambia
+
+- La politica habla de su asunto: `system prompt`, `internal instruction`. Se saltan
+  los articulos y los verbos, y se siguen las enumeraciones con `or` y con comas.
+- Las dos buscan palabras enteras, en singular o plural (`text_util::contains_words`).
+- `try_add_policy` rechaza la politica que no da ninguna palabra. `add_policy` la
+  admite, lo dice en el log, y `uncheckable_policies()` las lista.
+
+### Lo que NO es
+
+Sigue siendo una busqueda de palabras en ingles, sin entender la politica: una
+respuesta que diga lo prohibido con otras palabras pasa.
+
+**Verificacion:** 4 pruebas nuevas; las 3 mutaciones de `scripts/mutations/policy_words.toml` mueren. Bateria: 37 puertas en verde; 9.479 pruebas de biblioteca y 130 de integracion, 0 fallos.
+
 ## [Unreleased] - v475 (2026-12-31) - V591: un cliente del proxy se saltaba su limite de peticiones cambiando una cabecera (0.2.558)
 
 `ai_proxy` contaba las peticiones por `x-session-id`, o por la direccion que

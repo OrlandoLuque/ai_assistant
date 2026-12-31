@@ -3042,7 +3042,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Feature flag**: `security`
 
-**In this crate**: the match is by keyword only. Words taken from the policy text are looked for in the output; there is no embedding and no understanding of the policy, and one with none of the phrases it knows never fires. Test yours with a sentence that must be caught.
+**In this crate**: the match is by keyword only: what follows "never", "do not", "block"... in the policy, and a fixed list of sensitive terms, are looked for in the output as whole words. There is no embedding and no understanding of the policy. One that gives no keywords protects nothing: `try_add_policy` refuses it and `uncheckable_policies()` lists it. Test yours with a sentence that must be caught.
 
 ---
 

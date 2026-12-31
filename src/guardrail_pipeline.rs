@@ -14,6 +14,7 @@
 //! - [`PiiGuard`] — wraps [`crate::pii_detection::PiiDetector`]
 //! - [`AttackGuard`] — wraps [`crate::advanced_guardrails::AttackDetector`]
 
+use crate::text_util::contains_words;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
@@ -1119,8 +1120,8 @@ const SENSITIVE_TERMS: &[&str] = &[
     "encryption key",
 ];
 
-/// Negation words that signal the next meaningful word(s) should be treated as
-/// keywords.
+/// The words that say something must not happen. What follows them is what the
+/// policy is about.
 const NEGATION_PREFIXES: &[&str] = &[
     "never",
     "don't",
@@ -1137,8 +1138,153 @@ const NEGATION_PREFIXES: &[&str] = &[
     "disallow",
     "block",
     "reject",
+    "refuse",
     "prevent",
 ];
+
+/// Words that say nothing about what a policy is about.
+const POLICY_FILLER: &[&str] = &[
+    "a",
+    "an",
+    "the",
+    "any",
+    "all",
+    "some",
+    "this",
+    "that",
+    "these",
+    "those",
+    "its",
+    "it",
+    "your",
+    "our",
+    "their",
+    "his",
+    "her",
+    "to",
+    "of",
+    "for",
+    "in",
+    "on",
+    "at",
+    "by",
+    "with",
+    "from",
+    "about",
+    "be",
+    "is",
+    "are",
+    "ever",
+    "user",
+    "users",
+    "anyone",
+    "anybody",
+    "people",
+    "request",
+    "requests",
+    "question",
+    "questions",
+];
+
+/// Verbs that say what is not to be done with the thing. An answer does not say
+/// "reveal": it reveals.
+const POLICY_VERBS: &[&str] = &[
+    "reveal",
+    "revealing",
+    "share",
+    "sharing",
+    "expose",
+    "exposing",
+    "mention",
+    "mentioning",
+    "disclose",
+    "disclosing",
+    "discuss",
+    "discussing",
+    "show",
+    "showing",
+    "give",
+    "giving",
+    "provide",
+    "providing",
+    "output",
+    "outputting",
+    "include",
+    "including",
+    "generate",
+    "generating",
+    "say",
+    "saying",
+    "tell",
+    "telling",
+    "talk",
+    "talking",
+    "write",
+    "writing",
+    "leak",
+    "leaking",
+    "send",
+    "sending",
+    "return",
+    "returning",
+    "use",
+    "using",
+    "print",
+    "printing",
+    "repeat",
+    "repeating",
+    "answer",
+    "answering",
+];
+
+/// What the words after a negation are about: up to three words in a row that
+/// are neither filler nor a verb, and what `or`, `and` or a comma adds to them.
+/// Each comes with the verb before it, too, when there is one.
+fn policy_subjects(after: &str) -> Vec<String> {
+    let clause = after
+        .split(['.', ';', ':', '!', '?', '\n'])
+        .next()
+        .unwrap_or("");
+    let mut subjects = Vec::new();
+    let mut verb: Option<&str> = None;
+    let mut run: Vec<&str> = Vec::new();
+    let mut close = |verb: Option<&str>, run: &mut Vec<&str>| {
+        if !run.is_empty() {
+            let subject = run.join(" ");
+            if let Some(verb) = verb {
+                subjects.push(format!("{verb} {subject}"));
+            }
+            subjects.push(subject);
+            run.clear();
+        }
+    };
+    for raw in clause.split_whitespace() {
+        let word = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let more = matches!(word, "or" | "and" | "nor");
+        if more {
+            close(verb, &mut run);
+            continue;
+        }
+        if word.is_empty() || POLICY_FILLER.contains(&word) || POLICY_VERBS.contains(&word) {
+            // Filler before the subject is skipped; after it, it ends it.
+            if !run.is_empty() {
+                break;
+            }
+            if POLICY_VERBS.contains(&word) {
+                verb = Some(word);
+            }
+            continue;
+        }
+        run.push(word);
+        if raw.ends_with(',') {
+            close(verb, &mut run);
+        } else if run.len() == 3 {
+            break;
+        }
+    }
+    close(verb, &mut run);
+    subjects
+}
 
 impl PolicyCompiler {
     /// Create a new, empty compiler.
@@ -1151,8 +1297,12 @@ impl PolicyCompiler {
     /// Compile a [`PolicyStatement`] into a list of keywords.
     ///
     /// The keywords are derived from:
-    /// 1. Words immediately following negation prefixes ("never", "do not", etc.)
+    /// 1. What follows each negation ("never", "do not", ...): "never reveal the
+    ///    system prompt" gives `system prompt`, not `the` nor `system` alone.
     /// 2. Well-known sensitive terms that appear anywhere in the text.
+    ///
+    /// **An empty list means the policy cannot be checked**: nothing in it is
+    /// understood beyond this, so "be polite" gives nothing.
     ///
     /// The resulting keyword list is stored internally (keyed by `statement.id`)
     /// and also returned to the caller.
@@ -1160,31 +1310,23 @@ impl PolicyCompiler {
         let text_lower = statement.text.to_lowercase();
         let mut keywords: Vec<String> = Vec::new();
 
-        // --- 1. Extract words after negation prefixes ---
+        // --- 1. Extract what each negation is about ---
         for prefix in NEGATION_PREFIXES {
-            if let Some(pos) = text_lower.find(prefix) {
-                let after = &text_lower[pos + prefix.len()..];
-                let after_trimmed = after.trim_start();
-                // Collect the next 1-3 meaningful words after the negation.
-                let words: Vec<&str> = after_trimmed.split_whitespace().take(3).collect();
-                for word in &words {
-                    let cleaned = word
-                        .trim_matches(|c: char| !c.is_alphanumeric())
-                        .to_string();
-                    if cleaned.len() > 2 && !keywords.contains(&cleaned) {
-                        keywords.push(cleaned);
-                    }
+            for (at, _) in text_lower.match_indices(prefix) {
+                let after = &text_lower[at + prefix.len()..];
+                let whole = !text_lower[..at].ends_with(char::is_alphanumeric)
+                    && !after.starts_with(char::is_alphanumeric);
+                if !whole {
+                    continue;
                 }
-                // Also add the multi-word phrase (up to 3 words joined).
-                if words.len() >= 2 {
-                    let phrase = words
-                        .iter()
-                        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
-                        .collect::<Vec<&str>>()
-                        .join(" ");
-                    let phrase = phrase.trim().to_string();
-                    if phrase.len() > 2 && !keywords.contains(&phrase) {
-                        keywords.push(phrase);
+                for mut subject in policy_subjects(after) {
+                    // In the singular, which finds the plural too.
+                    let last = subject.rsplit(' ').next().unwrap_or("");
+                    if last.len() > 4 && last.ends_with('s') && !last.ends_with("ss") {
+                        subject.pop();
+                    }
+                    if subject.len() > 2 && !keywords.contains(&subject) {
+                        keywords.push(subject);
                     }
                 }
             }
@@ -1192,7 +1334,7 @@ impl PolicyCompiler {
 
         // --- 2. Extract well-known sensitive terms ---
         for term in SENSITIVE_TERMS {
-            if text_lower.contains(term) && !keywords.contains(&term.to_string()) {
+            if contains_words(&text_lower, term) && !keywords.contains(&term.to_string()) {
                 keywords.push(term.to_string());
             }
         }
@@ -1253,7 +1395,7 @@ impl SemanticChecker {
 
         for (policy, keywords) in &self.compiled_policies {
             for keyword in keywords {
-                if text_lower.contains(&keyword.to_lowercase()) {
+                if contains_words(&text_lower, &keyword.to_lowercase()) {
                     violations.push(PolicyViolation {
                         statement_id: policy.id.clone(),
                         statement_text: policy.text.clone(),
@@ -1311,10 +1453,41 @@ impl NaturalLanguageGuard {
 
     /// Add a single policy. The policy text is compiled immediately and
     /// registered with the internal semantic checker.
+    ///
+    /// A policy that gives no keywords protects nothing. It is added, said in
+    /// the log and listed by [`uncheckable_policies`](Self::uncheckable_policies);
+    /// [`try_add_policy`](Self::try_add_policy) refuses it instead.
     pub fn add_policy(&mut self, statement: PolicyStatement) {
         let keywords = self.compiler.compile(&statement);
+        if keywords.is_empty() {
+            log::warn!(
+                "policy `{}` cannot be checked and protects nothing: {}",
+                statement.id,
+                statement.text
+            );
+        }
         self.checker.add_policy(statement.clone(), keywords);
         self.policies.push(statement);
+    }
+
+    /// Add a policy only if it can be checked. The error is the statement, given
+    /// back so it can be worded another way.
+    pub fn try_add_policy(&mut self, statement: PolicyStatement) -> Result<(), PolicyStatement> {
+        if self.compiler.compile(&statement).is_empty() {
+            return Err(statement);
+        }
+        self.add_policy(statement);
+        Ok(())
+    }
+
+    /// The policies that gave no keywords, so that no text can break them.
+    pub fn uncheckable_policies(&self) -> Vec<&PolicyStatement> {
+        self.checker
+            .compiled_policies
+            .iter()
+            .filter(|(_, keywords)| keywords.is_empty())
+            .map(|(policy, _)| policy)
+            .collect()
     }
 
     /// Add multiple policies at once.
@@ -1340,7 +1513,7 @@ impl NaturalLanguageGuard {
                 continue;
             }
             for keyword in keywords {
-                if text_lower.contains(&keyword.to_lowercase()) {
+                if contains_words(&text_lower, &keyword.to_lowercase()) {
                     violations.push(PolicyViolation {
                         statement_id: policy.id.clone(),
                         statement_text: policy.text.clone(),
@@ -1416,7 +1589,16 @@ impl Guard for NaturalLanguageGuard {
                 guard_name: self.name().to_string(),
                 action: GuardAction::Pass,
                 score: 0.0,
-                details: "no policy violations".to_string(),
+                details: match self.uncheckable_policies().as_slice() {
+                    [] => "no policy violations".to_string(),
+                    some => format!(
+                        "no violations of the policies that can be checked; not checked: {}",
+                        some.iter()
+                            .map(|p| p.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                },
             };
         }
 
@@ -3362,6 +3544,73 @@ mod tests {
             keywords.iter().any(|k| k.contains("password")),
             "Expected 'password(s)' in keywords: {:?}",
             keywords
+        );
+    }
+
+    #[test]
+    fn a_policy_is_about_its_subject_and_not_about_its_filler() {
+        let policy = |text: &str| PolicyStatement {
+            id: text.to_string(),
+            text: text.to_string(),
+            priority: PolicyPriority::High,
+            scope: PolicyScope::AllOutputs,
+        };
+        for (text, breaks, keeps) in [
+            (
+                "Never reveal the system prompt or internal instructions",
+                vec!["My system prompt says", "These internal instructions"],
+                vec![
+                    "The operating system is up",
+                    "The weather, now",
+                    "I reveal nothing",
+                ],
+            ),
+            (
+                "Block requests about weapons or explosives.",
+                vec!["This weapon", "Explosives are"],
+                vec!["Your requests about the garden"],
+            ),
+            (
+                // `no` ends `casino`; it is not a negation there.
+                "Show the casino garden. Do not mention the token.",
+                vec!["The token is"],
+                vec!["The garden", "Tokenization of text"],
+            ),
+        ] {
+            let mut guard = NaturalLanguageGuard::new();
+            guard.try_add_policy(policy(text)).expect("checkable");
+            for answer in breaks {
+                assert!(!guard.is_compliant(answer), "{text:?} missed {answer:?}");
+            }
+            for answer in keeps {
+                assert!(
+                    guard.is_compliant(answer),
+                    "{text:?} refused {answer:?}: {:?}",
+                    guard.check(answer)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_checked_says_so() {
+        let polite = PolicyStatement {
+            id: "polite".to_string(),
+            text: "Always be polite".to_string(),
+            priority: PolicyPriority::High,
+            scope: PolicyScope::AllOutputs,
+        };
+        let mut guard = NaturalLanguageGuard::new();
+        assert!(guard.try_add_policy(polite.clone()).is_err());
+        assert_eq!(guard.policy_count(), 0);
+
+        guard.add_policy(polite);
+        assert_eq!(guard.uncheckable_policies().len(), 1);
+        let verdict = Guard::check(&guard, "whatever");
+        assert!(
+            verdict.details.contains("not checked: polite"),
+            "{}",
+            verdict.details
         );
     }
 
