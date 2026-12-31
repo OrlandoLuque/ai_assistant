@@ -1,0 +1,49 @@
+# Reanudar una descarga no corrompe el fichero.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/downloads_port.toml
+
+features = "full"
+filter = "gguf_downloader::tests"
+
+[[mutation]]
+id = "M1"
+file = "src/gguf_downloader.rs"
+invariant = "un 200 es el fichero entero"
+before = '''        200 => 0,'''
+after = '''        200 => existing_bytes,'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/gguf_downloader.rs"
+invariant = "lo que sobra del intento anterior se va"
+before = '''    out.set_len(start)
+'''
+after = '''    out.set_len(start.max(existing_bytes))
+'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/gguf_downloader.rs"
+invariant = "un 416 vuelve a empezar"
+before = '''resp.status == 416'''
+after = '''resp.status == 417'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/gguf_downloader.rs"
+invariant = "el trozo es el que se pidio"
+before = '''!range.trim().starts_with(&format!("bytes {start}-"))'''
+after = '''false'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/gguf_downloader.rs"
+invariant = "un fichero que no cuadra no se deja para seguir"
+before = '''            let _ = std::fs::remove_file(&part);
+'''
+after = ''''''
+occurrences = 1

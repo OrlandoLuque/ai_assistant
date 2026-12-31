@@ -18,6 +18,11 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+
+/// What a download may take in all: as much as it needs, while it moves.
+const NO_LIMIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// Progress callback: `(bytes_downloaded_so_far, total_bytes_if_known)`.
 pub type ProgressFn = dyn FnMut(u64, Option<u64>) + Send;
 
@@ -140,37 +145,44 @@ pub fn download(
         0
     };
 
-    // Build request.
-    // `timeout_per_read` y NO `timeout_global`: ver [`DownloadRequest::timeout`].
-    // Un GGUF no tiene tamano acotado --- hay modelos de 70 GB --- asi que el
-    // plazo total se queda en `None` a proposito y el guardia es el silencio.
-    let mut agent = ureq::get(&req.url)
-        .config()
-        .timeout_global(None)
-        .timeout_per_read(Some(req.timeout))
-        .build();
-    if let Some(tok) = &req.bearer_token {
-        agent = agent.header("Authorization", &format!("Bearer {}", tok));
+    // A GGUF has no known limit in size --- there are models of 70 GB --- so
+    // what is watched is the silence: see [`DownloadRequest::timeout`].
+    let ask = |from: u64| {
+        let mut request = HttpRequest::get(&req.url).long_lived(NO_LIMIT, req.timeout);
+        if let Some(tok) = &req.bearer_token {
+            request = request.header("Authorization", format!("Bearer {}", tok));
+        }
+        if from > 0 {
+            request = request.header("Range", format!("bytes={}-", from));
+        }
+        UreqClient
+            .send_streaming(&request)
+            .map_err(|e| format!("GET {}: {e:#}", req.url))
+    };
+    let mut resp = ask(existing_bytes)?;
+    // There is nothing from there on: what was left is not a piece of this file.
+    if existing_bytes > 0 && resp.status == 416 {
+        resp = ask(0)?;
     }
-    if existing_bytes > 0 {
-        agent = agent.header("Range", &format!("bytes={}-", existing_bytes));
+    resp.error_for_status()
+        .map_err(|e| format!("GET {}: {e}", req.url))?;
+
+    // A server that does not do ranges answers 200 with the whole file, and
+    // written after what there was it would be neither one nor the other.
+    let start = match resp.status {
+        206 => existing_bytes,
+        200 => 0,
+        status => return Err(format!("unexpected HTTP status {} for {}", status, req.url)),
+    };
+    if let Some(range) = resp.header("Content-Range").filter(|_| start > 0) {
+        if !range.trim().starts_with(&format!("bytes {start}-")) {
+            return Err(format!("asked from byte {start} and got '{range}'"));
+        }
     }
 
-    let resp = agent
-        .call()
-        .map_err(|e| format!("GET {}: {}", req.url, e))?;
-    let status = resp.status();
-    if !(status == 200 || status == 206) {
-        return Err(format!("unexpected HTTP status {} for {}", status, req.url));
-    }
-
-    // Total = existing + Content-Length (206 reports remaining length).
-    let content_length: Option<u64> = resp
-        .headers()
-        .get("Content-Length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
-    let total_expected: Option<u64> = content_length.map(|cl| cl + existing_bytes);
+    // Total = what there was + Content-Length (206 reports remaining length).
+    let content_length: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+    let total_expected: Option<u64> = content_length.map(|cl| cl + start);
 
     // Open .part in append-or-create mode (do not truncate — we may be resuming).
     let mut out = OpenOptions::new()
@@ -180,14 +192,16 @@ pub fn download(
         .read(true)
         .open(&part)
         .map_err(|e| format!("open {}: {}", part.display(), e))?;
-    out.seek(SeekFrom::Start(existing_bytes))
+    out.set_len(start)
+        .map_err(|e| format!("truncate {}: {}", part.display(), e))?;
+    out.seek(SeekFrom::Start(start))
         .map_err(|e| format!("seek {}: {}", part.display(), e))?;
 
-    let mut reader = resp.into_body().into_reader();
     let mut buf = [0u8; 64 * 1024];
-    let mut written: u64 = existing_bytes;
+    let mut written: u64 = start;
     loop {
-        let n = reader
+        let n = resp
+            .body
             .read(&mut buf)
             .map_err(|e| format!("read from {}: {}", req.url, e))?;
         if n == 0 {
@@ -203,6 +217,12 @@ pub fn download(
     out.flush()
         .map_err(|e| format!("flush {}: {}", part.display(), e))?;
     drop(out);
+    if let Some(total) = total_expected.filter(|total| *total != written) {
+        return Err(format!(
+            "{} of {total} bytes arrived from {}",
+            written, req.url
+        ));
+    }
 
     // Verify hash if requested.
     let computed_hash = if req.sha256.is_some() {
@@ -212,6 +232,8 @@ pub fn download(
     };
     if let (Some(expected), Some(got)) = (&req.sha256, &computed_hash) {
         if expected != got {
+            // Kept, the next call would resume from its end for ever.
+            let _ = std::fs::remove_file(&part);
             return Err(format!(
                 "sha256 mismatch for {}: expected {}, got {}",
                 req.url, expected, got
@@ -227,7 +249,7 @@ pub fn download(
         path: req.dest.clone(),
         bytes: written,
         sha256: computed_hash,
-        resumed: existing_bytes > 0,
+        resumed: start > 0,
     })
 }
 
@@ -388,17 +410,11 @@ pub fn register_with_ollama(
         "modelfile": modelfile,
         "stream": false,
     });
-    let mut resp = ureq::post(&url)
-        .config()
-        .timeout_global(Some(Duration::from_secs(600)))
-        .build()
-        .send_json(body)
-        .map_err(|e| format!("POST {}: {}", url, e))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let msg = resp.body_mut().read_to_string().unwrap_or_default();
-        return Err(format!("ollama /api/create returned {}: {}", status, msg));
-    }
+    let created = || {
+        let request = HttpRequest::post_json(&url, &body)?.timeout(Duration::from_secs(600));
+        UreqClient.send(&request)?.error_for_status()
+    };
+    created().map_err(|e: anyhow::Error| format!("POST {url}: {e:#}"))?;
     Ok(())
 }
 
@@ -420,6 +436,48 @@ fn hash_file(p: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client::MockHttpServer;
+
+    #[test]
+    fn a_download_that_goes_on_ends_up_with_the_file_and_not_with_two() {
+        let server = MockHttpServer::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = DownloadRequest::new(server.url(), dir.path().join("m.gguf"));
+        request.sha256 = Some(crate::sha256::sha256_hex(b"whole file"));
+        request.resume = true;
+        let part = part_path(&request.dest);
+        let from_the_middle = |range: &str| vec![("Content-Range".to_string(), range.to_string())];
+        let get = |left: &[u8]| {
+            let _ = std::fs::remove_file(&request.dest);
+            std::fs::write(&part, left).unwrap();
+            let got = download(&request, None);
+            got.map(|got| (got.resumed, got.bytes, std::fs::read(&got.path).unwrap()))
+        };
+
+        server.enqueue_with_headers(206, from_the_middle("bytes 6-9/10"), "file");
+        assert_eq!(get(b"whole "), Ok((true, 10, b"whole file".to_vec())));
+        let head = server.last_request_head().unwrap().to_ascii_lowercase();
+        assert!(head.contains("range: bytes=6-"), "{head}");
+
+        server.enqueue_text(200, "whole file");
+        let whole = Ok((false, 10, b"whole file".to_vec()));
+        assert_eq!(get(b"whole "), whole, "the server does not do ranges");
+
+        server.enqueue_text(416, "");
+        server.enqueue_text(200, "whole file");
+        assert_eq!(get(b"something longer than that"), whole);
+
+        server.enqueue_with_headers(206, from_the_middle("bytes 0-9/10"), "whole file");
+        let other = get(b"whole ").unwrap_err();
+        assert!(other.contains("asked from byte 6"), "{other}");
+
+        server.enqueue_text(200, "another file");
+        assert!(get(b"").unwrap_err().contains("sha256 mismatch"));
+        assert!(!part.exists());
+
+        server.enqueue_text(403, "you must accept the licence");
+        assert!(get(b"").unwrap_err().contains("accept the licence"));
+    }
 
     #[test]
     fn hf_url_default_main_revision() {

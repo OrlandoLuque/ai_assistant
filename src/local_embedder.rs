@@ -10,6 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use anyhow::{anyhow, Context, Result};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -134,24 +135,20 @@ pub fn ensure_model(dir: &Path, repo: &str) -> Result<()> {
             continue;
         }
         let url = format!("https://huggingface.co/{repo}/resolve/main/{f}");
-        let mut resp = ureq::get(&url)
-            .config()
-            // Un modelo son cientos de MiB, asi que un plazo TOTAL esta mal en
-            // las DOS direcciones: corto para una linea lenta y largo para una
-            // conexion atascada, que puede gotear un byte cada 59 s durante
-            // diez minutos sin violarlo nunca. Lo que acota de verdad es el
-            // plazo POR LECTURA --- si no llegan bytes en un minuto no van a
-            // llegar --- mas el de conexion.
-            //
-            // El codigo anterior ponia `.timeout(600 s)`, la forma global de
-            // ureq 2, y llevaba sin compilar desde que el lock subio a ureq 3.
-            // No lo vio nadie porque `embeddings-local` esta fuera de CI a
-            // proposito por el coste de candle: la razon escrita era cierta y
-            // ademas tapaba un modulo roto.
-            .timeout_connect(Some(std::time::Duration::from_secs(30)))
-            .timeout_per_read(Some(std::time::Duration::from_secs(60)))
-            .build()
-            .call()
+        // Un modelo son cientos de MiB, asi que un plazo TOTAL esta mal en las
+        // DOS direcciones: corto para una linea lenta y largo para una conexion
+        // atascada. Lo que acota de verdad es el plazo POR LECTURA --- si no
+        // llegan bytes en un minuto no van a llegar --- mas el de conexion.
+        let request = HttpRequest::get(&url)
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .long_lived(
+                std::time::Duration::from_secs(24 * 60 * 60),
+                std::time::Duration::from_secs(60),
+            );
+        let mut resp = UreqClient
+            .send_streaming(&request)
+            .with_context(|| format!("download {url}"))?;
+        resp.error_for_status()
             .with_context(|| format!("download {url}"))?;
 
         // A un fichero aparte, y renombrar solo al terminar.
@@ -164,8 +161,7 @@ pub fn ensure_model(dir: &Path, repo: &str) -> Result<()> {
         let partial = dir.join(format!("{f}.part"));
         let mut out = std::fs::File::create(&partial)
             .with_context(|| format!("create {}", partial.display()))?;
-        let mut reader = resp.body_mut().as_reader();
-        std::io::copy(&mut reader, &mut out).with_context(|| format!("write {f}"))?;
+        std::io::copy(&mut resp.body, &mut out).with_context(|| format!("write {f}"))?;
         out.sync_all().with_context(|| format!("flush {f}"))?;
         drop(out);
 

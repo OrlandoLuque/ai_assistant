@@ -9,6 +9,7 @@
 //! - Windows: `%LOCALAPPDATA%\ai_assistant\models\`
 //! - Override: `AI_ASSISTANT_MODEL_DIR` environment variable
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use serde::{Deserialize, Serialize};
 
 // ============================================================================
@@ -229,27 +230,27 @@ impl AudioModelRegistry {
         let temp_path = format!("{}.tmp", path);
 
         // Download to temporary file (TOCTOU safe)
-        let response = ureq::get(&model.url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(600)))
-            .build()
-            .call()
-            .map_err(|e| format!("Download failed: {}", e))?;
+        // Hundreds of megabytes: what is watched is the silence.
+        let request = HttpRequest::get(&model.url).long_lived(
+            std::time::Duration::from_secs(24 * 60 * 60),
+            std::time::Duration::from_secs(60),
+        );
+        let mut response = UreqClient
+            .send_streaming(&request)
+            .map_err(|e| format!("Download failed: {e:#}"))?;
+        response
+            .error_for_status()
+            .map_err(|e| format!("Download failed: {e:#}"))?;
 
         let total = model.size_bytes;
         let mut downloaded = 0u64;
         let mut file = std::fs::File::create(&temp_path)
             .map_err(|e| format!("Failed to create temp file: {}", e))?;
 
-        // `BodyReader` implementa `std::io::Read`, pero el trait tiene que
-        // estar en ambito. El `use` de mas abajo esta dentro de otra funcion.
-        use std::io::Read as _;
-        let mut reader = response.into_body().into_reader();
         let mut buf = vec![0u8; 65536]; // 64KB chunks
 
         loop {
-            let n = reader
-                .read(&mut buf)
+            let n = std::io::Read::read(&mut response.body, &mut buf)
                 .map_err(|e| format!("Read error: {}", e))?;
             if n == 0 {
                 break;
