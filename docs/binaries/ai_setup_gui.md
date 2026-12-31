@@ -10,6 +10,8 @@
 
 Graphical setup, with tabs for setup, configuration, nodes, Docker, models, hardware and backup. Graphical sibling of [`ai_setup`](ai_setup.md).
 
+The configuration tab shows thirteen settings. Saving writes the ones you changed and leaves the rest of the file as it is, comments included. An API key typed there is written in the file as plain text. Deleting a model and restoring a backup ask first.
+
 ## Build
 
 ```bash

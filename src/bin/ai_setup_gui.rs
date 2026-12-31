@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText, Ui};
 
@@ -90,7 +90,7 @@ struct OllamaModelEntry {
 enum BgMessage {
     PrereqsDone(Vec<prereq::PrereqStatus>),
     NodeStatusDone(Result<node_manager::NodeInfo, String>),
-    DockerStatusDone(Result<Vec<docker_ops::ContainerStatus>, String>),
+    DockerStatusDone(bool, Result<Vec<docker_ops::ContainerStatus>, String>),
     ModelListDone(Result<Vec<OllamaModelEntry>, String>),
     ModelPullDone(Result<String, String>),
     ModelDeleteDone(Result<String, String>),
@@ -122,11 +122,12 @@ struct SetupGuiApp {
     install_info: Option<(String, prereq::InstallInstructions)>,
 
     // Config tab
-    config_text: String,
     config_path: String,
     config_modified: bool,
     validation_errors: Vec<String>,
     config_loaded: bool,
+    /// What the file says, to write only what has been changed here.
+    config_saved: Vec<(&'static str, String)>,
     show_api_keys: bool,
     // Editable config fields (section-based)
     cfg_provider_type: String,
@@ -147,12 +148,16 @@ struct SetupGuiApp {
     node_info: Option<node_manager::NodeInfo>,
     node_log: String,
     node_refreshing: bool,
+    node_starting: bool,
+    /// Start it when it has stopped.
+    node_restart: bool,
     last_node_refresh: Instant,
 
     // Docker tab
     containers: Vec<docker_ops::ContainerStatus>,
     docker_log: String,
     docker_available: Option<bool>,
+    docker_error: Option<String>,
     docker_profiles: Vec<(String, bool)>,
     docker_build_features: String,
     docker_refreshing: bool,
@@ -162,6 +167,9 @@ struct SetupGuiApp {
     model_pull_name: String,
     model_pulling: bool,
     model_deleting: Option<String>,
+    /// The model whose Delete was pressed, waiting for the answer.
+    model_to_delete: Option<String>,
+    models_error: Option<String>,
     models_loaded: bool,
 
     // Backup tab
@@ -169,6 +177,7 @@ struct SetupGuiApp {
     backup_include_models: bool,
     backup_output_path: String,
     restore_archive_path: String,
+    restore_asked: bool,
 
     // Hardware tab (V140.1)
     hw_summary: Option<String>,
@@ -200,36 +209,39 @@ impl SetupGuiApp {
             install_info: None,
 
             // Config
-            config_text: String::new(),
             config_path: config_path.display().to_string(),
             config_modified: false,
             validation_errors: Vec::new(),
             config_loaded: false,
+            config_saved: Vec::new(),
             show_api_keys: false,
-            cfg_provider_type: "ollama".to_string(),
-            cfg_provider_model: "llama3".to_string(),
+            cfg_provider_type: String::new(),
+            cfg_provider_model: String::new(),
             cfg_provider_api_key: String::new(),
-            cfg_url_ollama: "http://localhost:11434".to_string(),
-            cfg_url_lm_studio: "http://localhost:1234".to_string(),
-            cfg_temperature: 0.7,
-            cfg_max_history: 20,
-            cfg_rag_enabled: true,
-            cfg_rag_knowledge_tokens: 2000,
-            cfg_rag_conversation_tokens: 1500,
-            cfg_log_level: "info".to_string(),
-            cfg_cache_enabled: true,
-            cfg_cache_max_entries: 1000,
+            cfg_url_ollama: String::new(),
+            cfg_url_lm_studio: String::new(),
+            cfg_temperature: 0.0,
+            cfg_max_history: 0,
+            cfg_rag_enabled: false,
+            cfg_rag_knowledge_tokens: 0,
+            cfg_rag_conversation_tokens: 0,
+            cfg_log_level: String::new(),
+            cfg_cache_enabled: false,
+            cfg_cache_max_entries: 0,
 
             // Nodes
             node_info: None,
             node_log: String::new(),
             node_refreshing: false,
+            node_starting: false,
+            node_restart: false,
             last_node_refresh: Instant::now(),
 
             // Docker
             containers: Vec::new(),
             docker_log: String::new(),
             docker_available: None,
+            docker_error: None,
             docker_profiles: vec![
                 ("redis".to_string(), false),
                 ("pgvector".to_string(), false),
@@ -242,6 +254,8 @@ impl SetupGuiApp {
             model_pull_name: String::new(),
             model_pulling: false,
             model_deleting: None,
+            model_to_delete: None,
+            models_error: None,
             models_loaded: false,
 
             // Backup
@@ -249,6 +263,7 @@ impl SetupGuiApp {
             backup_include_models: false,
             backup_output_path: String::new(),
             restore_archive_path: String::new(),
+            restore_asked: false,
 
             // Hardware (V140.1)
             hw_summary: None,
@@ -287,21 +302,24 @@ impl SetupGuiApp {
                             self.node_info = Some(node_manager::NodeInfo {
                                 running: false,
                                 pid: 0,
-                                port: 3000,
+                                port: 0,
                                 uptime_secs: 0,
-                                health: "unreachable".to_string(),
+                                health: "unknown".to_string(),
                             });
                             self.node_log.push_str(&format!("[status] Error: {}\n", e));
                         }
                     }
                 }
-                BgMessage::DockerStatusDone(result) => {
+                BgMessage::DockerStatusDone(available, result) => {
                     self.docker_refreshing = false;
+                    self.docker_available = Some(available);
+                    self.docker_error = result.as_ref().err().cloned();
                     match result {
                         Ok(containers) => {
                             self.containers = containers;
                         }
                         Err(e) => {
+                            self.containers.clear();
                             self.docker_log
                                 .push_str(&format!("[status] Error: {}\n", e));
                         }
@@ -311,8 +329,10 @@ impl SetupGuiApp {
                     Ok(list) => {
                         self.models = list;
                         self.models_loaded = true;
+                        self.models_error = None;
                     }
                     Err(e) => {
+                        self.models_error = Some(e.clone());
                         self.set_status(&format!("Model list error: {}", e), true);
                     }
                 },
@@ -359,6 +379,7 @@ impl SetupGuiApp {
                 },
                 BgMessage::RestoreDone(result) => match result {
                     Ok(()) => {
+                        self.load_config_fields();
                         self.set_status("Restore complete", false);
                     }
                     Err(e) => {
@@ -411,24 +432,31 @@ impl SetupGuiApp {
                         self.set_status("Docker Compose down failed", true);
                     }
                 },
-                BgMessage::NodeStartDone(result) => match result {
-                    Ok(msg) => {
-                        self.node_log.push_str(&format!("[start] {}\n", msg));
-                        self.set_status("Node started", false);
-                        self.refresh_node_status();
+                BgMessage::NodeStartDone(result) => {
+                    self.node_starting = false;
+                    match result {
+                        Ok(msg) => {
+                            self.node_log.push_str(&format!("[start] {}\n", msg));
+                            self.set_status("Node started", false);
+                        }
+                        Err(e) => {
+                            self.node_log.push_str(&format!("[start] Error: {}\n", e));
+                            self.set_status("Node start failed", true);
+                        }
                     }
-                    Err(e) => {
-                        self.node_log.push_str(&format!("[start] Error: {}\n", e));
-                        self.set_status("Node start failed", true);
-                    }
-                },
+                    self.refresh_node_status();
+                }
                 BgMessage::NodeStopDone(result) => match result {
                     Ok(()) => {
                         self.node_log.push_str("[stop] Server stopped\n");
                         self.set_status("Node stopped", false);
+                        if std::mem::take(&mut self.node_restart) {
+                            self.start_node_bg();
+                        }
                         self.refresh_node_status();
                     }
                     Err(e) => {
+                        self.node_restart = false;
                         self.node_log.push_str(&format!("[stop] Error: {}\n", e));
                         self.set_status("Node stop failed", true);
                     }
@@ -481,14 +509,12 @@ impl SetupGuiApp {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
             let available = docker_ops::docker_available();
-            if available {
-                let result = docker_ops::docker_status();
-                let _ = tx.send(BgMessage::DockerStatusDone(result));
+            let result = if available {
+                docker_ops::docker_status()
             } else {
-                let _ = tx.send(BgMessage::DockerStatusDone(Err(
-                    "Docker is not available".to_string()
-                )));
-            }
+                Err("Docker is not available".to_string())
+            };
+            let _ = tx.send(BgMessage::DockerStatusDone(available, result));
         });
     }
 
@@ -527,6 +553,8 @@ impl SetupGuiApp {
     }
 
     fn start_node_bg(&mut self) {
+        self.node_starting = true;
+        self.set_status("Starting the server...", false);
         let config_path = PathBuf::from(&self.config_path);
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
@@ -616,6 +644,10 @@ impl SetupGuiApp {
     }
 
     fn validate_config_bg(&mut self) {
+        if self.config_modified {
+            self.set_status("Save first: what is checked is the file", true);
+            return;
+        }
         let path = PathBuf::from(&self.config_path);
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
@@ -634,133 +666,95 @@ impl SetupGuiApp {
     // Config loading helpers
     // =========================================================================
 
+    /// The fields of the tab, as the library reads them from the file: what the file
+    /// does not say has here the value it will have.
     fn load_config_fields(&mut self) {
         let path = PathBuf::from(&self.config_path);
-        if !path.exists() {
-            return;
-        }
-        // Load raw text
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            self.config_text = content;
-        }
-        // Load individual fields
-        let get =
-            |key: &str| -> String { config_ops::get_config_value(&path, key).unwrap_or_default() };
+        let config = if path.exists() {
+            match ConfigFile::load(&path) {
+                Ok(config) => config,
+                Err(e) => {
+                    self.config_loaded = false;
+                    self.set_status(&format!("{} cannot be read: {}", path.display(), e), true);
+                    return;
+                }
+            }
+        } else {
+            ConfigFile::default()
+        };
+        self.cfg_provider_type = config.provider.provider_type;
+        self.cfg_provider_model = config.provider.model;
+        self.cfg_provider_api_key = config.provider.api_key.unwrap_or_default();
+        self.cfg_url_ollama = config.urls.ollama;
+        self.cfg_url_lm_studio = config.urls.lm_studio;
+        self.cfg_temperature = config.generation.temperature;
+        self.cfg_max_history = in_u32(config.generation.max_history);
+        self.cfg_rag_enabled = config.rag.knowledge_enabled;
+        self.cfg_rag_knowledge_tokens = in_u32(config.rag.knowledge_tokens);
+        self.cfg_rag_conversation_tokens = in_u32(config.rag.conversation_tokens);
+        self.cfg_log_level = config.logging.level;
+        self.cfg_cache_enabled = config.cache.enabled;
+        self.cfg_cache_max_entries = in_u32(config.cache.max_entries);
 
-        let val = get("provider.type");
-        if !val.is_empty() {
-            self.cfg_provider_type = val;
-        }
-        let val = get("provider.model");
-        if !val.is_empty() {
-            self.cfg_provider_model = val;
-        }
-        let val = get("provider.api_key");
-        if !val.is_empty() {
-            self.cfg_provider_api_key = val;
-        }
-        let val = get("urls.ollama");
-        if !val.is_empty() {
-            self.cfg_url_ollama = val;
-        }
-        let val = get("urls.lm_studio");
-        if !val.is_empty() {
-            self.cfg_url_lm_studio = val;
-        }
-        if let Ok(v) = get("generation.temperature").parse::<f32>() {
-            self.cfg_temperature = v;
-        }
-        if let Ok(v) = get("generation.max_history").parse::<u32>() {
-            self.cfg_max_history = v;
-        }
-        let val = get("rag.enabled");
-        if !val.is_empty() {
-            self.cfg_rag_enabled = val == "true";
-        }
-        if let Ok(v) = get("rag.knowledge_tokens").parse::<u32>() {
-            self.cfg_rag_knowledge_tokens = v;
-        }
-        if let Ok(v) = get("rag.conversation_tokens").parse::<u32>() {
-            self.cfg_rag_conversation_tokens = v;
-        }
-        let val = get("logging.level");
-        if !val.is_empty() {
-            self.cfg_log_level = val;
-        }
-        let val = get("cache.enabled");
-        if !val.is_empty() {
-            self.cfg_cache_enabled = val == "true";
-        }
-        if let Ok(v) = get("cache.max_entries").parse::<u32>() {
-            self.cfg_cache_max_entries = v;
-        }
-
+        self.config_saved = self.config_values();
         self.config_loaded = true;
         self.config_modified = false;
     }
 
-    fn save_config_fields(&mut self) {
+    /// The fields of the tab with their keys in the file.
+    fn config_values(&self) -> Vec<(&'static str, String)> {
+        // The two names of one key: only one can be in the file
         let path = PathBuf::from(&self.config_path);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let rag = match config_ops::get_config_value(&path, "rag.enabled") {
+            Ok(_) => "rag.enabled",
+            Err(_) => "rag.knowledge_enabled",
+        };
+        vec![
+            ("provider.type", self.cfg_provider_type.clone()),
+            ("provider.model", self.cfg_provider_model.clone()),
+            ("provider.api_key", self.cfg_provider_api_key.clone()),
+            ("urls.ollama", self.cfg_url_ollama.clone()),
+            ("urls.lm_studio", self.cfg_url_lm_studio.clone()),
+            ("generation.temperature", self.cfg_temperature.to_string()),
+            ("generation.max_history", self.cfg_max_history.to_string()),
+            (rag, self.cfg_rag_enabled.to_string()),
+            (
+                "rag.knowledge_tokens",
+                self.cfg_rag_knowledge_tokens.to_string(),
+            ),
+            (
+                "rag.conversation_tokens",
+                self.cfg_rag_conversation_tokens.to_string(),
+            ),
+            ("logging.level", self.cfg_log_level.clone()),
+            ("cache.enabled", self.cfg_cache_enabled.to_string()),
+            ("cache.max_entries", self.cfg_cache_max_entries.to_string()),
+        ]
+    }
+
+    /// Write what has been changed here, and leave the rest of the file as it is.
+    fn save_config_fields(&mut self) {
+        if !self.config_loaded {
+            // It would be to write over something that has not been read
+            self.load_config_fields();
+            if self.config_loaded {
+                self.set_status("The file has been read: there was nothing to save", false);
+            }
+            return;
         }
-
-        let content = format!(
-            r#"# AI Assistant configuration — managed by ai_setup_gui
-# See: https://ai-assistant.runawaybrains.com/docs/config
-
-[provider]
-type = "{}"
-model = "{}"
-{}
-
-[urls]
-ollama = "{}"
-lm_studio = "{}"
-
-[generation]
-temperature = {}
-max_history = {}
-
-[rag]
-enabled = {}
-knowledge_tokens = {}
-conversation_tokens = {}
-
-[logging]
-level = "{}"
-
-[cache]
-enabled = {}
-max_entries = {}
-"#,
-            self.cfg_provider_type,
-            self.cfg_provider_model,
-            if self.cfg_provider_api_key.is_empty() {
-                String::new()
-            } else {
-                format!("api_key = \"{}\"", self.cfg_provider_api_key)
-            },
-            self.cfg_url_ollama,
-            self.cfg_url_lm_studio,
-            self.cfg_temperature,
-            self.cfg_max_history,
-            self.cfg_rag_enabled,
-            self.cfg_rag_knowledge_tokens,
-            self.cfg_rag_conversation_tokens,
-            self.cfg_log_level,
-            self.cfg_cache_enabled,
-            self.cfg_cache_max_entries,
-        );
-
-        match std::fs::write(&path, &content) {
-            Ok(()) => {
-                self.config_text = content;
+        let path = PathBuf::from(&self.config_path);
+        let values = self.config_values();
+        match write_changes(&path, &self.config_saved, &values) {
+            Ok(changed) => {
+                self.config_saved = values;
                 self.config_modified = false;
-                self.set_status(&format!("Config saved to {}", path.display()), false);
+                self.set_status(
+                    &format!("{} change(s) saved to {}", changed, path.display()),
+                    false,
+                );
             }
             Err(e) => {
-                self.set_status(&format!("Failed to save config: {}", e), true);
+                self.set_status(&format!("Nothing was saved: {}", e), true);
             }
         }
     }
@@ -818,7 +812,6 @@ max_entries = {}
                                 self.refresh_node_status();
                             }
                             Tab::Docker => {
-                                self.docker_available = Some(docker_ops::docker_available());
                                 self.refresh_docker();
                             }
                             Tab::Models if !self.models_loaded => {
@@ -907,16 +900,16 @@ max_entries = {}
                 ui.label("Scanning...");
             }
             if self.scan_done && !self.scanning {
-                let missing: Vec<_> = self
-                    .prereqs
-                    .iter()
-                    .filter(|p| !p.installed)
-                    .map(|p| p.name.as_str())
-                    .collect();
-                if missing.is_empty() {
-                    if ui.button("Apply Recommended Config").clicked() {
-                        self.generate_recommended_config();
-                        self.set_status("Recommended config applied", false);
+                if let Some((provider, model)) = self.recommended() {
+                    if ui
+                        .button("Apply Recommended Config")
+                        .on_hover_text(format!(
+                            "Writes the provider {provider} and the model {model} in {}. The rest of the file stays.",
+                            self.config_path
+                        ))
+                        .clicked()
+                    {
+                        self.apply_recommended(provider, model);
                     }
                 }
             }
@@ -1017,26 +1010,30 @@ max_entries = {}
         }
     }
 
-    fn generate_recommended_config(&mut self) {
-        let ollama_ok = self
-            .prereqs
-            .iter()
-            .any(|s| s.name == "Ollama" && s.installed);
-        let openai_ok = self
-            .prereqs
-            .iter()
-            .any(|s| s.name == "OpenAI API Key" && s.installed);
-
-        if ollama_ok {
-            self.cfg_provider_type = "ollama".to_string();
-            self.cfg_provider_model = "llama3".to_string();
-        } else if openai_ok {
-            self.cfg_provider_type = "openai".to_string();
-            self.cfg_provider_model = "gpt-4o-mini".to_string();
+    /// The provider and the model for what there is in this computer.
+    fn recommended(&self) -> Option<(&'static str, &'static str)> {
+        let there_is = |name: &str| self.prereqs.iter().any(|s| s.name == name && s.installed);
+        if there_is("Ollama") {
+            Some(("ollama", "llama3"))
+        } else if there_is("OpenAI API Key") {
+            Some(("openai", "gpt-4o-mini"))
+        } else {
+            None
         }
+    }
 
-        self.config_modified = true;
-        self.save_config_fields();
+    fn apply_recommended(&mut self, provider: &str, model: &str) {
+        if !self.config_loaded {
+            self.load_config_fields();
+        }
+        if self.config_loaded {
+            self.cfg_provider_type = provider.to_string();
+            self.cfg_provider_model = model.to_string();
+            // What was chosen is written, also when it is the default
+            self.config_saved
+                .retain(|(key, _)| !["provider.type", "provider.model"].contains(key));
+            self.save_config_fields();
+        }
     }
 
     // =========================================================================
@@ -1050,7 +1047,10 @@ max_entries = {}
         // Config path
         ui.horizontal(|ui| {
             ui.label("Path:");
-            ui.text_edit_singleline(&mut self.config_path);
+            if ui.text_edit_singleline(&mut self.config_path).changed() {
+                // What is below is of another file
+                self.config_loaded = false;
+            }
             if ui.button("Reload").clicked() {
                 self.config_loaded = false;
                 self.load_config_fields();
@@ -1095,6 +1095,14 @@ max_entries = {}
 
         ui.add_space(8.0);
 
+        if !self.config_loaded {
+            ui.label(
+                RichText::new("This file has not been read. Press Reload: if it cannot be read, the reason is below.")
+                    .color(Color32::from_rgb(255, 120, 120)),
+            );
+            return;
+        }
+
         // Validation results
         if !self.validation_errors.is_empty() {
             ui.group(|ui| {
@@ -1132,7 +1140,7 @@ max_entries = {}
                         egui::ComboBox::from_id_source("provider_type")
                             .selected_text(&self.cfg_provider_type)
                             .show_ui(ui, |ui| {
-                                for t in &["ollama", "lm_studio", "openai", "anthropic", "gemini"] {
+                                for t in PROVIDERS {
                                     ui.selectable_value(
                                         &mut self.cfg_provider_type,
                                         t.to_string(),
@@ -1418,12 +1426,16 @@ max_entries = {}
                         ui.end_row();
 
                         ui.label(RichText::new("Port:").strong());
-                        ui.label(info.port.to_string());
+                        ui.label(if info.port > 0 {
+                            info.port.to_string()
+                        } else {
+                            "N/A".to_string()
+                        });
                         ui.end_row();
 
                         ui.label(RichText::new("Health:").strong());
                         let health_color = match info.health.as_str() {
-                            "ok" => Color32::from_rgb(80, 220, 80),
+                            health if health.starts_with("ok") => Color32::from_rgb(80, 220, 80),
                             "unreachable" => Color32::from_rgb(255, 80, 80),
                             _ => Color32::YELLOW,
                         };
@@ -1441,25 +1453,32 @@ max_entries = {}
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
+                let idle = !self.node_starting;
                 let is_running = info.running;
+                // One that was launched by something else is not ours to stop
+                let can_stop = idle && is_running && info.pid > 0;
                 if ui
-                    .add_enabled(!is_running, egui::Button::new("Start"))
+                    .add_enabled(idle && !is_running, egui::Button::new("Start"))
                     .clicked()
                 {
                     self.start_node_bg();
                 }
                 if ui
-                    .add_enabled(is_running, egui::Button::new("Stop"))
+                    .add_enabled(can_stop, egui::Button::new("Stop"))
                     .clicked()
                 {
                     self.stop_node_bg();
                 }
                 if ui
-                    .add_enabled(is_running, egui::Button::new("Restart"))
+                    .add_enabled(can_stop, egui::Button::new("Restart"))
                     .clicked()
                 {
+                    self.node_restart = true;
                     self.stop_node_bg();
-                    // Start will be triggered by the stop completion handler
+                }
+                if self.node_starting {
+                    ui.spinner();
+                    ui.label("Starting...");
                 }
             });
         } else {
@@ -1508,7 +1527,8 @@ max_entries = {}
                 return;
             }
             None => {
-                self.docker_available = Some(docker_ops::docker_available());
+                ui.spinner();
+                self.refresh_docker();
                 return;
             }
         }
@@ -1530,7 +1550,12 @@ max_entries = {}
 
         ui.add_space(8.0);
 
-        if self.containers.is_empty() {
+        if let Some(error) = &self.docker_error {
+            ui.label(
+                RichText::new(format!("The containers are not known: {error}"))
+                    .color(Color32::from_rgb(255, 120, 120)),
+            );
+        } else if self.containers.is_empty() {
             ui.label(RichText::new("No running containers.").color(Color32::GRAY));
         } else {
             egui::Grid::new("docker_containers")
@@ -1673,7 +1698,14 @@ max_entries = {}
 
         ui.add_space(8.0);
 
-        if self.models.is_empty() {
+        if let Some(error) = &self.models_error {
+            ui.label(
+                RichText::new(format!("The models are not known: {error}"))
+                    .color(Color32::from_rgb(255, 120, 120)),
+            );
+        } else if !self.models_loaded {
+            ui.spinner();
+        } else if self.models.is_empty() {
             ui.label(
                 RichText::new("No models installed. Pull a model to get started.")
                     .color(Color32::GRAY),
@@ -1704,9 +1736,19 @@ max_entries = {}
 
                         if is_deleting {
                             ui.spinner();
-                        } else if ui.small_button("Delete").clicked() {
-                            let name = m.name.clone();
-                            self.delete_model(name);
+                        } else if self.model_to_delete.as_ref() == Some(&m.name) {
+                            ui.horizontal(|ui| {
+                                ui.label("Delete it? To have it again it has to be downloaded.");
+                                if ui.small_button("Delete").clicked() {
+                                    self.model_to_delete = None;
+                                    self.delete_model(m.name.clone());
+                                }
+                                if ui.small_button("Cancel").clicked() {
+                                    self.model_to_delete = None;
+                                }
+                            });
+                        } else if ui.small_button("Delete...").clicked() {
+                            self.model_to_delete = Some(m.name.clone());
                         }
                         ui.end_row();
                     }
@@ -1773,15 +1815,34 @@ max_entries = {}
         });
 
         ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                !self.restore_archive_path.is_empty(),
-                egui::Button::new("Restore"),
-            )
-            .clicked()
-        {
-            self.restore_backup_bg();
+        if !self.restore_asked {
+            let there_is_path = !self.restore_archive_path.is_empty();
+            if ui
+                .add_enabled(there_is_path, egui::Button::new("Restore..."))
+                .clicked()
+            {
+                self.restore_asked = true;
+            }
+            return;
         }
+        let target = PathBuf::from(&self.config_path);
+        let target = target.parent().unwrap_or(std::path::Path::new("."));
+        ui.label(
+            RichText::new(format!(
+                "The files of the archive replace those with the same name in {}. That cannot be undone.",
+                target.display()
+            ))
+            .color(Color32::YELLOW),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Replace them").clicked() {
+                self.restore_asked = false;
+                self.restore_backup_bg();
+            }
+            if ui.button("Cancel").clicked() {
+                self.restore_asked = false;
+            }
+        });
     }
 
     // =========================================================================
@@ -1943,25 +2004,8 @@ impl eframe::App for SetupGuiApp {
         // Poll background tasks
         self.poll_background();
 
-        // Auto-refresh while tasks are active
-        if self.scanning
-            || self.node_refreshing
-            || self.docker_refreshing
-            || self.model_pulling
-            || self.model_deleting.is_some()
-        {
-            ctx.request_repaint();
-        }
-
-        // Auto-refresh nodes tab every 5 seconds
-        if self.tab == Tab::Nodes && self.last_node_refresh.elapsed().as_secs() >= 5 {
-            ctx.request_repaint();
-        }
-
-        // Auto-dismiss status messages
-        if !self.status_message.is_empty() && self.status_time.elapsed().as_secs() < 12 {
-            ctx.request_repaint();
-        }
+        // What ends in another thread is seen without having to move the mouse
+        ctx.request_repaint_after(Duration::from_millis(300));
 
         // Auto-scan on first frame
         if !self.scan_done && !self.scanning {
@@ -2101,6 +2145,43 @@ fn run_ollama_delete(name: &str) -> Result<String, String> {
 // Utility helpers
 // =============================================================================
 
+/// The providers of the list. With another one in the file, that one is shown.
+const PROVIDERS: &[&str] = &["ollama", "lm_studio", "openai", "anthropic", "gemini"];
+
+fn in_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Write in the file the values that are not as they were, and say how many. All
+/// or none, and the rest of the file is not touched.
+fn write_changes(
+    path: &std::path::Path,
+    before: &[(&str, String)],
+    now: &[(&str, String)],
+) -> Result<usize, String> {
+    let changed: Vec<(&str, &str)> = now
+        .iter()
+        .filter(|value| !before.contains(value))
+        .map(|(key, now)| (*key, now.as_str()))
+        .collect();
+    let is_new = !path.exists();
+    if is_new {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => "{}\n",
+            _ => "# AI Assistant configuration, written by ai_setup_gui\n",
+        };
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+    }
+    let result = config_ops::set_config_values(path, &changed);
+    if is_new && result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result.map(|results| results.len())
+}
+
 fn format_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{}s", secs)
@@ -2205,4 +2286,63 @@ fn main() -> Result<(), eframe::Error> {
             Box::new(SetupGuiApp::new())
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_changes_what_was_changed_and_nothing_else() {
+        let path = std::env::temp_dir().join(format!("setup_gui_{}.toml", uuid::Uuid::new_v4()));
+        let file = "# mine\n[provider]\ntype = \"openai\"\nmodel = \"a\"\n\n[security]\naudit_logging = true\n\n[rag]\nenabled = true\n";
+        std::fs::write(&path, file).unwrap();
+        let mut app = SetupGuiApp::new();
+        app.config_path = path.display().to_string();
+        app.load_config_fields();
+        assert!(app.config_loaded && app.cfg_rag_enabled);
+        app.save_config_fields();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+
+        app.cfg_provider_model = "b\"c".to_string();
+        app.cfg_rag_enabled = false;
+        app.save_config_fields();
+        assert!(!app.status_is_error, "{}", app.status_message);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# mine") && text.contains("audit_logging = true"));
+        let config = ConfigFile::load(&path).unwrap();
+        assert_eq!(config.provider.model, "b\"c");
+        assert!(!config.rag.knowledge_enabled);
+
+        // One value that is wrong, and the file stays
+        app.cfg_provider_type = "olama".to_string();
+        app.save_config_fields();
+        assert!(app.status_is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // One that cannot be read is not written over
+        std::fs::write(&path, "[provider]\nmodl = 1\n").unwrap();
+        app.config_loaded = false;
+        app.apply_recommended("ollama", "llama3");
+        assert!(app.status_is_error);
+        let after = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(after, "[provider]\nmodl = 1\n");
+    }
+
+    #[test]
+    fn a_new_file_has_only_what_was_chosen() {
+        let path = std::env::temp_dir().join(format!("setup_new_{}.toml", uuid::Uuid::new_v4()));
+        let mut app = SetupGuiApp::new();
+        app.config_path = path.display().to_string();
+        for provider in PROVIDERS {
+            app.apply_recommended(provider, "m");
+            assert!(!app.status_is_error, "{provider}: {}", app.status_message);
+            let config = ConfigFile::load(&path).unwrap();
+            assert_eq!(config.provider.provider_type, *provider);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!text.contains("[rag]"), "{text}");
+    }
 }

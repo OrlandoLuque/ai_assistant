@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v594 (2026-12-31) - V710: guardar en la ventana de configuracion borraba lo que la ventana no ensena (0.2.677)
+
+Escribia un fichero nuevo con trece valores: los filtros, las demas direcciones y los comentarios se perdian, y una comilla en el modelo dejaba un fichero que no se podia leer. `Apply Recommended Config` hacia lo mismo sin haber leido el que habia. Ahora se cambian las claves que se han tocado, y un fichero que no se entiende no se toca.
+
+### Que cambia
+
+- `Restart` paraba el servidor y no volvia a arrancarlo.
+- Borrar un modelo y restaurar una copia preguntan antes.
+- Si Docker u Ollama no contestan se dice, en vez de que no hay contenedores ni modelos.
+- Lo que acaba en segundo plano se ve sin mover el raton.
+
+### Lo que NO es
+
+La clave de un proveedor que se escriba en la ventana sigue yendo al fichero sin cifrar, y la documentacion lo dice.
+
+**Verificacion:** El lote V675-V710 se midio junto: 9.805 pruebas con FEATURES_STD, 7.891 con `full` y 5.620 con el minimo, 694 del arnes, clippy sin avisos en las siete combinaciones del CI y 106 combinaciones de features y las 192 mutaciones del lote se notan.
+
 ## [Unreleased] - v593 (2026-12-31) - V709: `ai_setup start` decia que el servidor habia arrancado, y no arrancaba nunca (0.2.676)
 
 Le daba la configuracion de la biblioteca en la opcion que espera la del servidor, el servidor terminaba con un error y nadie lo leia. Va en `--assistant-config`, y se dice que ha arrancado cuando contesta. Si termina antes, el error trae lo que escribio.

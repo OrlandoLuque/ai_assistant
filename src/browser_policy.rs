@@ -46,6 +46,22 @@ pub struct BrowserPolicy {
     pub require_approval_for_interaction: bool,
 }
 
+with_setters!(BrowserPolicy {
+    with_allowed_schemes -> allowed_schemes: Vec<String>,
+    with_domain_allowlist -> domain_allowlist: Option<HashSet<String>>,
+    with_domain_blocklist -> domain_blocklist: HashSet<String>,
+    with_block_private_ips -> block_private_ips: bool,
+    with_block_metadata_endpoints -> block_metadata_endpoints: bool,
+    with_js_permission -> js_permission: JsPermission,
+    with_allow_cookie_access -> allow_cookie_access: bool,
+    with_allow_form_submission -> allow_form_submission: bool,
+    with_allow_downloads -> allow_downloads: bool,
+    with_allow_screenshots -> allow_screenshots: bool,
+    with_max_redirect_depth -> max_redirect_depth: usize,
+    with_max_page_size_bytes -> max_page_size_bytes: usize,
+    with_require_approval_for_interaction -> require_approval_for_interaction: bool,
+});
+
 /// JavaScript execution permission level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
