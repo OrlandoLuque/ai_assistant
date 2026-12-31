@@ -16,7 +16,8 @@ pub struct OpenHabConfig {
     pub api_token: Option<String>,
     /// HTTP timeout in seconds.
     pub timeout_secs: u64,
-    /// Verify SSL certificates.
+    /// Verify the server's certificate. Off, anyone on the way can pass for it
+    /// and get the token.
     pub verify_ssl: bool,
 }
 
@@ -57,6 +58,11 @@ impl OpenHabBackend {
             .timeout_global(Some(std::time::Duration::from_secs(
                 self.config.timeout_secs,
             )))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(!self.config.verify_ssl)
+                    .build(),
+            )
             .build()
             .header("Accept", "application/json");
         if let Some(ref token) = self.config.api_token {
@@ -83,6 +89,11 @@ impl OpenHabBackend {
             .timeout_global(Some(std::time::Duration::from_secs(
                 self.config.timeout_secs,
             )))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(!self.config.verify_ssl)
+                    .build(),
+            )
             .build()
             .header("Content-Type", "text/plain")
             .header("Accept", "application/json");

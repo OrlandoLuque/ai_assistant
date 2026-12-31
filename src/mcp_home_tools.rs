@@ -41,7 +41,8 @@ pub struct HomeConfig {
     /// Authentication token (long-lived access token for HA).
     #[serde(skip_serializing)]
     pub token: String,
-    /// Whether to verify SSL certificates.
+    /// Verify the server's certificate. Off, anyone on the way can pass for it
+    /// and get the token.
     pub verify_ssl: bool,
     /// HTTP timeout in seconds.
     pub timeout_secs: u64,
@@ -102,6 +103,7 @@ pub struct HomeAssistantBackend {
     base_url: String,
     token: String,
     timeout_secs: u64,
+    verify_ssl: bool,
 }
 
 impl HomeAssistantBackend {
@@ -110,6 +112,7 @@ impl HomeAssistantBackend {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             token: config.token.clone(),
             timeout_secs: config.timeout_secs,
+            verify_ssl: config.verify_ssl,
         }
     }
 
@@ -122,6 +125,11 @@ impl HomeAssistantBackend {
         let mut response = ureq::get(&url)
             .config()
             .timeout_global(Some(std::time::Duration::from_secs(self.timeout_secs)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(!self.verify_ssl)
+                    .build(),
+            )
             .build()
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
@@ -141,6 +149,11 @@ impl HomeAssistantBackend {
         let mut response = ureq::post(&url)
             .config()
             .timeout_global(Some(std::time::Duration::from_secs(self.timeout_secs)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .disable_verification(!self.verify_ssl)
+                    .build(),
+            )
             .build()
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
