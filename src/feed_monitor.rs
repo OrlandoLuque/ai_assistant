@@ -10,6 +10,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Data Types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -688,27 +690,17 @@ impl FeedMonitor {
             .collect()
     }
 
-    /// Fetch feed content from a URL using ureq.
+    /// Fetch feed content from a URL.
     fn fetch_feed(&self, url: &str) -> Result<String> {
         let timeout = std::time::Duration::from_millis(self.config.timeout_ms);
 
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                .timeout_connect(Some(timeout))
-                .timeout_per_read(Some(timeout))
-                .user_agent(self.config.user_agent.clone())
-                .build(),
-        );
-
-        let mut response = agent
-            .get(url)
-            .call()
-            .map_err(|e| anyhow!("HTTP request failed: {}", e))?;
-
-        let body = response
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| anyhow!("Failed to read response body: {}", e))?;
+        let request = HttpRequest::get(url)
+            .header("User-Agent", &self.config.user_agent)
+            .timeout(timeout);
+        let response = UreqClient.send(&request)?;
+        response.error_for_status()?;
+        // Not every feed is UTF-8, and its dates and links are read all the same.
+        let body = String::from_utf8_lossy(&response.body).into_owned();
 
         Ok(body)
     }

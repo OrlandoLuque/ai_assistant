@@ -8,6 +8,7 @@
 
 use crate::agent_policy::{ActionDescriptor, ActionType, InternetMode};
 use crate::agent_sandbox::SandboxValidator;
+use crate::http_client::{HttpClient, UreqClient};
 use crate::unified_tools::{ToolBuilder, ToolCall, ToolError, ToolOutput, ToolRegistry};
 use std::sync::{Arc, RwLock};
 
@@ -181,11 +182,7 @@ fn launch_chrome(port: u16) -> Result<(std::process::Child, String), BrowserErro
     // Wait for Chrome to start and get the WS URL from the /json/version endpoint
     let start = std::time::Instant::now();
     let timeout = std::time::Duration::from_secs(10);
-    let client = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(2)))
-            .build(),
-    );
+    let version = format!("http://127.0.0.1:{port}/json/version");
 
     loop {
         if start.elapsed() > timeout {
@@ -196,16 +193,9 @@ fn launch_chrome(port: u16) -> Result<(std::process::Child, String), BrowserErro
         std::thread::sleep(std::time::Duration::from_millis(200));
 
         // Try to connect to the debug endpoint
-        if let Ok(mut resp) = client
-            .get(&format!("http://127.0.0.1:{}/json/version", port))
-            .call()
-        {
-            if let Ok(body) = resp.body_mut().read_to_string() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(ws_url) = val.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                        return Ok((child, ws_url.to_string()));
-                    }
-                }
+        if let Ok(said) = UreqClient.get_json(&version, 2) {
+            if let Some(ws_url) = said["webSocketDebuggerUrl"].as_str() {
+                return Ok((child, ws_url.to_string()));
             }
         }
     }

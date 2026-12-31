@@ -5,6 +5,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
+use std::time::Duration;
+
+use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
 /// SSE Event
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +301,14 @@ impl std::fmt::Display for SseError {
 
 impl std::error::Error for SseError {}
 
+/// A stream of events has no end of its own.
+const NO_END: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// But it is not silent for this long: a server with nothing to say sends a
+/// comment every so often, 15 seconds in the text of the standard. Past it, it
+/// is taken for dead and the caller may connect again from `last_event_id`.
+const MOST_SILENCE: Duration = Duration::from_secs(300);
+
 /// SSE Client for consuming SSE streams
 #[derive(Debug)]
 pub struct SseClient {
@@ -334,24 +345,26 @@ impl SseClient {
 
     /// Connect and return an event iterator
     pub fn connect(&self) -> Result<SseConnection, SseError> {
-        let mut request = ureq::get(&self.url)
+        let mut request = HttpRequest::get(&self.url)
             .header("Accept", "text/event-stream")
-            .header("Cache-Control", "no-cache");
-
+            .header("Cache-Control", "no-cache")
+            .long_lived(NO_END, MOST_SILENCE);
         for (key, value) in &self.headers {
             request = request.header(key, value);
         }
-
         if let Some(ref id) = self.last_event_id {
             request = request.header("Last-Event-ID", id);
         }
 
-        let response = request
-            .call()
+        let mut response = UreqClient
+            .send_streaming(&request)
+            .map_err(|e| SseError::IoError(format!("{e:#}")))?;
+        response
+            .error_for_status()
             .map_err(|e| SseError::IoError(e.to_string()))?;
 
         Ok(SseConnection {
-            reader: Box::new(response.into_body().into_reader()),
+            reader: std::sync::Mutex::new(response.body),
             buffer: String::new(),
             last_event_id: self.last_event_id.clone(),
         })
@@ -360,7 +373,8 @@ impl SseClient {
 
 /// Active SSE connection
 pub struct SseConnection {
-    reader: Box<dyn Read + Send + Sync>,
+    /// Behind a mutex so that the connection can still be shared.
+    reader: std::sync::Mutex<Box<dyn Read + Send>>,
     buffer: String,
     last_event_id: Option<String>,
 }
@@ -368,7 +382,7 @@ pub struct SseConnection {
 impl std::fmt::Debug for SseConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SseConnection")
-            .field("reader", &"<dyn Read + Send + Sync>")
+            .field("reader", &"<dyn Read + Send>")
             .field("buffer", &self.buffer)
             .field("last_event_id", &self.last_event_id)
             .finish()
@@ -387,6 +401,8 @@ impl SseConnection {
         loop {
             let n = self
                 .reader
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
                 .read(&mut buf)
                 .map_err(|e| SseError::IoError(e.to_string()))?;
 

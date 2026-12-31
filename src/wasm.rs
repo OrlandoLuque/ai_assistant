@@ -197,37 +197,24 @@ pub mod http {
     /// Simple HTTP request (native implementation)
     #[cfg(not(target_arch = "wasm32"))]
     pub fn request(method: Method, url: &str, body: Option<&str>) -> Result<Response, String> {
-        // En ureq 3 `post`/`put` devuelven `RequestBuilder<WithBody>` y
-        // `get`/`delete` `RequestBuilder<WithoutBody>`: son tipos distintos y las
-        // ramas de un `match` no unifican. Se construye una `http::Request` y se
-        // manda con `Agent::run`, que acepta cualquier metodo.
-        let agent = ureq::agent();
+        use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
         let verb = match method {
-            Method::Get => "GET",
-            Method::Post => "POST",
-            Method::Put => "PUT",
-            Method::Delete => "DELETE",
+            Method::Get => HttpMethod::Get,
+            Method::Post => HttpMethod::Post,
+            Method::Put => HttpMethod::Put,
+            Method::Delete => HttpMethod::Delete,
         };
-
-        let mut builder = ureq::http::Request::builder().method(verb).uri(url);
-        // `send_string` ponia el `Content-Type` por su cuenta; con el cuerpo a
-        // mano hay que declararlo.
-        if body.is_some() {
-            builder = builder.header("Content-Type", "application/json");
+        let mut request = HttpRequest::new(verb, url);
+        if let Some(body) = body {
+            request = request
+                .header("Content-Type", "application/json")
+                .body(body.as_bytes().to_vec());
         }
-        let http_request = builder
-            .body(body.unwrap_or(""))
-            .map_err(|e| format!("bad {} request for {}: {}", verb, url, e))?;
-
-        match agent.run(http_request) {
-            Ok(mut resp) => {
-                // `status()` devuelve `StatusCode` en ureq 3, no `u16`.
-                let status = resp.status().as_u16();
-                let body = resp.body_mut().read_to_string().unwrap_or_default();
-                Ok(Response { status, body })
-            }
-            Err(e) => Err(e.to_string()),
-        }
+        let response = UreqClient.send(&request).map_err(|e| format!("{e:#}"))?;
+        Ok(Response {
+            status: response.status,
+            body: String::from_utf8_lossy(&response.body).into_owned(),
+        })
     }
 
     /// Simple HTTP request (WASM — sync HTTP is not possible, use async fetch instead)

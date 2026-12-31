@@ -669,6 +669,9 @@ pub mod fetch {
     use std::fs;
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 
     /// How a registered corpus is packaged upstream.
     ///
@@ -1064,24 +1067,18 @@ pub mod fetch {
     }
 
     fn download(url: &str) -> Result<Vec<u8>, FetchError> {
-        let resp = ureq::get(url)
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(600)))
-            .build()
-            .call()
-            .map_err(|e| FetchError::Download {
-                url: url.to_string(),
-                reason: e.to_string(),
-            })?;
-        let mut buf = Vec::new();
-        resp.into_body()
-            .into_reader()
-            .read_to_end(&mut buf)
-            .map_err(|e| FetchError::Download {
-                url: url.to_string(),
-                reason: e.to_string(),
-            })?;
-        Ok(buf)
+        // Archives of hundreds of megabytes: what is watched is the silence.
+        let request = HttpRequest::get(url)
+            .long_lived(Duration::from_secs(24 * 60 * 60), Duration::from_secs(60))
+            .max_body_bytes(u64::MAX);
+        let read = UreqClient.send(&request).and_then(|response| {
+            response.error_for_status()?;
+            Ok(response.body)
+        });
+        read.map_err(|e| FetchError::Download {
+            url: url.to_string(),
+            reason: format!("{e:#}"),
+        })
     }
 
     /// Unpack, flattening the archive's own top-level directory.

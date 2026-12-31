@@ -153,30 +153,28 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// failure (model missing, server down, malformed response) so callers can
 /// fall back to lexical retrieval.
 fn ollama_embed(ollama_url: &str, model: &str, texts: &[&str]) -> Option<Vec<Vec<f32>>> {
+    use crate::http_client::{HttpClient, HttpRequest, UreqClient};
     let url = format!("{}/api/embed", ollama_url.trim_end_matches('/'));
     let body = serde_json::json!({ "model": model, "input": texts });
-    let mut resp = ureq::post(&url)
-        .config()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .build()
-        .send_json(&body)
-        .ok()?;
-    let json: serde_json::Value = resp.body_mut().read_json().ok()?;
-    let arr = json.get("embeddings")?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len());
-    for e in arr {
-        let v: Vec<f32> = e
-            .as_array()?
-            .iter()
-            .map(|x| x.as_f64().unwrap_or(0.0) as f32)
-            .collect();
-        out.push(v);
-    }
-    if out.len() == texts.len() {
-        Some(out)
-    } else {
-        None
-    }
+    let embed = || {
+        let response = UreqClient.send(&HttpRequest::post_json(&url, &body)?)?;
+        response.error_for_status()?;
+        #[derive(serde::Deserialize)]
+        struct Embedded {
+            embeddings: Vec<Vec<f32>>,
+        }
+        let said: Embedded = serde_json::from_slice(&response.body)?;
+        let found = said.embeddings.len();
+        anyhow::ensure!(
+            found == texts.len(),
+            "{found} embeddings for {} texts",
+            texts.len()
+        );
+        Ok(said.embeddings)
+    };
+    embed()
+        .map_err(|e: anyhow::Error| log::warn!("[knowledge] no embeddings from {model}: {e:#}"))
+        .ok()
 }
 
 /// Semantic variant of [`select_relevant`] using an **Ollama** embedding model.
@@ -284,6 +282,20 @@ pub fn select_relevant_auto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_embedding_with_a_hole_is_not_an_embedding() {
+        let server = crate::http_client::MockHttpServer::start();
+        let ask = |status, body: &str| {
+            server.enqueue_text(status, body);
+            ollama_embed(&server.url(), "m", &["a", "b"])
+        };
+        let whole = Some(vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(ask(200, r#"{"embeddings":[[1,2],[3,4]]}"#), whole);
+        assert_eq!(ask(200, r#"{"embeddings":[[1,2],[3,null]]}"#), None);
+        assert_eq!(ask(200, r#"{"embeddings":[[1,2]]}"#), None);
+        assert_eq!(ask(404, r#"{"embeddings":[[1,2],[3,4]]}"#), None);
+    }
 
     #[test]
     fn cosine_basic() {

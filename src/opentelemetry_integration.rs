@@ -22,6 +22,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 use chrono::{DateTime, Utc};
 
 // ============================================================================
@@ -2144,23 +2145,19 @@ impl OtlpHttpExporter {
         let body = self.to_otlp_json();
         let url = format!("{}/v1/traces", self.endpoint);
 
-        let mut req = ureq::post(&url)
+        let mut request = HttpRequest::new(HttpMethod::Post, &url)
             .header("Content-Type", "application/json")
-            .config()
-            .timeout_global(Some(std::time::Duration::from_secs(10)))
-            .build();
-
+            .timeout(std::time::Duration::from_secs(10))
+            .body(body.into_bytes());
         for (k, v) in &self.headers {
-            req = req.header(k, v);
+            request = request.header(k, v);
         }
-
-        match req.send(&body) {
-            Ok(_) => {
-                self.batch.clear();
-                Ok(count)
-            }
-            Err(e) => Err(format!("OTLP export failed: {}", e)),
-        }
+        UreqClient
+            .send(&request)
+            .and_then(|response| response.error_for_status())
+            .map_err(|e| format!("OTLP export failed: {e:#}"))?;
+        self.batch.clear();
+        Ok(count)
     }
 }
 
