@@ -4432,7 +4432,7 @@ Adapter struct bridging `LlmEnhancer` trait (V68) to `LlmCompressor` trait for c
 
 ## 263. CostDashboard Auto-Wiring in LLM Pipeline
 
-`CostDashboard` is auto-wired into `AiAssistant.poll_response()` after `AiResponse::Complete`, recording every LLM call's `input_tokens`, `output_tokens`, model name, and RequestType. Input tokens are estimated from the last user message + system prompt base via `crate::context::estimate_tokens`; output tokens from the current response. Builder `with_cost_config(CostAwareConfig)` initializes the dashboard with budget limits (daily, monthly, per-request) and alert threshold. When disabled (`enabled: false`), no dashboard is created and the hot path has zero overhead. Recording is no-op if `cost_dashboard` is None.
+The builder `with_cost_config(CostAwareConfig)` gives `AiAssistant` a `CostDashboard` with daily, monthly and per-request limits. Each message is checked against them **before it is sent** (`hold_to_budget`), whichever method sends it: over a limit, or with a limit and a cloud model of unknown price, it is not sent and the error is `ResourceLimitError::BudgetRefused`; past the alert threshold it is sent and `AiEvent::BudgetWarning` is emitted. The check assumes an answer as long as the input. When the answer arrives (`settle_cost`) its cost is recorded, at the price of the provider that answered if there was a fallback. Input tokens are estimated from the system prompt and the whole conversation that is sent, via `crate::context::estimate_tokens`. When disabled (`enabled: false`), no dashboard is created.
 
 ## 264. AllocationResult Savings Metrics
 
@@ -4444,7 +4444,7 @@ Serializable `CostDashboardSnapshot { schema_version: u32, entries: Vec<RequestC
 
 ## 266. Cost Projection API
 
-Three projection methods on `CostDashboard`: `projected_daily_cost()` computes `avg_cost_per_request * requests_per_hour() * 24`, `projected_monthly_cost()` returns `projected_daily * 30`, and `projected_cost_for_requests(n)` returns `average_cost_per_request() * n`. Helper `requests_per_hour()` computes rate from `session_start` timestamp (parsed via `parse_epoch_secs()`). Returns `Option<f64>` when no requests yet. All projections appear in `format_report()` under "Projections" section alongside daily/monthly totals and requests/hour. Enables pre-emptive warnings when projected spend exceeds budget.
+Three projection methods on `CostDashboard`: `projected_daily_cost()` computes what has been spent per hour of session, times 24, `projected_monthly_cost()` returns `projected_daily * 30`, and `projected_cost_for_requests(n)` returns `average_cost_per_request() * n`. Helper `requests_per_hour()` computes rate from `session_start` timestamp (parsed via `parse_epoch_secs()`). Returns `Option<f64>` when no requests yet. All projections appear in `format_report()` under "Projections" section alongside daily/monthly totals and requests/hour. Enables pre-emptive warnings when projected spend exceeds budget.
 
 ## 267. validate_cost — NaN/Infinity Budget Bypass Defense
 

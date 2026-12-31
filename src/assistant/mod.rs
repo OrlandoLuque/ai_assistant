@@ -451,6 +451,8 @@ pub struct AiAssistant {
 
     /// Cost tracking dashboard for session-level cost monitoring.
     cost_dashboard: Option<crate::cost_integration::CostDashboard>,
+    /// The request being answered, until its cost is recorded.
+    pending_cost: Option<messaging::PendingCost>,
 
     /// Chat hooks for UI framework event streaming.
     chat_hooks: Option<crate::ui_hooks::ChatHooks>,
@@ -703,6 +705,7 @@ impl AiAssistant {
             experiment_manager: None,
 
             cost_dashboard: None,
+            pending_cost: None,
 
             chat_hooks: None,
 
@@ -743,7 +746,19 @@ impl AiAssistant {
     /// Configure cost tracking with budget enforcement.
     ///
     /// Initializes the `CostDashboard` with budget limits from the given config.
-    /// Costs are automatically recorded after each LLM response in `poll_response()`.
+    /// Every answer is recorded, and every message is held to the limits before
+    /// it is sent: one that does not fit is not sent and gives an error
+    /// ([`ResourceLimitError::BudgetRefused`](crate::error::ResourceLimitError)),
+    /// and past `alert_threshold_pct` an
+    /// [`AiEvent::BudgetWarning`](crate::events::AiEvent) is emitted.
+    ///
+    /// The cost is an estimate made before knowing the answer, which is assumed
+    /// to be as long as what is sent; what is recorded afterwards uses the real
+    /// one. With a limit set, a cloud model with no known price is refused: give
+    /// it one with
+    /// [`CostDashboard::add_pricing`](crate::cost_integration::CostDashboard::add_pricing).
+    /// Images are not in the estimate, nor are the calls the library makes to a
+    /// model for its own work (compacting, extracting facts).
     pub fn with_cost_config(mut self, config: crate::cost_integration::CostAwareConfig) -> Self {
         if config.enabled {
             let mut bm = crate::cost::BudgetManager::new();
@@ -2371,7 +2386,7 @@ mod tests {
     fn test_generate_with_grammar_parses_valid_gbnf() {
         // Verify that the method correctly parses a GBNF grammar.
         // The LLM call will fail (no server), but grammar parsing should succeed first.
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let grammar = r#"root ::= "yes" | "no""#;
         let result = ai.generate_with_grammar(grammar, "Do you agree?");
         // LLM call will fail because no server is running, which is expected
@@ -2381,7 +2396,7 @@ mod tests {
     #[cfg(feature = "constrained-decoding")]
     #[test]
     fn test_generate_with_grammar_rejects_invalid_grammar() {
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let grammar = "this is not valid gbnf at all";
         let result = ai.generate_with_grammar(grammar, "test");
         assert!(result.is_err());
@@ -2396,7 +2411,7 @@ mod tests {
     #[cfg(feature = "constrained-decoding")]
     #[test]
     fn test_generate_with_grammar_empty_grammar_fails() {
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let result = ai.generate_with_grammar("", "test");
         assert!(result.is_err());
     }
@@ -2404,7 +2419,7 @@ mod tests {
     #[cfg(feature = "constrained-decoding")]
     #[test]
     fn test_generate_with_grammar_complex_grammar_parses() {
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let grammar = r#"root ::= object
 object ::= "{" ws pair ("," ws pair)* ws "}"
 pair ::= string ws ":" ws value
@@ -2426,7 +2441,7 @@ ws ::= " "*"#;
     #[cfg(feature = "constrained-decoding")]
     #[test]
     fn test_generate_with_grammar_comment_lines_ignored() {
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let grammar = "# This is a comment\nroot ::= \"hello\"";
         let result = ai.generate_with_grammar(grammar, "Say hello");
         // Grammar should parse fine, LLM call will fail
@@ -2442,7 +2457,7 @@ ws ::= " "*"#;
     #[cfg(feature = "constrained-decoding")]
     #[test]
     fn test_generate_with_grammar_multiline_grammar() {
-        let ai = AiAssistant::new();
+        let mut ai = AiAssistant::new();
         let grammar = "root ::= greeting\ngreeting ::= \"hi\" | \"hello\" | \"hey\"";
         let result = ai.generate_with_grammar(grammar, "Greet me");
         // Should parse OK (multi-rule grammar), LLM call fails
@@ -3828,6 +3843,149 @@ ws ::= " "*"#;
             ai.cost_dashboard.is_some(),
             "dashboard should be initialized by with_cost_config"
         );
+    }
+
+    /// An assistant on a paid model, answered by a mock, with these limits.
+    fn with_limits(config: crate::cost_integration::CostAwareConfig) -> AiAssistant {
+        let mut ai = AiAssistant::new().with_cost_config(config);
+        ai.config.provider = AiProvider::OpenAI;
+        ai.config.selected_model = "gpt-4".to_string();
+        ai.set_llm_provider(std::sync::Arc::new(
+            crate::llm_provider::MockLlmProvider::new("an answer"),
+        ));
+        ai
+    }
+
+    fn answer_of(ai: &mut AiAssistant) -> AiResponse {
+        for _ in 0..500 {
+            if let Some(response) = ai.poll_response() {
+                return response;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no answer in 5 s");
+    }
+
+    #[test]
+    fn a_message_over_the_budget_is_not_sent_by_any_route() {
+        type Route = fn(&mut AiAssistant) -> Result<String, String>;
+        fn polled(ai: &mut AiAssistant) -> Result<String, String> {
+            match answer_of(ai) {
+                AiResponse::Complete(text) => Ok(text),
+                AiResponse::Error(e) => Err(e),
+                other => panic!("{other:?}"),
+            }
+        }
+        let routes: &[(&str, Route)] = &[
+            ("generate_sync", |ai| {
+                ai.generate_sync("hello".into(), "")
+                    .map_err(|e| e.to_string())
+            }),
+            ("send_message", |ai| {
+                ai.send_message("hello".into(), "");
+                polled(ai)
+            }),
+            ("with_notes", |ai| {
+                ai.send_message_with_notes("hello".into(), "", "", "");
+                polled(ai)
+            }),
+            ("cancellable", |ai| {
+                ai.send_message_cancellable("hello".into(), "");
+                polled(ai)
+            }),
+            ("cancellable_with_notes", |ai| {
+                ai.send_message_cancellable_with_notes("hello".into(), "", "", "");
+                polled(ai)
+            }),
+            #[cfg(feature = "hitl")]
+            ("approval", |ai| {
+                ai.send_message_with_approval("hello", true)
+                    .map_err(|e| e.to_string())
+            }),
+            #[cfg(feature = "constrained-decoding")]
+            ("grammar", |ai| {
+                ai.generate_with_grammar("root ::= \"an answer\"", "hello")
+                    .map_err(|e| e.to_string())
+            }),
+        ];
+        for (name, send) in routes {
+            let limit = |usd| {
+                crate::cost_integration::CostAwareConfig::default()
+                    .with_per_request_limit(Some(usd))
+            };
+            let mut ai = with_limits(limit(0.0000001));
+            let refused = send(&mut ai).expect_err(name);
+            assert!(refused.contains("not sent"), "{name}: {refused}");
+            assert_eq!(ai.cost_dashboard().unwrap().total_requests(), 0, "{name}");
+            assert!(!ai.is_generating, "{name}");
+
+            let mut ai = with_limits(limit(10.0));
+            assert_eq!(send(&mut ai).as_deref(), Ok("an answer"), "{name}");
+            let dashboard = ai.cost_dashboard().unwrap();
+            assert_eq!(dashboard.total_requests(), 1, "{name}");
+            assert!(dashboard.total_cost() > 0.0, "{name}");
+        }
+    }
+
+    #[cfg(feature = "vision")]
+    #[test]
+    fn a_message_with_an_image_over_the_budget_is_not_sent() {
+        let limits = crate::cost_integration::CostAwareConfig::default()
+            .with_per_request_limit(Some(0.0000001));
+        let image = || crate::vision::ImageInput::from_url("https://example.com/x.png");
+        let mut ai = with_limits(limits.clone());
+        let refused = ai
+            .generate_sync_with_images("q".into(), vec![image()], "")
+            .unwrap_err();
+        assert!(refused.to_string().contains("not sent"), "{refused}");
+        let mut ai = with_limits(limits);
+        ai.send_message_with_images("q".into(), vec![image()], "");
+        let AiResponse::Error(refused) = answer_of(&mut ai) else {
+            panic!("it was sent");
+        };
+        assert!(refused.contains("not sent"), "{refused}");
+    }
+
+    #[test]
+    fn a_budget_warns_before_it_refuses_and_leaves_local_models_alone() {
+        let limits =
+            crate::cost_integration::CostAwareConfig::default().with_daily_budget(Some(1.0));
+        let mut ai = with_limits(limits.clone());
+        let warnings = std::sync::Arc::new(crate::events::CollectingHandler::new());
+        ai.event_bus.add_handler(warnings.clone());
+        let warned = |w: &crate::events::CollectingHandler| {
+            w.events()
+                .iter()
+                .any(|e| matches!(e, crate::events::AiEvent::BudgetWarning { .. }))
+        };
+        ai.generate_sync("hello".into(), "").unwrap();
+        assert!(!warned(&warnings));
+        // $0.90 of the $1.00 a day.
+        ai.cost_dashboard_mut().unwrap().record(
+            "gpt-4",
+            10_000,
+            10_000,
+            crate::cost_integration::RequestType::Chat,
+        );
+        ai.generate_sync("hello".into(), "").unwrap();
+        assert!(warned(&warnings));
+
+        // No price: refused in the cloud, free on this machine.
+        ai.config.selected_model = "brand-new-model".to_string();
+        let refused = ai.generate_sync("hello".into(), "").unwrap_err();
+        assert!(refused.to_string().contains("brand-new-model"), "{refused}");
+        ai.config.provider = AiProvider::LMStudio;
+        let mut ai_local = with_limits(limits);
+        ai_local.config = ai.config.clone();
+        ai_local.generate_sync("hello".into(), "").unwrap();
+        assert_eq!(ai_local.cost_dashboard().unwrap().total_cost(), 0.0);
+
+        // A fallback may be the one that answers, so it has to fit too.
+        ai_local.llm_provider = None;
+        ai_local.configure_fallback(vec![(AiProvider::OpenAI, "brand-new-model".to_string())]);
+        ai_local.enable_fallback();
+        let refused = ai_local.generate_sync("hello".into(), "").unwrap_err();
+        assert!(refused.to_string().contains("not sent"), "{refused}");
     }
 
     #[test]

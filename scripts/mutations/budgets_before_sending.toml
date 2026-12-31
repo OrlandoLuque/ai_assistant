@@ -1,0 +1,59 @@
+# Un mensaje que no cabe no se envia.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/budgets_before_sending.toml
+
+features = "full"
+filter = "cost_integration"
+
+[[mutation]]
+id = "M1"
+file = "src/cost_integration.rs"
+filter = "cost_integration"
+invariant = "un dia nuevo empieza de cero"
+before = '''        if self.budget_day != today {'''
+after = '''        if self.budget_day == today {'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/cost_integration.rs"
+filter = "cost_integration"
+invariant = "al restaurar solo cuenta el periodo"
+before = '''                    .filter(|e| e.timestamp.starts_with(period))'''
+after = '''                    .filter(|e| !e.timestamp.is_empty() && !period.is_empty())'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/assistant/messaging.rs"
+filter = "budget"
+invariant = "se avisa antes de rechazar"
+before = '''                CostDecision::Warn(message) => warning = Some(message),'''
+after = '''                CostDecision::Warn(_) => {}'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/assistant/messaging.rs"
+filter = "budget"
+invariant = "el de reserva tambien tiene que caber"
+before = '''        if self.llm_provider.is_none() {
+            candidates.extend('''
+after = '''        if self.llm_provider.is_some() {
+            candidates.extend('''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/assistant/messaging.rs"
+filter = "budget"
+invariant = "lo que se envia se apunta"
+before = '''        self.pending_cost = Some(PendingCost {
+            candidates,
+            input_tokens,
+        });'''
+after = '''        let _ = PendingCost {
+            candidates,
+            input_tokens,
+        };'''
+occurrences = 1

@@ -433,7 +433,7 @@ impl AiAssistant {
     /// or the response does not conform to the grammar.
     #[cfg(feature = "constrained-decoding")]
     pub fn generate_with_grammar(
-        &self,
+        &mut self,
         grammar: &str,
         prompt: &str,
     ) -> Result<String, crate::error::AiError> {
@@ -455,10 +455,12 @@ impl AiAssistant {
 
         // 4. Call the LLM synchronously through the port (F5): honours an injected
         // provider, else the config-dispatch chain.
+        self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
         let response = self
             .resolve_provider()
             .generate(&conversation, &system_prompt)
             .map_err(|e| crate::error::AiError::Other(format!("LLM generation failed: {}", e)))?;
+        self.settle_cost(&response);
 
         // 5. Validate the response against the grammar rules
         // Check if the response matches any of the root rule's alternatives
@@ -588,10 +590,12 @@ impl AiAssistant {
             &effective_knowledge,
         );
         // Through the port (F5): honours an injected provider, else config-dispatch.
+        self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
         let response = self
             .resolve_provider()
             .generate(&conversation, &system_prompt)
             .map_err(|e| crate::error::AiError::Other(format!("LLM generation failed: {}", e)))?;
+        self.settle_cost(&response);
 
         // 2. Ask, before anything is recorded
         let request = ApprovalRequest::new(

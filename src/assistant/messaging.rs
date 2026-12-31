@@ -1,5 +1,13 @@
 use super::*;
 
+/// A request that was sent and whose cost is not recorded yet.
+#[derive(Debug)]
+pub(crate) struct PendingCost {
+    /// Provider and model of each one that may answer, the primary first.
+    candidates: Vec<(String, String)>,
+    input_tokens: usize,
+}
+
 impl AiAssistant {
     // === LLM provider injection (hexagonal port, phase 2) ===
 
@@ -83,6 +91,85 @@ impl AiAssistant {
             ));
         }
         FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
+    }
+
+    // === Budget ===
+
+    /// Hold a request to the budget before sending it. An error means it must
+    /// not be sent. Any provider of the fallback chain may be the one that
+    /// answers, so all of them have to fit.
+    pub(super) fn hold_to_budget(
+        &mut self,
+        config: &AiConfig,
+        conversation: &[ChatMessage],
+        system_prompt: &str,
+    ) -> AiResult<()> {
+        self.pending_cost = None;
+        let Some(dashboard) = &self.cost_dashboard else {
+            return Ok(());
+        };
+        let input_tokens = estimate_tokens(system_prompt)
+            + conversation
+                .iter()
+                .map(|m| estimate_tokens(&m.content))
+                .sum::<usize>();
+        let mut candidates = vec![(
+            config.provider.display_name().to_string(),
+            config.selected_model.clone(),
+        )];
+        if self.llm_provider.is_none() {
+            candidates.extend(
+                self.fallback
+                    .active_providers()
+                    .iter()
+                    .map(|(p, model)| (p.display_name().to_string(), model.clone())),
+            );
+        }
+        let mut warning = None;
+        for (provider, model) in &candidates {
+            use crate::cost_integration::CostDecision;
+            match dashboard.check_request(provider, model, input_tokens, input_tokens) {
+                CostDecision::Block(reason) => {
+                    return Err(crate::error::ResourceLimitError::BudgetRefused { reason }.into())
+                }
+                CostDecision::Warn(message) => warning = Some(message),
+                CostDecision::Allow => {}
+            }
+        }
+        if let Some(message) = warning {
+            self.event_bus
+                .emit(crate::events::AiEvent::BudgetWarning { message });
+        }
+        self.pending_cost = Some(PendingCost {
+            candidates,
+            input_tokens,
+        });
+        Ok(())
+    }
+
+    /// Record what the request held by [`hold_to_budget`](Self::hold_to_budget)
+    /// cost, at the price of the provider that answered.
+    pub(super) fn settle_cost(&mut self, answer: &str) {
+        let (Some(pending), Some(dashboard)) =
+            (self.pending_cost.take(), self.cost_dashboard.as_mut())
+        else {
+            return;
+        };
+        let winner = self.fallback.last_winner();
+        let answered = pending
+            .candidates
+            .iter()
+            .find(|(provider, _)| Some(provider) == winner.as_ref())
+            .or(pending.candidates.first());
+        if let Some((provider, model)) = answered {
+            dashboard.record_for(
+                provider,
+                model,
+                pending.input_tokens,
+                estimate_tokens(answer),
+                crate::cost_integration::RequestType::Chat,
+            );
+        }
     }
 
     // === Message Handling ===
@@ -191,6 +278,11 @@ impl AiAssistant {
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
 
+        if let Err(e) = self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt) {
+            let _ = tx.send(AiResponse::Error(e.to_string()));
+            return;
+        }
+
         // Hexagonal port (F5): the resolved provider is either the injected custom
         // one or the default config-dispatch fallback chain (which records the
         // winning provider through `ProviderFallback::record_winner`).
@@ -294,6 +386,11 @@ impl AiAssistant {
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
 
+        if let Err(e) = self.hold_to_budget(&config, &conversation, &system_prompt) {
+            let _ = tx.send(AiResponse::Error(e.to_string()));
+            return;
+        }
+
         // A clone, not a borrow: the provider list is a snapshot for this
         // generation, exactly as it was when the thread received a `Vec`, while
         // the `Arc` inside keeps the winner indicator shared with the facade.
@@ -371,6 +468,8 @@ impl AiAssistant {
         };
 
         let vision_messages = crate::vision::agent_bridge::chat_messages_to_vision(conversation);
+        let conversation = conversation.to_vec();
+        self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
 
         let primary_attempt = if crate::vision::agent_bridge::vision_supported_for(&self.config) {
             crate::vision::generate_vision_response(&self.config, &vision_messages, &system_prompt)
@@ -416,6 +515,7 @@ impl AiAssistant {
                 found.ok_or(last_err)?
             }
         };
+        self.settle_cost(&response);
 
         self.conversation.push(ChatMessage::assistant(&response));
         self.extract_preferences_from_response(&response);
@@ -530,6 +630,11 @@ impl AiAssistant {
 
         let (system_prompt, config) = self.apply_adaptive_thinking(&user_message, system_prompt);
 
+        if let Err(e) = self.hold_to_budget(&config, &conversation, &system_prompt) {
+            let _ = tx.send(AiResponse::Error(e.to_string()));
+            return;
+        }
+
         // Hexagonal port (F5): resolve through the port using the adaptive-thinking
         // config as the base (an injected provider still wins when present).
         let provider = self.resolve_provider_for(&config);
@@ -587,12 +692,16 @@ impl AiAssistant {
             }
         };
 
+        let conversation = conversation.to_vec();
+        self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
+
         // Route generation through the resolved provider (F5): an injected custom
         // provider if present, otherwise the config-dispatch fallback chain, which
         // records the winning provider's display name through `ProviderFallback`.
         let response = self
             .resolve_provider()
-            .generate(conversation, &system_prompt)?;
+            .generate(&conversation, &system_prompt)?;
+        self.settle_cost(&response);
 
         self.conversation.push(ChatMessage::assistant(&response));
         self.extract_preferences_from_response(&response);
@@ -720,6 +829,11 @@ impl AiAssistant {
         let system_prompt =
             build_system_prompt(&self.system_prompt_base, &self.preferences, knowledge_ref);
 
+        if let Err(e) = self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt) {
+            let _ = tx.send(AiResponse::Error(e.to_string()));
+            return cancel_token;
+        }
+
         let token = cancel_token.clone();
         // Hexagonal port (F5): the resolved provider (injected or the default
         // config-dispatch fallback chain) drives cancellable streaming.
@@ -836,6 +950,11 @@ impl AiAssistant {
         );
 
         let (system_prompt, config) = self.apply_adaptive_thinking(&user_message, system_prompt);
+
+        if let Err(e) = self.hold_to_budget(&config, &conversation, &system_prompt) {
+            let _ = tx.send(AiResponse::Error(e.to_string()));
+            return cancel_token;
+        }
 
         // Emit provider attempt event
         self.event_bus
@@ -961,27 +1080,8 @@ impl AiAssistant {
                                 self.turn_counter,
                             );
 
-                            // Auto-record cost to dashboard if enabled
-                            if let Some(ref mut dashboard) = self.cost_dashboard {
-                                let model = self.config.selected_model.clone();
-                                // Estimate input tokens from last user message + system prompt
-                                let input_tokens = self
-                                    .conversation
-                                    .iter()
-                                    .rev()
-                                    .find(|m| m.role == "user")
-                                    .map(|m| crate::context::estimate_tokens(&m.content))
-                                    .unwrap_or(0)
-                                    + crate::context::estimate_tokens(&self.system_prompt_base);
-                                let output_tokens =
-                                    crate::context::estimate_tokens(&self.current_response);
-                                dashboard.record(
-                                    &model,
-                                    input_tokens,
-                                    output_tokens,
-                                    crate::cost_integration::RequestType::Chat,
-                                );
-                            }
+                            let answer = self.current_response.clone();
+                            self.settle_cost(&answer);
 
                             self.event_bus
                                 .emit(crate::events::AiEvent::ResponseComplete {
@@ -991,6 +1091,8 @@ impl AiAssistant {
                         }
                         AiResponse::Cancelled(partial) => {
                             self.current_response = partial.clone();
+                            // Stopping it does not give back what was generated.
+                            self.settle_cost(&partial);
                             // Save partial response to conversation so the user
                             // can later send "continue" and the model sees context.
                             if !partial.is_empty() {

@@ -716,6 +716,9 @@ pub enum ResourceLimitError {
         used: f64,
         currency: String,
     },
+    /// The request was not sent: it does not fit the budget, or its model has
+    /// no known price and the budget cannot be kept
+    BudgetRefused { reason: String },
 }
 
 impl std::error::Error for ResourceLimitError {}
@@ -773,6 +776,9 @@ impl fmt::Display for ResourceLimitError {
                     used, currency, budget, currency
                 )
             }
+            ResourceLimitError::BudgetRefused { reason } => {
+                write!(f, "Request not sent, over budget: {reason}")
+            }
         }
     }
 }
@@ -797,6 +803,9 @@ impl ResourceLimitError {
             }
             ResourceLimitError::BudgetExceeded { .. } => {
                 Some("Increase budget or use a cheaper model")
+            }
+            ResourceLimitError::BudgetRefused { .. } => {
+                Some("Increase the budget, use a cheaper model, or give the model its price")
             }
         }
     }
@@ -2915,6 +2924,7 @@ impl ErrorCode for ResourceLimitError {
             ResourceLimitError::StorageLimitExceeded { .. } => "RESOURCE_STORAGE_LIMIT",
             ResourceLimitError::ConcurrentRequestLimit { .. } => "RESOURCE_CONCURRENT_LIMIT",
             ResourceLimitError::BudgetExceeded { .. } => "RESOURCE_BUDGET_EXCEEDED",
+            ResourceLimitError::BudgetRefused { .. } => "RESOURCE_BUDGET_REFUSED",
         }
     }
 
@@ -2957,6 +2967,7 @@ impl ErrorCode for ResourceLimitError {
                 ("used", format!("{:.2}", used)),
                 ("currency", currency.clone()),
             ],
+            ResourceLimitError::BudgetRefused { reason } => vec![("reason", reason.clone())],
         }
     }
 }

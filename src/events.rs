@@ -63,6 +63,8 @@ pub enum AiEvent {
     ContextWarning { usage_percent: f32 },
     /// Context usage reached the critical threshold
     ContextCritical { usage_percent: f32 },
+    /// A request is about to be sent with the budget past its warning threshold
+    BudgetWarning { message: String },
     /// Conversation compaction started
     CompactionStarted { message_count: usize },
     /// Conversation compaction completed
@@ -130,6 +132,7 @@ impl AiEvent {
 
             AiEvent::ContextWarning { .. }
             | AiEvent::ContextCritical { .. }
+            | AiEvent::BudgetWarning { .. }
             | AiEvent::CompactionStarted { .. }
             | AiEvent::CompactionCompleted { .. } => "context",
 
@@ -165,6 +168,7 @@ impl AiEvent {
             AiEvent::SessionDeleted { .. } => "session_deleted",
             AiEvent::ContextWarning { .. } => "context_warning",
             AiEvent::ContextCritical { .. } => "context_critical",
+            AiEvent::BudgetWarning { .. } => "budget_warning",
             AiEvent::CompactionStarted { .. } => "compaction_started",
             AiEvent::CompactionCompleted { .. } => "compaction_completed",
             AiEvent::ModelsDiscoveryStarted => "models_discovery_started",
@@ -450,6 +454,9 @@ impl EventHandler for LoggingHandler {
             }
             AiEvent::ContextCritical { usage_percent } => {
                 log::warn!("[event:context_critical] usage: {:.1}%", usage_percent);
+            }
+            AiEvent::BudgetWarning { message } => {
+                log::warn!("[event:budget_warning] {message}");
             }
             AiEvent::ContextWarning { usage_percent } => {
                 if self.level != LogLevel::Warn {

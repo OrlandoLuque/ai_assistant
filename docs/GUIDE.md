@@ -13713,11 +13713,18 @@ Table stays local — no network required. Beacons still coordinate via audio.
 
 ## 191. Cost Intelligence — Integrated Budget & Savings Tracking (V75)
 
-`ai_assistant` ships with a fully integrated cost dashboard: every completed chat response is recorded (with estimated token counts), daily/monthly budgets are tracked against it, future spend is projected from session rates, and the allocator tells you how many tokens it saved. All of this runs inside the same process — no external SaaS, no LangSmith.
+`ai_assistant` ships with a fully integrated cost dashboard: every completed chat response is recorded (with estimated token counts), daily/monthly budgets are applied before each message is sent, future spend is projected from session rates, and the allocator tells you how many tokens it saved. All of this runs inside the same process — no external SaaS, no LangSmith.
 
 ### Enable Cost Tracking
 
-Wire a `CostDashboard` into `AiAssistant` via the builder. Once enabled, every successful response from `poll_response()` records an entry automatically.
+Wire a `CostDashboard` into `AiAssistant` via the builder. Once enabled, every answer records an entry, and every message is held to the limits before it is sent:
+
+- One that does not fit is **not sent**: it gives `ResourceLimitError::BudgetRefused`, as an `Err` or as `AiResponse::Error` depending on the method.
+- Past `alert_threshold_pct`, it is sent and `AiEvent::BudgetWarning` is emitted.
+- A cloud model with **no known price** is refused while there is a limit. Give it one with `cost_dashboard_mut()` and `CostDashboard::add_pricing`. Local providers (Ollama, LM Studio, llama.cpp...) are free.
+- Days and months are UTC, and each starts at zero.
+
+The check is an estimate: the answer is taken to be as long as what is sent. Images are not in it, nor are the calls the library makes for its own work, such as compacting a conversation.
 
 ```rust
 use ai_assistant::{AiAssistant, CostAwareConfig};

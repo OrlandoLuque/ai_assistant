@@ -132,6 +132,8 @@ pub struct CostDashboard {
     entries: Vec<RequestCostEntry>,
     estimator: CostEstimator,
     budget: Option<BudgetManager>,
+    /// The UTC day `budget` was last charged, `YYYY-MM-DD`.
+    budget_day: String,
     session_start: String,
 }
 
@@ -142,6 +144,7 @@ impl CostDashboard {
             entries: Vec::new(),
             estimator: CostEstimator::new(),
             budget: None,
+            budget_day: Self::today(),
             session_start: Self::now_iso8601(),
         }
     }
@@ -152,6 +155,7 @@ impl CostDashboard {
             entries: Vec::new(),
             estimator: CostEstimator::new(),
             budget: Some(budget),
+            budget_day: Self::today(),
             session_start: Self::now_iso8601(),
         }
     }
@@ -183,9 +187,22 @@ impl CostDashboard {
         output_tokens: usize,
         request_type: RequestType,
     ) {
+        self.record_for("api", model, input_tokens, output_tokens, request_type);
+    }
+
+    /// [`record`](Self::record) for a given provider. One that runs on this
+    /// machine (Ollama, LM Studio, llama.cpp...) costs nothing.
+    pub fn record_for(
+        &mut self,
+        provider: &str,
+        model: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        request_type: RequestType,
+    ) {
         let estimate = self
             .estimator
-            .estimate(model, "api", input_tokens, output_tokens);
+            .estimate(model, provider, input_tokens, output_tokens);
         let cost = validate_cost(estimate.cost);
 
         let entry = RequestCostEntry {
@@ -206,9 +223,75 @@ impl CostDashboard {
             self.entries.drain(0..drain_count);
         }
 
+        let today = Self::today();
+        self.budget = self.budget_on(&today);
+        self.budget_day = today;
         if let Some(ref mut bm) = self.budget {
             bm.record(cost);
         }
+    }
+
+    /// Whether a request fits the budget, before sending it. Without a budget
+    /// everything does. With one, a model whose price is unknown does not: a
+    /// limit in dollars cannot be kept for it.
+    pub fn check_request(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+    ) -> CostDecision {
+        let Some(budget) = self.budget_on(&Self::today()) else {
+            return CostDecision::Allow;
+        };
+        let limited = budget.per_request_limit.is_some()
+            || budget.daily_limit.is_some()
+            || budget.monthly_limit.is_some();
+        let estimate = self
+            .estimator
+            .estimate(model, provider, input_tokens, output_tokens);
+        if limited && !estimate.is_priced() {
+            return CostDecision::Block(format!(
+                "there is a budget and no known price for model '{model}': \
+                 give it one (zero if it is free)"
+            ));
+        }
+        match budget.check(estimate.cost) {
+            BudgetStatus::Exceeded {
+                limit_type,
+                limit,
+                current,
+            } => CostDecision::Block(format!(
+                "{limit_type} budget exceeded: ${current:.4} / ${limit:.2} limit"
+            )),
+            BudgetStatus::Warning {
+                limit_type,
+                limit,
+                remaining,
+                ..
+            } => CostDecision::Warn(format!(
+                "{limit_type} budget warning: ${remaining:.4} remaining of ${limit:.2} limit"
+            )),
+            BudgetStatus::Ok => CostDecision::Allow,
+        }
+    }
+
+    /// The budget as it stands on `today`: a new day starts at zero, and so
+    /// does a new month. Days are UTC.
+    fn budget_on(&self, today: &str) -> Option<BudgetManager> {
+        let mut budget = self.budget.clone()?;
+        if self.budget_day != today {
+            budget.reset_daily();
+        }
+        if self.budget_day.get(..7) != today.get(..7) {
+            budget.reset_monthly();
+        }
+        Some(budget)
+    }
+
+    /// Today in UTC, `YYYY-MM-DD`.
+    fn today() -> String {
+        Self::now_iso8601().chars().take(10).collect()
     }
 
     // -- Queries ------------------------------------------------------------
@@ -280,14 +363,14 @@ impl CostDashboard {
 
     /// Current budget status (if a budget manager is attached).
     pub fn budget_status(&self) -> Option<BudgetStatus> {
-        self.budget.as_ref().map(|bm| bm.check(0.0))
+        self.budget_on(&Self::today()).map(|bm| bm.check(0.0))
     }
 
     /// Remaining budget in USD, taking the *minimum* of daily and monthly
     /// remaining budgets. Returns `None` when no budget manager is set or
     /// neither daily nor monthly limits are configured.
     pub fn budget_remaining(&self) -> Option<f64> {
-        self.budget.as_ref().and_then(|bm| {
+        self.budget_on(&Self::today()).and_then(|bm| {
             let (daily, monthly) = bm.remaining();
             match (daily, monthly) {
                 (Some(d), Some(m)) => Some(d.min(m)),
@@ -345,7 +428,7 @@ impl CostDashboard {
         }
 
         // Budget
-        if let Some(ref bm) = self.budget {
+        if let Some(bm) = self.budget_on(&Self::today()) {
             lines.push(String::new());
             lines.push("--- Budget ---".to_string());
             if let Some(d) = bm.daily_limit {
@@ -496,7 +579,8 @@ impl CostDashboard {
     /// Restore dashboard state from a snapshot.
     ///
     /// Validates all entries on load: NaN/Infinity/negative costs are clamped
-    /// to 0.0 (S6 mitigation).
+    /// to 0.0 (S6 mitigation). The budget is charged with today's entries and
+    /// this month's, not with all of them.
     pub fn restore(&mut self, snapshot: CostDashboardSnapshot) {
         self.session_start = snapshot.session_start;
         self.entries = snapshot
@@ -526,10 +610,18 @@ impl CostDashboard {
                 bm = bm.with_request_limit(r);
             }
             bm.warning_threshold = config.alert_threshold_pct as f32;
-            // Re-accumulate spending from entries
-            let total: f64 = self.entries.iter().map(|e| e.cost_usd).sum();
-            bm.record(total);
+            let today = Self::today();
+            let spent_in = |period: &str| -> f64 {
+                self.entries
+                    .iter()
+                    .filter(|e| e.timestamp.starts_with(period))
+                    .map(|e| e.cost_usd)
+                    .sum()
+            };
+            bm.spent_today = spent_in(&today);
+            bm.spent_month = spent_in(&today[..7]);
             self.budget = Some(bm);
+            self.budget_day = today;
         }
     }
 
@@ -738,65 +830,9 @@ impl CostMiddleware for DefaultCostMiddleware {
             return CostDecision::Allow;
         }
 
-        // Estimate cost assuming a 1:1 output ratio for the pre-check.
-        let estimate = self.dashboard.estimator.estimate(
-            model,
-            "api",
-            estimated_input_tokens,
-            estimated_input_tokens,
-        );
-
-        // A limit in dollars cannot be kept for a model whose price is unknown.
-        let limited = self.config.per_request_limit.is_some()
-            || self.config.daily_budget.is_some()
-            || self.config.monthly_budget.is_some();
-        if limited && !estimate.is_priced() {
-            return CostDecision::Block(format!(
-                "There is a budget and no known price for model '{model}': \
-                 give it one (zero if it is free)"
-            ));
-        }
-
-        // Check per-request limit from config.
-        if let Some(limit) = self.config.per_request_limit {
-            if estimate.cost > limit {
-                return CostDecision::Block(format!(
-                    "Estimated cost ${:.4} exceeds per-request limit ${:.2}",
-                    estimate.cost, limit
-                ));
-            }
-        }
-
-        // Check budget manager (daily / monthly).
-        if let Some(ref bm) = self.dashboard.budget {
-            let status = bm.check(estimate.cost);
-            match status {
-                BudgetStatus::Exceeded {
-                    limit_type,
-                    limit,
-                    current,
-                } => {
-                    return CostDecision::Block(format!(
-                        "{} budget exceeded: ${:.4} / ${:.2} limit",
-                        limit_type, current, limit
-                    ));
-                }
-                BudgetStatus::Warning {
-                    limit_type,
-                    limit,
-                    remaining,
-                    ..
-                } => {
-                    return CostDecision::Warn(format!(
-                        "{} budget warning: ${:.4} remaining of ${:.2} limit",
-                        limit_type, remaining, limit
-                    ));
-                }
-                BudgetStatus::Ok => {}
-            }
-        }
-
-        CostDecision::Allow
+        // Assuming an answer as long as the question.
+        self.dashboard
+            .check_request("api", model, estimated_input_tokens, estimated_input_tokens)
     }
 
     fn post_response(
@@ -1264,6 +1300,51 @@ mod tests {
             .add_pricing(ModelPricing::new("brand-new-model", 0.0, 0.0));
         let decision = mw.pre_request("brand-new-model", 100);
         assert!(matches!(decision, CostDecision::Allow), "{decision:?}");
+    }
+
+    #[test]
+    fn a_new_day_and_a_new_month_start_at_zero() {
+        let mut dash = CostDashboard::with_budget(
+            BudgetManager::new()
+                .with_daily_limit(1.0)
+                .with_monthly_limit(1.5),
+        );
+        dash.record("gpt-4", 10_000, 10_000, RequestType::Chat); // $0.90
+        let refused = |d: &CostDashboard| {
+            matches!(
+                d.check_request("api", "gpt-4", 2_000, 2_000), // $0.18
+                CostDecision::Block(_)
+            )
+        };
+        assert!(refused(&dash));
+
+        // As if it had been spent on another day of this month, and long ago.
+        let day = CostDashboard::today();
+        dash.budget_day = format!("{}-00", &day[..7]);
+        assert!(!refused(&dash));
+        let spent = dash.budget_on(&day).unwrap();
+        assert_eq!(spent.spent_today, 0.0);
+        assert!((spent.spent_month - 0.9).abs() < 1e-9);
+        dash.budget_day = "2020-01-01".to_string();
+        assert_eq!(dash.budget_on(&day).unwrap().spent_month, 0.0);
+    }
+
+    #[test]
+    fn a_restored_budget_is_not_charged_with_the_past() {
+        let mut dash = CostDashboard::with_budget(
+            BudgetManager::new()
+                .with_daily_limit(1.0)
+                .with_monthly_limit(100.0),
+        );
+        for _ in 0..2 {
+            dash.record("gpt-4", 10_000, 10_000, RequestType::Chat);
+        }
+        let mut snapshot = dash.snapshot();
+        snapshot.entries[0].timestamp = "2020-01-01T10:00:00Z".to_string();
+        let mut restored = CostDashboard::new();
+        restored.restore(snapshot);
+        assert!((restored.total_cost() - 1.8).abs() < 1e-9);
+        assert!((restored.budget_remaining().unwrap() - 0.1).abs() < 1e-9);
     }
 
     // ── V75: Snapshot tests ──

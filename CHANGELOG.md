@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v482 (2026-12-31) - V598: los presupuestos de AiAssistant se apuntaban y no se aplicaban (0.2.565)
+
+`with_cost_config` admitia un limite por dia, por mes y por peticion, y ninguno impedia
+nada: se comparaban con lo gastado solo para imprimirlo. Solo se apuntaba lo que pasaba
+por `poll_response`, contando el ultimo mensaje y no la conversacion que se manda entera.
+Y el gasto del dia no volvia a cero nunca, ni al cambiar de dia ni al restaurar.
+
+### Que cambia
+
+- Antes de enviar, por los siete caminos y los dos de imagenes: si no cabe, **no se
+  envia** y el error es `ResourceLimitError::BudgetRefused`.
+- Pasado el umbral se envia y se emite `AiEvent::BudgetWarning`.
+- Con proveedores de reserva tienen que caber todos, porque puede contestar cualquiera; se
+  apunta al precio del que contesto.
+- El dia y el mes empiezan de cero, en UTC. Al restaurar cuenta lo de hoy y lo de este mes.
+- La proyeccion diaria sale de lo gastado y no de la media por el numero de peticiones,
+  que contaba las que no tienen precio.
+
+### Lo que NO es
+
+Es una estimacion: supone una respuesta tan larga como lo que se envia. Las imagenes no
+cuentan, ni las llamadas que la biblioteca hace para lo suyo. `generate_with_grammar` pasa
+a pedir `&mut self`.
+
+**Verificacion:** mutada con su especificacion en `scripts/mutations/`: cada mutacion da lo que la especificacion dice. El lote V597-V617 se midio junto: 9.557 pruebas con `FEATURES_STD`, 8.154 con `FEATURES_NETWORK` y 5.471 con el minimo mas `aws-bedrock`. Bateria en local: 36 de 37 puertas en verde, y la que falta es la cifra de lineas de la web, que se corrige al empujar esto; 101 pruebas de documentacion, y el arnes funcional entero, 694 casos.
+
 ## [Unreleased] - v481 (2026-12-31) - V597: un modelo desconocido se cobraba al precio de otro, y gpt-4o-mini al de gpt-4o (0.2.564)
 
 El precio se buscaba con «contiene»: `gpt-4o-mini` encontraba antes `gpt-4o` y salia
