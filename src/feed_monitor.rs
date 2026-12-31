@@ -91,9 +91,11 @@ pub struct ParsedFeed {
 pub struct FeedMonitorConfig {
     /// Map of feed name to feed URL.
     pub feeds: HashMap<String, String>,
-    /// How often to check feeds (seconds).
+    /// How often to check feeds (seconds). [`FeedMonitor::check_due`] applies
+    /// it; `check_all` checks them all, always.
     pub check_interval_secs: u64,
-    /// Maximum entries to keep per feed.
+    /// How many entries to remember per feed. Those the feed still carries are
+    /// remembered even if they are more, or they would be new again.
     pub max_entries_per_feed: usize,
     /// User agent string for HTTP requests.
     pub user_agent: String,
@@ -128,7 +130,7 @@ impl Default for FeedMonitorConfig {
 /// Persistent state for the feed monitor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeedMonitorState {
-    /// Last time each feed was checked.
+    /// Last time each feed was checked, whether it answered or not.
     pub last_checked: HashMap<String, DateTime<Utc>>,
     /// Known entry IDs per feed.
     pub known_entries: HashMap<String, Vec<String>>,
@@ -486,6 +488,18 @@ pub struct FeedMonitor {
     state: FeedMonitorState,
 }
 
+/// Leave the `max` entries known last, and besides those the feed still has.
+fn forget_oldest(known: &mut Vec<String>, max: usize, still_there: &[FeedEntry]) {
+    let mut too_many = known.len().saturating_sub(max);
+    let there: std::collections::HashSet<&str> =
+        still_there.iter().map(|e| e.id.as_str()).collect();
+    known.retain(|id| {
+        let forget = too_many > 0 && !there.contains(id.as_str());
+        too_many -= usize::from(forget);
+        !forget
+    });
+}
+
 impl FeedMonitor {
     /// Create a new feed monitor with the given config.
     pub fn new(config: FeedMonitorConfig) -> Self {
@@ -517,6 +531,8 @@ impl FeedMonitor {
             .ok_or_else(|| anyhow!("Feed '{}' not found", name))?
             .clone();
 
+        let checked = Utc::now();
+        self.state.last_checked.insert(name.to_string(), checked);
         let result = match self.fetch_feed(&url) {
             Ok(content) => {
                 match FeedParser::parse(&content) {
@@ -541,11 +557,7 @@ impl FeedMonitor {
                         }
 
                         // Trim to max entries per feed
-                        let max = self.config.max_entries_per_feed;
-                        if known.len() > max {
-                            let drain_count = known.len() - max;
-                            known.drain(0..drain_count);
-                        }
+                        forget_oldest(known, self.config.max_entries_per_feed, &parsed.entries);
 
                         // Update last entry date
                         if let Some(newest_date) = parsed
@@ -558,9 +570,6 @@ impl FeedMonitor {
                                 .last_entry_date
                                 .insert(name.to_string(), newest_date);
                         }
-
-                        // Update last checked timestamp
-                        self.state.last_checked.insert(name.to_string(), Utc::now());
 
                         FeedCheckResult {
                             feed_name: name.to_string(),
@@ -591,9 +600,31 @@ impl FeedMonitor {
         Ok(result)
     }
 
-    /// Check all configured feeds for new entries.
+    /// Check all configured feeds for new entries, whenever they were checked.
     pub fn check_all(&mut self) -> Vec<FeedCheckResult> {
-        let feed_names: Vec<String> = self.config.feeds.keys().cloned().collect();
+        self.check_these(self.config.feeds.keys().cloned().collect())
+    }
+
+    /// Check the feeds whose last check was `check_interval_secs` ago or more.
+    /// To be called from a loop, as often as one likes.
+    pub fn check_due(&mut self) -> Vec<FeedCheckResult> {
+        self.check_these(self.due(Utc::now()))
+    }
+
+    /// The names of the feeds to check at `now`, in alphabetical order.
+    fn due(&self, now: DateTime<Utc>) -> Vec<String> {
+        let every = i64::try_from(self.config.check_interval_secs).unwrap_or(i64::MAX);
+        let is_due = |name: &&String| match self.state.last_checked.get(*name) {
+            // A date in the future is a clock that was put right.
+            Some(last) => *last > now || (now - *last).num_seconds() >= every,
+            None => true,
+        };
+        let mut names: Vec<String> = self.config.feeds.keys().filter(is_due).cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn check_these(&mut self, feed_names: Vec<String>) -> Vec<FeedCheckResult> {
         let mut results = Vec::new();
 
         for name in feed_names {
@@ -948,6 +979,51 @@ mod tests {
         assert_eq!(config.max_entries_per_feed, 100);
         assert_eq!(config.timeout_ms, 30000);
         assert!(config.feeds.is_empty());
+    }
+
+    #[test]
+    fn a_feed_is_due_when_its_interval_has_passed() {
+        let mut monitor = FeedMonitor::new(FeedMonitorConfig::default());
+        for name in ["never", "recent", "old", "future"] {
+            monitor.add_feed(name, "http://localhost/feed");
+        }
+        let now = Utc::now();
+        for (name, secs_ago) in [("recent", 3599), ("old", 3600), ("future", -60)] {
+            let last = now - chrono::Duration::seconds(secs_ago);
+            monitor.state.last_checked.insert(name.to_string(), last);
+        }
+        assert_eq!(monitor.due(now), ["future", "never", "old"]);
+    }
+
+    #[test]
+    fn a_feed_that_does_not_answer_waits_its_turn_too() {
+        let mut monitor = FeedMonitor::new(FeedMonitorConfig::default());
+        monitor.add_feed("broken", "not a url");
+        assert!(!monitor.check_due()[0].success);
+        assert!(monitor.check_due().is_empty());
+        assert_eq!(monitor.check_all().len(), 1);
+    }
+
+    #[test]
+    fn an_entry_the_feed_still_has_is_not_forgotten() {
+        let feed = |ids: &[&str]| -> Vec<FeedEntry> {
+            let items: String = ids
+                .iter()
+                .map(|id| format!("<item><title>{id}</title><guid>{id}</guid></item>"))
+                .collect();
+            let xml =
+                format!("<rss version=\"2.0\"><channel><title>t</title>{items}</channel></rss>");
+            FeedParser::parse(&xml).unwrap().entries
+        };
+        let left = |max, there: &[&str]| {
+            let mut known = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+            forget_oldest(&mut known, max, &feed(there));
+            known.concat()
+        };
+        assert_eq!(left(3, &[]), "abc");
+        assert_eq!(left(1, &[]), "c");
+        assert_eq!(left(2, &["a"]), "ac");
+        assert_eq!(left(1, &["a", "b", "c"]), "abc");
     }
 
     #[test]

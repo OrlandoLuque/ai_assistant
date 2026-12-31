@@ -4249,6 +4249,9 @@ for result in monitor.check_all() {
         println!("{}: {} new entries", result.feed_name, result.new_entries.len());
     }
 }
+
+// In a loop: only the feeds whose interval has passed. None has, right after.
+assert!(monitor.check_due().is_empty());
 ```
 
 ---
