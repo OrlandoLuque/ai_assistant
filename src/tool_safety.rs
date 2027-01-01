@@ -176,6 +176,9 @@ pub struct FileSnapshot {
 // ============================================================================
 
 /// How to handle rollback of file operations.
+///
+/// Nothing in this crate reads it: what goes back is what a [`SnapshotStore`]
+/// kept, and choosing [`Git`](Self::Git) here does not make a commit nor a branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum RollbackStrategy {
@@ -193,7 +196,8 @@ impl Default for RollbackStrategy {
     }
 }
 
-/// Git-based rollback configuration.
+/// Git-based rollback configuration, for a program that does it itself: nothing
+/// in this crate runs git to go back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitRollbackConfig {
     /// Git rollback mode.

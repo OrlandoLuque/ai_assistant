@@ -1,7 +1,7 @@
-//! Distributed RAG — shared knowledge across cluster nodes via DHT.
+//! Distributed RAG — the types for knowledge shared across cluster nodes.
 //!
-//! Documents can be scoped as Private (local only) or Shared (distributed
-//! via DHT to all cluster nodes). Queries merge local + distributed results.
+//! What is private, what is shared and how long it lasts. Sending the chunks,
+//! renewing them and merging the results of other nodes is not written.
 
 use serde::{Deserialize, Serialize};
 
@@ -71,7 +71,8 @@ impl SharedChunkMeta {
     }
 }
 
-/// Configuration for distributed RAG.
+/// Configuration for distributed RAG, for a program that puts it together
+/// itself: nothing in this crate reads it, nor asks other nodes for chunks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DistributedRagConfig {

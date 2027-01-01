@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v676 (2027-01-01) - V792: dos configuraciones que no lee nadie no lo decian (0.2.759)
+
+`RollbackStrategy::Git` prometia volver atras con git, y `DistributedRagConfig` repartir el conocimiento entre nodos. Nada en la biblioteca los lee.
+
+### Que cambia
+
+- Los comentarios lo dicen.
+
+### Lo que NO es
+
+No cambia ningun comportamiento.
+
+**Verificacion:** El lote V791-V793 se midio junto: 10.009 pruebas con el conjunto de CI, 8.078 con `full`, 8.580 con red y 5.778 con el minimo; clippy limpio, 44 puertas en verde, 101 ejemplos de la documentacion y el arnes 694 de 694.
+
 ## [Unreleased] - v675 (2027-01-01) - V791: un limite de gasto no contaba las imagenes ni lo que la biblioteca pregunta por su cuenta (0.2.758)
 
 Una imagen no sumaba nada, y al compactar una conversacion o extraer hechos la biblioteca llama a un modelo que nadie ve en una respuesta. Las dos cosas se pagan.
