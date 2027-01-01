@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v698 (2027-01-01) - V814: cinco opciones de RAG no hacian nada, y medidas no mejoran la busqueda (0.2.781)
+
+`topic_matching`, `topic_matching_llm`, `autocut`, `chunk_granular_scoring` y `self_query_filter` estaban encendidas en cinco niveles y ninguna busqueda las leia. Ahora funcionan, y estan apagadas en todos los niveles menos `Full`.
+
+### Que cambia
+
+- `RagPipeline` las aplica segun `RagFeatures`. Sus numeros estan en `RagPipelineConfig::topics`.
+- `ai_cli retrieval run <dir> --features a,b --model m` mide la tuberia con las opciones que se digan. `none` es la tuberia sola.
+- El parecido de temas se miraba contra las 20 palabras mas repetidas del texto, y castigaba a los largos: el nDCG@10 bajaba de 0,58 a 0,52. Ahora es cuantas palabras de la pregunta tiene el texto. **Equivalencia**: `on_topic_threshold` va de 0 a 1 y vale 0,5 si no se dice; antes valia 0,15 y era otra medida.
+- El modelo que dice si un texto trata de lo que se pregunta ve 800 caracteres de el; antes, 200.
+- `autocut` no cortaba nunca en colecciones pequenas, donde las puntuaciones son diminutas.
+- `RagDbRetrieval` busca en una `RagDb` desde la tuberia. `RetrievalCallback::sections` dice que secciones hay, y no hace falta escribirlo.
+
+### Lo que NO es
+
+No hay una mejora clara que justifique encenderlas: con 293 documentos y 48 preguntas propias, la mejor sin modelo queda igual y las demas empeoran o cuestan un modelo de 14B por unas centesimas. La tabla esta en el concepto 235. No es un corpus publico.
+
+**Verificacion:** 577 pruebas de RAG. Cinco mutaciones, las cinco vistas; dos destaparon una comprobacion que sobraba y una prueba que faltaba. La bateria completa se paso con el ultimo del lote.
+
 ## [Unreleased] - v697 (2027-01-01) - V813: `target/` llego a 631 GiB y lleno el disco (0.2.780)
 
 Cargo guarda lo compilado de cada version y de cada juego de opciones, y no borra lo anterior. Con 42 programas y varias versiones al dia, el disco se quedo sin sitio a mitad de una compilacion.

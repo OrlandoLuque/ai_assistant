@@ -1,11 +1,13 @@
 //! Topic-Aware RAG Relevance — lightweight topic matching + autocut + LLM classifier.
 //!
 //! Solves the "Mordor vs Alps" problem: keyword-relevant but topic-irrelevant chunks.
-//! Three levels:
-//! 1. **Jaccard topic matching** (zero cost, pure Rust) — from Semantic tier
-//! 2. **Autocut** (score gap detection, zero cost) — from Semantic tier
-//! 3. **LLM topic classifier** (batched, 1 call per 10 chunks) — from Thorough tier
-//! 4. **Sub-chunk granular scoring** (ChunkRAG-style) — from Agentic tier
+//! Four steps, and [`RagPipeline`](crate::rag_pipeline::RagPipeline) does the ones that
+//! its [`RagFeatures`](crate::rag_tiers::RagFeatures) have on. No tier has them on but
+//! `Full`, which is everything:
+//! 1. **Topic matching** (`topic_matching`: words in common, no model)
+//! 2. **Autocut** (`autocut`: where the scores drop, no model)
+//! 3. **LLM topic classifier** (`topic_matching_llm`, 1 call per 10 chunks)
+//! 4. **Sub-chunk granular scoring** (`chunk_granular_scoring`, ChunkRAG-style)
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,7 +28,8 @@ pub struct TopicMatchConfig {
     pub off_topic_penalty: f32,
     /// Score multiplier for partial topic match (default 0.5).
     pub partial_match_factor: f32,
-    /// Minimum Jaccard overlap to consider "on-topic" (default 0.15).
+    /// How many of the topics of the query a chunk has to have to be about it, from 0
+    /// to 1 (default 0.5).
     pub on_topic_threshold: f32,
     /// Minimum word length to consider as topic keyword (default 4).
     pub min_word_length: usize,
@@ -70,7 +73,7 @@ impl Default for TopicMatchConfig {
             enabled: true,
             off_topic_penalty: 0.2,
             partial_match_factor: 0.5,
-            on_topic_threshold: 0.15,
+            on_topic_threshold: 0.5,
             min_word_length: 4,
             max_keywords: 20,
             llm_enabled: false,
@@ -91,7 +94,7 @@ impl Default for TopicMatchConfig {
 /// Result of matching a chunk's topic against the query.
 #[derive(Debug, Clone)]
 pub struct TopicMatchResult {
-    /// Jaccard similarity of topic keywords (0.0-1.0).
+    /// The part of the topics of the query that the chunk has (0.0-1.0).
     pub overlap_score: f32,
     /// Classification level.
     pub match_level: TopicMatchLevel,
@@ -101,7 +104,7 @@ pub struct TopicMatchResult {
     pub query_topics: Vec<String>,
     /// Topic keywords extracted from the chunk.
     pub chunk_topics: Vec<String>,
-    /// Keywords in common.
+    /// The ones of the query that are in the chunk.
     pub common_topics: Vec<String>,
 }
 
@@ -120,7 +123,7 @@ pub enum TopicMatchLevel {
 // TopicMatcher
 // ============================================================================
 
-/// Lightweight topic matcher using Jaccard keyword overlap.
+/// Lightweight topic matcher: how many of the words of the query a chunk has.
 pub struct TopicMatcher {
     config: TopicMatchConfig,
     stopwords: HashSet<String>,
@@ -203,20 +206,12 @@ impl TopicMatcher {
             };
         }
 
-        let query_set: HashSet<&str> = query_topics.iter().map(|s| s.as_str()).collect();
-        let chunk_set: HashSet<&str> = chunk_topics.iter().map(|s| s.as_str()).collect();
-
-        let intersection: Vec<String> = query_set
-            .intersection(&chunk_set)
-            .map(|s| s.to_string())
-            .collect();
-        let union_size = query_set.union(&chunk_set).count();
-
-        let overlap = if union_size > 0 {
-            intersection.len() as f32 / union_size as f32
-        } else {
-            0.0
-        };
+        // In all of its text, and not only among its most repeated words: that would
+        // be against the long ones.
+        let text = chunk_text.to_lowercase();
+        let in_it = query_topics.iter().filter(|topic| text.contains(*topic));
+        let common: Vec<String> = in_it.cloned().collect();
+        let overlap = common.len() as f32 / query_topics.len() as f32;
 
         let (match_level, score_factor) = if overlap >= self.config.on_topic_threshold {
             (TopicMatchLevel::OnTopic, 1.0)
@@ -232,7 +227,7 @@ impl TopicMatcher {
             score_factor,
             query_topics: query_topics.to_vec(),
             chunk_topics,
-            common_topics: intersection,
+            common_topics: common,
         }
     }
 
@@ -399,7 +394,11 @@ pub fn autocut_scores(scores: &[f32], min_gap_ratio: f32) -> usize {
         return scores.len();
     }
 
-    let max_score = scores[0].max(0.001); // avoid division by zero
+    // Of any size: in a small collection, those of a search by words are tiny
+    let max_score = scores[0];
+    if max_score <= 0.0 {
+        return scores.len();
+    }
     let mut best_gap = 0.0f32;
     let mut best_idx = scores.len(); // default: keep all
 
@@ -445,8 +444,8 @@ pub fn build_topic_classify_prompt(query: &str, chunks: &[(String, String)]) -> 
         query
     );
     for (i, (id, preview)) in chunks.iter().enumerate() {
-        let safe_preview = if preview.len() > 200 {
-            format!("{}...", crate::text_util::truncate_str(preview, 200))
+        let safe_preview = if preview.len() > 800 {
+            format!("{}...", crate::text_util::truncate_str(preview, 800))
         } else {
             preview.clone()
         };
@@ -497,6 +496,36 @@ pub struct SelfQueryFilter {
     pub date_range: Option<(String, String)>,
     /// Extracted key search terms.
     pub extracted_keywords: Vec<String>,
+}
+
+impl SelfQueryFilter {
+    /// Whether what is known of a chunk passes. What is not known of it does not
+    /// leave it out.
+    pub fn lets_in(&self, section: Option<&str>, source: &str, date: Option<&str>) -> bool {
+        let among = |allowed: &Option<Vec<String>>, this: &str| match allowed {
+            Some(allowed) if !allowed.is_empty() => {
+                allowed.iter().any(|a| a.trim().eq_ignore_ascii_case(this))
+            }
+            _ => true,
+        };
+        // ISO dates sort as text. One that is not does not decide anything.
+        let day = |text: &str| {
+            let day = text.trim().get(..10)?.to_string();
+            let iso = day.bytes().enumerate().all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                _ => b.is_ascii_digit(),
+            });
+            iso.then_some(day)
+        };
+        let in_time = match (&self.date_range, date.and_then(day)) {
+            (Some((from, to)), Some(date)) => {
+                day(from).is_none_or(|from| date >= from) && day(to).is_none_or(|to| date <= to)
+            }
+            _ => true,
+        };
+        let section = section.is_none_or(|s| s.is_empty() || among(&self.section_filter, s));
+        section && in_time && among(&self.source_filter, source)
+    }
 }
 
 /// Build prompt for Self-Query filter extraction.
@@ -891,6 +920,22 @@ mod tests {
     }
 
     #[test]
+    fn a_filter_leaves_out_what_is_known_not_to_be_it() {
+        let filter = SelfQueryFilter {
+            section_filter: Some(vec!["Routes".to_string()]),
+            date_range: Some(("2026-02-01".to_string(), String::new())),
+            ..Default::default()
+        };
+        assert!(filter.lets_in(Some("routes"), "a", Some("2026-02-01T10:00:00Z")));
+        assert!(!filter.lets_in(Some("Hotels"), "a", None));
+        assert!(!filter.lets_in(Some("Routes"), "a", Some("2026-01-31")));
+        for unknown in [None, Some("yesterday"), Some("")] {
+            assert!(filter.lets_in(None, "a", unknown), "{unknown:?}");
+        }
+        assert!(SelfQueryFilter::default().lets_in(Some("x"), "y", Some("2020-01-01")));
+    }
+
+    #[test]
     fn test_self_query_filter_parse() {
         let response = r#"{"sections": ["cocina", "recetas"], "keywords": ["pasta", "italiana"], "date_after": "2025-01-01", "date_before": null}"#;
         let filter = parse_self_query_response(response);
@@ -932,6 +977,25 @@ mod tests {
         let result = parse_granular_response(response, &sentences);
         assert_eq!(result.relevant_sentences.len(), 2);
         assert!((result.relevance_ratio - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_cut_does_not_depend_on_the_size_of_the_scores() {
+        for size in [1.0, 1e-6] {
+            assert_eq!(autocut_scores(&[size, 0.9 * size, 0.1 * size], 0.3), 2);
+        }
+        assert_eq!(autocut_scores(&[0.0, 0.0], 0.3), 2);
+    }
+
+    #[test]
+    fn a_long_chunk_with_the_words_is_about_them() {
+        let matcher = TopicMatcher::default_matcher();
+        let topics = matcher.extract_topics("hiking routes alps");
+        let others: Vec<String> = (0..60).map(|i| format!("word{i} word{i}")).collect();
+        let long = format!("{} Hiking in the Alps.", others.join(" "));
+        let found = matcher.score_chunk(&topics, &long);
+        assert_eq!(found.match_level, TopicMatchLevel::OnTopic);
+        assert!((found.overlap_score - 2.0 / 3.0).abs() < 1e-6);
     }
 
     /// A model that finds the mountains.
@@ -991,7 +1055,8 @@ mod tests {
             is("alps alps2 mordor", 0, 0)
         );
         let cut = off().with_enabled(true).with_autocut_enabled(true);
-        assert_eq!(brief(cut.clone(), true), is("alps alps2", 0, 0));
+        // The second has one of the three words: it is about it in part
+        assert_eq!(brief(cut.clone(), true), is("alps", 0, 0));
         assert_eq!(
             brief(cut.with_autocut_min_gap_ratio(0.9), true),
             is("alps alps2 mordor", 0, 0)

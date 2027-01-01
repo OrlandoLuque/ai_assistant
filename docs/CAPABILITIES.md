@@ -79,8 +79,8 @@ findings are what most of these notes are.
 | Cascade reranking | `reranker::CascadeReranker` | si | n/a | n/a | n/a | n/a | parcial | 2026-09-24 | `reranker.rs::test_cascade_two_stages` | same: exists, uncalled |
 | Sentence-window expansion | `RagPipeline::apply_sentence_window` | si | — | — | — | — | hecho | 2026-09-24 | `rag_pipeline.rs::a_window_inherits_the_relevance_of_what_it_widens` | neighbours inherit the hit's relevance |
 | Parent-document retrieval | `RagPipeline::apply_parent_document` | si | — | — | — | — | hecho | 2026-09-24 | `rag_pipeline.rs::a_parent_inherits_from_the_child_that_pulled_it_in` | parent inherits from its best child |
-| Tier presets | `rag_tiers::RagTier` | si | si | — | si | si | **parcial** | 2026-09-24 | `rag_tiers.rs::the_list_of_flags_that_gate_nothing_only_gets_shorter` `rag_pipeline.rs::test_for_tier_all_variants` | 29 of 49 `RagFeatures` flags gate nothing. Ratcheted |
-| Autocut (cut where the score drops) | `topic_matcher::autocut_scores` | si | n/a | n/a | si | n/a | **no** | 2026-09-24 | — | declared `true` by five tiers, read by none. The GUI draws a checkbox that toggles a value nothing reads |
+| Tier presets | `rag_tiers::RagTier` | si | si | — | si | si | **parcial** | 2026-09-24 | `rag_tiers.rs::the_list_of_flags_that_gate_nothing_only_gets_shorter` `rag_pipeline.rs::test_for_tier_all_variants` | 23 of 49 `RagFeatures` flags gate nothing. Ratcheted |
+| Autocut (cut where the score drops) | `topic_matcher::autocut_scores` | si | n/a | n/a | si | n/a | **si** | 2027-01-01 | `rag_pipeline.rs::the_cut_and_the_model_leave_out_what_is_something_else` `topic_matcher.rs::the_cut_does_not_depend_on_the_size_of_the_scores` | `RagPipeline` applies it when it is on, which is only in `Full`: measured, it does not improve the search |
 
 ### Nothing this library ships answers with its own hybrid search
 

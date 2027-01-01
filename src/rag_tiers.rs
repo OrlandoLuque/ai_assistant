@@ -196,7 +196,8 @@ pub struct RagFeatures {
     pub emotion_aware: bool,
 
     // === Relevance Hardening (V66+) ===
-    /// Lightweight topic matching — Jaccard keyword overlap penalizes
+    // Off in every tier but Full. Their numbers are in `RagPipelineConfig::topics`.
+    /// Lightweight topic matching — by the words of the query it has, penalizes
     /// keyword-relevant but topic-irrelevant chunks.
     /// Cost: None (pure Rust) | Requires: None
     pub topic_matching: bool,
@@ -206,13 +207,15 @@ pub struct RagFeatures {
     /// Cost: None (pure math) | Requires: None
     pub autocut: bool,
 
-    /// LLM-assisted topic classification — classifies ambiguous chunks
-    /// as ON_TOPIC/PARTIAL/OFF_TOPIC. Only processes Jaccard "Partial" chunks.
+    /// LLM-assisted topic classification — the model says of each chunk whether
+    /// it is ON_TOPIC/PARTIAL/OFF_TOPIC, instead of the words in common.
     /// Cost: 1 LLM call per batch of ~10 chunks | Requires: LLM provider
     pub topic_matching_llm: bool,
 
     /// Self-Query filter extraction — LLM extracts section/date/keyword
-    /// filters from the query before searching.
+    /// filters from the query before searching. The words are one more search.
+    /// Section and date leave out what is found, and only chunks that say theirs
+    /// (`section`, and `date` in the metadata).
     /// Cost: 1 LLM call | Requires: LLM provider
     pub self_query_filter: bool,
 
@@ -737,8 +740,6 @@ impl RagTier {
                 discourse_chunking: true,
                 fusion_rrf: true,
                 deduplication: true,
-                topic_matching: true,
-                autocut: true,
                 ..Default::default()
             },
 
@@ -757,8 +758,6 @@ impl RagTier {
                 memory_augmented: true,
                 context_budget_allocation: true,
                 fresh_context: true,
-                topic_matching: true,
-                autocut: true,
                 context_scoring_mode: Some(crate::context_budget::ScoringMode::Heuristic),
                 mandatory_attribution: true,
                 auto_temperature: true,
@@ -787,10 +786,6 @@ impl RagTier {
                 context_budget_allocation: true,
                 fresh_context: true,
                 emotion_aware: true,
-                topic_matching: true,
-                autocut: true,
-                topic_matching_llm: true,
-                self_query_filter: true,
                 context_scoring_mode: Some(crate::context_budget::ScoringMode::Hybrid {
                     confidence_threshold: 0.6,
                 }),
@@ -826,11 +821,6 @@ impl RagTier {
                 context_budget_allocation: true,
                 fresh_context: true,
                 emotion_aware: true,
-                topic_matching: true,
-                autocut: true,
-                topic_matching_llm: true,
-                self_query_filter: true,
-                chunk_granular_scoring: true,
                 context_scoring_mode: Some(crate::context_budget::ScoringMode::Hybrid {
                     confidence_threshold: 0.6,
                 }),
@@ -873,11 +863,6 @@ impl RagTier {
                 context_budget_allocation: true,
                 fresh_context: true,
                 emotion_aware: true,
-                topic_matching: true,
-                autocut: true,
-                topic_matching_llm: true,
-                self_query_filter: true,
-                chunk_granular_scoring: true,
                 context_scoring_mode: Some(crate::context_budget::ScoringMode::Hybrid {
                     confidence_threshold: 0.6,
                 }),
@@ -1514,6 +1499,14 @@ impl RagTierConfig {
         }
         if f.memory_augmented {
             max += 1; // 0-1 LLM calls
+        }
+        if f.self_query_filter {
+            min += 1;
+            max += 1;
+        }
+        if f.topic_matching_llm || f.chunk_granular_scoring {
+            min += 1;
+            max += 3; // Between the two: TopicMatchConfig::max_llm_calls_per_query
         }
 
         // Anti-hallucination features (V81-V83)
@@ -3324,11 +3317,9 @@ mod flags_that_govern_nothing {
     const INERT: &[&str] = &[
         "adaptive_strategy",
         "auto_temperature",
-        "autocut",
         "calibrated_abstention",
         "cascade_reranking",
         "chain_of_verification",
-        "chunk_granular_scoring",
         "context_budget_allocation",
         "context_scoring_mode",
         "deduplication",
@@ -3345,10 +3336,7 @@ mod flags_that_govern_nothing {
         "memory_augmented",
         "multi_layer_graph",
         "multimodal",
-        "self_query_filter",
         "semantic_dedup_fusion",
-        "topic_matching",
-        "topic_matching_llm",
         "web_search_augmentation",
     ];
 
@@ -3433,8 +3421,8 @@ mod flags_that_govern_nothing {
             "the flag used as the known-wired example is gone; pick another"
         );
         assert!(
-            !pipeline.contains("features.autocut"),
-            "autocut is wired now -- good, but this test's premise needs updating"
+            !pipeline.contains("features.multimodal"),
+            "multimodal is wired now -- good, but this test's premise needs updating"
         );
     }
 

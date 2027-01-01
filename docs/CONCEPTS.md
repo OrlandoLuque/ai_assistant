@@ -4397,7 +4397,21 @@ What arrives from a sensor or a web page is text of a stranger. An event never r
 
 A document can share the words of a question and be about something else. `topic_matcher` compares topics by the words they have in common, and finds where the scores drop to cut there; it also writes the prompts to ask a model, and reads its answers.
 
-**In this crate**: your program calls these functions, and `TopicMatcher::rank` puts them together as its configuration says. No RAG pipeline uses it, and the options with the same names in `RagFeatures` do nothing yet.
+**In this crate**: `RagPipeline` does it after ordering what it finds, with the options `topic_matching`, `topic_matching_llm`, `autocut` and `chunk_granular_scoring` of `RagFeatures`; `self_query_filter` asks the model in which section and dates to look. They are off in every tier but `Full`, and their numbers are in `RagPipelineConfig::topics`. Your program can also call `TopicMatcher::rank` by itself.
+
+**Measure before turning them on.** With the 293 sections of this document and 48 questions of our own, none of them was clearly better than searching by words alone, which gives a recall@10 of 0.66 and an nDCG@10 of 0.58:
+
+| Option | Model | recall@10 | nDCG@10 |
+|---|---|---|---|
+| `topic_matching` | none | 0.67 | 0.57 |
+| `autocut` | none | 0.64 | 0.57 |
+| `topic_matching` and `autocut` | none | 0.61 | 0.54 |
+| `topic_matching_llm` | llama3.1:8b | 0.63 | 0.56 |
+| `topic_matching_llm` | qwen2.5:14b | 0.65 | 0.60 |
+| `chunk_granular_scoring` | qwen2.5:14b | 0.66 | 0.59 |
+| `self_query_filter` | qwen2.5:14b | 0.70 | 0.56 |
+
+With so few questions, a difference of 0.03 says nothing. To measure with your documents: `ai_cli retrieval run <dir> --features topic_matching,autocut`.
 
 ## 236. Audio Effect Chain & Speaker Verification
 

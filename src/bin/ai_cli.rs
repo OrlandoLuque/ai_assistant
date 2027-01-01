@@ -4659,6 +4659,10 @@ fn print_retrieval_usage() {
     println!("                       always dropped from the averages -- it is 10x the time.");
     println!("  --k <n>              cut-off for the @k metrics (default: 10)  [run, score]");
     println!("  --mode lexical|hybrid  which search path to measure (default: lexical)  [run]");
+    println!("  --features <a,b>     measure the RAG pipeline with these features of it  [run]");
+    println!("                       (topic_matching, autocut, reranking...; 'none' is the");
+    println!("                       pipeline by itself, to compare with)");
+    println!("  --model <name>       the Ollama model for the features that ask one      [run]");
     println!("  --aggregation max-passage|sum-reciprocal-rank                            [run]");
     println!("                       how PASSAGES collapse into DOCUMENTS. Changes the scores:");
     println!("                       we retrieve passages and the benchmark judges documents,");
@@ -4879,6 +4883,27 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// The features with these names, separated by commas, and the search by words.
+fn rag_features_named(names: &str) -> Result<ai_assistant::RagFeatures, String> {
+    let mut none = ai_assistant::RagFeatures::none();
+    none.fts_search = true;
+    let mut all = serde_json::to_value(&none).map_err(|e| e.to_string())?;
+    for name in names.split(',').map(str::trim) {
+        if name.is_empty() || name == "none" {
+            continue;
+        }
+        match all.get_mut(name) {
+            Some(flag) if flag.is_boolean() => *flag = true.into(),
+            _ => {
+                return Err(format!(
+                    "there is no feature called '{name}' in RagFeatures"
+                ))
+            }
+        }
+    }
+    serde_json::from_value(all).map_err(|e| e.to_string())
+}
+
 /// Index a judged corpus with the crate's own retriever, run every query, score it.
 ///
 /// The whole loop in one command, which is the point: `corpus` says whether the
@@ -4891,7 +4916,7 @@ fn mib(bytes: u64) -> f64 {
 /// never compile, which is the same "handles a case it cannot reach" shape the
 /// stub-auditor exists to find -- and I wrote one before checking.
 fn cmd_retrieval_run(args: &[String]) -> ExitCode {
-    use ai_assistant::retrieval_eval::sqlite::{SearchPath, SqliteRetriever};
+    use ai_assistant::retrieval_eval::sqlite::{PipelineRetriever, SearchPath, SqliteRetriever};
     use ai_assistant::retrieval_eval::Aggregation;
     use ai_assistant::retrieval_eval::{load_beir_dir_split, run_corpus, Split};
 
@@ -4899,6 +4924,8 @@ fn cmd_retrieval_run(args: &[String]) -> ExitCode {
     let mut split: Option<Split> = None;
     let mut mode = SearchPath::Lexical;
     let mut aggregation = Aggregation::MaxPassage;
+    let mut features = None;
+    let mut model: Option<&String> = None;
     let mut k = 10usize;
     let mut out: Option<&String> = None;
     let mut db: Option<&String> = None;
@@ -4928,6 +4955,30 @@ fn cmd_retrieval_run(args: &[String]) -> ExitCode {
                 }
                 _ => {
                     eprintln!("Error: --k requires a positive number");
+                    return ExitCode::from(1);
+                }
+            },
+            "--features" => match args.get(i + 1).map(|names| rag_features_named(names)) {
+                Some(Ok(named)) => {
+                    features = Some(named);
+                    i += 1;
+                }
+                Some(Err(e)) => {
+                    eprintln!("Error: {e}");
+                    return ExitCode::from(1);
+                }
+                None => {
+                    eprintln!("Error: --features requires names, or 'none'");
+                    return ExitCode::from(1);
+                }
+            },
+            "--model" => match args.get(i + 1) {
+                Some(name) => {
+                    model = Some(name);
+                    i += 1;
+                }
+                None => {
+                    eprintln!("Error: --model requires a name");
                     return ExitCode::from(1);
                 }
             },
@@ -5036,7 +5087,31 @@ fn cmd_retrieval_run(args: &[String]) -> ExitCode {
         }
     };
 
-    let run = match run_corpus(&corpus, &retriever, k) {
+    let documents = retriever.indexed_docs();
+    let retriever: Box<dyn ai_assistant::retrieval_eval::Retriever> = match features {
+        None => Box::new(retriever),
+        Some(features) => {
+            let tier = ai_assistant::RagTierConfig::with_features(features.clone());
+            let asks = tier.estimate_extra_calls().0 > 0;
+            if asks && model.is_none() {
+                eprintln!("Error: one of those features asks a model: say which with --model");
+                return ExitCode::from(1);
+            }
+            let mut config = AiConfig::default();
+            config.selected_model = model.cloned().unwrap_or_else(|| "none".to_string());
+            config.temperature = 0.0;
+            let llm = ai_assistant::self_enhancer::SelfChatEnhancer::new(config);
+            let topics = Default::default();
+            Box::new(PipelineRetriever::new(
+                retriever,
+                features,
+                topics,
+                Box::new(llm),
+                k,
+            ))
+        }
+    };
+    let run = match run_corpus(&corpus, retriever.as_ref(), k) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("Error: {}", e);
@@ -5063,7 +5138,7 @@ fn cmd_retrieval_run(args: &[String]) -> ExitCode {
         let payload = serde_json::json!({
             "corpus": corpus.name,
             "retriever": run.retriever,
-            "documents": retriever.indexed_docs(),
+            "documents": documents,
             "unknown_ids": run.unknown_ids,
             "empty_results": run.empty_results,
             "report": report,
@@ -5079,7 +5154,7 @@ fn cmd_retrieval_run(args: &[String]) -> ExitCode {
     }
 
     println!("Corpus '{}' — {}", corpus.name, run.retriever);
-    println!("  documents indexed {}", retriever.indexed_docs());
+    println!("  documents indexed {documents}");
     println!("  queries run       {}", run.file.queries.len());
     if run.empty_results > 0 {
         // Printed before the scores and only when true: "the retriever returned

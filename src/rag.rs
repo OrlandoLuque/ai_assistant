@@ -1413,6 +1413,37 @@ impl RagDb {
         Ok(results)
     }
 
+    /// The sections of everything that is indexed, by name.
+    pub fn get_knowledge_sections(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT section FROM knowledge_chunks WHERE section <> '' ORDER BY section",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The chunk with this id, if there is one.
+    pub fn get_knowledge_chunk(&self, id: i64) -> Result<Option<KnowledgeChunk>> {
+        let found = self.conn.query_row(
+            "SELECT id, source, section, content, token_count FROM knowledge_chunks WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(KnowledgeChunk {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    section: row.get(2)?,
+                    content: row.get(3)?,
+                    token_count: row.get::<_, i64>(4)? as usize,
+                })
+            },
+        );
+        match found {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     // === Session Notes Operations (per user) ===
 
     /// Get notes for a specific session for a user

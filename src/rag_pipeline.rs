@@ -107,6 +107,10 @@ use crate::rag_debug::{
 };
 use crate::rag_tiers::{RagFeatures, RagRequirement, RagStats, RagTier, RagTierConfig};
 use crate::rerank_service::{HttpReranker, RerankEndpoint, RerankService};
+use crate::topic_matcher::{
+    build_self_query_prompt, parse_self_query_response, SelfQueryFilter, TopicChunk,
+    TopicMatchConfig, TopicMatcher,
+};
 
 // ============================================================================
 // Pipeline Result Types
@@ -373,6 +377,12 @@ pub trait RetrievalCallback: Send + Sync {
     /// Get chunk by ID
     fn get_chunk(&self, chunk_id: &str) -> Result<Option<RetrievedChunk>, String>;
 
+    /// The sections there are, for a question that says in which one to look
+    /// (`self_query_filter`). Without them the filter goes by date and words only.
+    fn sections(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Get parent document for a chunk
     ///
     /// The `score` of what you return is **ignored**: the pipeline assigns the
@@ -477,6 +487,11 @@ pub struct RagPipelineConfig {
 
     /// Graph: max traversal depth
     pub graph_max_depth: usize,
+
+    /// The numbers of `topic_matching`, `autocut`, `topic_matching_llm` and
+    /// `chunk_granular_scoring`. Which of them are done is in the features, not here.
+    #[serde(default)]
+    pub topics: TopicMatchConfig,
 }
 
 with_setters!(RagPipelineConfig {
@@ -494,6 +509,7 @@ with_setters!(RagPipelineConfig {
     with_sentence_window_size -> sentence_window_size: usize,
     with_agentic_max_iterations -> agentic_max_iterations: usize,
     with_graph_max_depth -> graph_max_depth: usize,
+    with_topics -> topics: TopicMatchConfig,
 });
 
 impl Default for RagPipelineConfig {
@@ -513,6 +529,7 @@ impl Default for RagPipelineConfig {
             sentence_window_size: 2,
             agentic_max_iterations: 5,
             graph_max_depth: 2,
+            topics: TopicMatchConfig::default(),
         }
     }
 }
@@ -544,6 +561,43 @@ pub struct RagPipeline {
     raptor: Option<Arc<crate::rag_methods::RaptorTree>>,
     reranker: Option<Arc<dyn RerankService>>,
     embedded: Mutex<HashMap<(String, String), Vec<f32>>>,
+}
+
+/// The model of a query, for the topics. It keeps why it failed.
+struct TopicModel<'a> {
+    inner: &'a dyn LlmCallback,
+    failed: Mutex<Option<String>>,
+}
+
+impl crate::llm_enhance::LlmEnhancer for TopicModel<'_> {
+    fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        self.inner.generate(prompt, max_tokens).inspect_err(|e| {
+            *self.failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+        })
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+}
+
+/// The chunks that the filter lets in. A filter that leaves nothing was wrong:
+/// then they are all there.
+fn filtered(
+    chunks: Vec<RetrievedChunk>,
+    filter: &SelfQueryFilter,
+    debug: &RagQuerySession<'_>,
+) -> Vec<RetrievedChunk> {
+    let in_it = |c: &&RetrievedChunk| {
+        let date = c.metadata.get("date").map(String::as_str);
+        filter.lets_in(c.section.as_deref(), &c.source, date)
+    };
+    let kept: Vec<_> = chunks.iter().filter(in_it).cloned().collect();
+    if kept.is_empty() && !chunks.is_empty() {
+        debug.log_warning("self_query_filter", "it left nothing, so it is not applied");
+        return chunks;
+    }
+    kept
 }
 
 /// How many vectors a pipeline remembers.
@@ -889,7 +943,15 @@ impl RagPipeline {
 
         // Stage 1: Query Processing
         let query_start = Instant::now();
-        let processed_queries = self.process_queries(
+        let filter = self.filter_of(
+            query,
+            &features,
+            llm,
+            retrieval,
+            &mut llm_calls_remaining,
+            &debug_session,
+        )?;
+        let mut processed_queries = self.process_queries(
             query,
             &features,
             llm,
@@ -897,6 +959,10 @@ impl RagPipeline {
             &mut llm_calls_remaining,
             &debug_session,
         )?;
+        let words = filter.extracted_keywords.join(" ");
+        if !words.trim().is_empty() && !processed_queries.contains(&words) {
+            processed_queries.push(words);
+        }
         stats.query_processing_ms = query_start.elapsed().as_millis() as u64;
         in_time()?;
 
@@ -911,6 +977,7 @@ impl RagPipeline {
             deadline,
             &debug_session,
         )?;
+        chunks = filtered(chunks, &filter, &debug_session);
         stats.retrieval_ms = retrieval_start.elapsed().as_millis() as u64;
         in_time()?;
         stats.chunks_retrieved = chunks.len();
@@ -1012,6 +1079,121 @@ impl RagPipeline {
     // ========================================================================
     // Stage 1: Query Processing
     // ========================================================================
+
+    /// What the question says about where to look, if it is asked for.
+    fn filter_of(
+        &self,
+        query: &str,
+        features: &RagFeatures,
+        llm: &dyn LlmCallback,
+        retrieval: &dyn RetrievalCallback,
+        llm_calls: &mut usize,
+        debug: &RagQuerySession<'_>,
+    ) -> Result<SelfQueryFilter, RagPipelineError> {
+        if !features.self_query_filter || *llm_calls == 0 {
+            return Ok(SelfQueryFilter::default());
+        }
+        let start = Instant::now();
+        let sections = retrieval.sections();
+        *llm_calls -= 1;
+        match llm.generate(&build_self_query_prompt(query, &sections), 200) {
+            Ok(answer) => {
+                let filter = parse_self_query_response(&answer);
+                debug.log_step(RagDebugStep::Custom {
+                    name: "self_query_filter".to_string(),
+                    data: serde_json::to_value(&filter)
+                        .map(|f| HashMap::from([("filter".to_string(), f)]))
+                        .unwrap_or_default(),
+                    duration_ms: Some(start.elapsed().as_millis() as u64),
+                });
+                Ok(filter)
+            }
+            Err(e) if self.config.continue_on_error => {
+                debug.log_warning("self_query_filter", &e);
+                Ok(SelfQueryFilter::default())
+            }
+            Err(e) => Err(RagPipelineError::QueryProcessingError(e)),
+        }
+    }
+
+    /// Leave out what is not about what is asked, in the ways that are on.
+    fn by_topic(
+        &self,
+        chunks: Vec<RetrievedChunk>,
+        query: &str,
+        features: &RagFeatures,
+        llm: &dyn LlmCallback,
+        llm_calls: &mut usize,
+        debug: &RagQuerySession<'_>,
+    ) -> Result<Vec<RetrievedChunk>, RagPipelineError> {
+        let numbers = self.config.topics.clone();
+        let calls = numbers.max_llm_calls_per_query.min(*llm_calls);
+        let config = numbers
+            .with_enabled(features.topic_matching)
+            .with_llm_enabled(features.topic_matching_llm)
+            .with_autocut_enabled(features.autocut)
+            .with_granular_scoring_enabled(features.chunk_granular_scoring)
+            .with_max_llm_calls_per_query(calls);
+        let any = config.enabled
+            || config.llm_enabled
+            || config.autocut_enabled
+            || config.granular_scoring_enabled;
+        if !any || chunks.is_empty() {
+            return Ok(chunks);
+        }
+        let start = Instant::now();
+        let found = chunks.iter().enumerate();
+        let found = found
+            .map(|(i, c)| TopicChunk::new(i.to_string(), c.content.as_str(), c.score))
+            .collect();
+        let model = TopicModel {
+            inner: llm,
+            failed: Mutex::new(None),
+        };
+        let ranking = TopicMatcher::new(config).rank(query, found, Some(&model));
+        *llm_calls = llm_calls.saturating_sub(ranking.llm_calls);
+        let failed = model.failed.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = failed.filter(|_| !self.config.continue_on_error) {
+            return Err(RagPipelineError::PostProcessingError(e));
+        }
+        for note in &ranking.notes {
+            debug.log_warning("topics", note);
+        }
+        let mut score_changes = Vec::new();
+        let mut kept = Vec::new();
+        for (rank, topic) in ranking.chunks.into_iter().enumerate() {
+            let Some((before, chunk)) = topic
+                .id
+                .parse()
+                .ok()
+                .and_then(|i: usize| Some((i, chunks.get(i)?)))
+            else {
+                continue;
+            };
+            score_changes.push(ScoreChange {
+                chunk_id: chunk.chunk_id.clone(),
+                before: chunk.score,
+                after: topic.score,
+                rank_before: before,
+                rank_after: rank,
+            });
+            let mut chunk = chunk.clone();
+            chunk.score = topic.score;
+            if chunk.content != topic.content {
+                chunk.token_count = estimate_tokens(&topic.content);
+                chunk.content = topic.content;
+            }
+            kept.push(chunk);
+        }
+        debug.log_step(RagDebugStep::Reranking {
+            input_count: chunks.len(),
+            output_count: kept.len(),
+            method: "topics".to_string(),
+            score_changes,
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
+        Ok(kept)
+    }
 
     fn process_queries(
         &self,
@@ -1658,6 +1840,8 @@ impl RagPipeline {
                 Err(e) => return Err(RagPipelineError::PostProcessingError(e)),
             }
         }
+
+        processed = self.by_topic(processed, query, features, llm, llm_calls, debug)?;
 
         // Contextual compression
         if features.contextual_compression && *llm_calls > 0 {
@@ -2489,6 +2673,255 @@ impl RetrievalCallback for VectorDbRetrieval<'_> {
         // A direct fetch is not a similarity result, so there is no score to
         // report; 1.0 would claim a perfect match that was never measured.
         Ok(stored.map(|s| self.to_chunk(&s.id, 0.0, &s.metadata)))
+    }
+}
+
+/// The documents of a [`RagDb`](crate::rag::RagDb), for a pipeline.
+///
+/// It searches by words. For vectors, hand it to
+/// [`VectorDbRetrieval::with_keyword_search`].
+pub struct RagDbRetrieval {
+    db: Mutex<crate::rag::RagDb>,
+}
+
+impl RagDbRetrieval {
+    /// Search in `db`.
+    pub fn new(db: crate::rag::RagDb) -> Self {
+        Self { db: Mutex::new(db) }
+    }
+
+    fn db(&self) -> std::sync::MutexGuard<'_, crate::rag::RagDb> {
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn chunk_of_db(chunk: crate::rag::KnowledgeChunk, score: f32) -> RetrievedChunk {
+    RetrievedChunk {
+        chunk_id: chunk.id.to_string(),
+        content: chunk.content,
+        source: chunk.source,
+        section: Some(chunk.section).filter(|s| !s.is_empty()),
+        score,
+        keyword_score: Some(score),
+        semantic_score: None,
+        token_count: chunk.token_count,
+        position: None,
+        metadata: HashMap::new(),
+    }
+}
+
+impl RetrievalCallback for RagDbRetrieval {
+    fn keyword_search(&self, query: &str, limit: usize) -> Result<Vec<RetrievedChunk>, String> {
+        // This one and not `search_knowledge`: it gives the scores.
+        let found = self
+            .db()
+            .search_knowledge_hybrid(query, usize::MAX, limit)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(found
+            .into_iter()
+            .map(|r| chunk_of_db(r.chunk, r.combined_score))
+            .collect())
+    }
+
+    fn semantic_search(&self, _: &[f32], _: usize) -> Result<Vec<RetrievedChunk>, String> {
+        Err("this database has no vectors: see VectorDbRetrieval".to_string())
+    }
+
+    fn get_chunk(&self, chunk_id: &str) -> Result<Option<RetrievedChunk>, String> {
+        let Ok(id) = chunk_id.parse() else {
+            return Ok(None);
+        };
+        let found = self.db().get_knowledge_chunk(id);
+        let found = found.map_err(|e| format!("{e:#}"))?;
+        Ok(found.map(|chunk| chunk_of_db(chunk, 0.0)))
+    }
+
+    fn sections(&self) -> Vec<String> {
+        self.db().get_knowledge_sections().unwrap_or_else(|e| {
+            log::warn!("the sections could not be read: {e:#}");
+            Vec::new()
+        })
+    }
+}
+
+impl LlmCallback for crate::self_enhancer::SelfChatEnhancer {
+    fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        crate::llm_enhance::LlmEnhancer::generate(self, prompt, max_tokens)
+    }
+
+    fn model_name(&self) -> &str {
+        crate::llm_enhance::LlmEnhancer::model_name(self)
+    }
+}
+
+#[cfg(test)]
+mod topics {
+    use super::*;
+    use crate::rag::RagDb;
+
+    const MOUNTAIN: &str = "Hiking routes through the alps with refuge and water. \
+                            The hiking routes of the alps start in spring.";
+    const MORDOR: &str = "The routes of Mordor are guarded. Frodo walked among orcs, towers, \
+                          volcanoes, swamps and armies for weeks before the ring was destroyed.";
+
+    /// Says what it is told to each kind of question.
+    struct Says(Result<&'static str, &'static str>, Mutex<Vec<String>>);
+    impl LlmCallback for Says {
+        fn generate(&self, prompt: &str, _: usize) -> Result<String, String> {
+            self.1.lock().unwrap().push(prompt.to_string());
+            self.0.map(String::from).map_err(String::from)
+        }
+        fn model_name(&self) -> &str {
+            "says"
+        }
+    }
+
+    fn search(
+        on: impl Fn(&mut RagFeatures),
+        says: Result<&'static str, &'static str>,
+        change: impl Fn(RagPipelineConfig) -> RagPipelineConfig,
+    ) -> (Result<RagPipelineResult, RagPipelineError>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RagDb::open(&dir.path().join("k.db")).unwrap();
+        db.index_document("mountain", &format!("# Mountain\n\n{MOUNTAIN}"))
+            .unwrap();
+        db.index_document("book", &format!("# Book\n\n{MORDOR}"))
+            .unwrap();
+        db.index_document("soup", "# Soup\n\nBoil the onions slowly.")
+            .unwrap();
+        let mut features = RagFeatures::none();
+        features.fts_search = true;
+        on(&mut features);
+        let mut rag = RagTierConfig::with_features(features);
+        rag.min_relevance_score = 0.0;
+        let config = change(RagPipelineConfig::from_rag_config(rag));
+        let llm = Says(says, Mutex::default());
+        let found = RagPipeline::with_config(config).process(
+            "hiking routes alps",
+            &llm,
+            None,
+            &RagDbRetrieval::new(db),
+            None,
+        );
+        let asked = llm.1.lock().unwrap().len();
+        (found, asked)
+    }
+
+    fn sources(found: Result<RagPipelineResult, RagPipelineError>) -> Vec<String> {
+        let found = found.unwrap();
+        found.chunks.into_iter().map(|c| c.source).collect()
+    }
+
+    #[test]
+    fn with_the_topics_off_everything_found_is_there() {
+        let (found, asked) = search(|_| {}, Err("nobody asks"), |c| c);
+        let mut found = sources(found);
+        found.sort();
+        assert_eq!((found, asked), (vec!["book".into(), "mountain".into()], 0));
+        use RagTier::*;
+        let tiers = [
+            Disabled, Fast, Semantic, Enhanced, Thorough, Agentic, Graph, Full,
+        ];
+        for tier in tiers {
+            let f = tier.to_features();
+            let on = f.topic_matching || f.topic_matching_llm || f.autocut;
+            let on = on || f.chunk_granular_scoring || f.self_query_filter;
+            assert_eq!(on, tier == Full, "{tier:?}");
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_the_configuration_are_the_ones_used() {
+        let scores = |penalty: f32| {
+            let (found, _) = search(
+                |f| f.topic_matching = true,
+                Err("nobody asks"),
+                |c| {
+                    let topics = TopicMatchConfig::default();
+                    c.with_topics(topics.with_partial_match_factor(penalty))
+                },
+            );
+            let found = found.unwrap().chunks;
+            let of = |s: &str| found.iter().find(|c| c.source == s).unwrap().score;
+            (of("mountain"), of("book"))
+        };
+        let ((mountain, book), (same, lower)) = (scores(1.0), scores(0.1));
+        assert_eq!(mountain, same);
+        assert!((lower - book * 0.1).abs() < 1e-6, "{lower} {book}");
+    }
+
+    #[test]
+    fn the_cut_and_the_model_leave_out_what_is_something_else() {
+        let only = vec!["mountain".to_string()];
+        let (found, asked) = search(
+            |f| {
+                f.topic_matching = true;
+                f.autocut = true;
+            },
+            Err("nobody asks"),
+            |c| {
+                let topics = TopicMatchConfig::default();
+                c.with_topics(topics.with_partial_match_factor(0.1))
+            },
+        );
+        assert_eq!((sources(found), asked), (only.clone(), 0));
+        let (found, asked) = search(
+            |f| {
+                f.topic_matching_llm = true;
+                f.autocut = true;
+            },
+            Ok(r#"["ON_TOPIC", "OFF_TOPIC"]"#),
+            |c| c,
+        );
+        let calls = found.as_ref().unwrap().stats.llm_calls;
+        assert_eq!((sources(found), asked, calls), (only, 1, 1));
+    }
+
+    #[test]
+    fn a_model_that_fails_is_an_error_only_if_errors_end_the_search() {
+        let on = |f: &mut RagFeatures| f.topic_matching_llm = true;
+        let (found, _) = search(on, Err("it is down"), |c| c);
+        assert_eq!(sources(found).len(), 2);
+        let (found, _) = search(on, Err("it is down"), |c| c.with_continue_on_error(false));
+        assert!(found.is_err_and(|e| e.to_string().contains("it is down")));
+    }
+
+    #[test]
+    fn a_question_that_says_the_section_looks_there() {
+        let on = |f: &mut RagFeatures| f.self_query_filter = true;
+        let (found, asked) = search(on, Ok(r#"{"sections": ["Book"], "keywords": []}"#), |c| c);
+        assert_eq!((sources(found), asked), (vec!["book".to_string()], 1));
+        // One that does not exist, or where there is nothing of this, is not a filter.
+        for says in [r#"{"sections": ["Cars"]}"#, r#"{"sections": ["Soup"]}"#] {
+            let (found, _) = search(on, Ok(says), |c| c);
+            assert_eq!(sources(found).len(), 2, "{says}");
+        }
+        // And the words are one more search.
+        let (found, _) = search(
+            on,
+            Ok(r#"{"sections": null, "keywords": ["volcanoes"]}"#),
+            |c| c,
+        );
+        assert!(found
+            .unwrap()
+            .queries_used
+            .contains(&"volcanoes".to_string()));
+    }
+
+    #[test]
+    fn of_a_chunk_only_the_sentences_that_answer_are_left() {
+        let (found, _) = search(
+            |f| f.chunk_granular_scoring = true,
+            Ok(r#"["RELEVANT", "IRRELEVANT"]"#),
+            |c| c,
+        );
+        let found = found.unwrap().chunks;
+        let mountain = found.iter().find(|c| c.source == "mountain").unwrap();
+        assert!(
+            !mountain.content.contains("start in spring"),
+            "{mountain:?}"
+        );
+        assert_eq!(mountain.token_count, estimate_tokens(&mountain.content));
     }
 }
 

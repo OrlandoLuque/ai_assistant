@@ -1994,8 +1994,8 @@ pub use rag_debug::{
 #[cfg(feature = "rag")]
 pub use rag_pipeline::{
     EmbeddingCallback, GraphCallback, GraphRelation, LlmCallback, PipelineChunkPosition,
-    RagPipeline, RagPipelineConfig, RagPipelineError, RagPipelineResult, RagPipelineStats,
-    RetrievalCallback, RetrievedChunk, VectorDbRetrieval,
+    RagDbRetrieval, RagPipeline, RagPipelineConfig, RagPipelineError, RagPipelineResult,
+    RagPipelineStats, RetrievalCallback, RetrievedChunk, VectorDbRetrieval,
 };
 
 #[cfg(feature = "rag")]

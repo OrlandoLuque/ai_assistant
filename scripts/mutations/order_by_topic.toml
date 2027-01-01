@@ -22,3 +22,30 @@ before = '''if self.config.autocut_enabled {'''
 after = '''if false {'''
 occurrences = 1
 filter = "a_search_is_ordered"
+
+[[mutation]]
+id = "MT1"
+file = "src/topic_matcher.rs"
+invariant = "se mira en todo el texto y no en sus palabras mas repetidas"
+before = '''filter(|topic| text.contains(*topic))'''
+after = '''filter(|topic| chunk_topics.contains(topic))'''
+occurrences = 1
+filter = "topic_matcher"
+
+[[mutation]]
+id = "MT2"
+file = "src/rag_pipeline.rs"
+invariant = "un filtro que no deja nada no se aplica"
+before = '''if kept.is_empty() && !chunks.is_empty() {'''
+after = '''if false {'''
+occurrences = 1
+filter = "rag_pipeline"
+
+[[mutation]]
+id = "MT3"
+file = "src/rag_pipeline.rs"
+invariant = "cada opcion se enciende por la suya"
+before = '''.with_autocut_enabled(features.autocut)'''
+after = '''.with_autocut_enabled(true)'''
+occurrences = 1
+filter = "rag_pipeline"

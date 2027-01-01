@@ -1237,6 +1237,9 @@ pub mod sqlite {
 
     use super::{Aggregation, RetrievalCorpus, Retriever};
     use crate::rag::RagDb;
+    use crate::rag_pipeline::{LlmCallback, RagDbRetrieval, RagPipeline, RagPipelineConfig};
+    use crate::rag_tiers::{RagFeatures, RagTierConfig};
+    use crate::topic_matcher::TopicMatchConfig;
 
     /// Which of the crate's two search paths to measure.
     ///
@@ -1334,6 +1337,69 @@ pub mod sqlite {
         /// How many documents were indexed.
         pub fn indexed_docs(&self) -> usize {
             self.indexed_docs
+        }
+    }
+
+    /// The crate's [`RagPipeline`], driven over a judged corpus: what its features
+    /// do to the order of what is found.
+    pub struct PipelineRetriever {
+        pipeline: std::cell::RefCell<RagPipeline>,
+        retrieval: RagDbRetrieval,
+        llm: Box<dyn LlmCallback>,
+        aggregation: Aggregation,
+        named: String,
+    }
+
+    impl PipelineRetriever {
+        /// What `indexed` has, searched with these features. `k` is how many
+        /// documents will be asked for. `llm` answers for the features that ask a
+        /// model; the ones that ask and fail make the query fail.
+        pub fn new(
+            indexed: SqliteRetriever,
+            features: RagFeatures,
+            topics: TopicMatchConfig,
+            llm: Box<dyn LlmCallback>,
+            k: usize,
+        ) -> Self {
+            let chunks = k.saturating_mul(CHUNK_OVERFETCH).max(k);
+            let mut rag = RagTierConfig::with_features(features);
+            rag.max_chunks = chunks;
+            rag.max_knowledge_tokens = NO_TOKEN_BUDGET;
+            rag.min_relevance_score = 0.0;
+            let named = format!(
+                "pipeline [{}], model {}",
+                rag.effective_features().enabled_features().join(", "),
+                llm.model_name()
+            );
+            let config = RagPipelineConfig::from_rag_config(rag)
+                .with_rerank_top_k(chunks)
+                .with_timeout_ms(None)
+                .with_llm_timeout_ms(300_000)
+                .with_continue_on_error(false)
+                .with_topics(topics);
+            Self {
+                pipeline: RagPipeline::with_config(config).into(),
+                retrieval: RagDbRetrieval::new(indexed.db),
+                llm,
+                aggregation: indexed.aggregation,
+                named,
+            }
+        }
+    }
+
+    impl Retriever for PipelineRetriever {
+        fn retrieve(&self, query: &str, k: usize) -> Result<Vec<String>, String> {
+            let found = self
+                .pipeline
+                .borrow_mut()
+                .process(query, self.llm.as_ref(), None, &self.retrieval, None)
+                .map_err(|e| e.to_string())?;
+            let sources = found.chunks.into_iter().map(|c| c.source);
+            Ok(self.aggregation.apply(sources, k))
+        }
+
+        fn describe(&self) -> String {
+            format!("{} ({})", self.named, self.aggregation.as_str())
         }
     }
 
