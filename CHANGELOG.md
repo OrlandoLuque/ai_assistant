@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v699 (2027-01-01) - V815: nadie podia saber si un resultado A2A era del agente al que se pregunto (0.2.782)
+
+Un resultado de otro agente se tomaba como venia: cualquiera en medio podia cambiarlo. Ahora cada resultado va firmado (Ed25519) junto con la pregunta, y el cliente rechaza lo que no este firmado. La firma es obligatoria.
+
+### Que cambia
+
+- **Deja de funcionar con agentes ajenos que no firmen**, que hoy son todos los que no usan esta biblioteca: el protocolo no lo pide. El servidor si vale para cualquier cliente, que no mirara la firma.
+- `A2AServer::with_key(AgentKey::load_or_create(ruta)?)` conserva la clave. Sin ella hay una nueva en cada arranque. `public_key()` es la que se da a los demas, y va en la tarjeta.
+- `A2AClient::with_agent_key(clave)`, o `A2AClient::for_agent(&tarjeta)`. Si no se dice ninguna, vale la del primer resultado y despues tiene que ser la misma: el primero no lo respalda nadie.
+- Errores nuevos: `NotSigned`, `WrongSignature` y `AnotherAgent`.
+- Los avisos (`push`) tambien van firmados: `PushNotification::check(clave)`.
+- **Equivalencia**: `JsonRpcResponse`, `AgentCard` y `PushNotification` tienen un campo mas; `JsonRpcResponse::success` y `::error` lo rellenan.
+
+### Lo que NO es
+
+La firma dice quien lo dio, no que sea verdad. Los errores no van firmados.
+
+**Verificacion:** 150 pruebas de A2A. Cuatro mutaciones, las cuatro vistas; dos sobrevivieron primero, por una prueba que faltaba. La bateria completa se paso con el ultimo del lote.
+
 ## [Unreleased] - v698 (2027-01-01) - V814: cinco opciones de RAG no hacian nada, y medidas no mejoran la busqueda (0.2.781)
 
 `topic_matching`, `topic_matching_llm`, `autocut`, `chunk_granular_scoring` y `self_query_filter` estaban encendidas en cinco niveles y ninguna busqueda las leia. Ahora funcionan, y estan apagadas en todos los niveles menos `Full`.

@@ -2692,13 +2692,15 @@ pub use speech::WhisperLocalProvider;
 
 #[cfg(feature = "a2a")]
 pub mod a2a_protocol;
+#[cfg(feature = "a2a")]
+mod a2a_signature;
 
 #[cfg(feature = "a2a")]
 pub use a2a_protocol::{
     A2AArtifact, A2AClient, A2AClientError, A2AMessage, A2APart, A2AServer, A2ATask, A2ATaskStatus,
-    AgentCard, AgentDirectory, AgentSkill, DataPart, FilePart, JsonRpcError, JsonRpcRequest,
-    JsonRpcResponse, MessageRole, PushNotification, PushNotificationConfig, TaskHandler,
-    TaskStatusUpdate, TextPart,
+    AgentCard, AgentDirectory, AgentKey, AgentSignature, AgentSkill, DataPart, FilePart,
+    JsonRpcError, JsonRpcRequest, JsonRpcResponse, MessageRole, PushNotification,
+    PushNotificationConfig, TaskHandler, TaskStatusUpdate, TextPart,
 };
 
 // =============================================================================

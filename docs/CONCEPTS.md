@@ -2512,7 +2512,7 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 **Agent discovery**: Agents can be discovered statically (configured URLs), through a registry (a directory of available agents). In this crate the directory lives in memory and your program fills it; a card can also be read from its address.
 
-**In this crate**: the server accepts tasks and answers with the result. It does not use `input_required` yet: each message is a new task.
+**In this crate**: the server accepts tasks and answers with the result. Every result is signed with the key of the agent, together with the question, and the client refuses what is not: so it does not work with agents that do not sign, which the protocol does not ask for. It does not use `input_required` yet: each message is a new task.
 
 **Feature flag**: `multi-agent`
 

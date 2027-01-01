@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.781"
+version = "0.2.782"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -383,7 +383,7 @@ stall-detection-llm = ["stall-detection"]
 # the flag is async: `a2a_protocol.rs` and the `a2a_demo` example do not name tokio,
 # and the client sends through the synchronous `HttpClient` port. The edge made
 # `--features a2a` on a reduced build pull in tokio for nothing.
-a2a = []
+a2a = ["dep:ed25519-dalek"]
 
 # Advanced memory: episodic, procedural, entity memory with consolidation
 advanced-memory = []

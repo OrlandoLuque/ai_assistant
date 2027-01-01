@@ -65,12 +65,10 @@ fn main() {
     println!("  Params: {:?}", request.params);
 
     // 5. JSON-RPC response
-    let response = JsonRpcResponse {
-        jsonrpc: "2.0".to_string(),
-        id: serde_json::json!(1),
-        result: Some(serde_json::json!({"task_id": task.id, "status": "completed"})),
-        error: None,
-    };
+    let response = JsonRpcResponse::success(
+        serde_json::json!(1),
+        serde_json::json!({"task_id": task.id, "status": "completed"}),
+    );
     println!("  Response result: {:?}", response.result);
 
     // 6. Agent directory

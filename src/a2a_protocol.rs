@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{A2AError, AiError};
 
+use crate::a2a_signature::answer_to;
+pub use crate::a2a_signature::{AgentKey, AgentSignature};
+
 // =============================================================================
 // Agent Card (discovery)
 // =============================================================================
@@ -45,6 +48,9 @@ pub struct AgentCard {
     pub skills: Vec<AgentSkill>,
     pub auth_schemes: Vec<String>,
     pub capabilities: HashMap<String, bool>,
+    /// The public key its results are signed with. [`A2AServer`] fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<String>,
 }
 
 /// A skill that an agent advertises in its card.
@@ -71,6 +77,7 @@ impl AgentCard {
             skills: Vec::new(),
             auth_schemes: Vec::new(),
             capabilities: HashMap::new(),
+            signing_key: None,
         }
     }
 
@@ -451,6 +458,9 @@ pub struct JsonRpcResponse {
     pub result: Option<serde_json::Value>,
     pub error: Option<JsonRpcError>,
     pub id: serde_json::Value,
+    /// Who signs the result. An error is not signed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<AgentSignature>,
 }
 
 /// JSON-RPC 2.0 error object.
@@ -508,6 +518,7 @@ impl JsonRpcResponse {
             result: Some(result),
             error: None,
             id,
+            signature: None,
         }
     }
 
@@ -518,6 +529,7 @@ impl JsonRpcResponse {
             result: None,
             error: Some(error),
             id,
+            signature: None,
         }
     }
 }
@@ -534,6 +546,48 @@ pub struct PushNotification {
     pub status: A2ATaskStatus,
     pub message: Option<A2AMessage>,
     pub timestamp: u64,
+    /// Who signs it. See [`check`](Self::check).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<AgentSignature>,
+}
+
+impl PushNotification {
+    /// What is signed: all of it but the signature.
+    fn said(&self) -> serde_json::Value {
+        let unsigned = Self {
+            signature: None,
+            ..self.clone()
+        };
+        serde_json::json!({ "push": unsigned })
+    }
+
+    /// Whether the agent of `agent_key` sent it. A callback takes requests from
+    /// anybody: look at nothing in here before this says so.
+    pub fn check(&self, agent_key: &str) -> Result<(), A2AClientError> {
+        check_signature(self.signature.as_ref(), Some(agent_key), &self.said())
+    }
+}
+
+/// Whether `said` is signed, and by `expected` if it is known who has to.
+fn check_signature(
+    signature: Option<&AgentSignature>,
+    expected: Option<&str>,
+    said: &serde_json::Value,
+) -> Result<(), A2AClientError> {
+    let signature = signature.ok_or(A2AClientError::NotSigned)?;
+    if let Some(expected) = expected {
+        if !expected.trim().eq_ignore_ascii_case(&signature.agent_key) {
+            return Err(A2AClientError::AnotherAgent {
+                expected: expected.trim().to_string(),
+                signed_by: signature.agent_key.chars().take(64).collect(),
+            });
+        }
+    }
+    if signature.is_of(said) {
+        Ok(())
+    } else {
+        Err(A2AClientError::WrongSignature)
+    }
 }
 
 /// Configuration for push notification delivery.
@@ -591,6 +645,7 @@ struct Runner {
     tasks: Arc<Mutex<HashMap<String, A2ATask>>>,
     push_configs: Arc<Mutex<HashMap<String, PushNotificationConfig>>>,
     push_client: Arc<dyn crate::http_client::HttpClient>,
+    key: AgentKey,
 }
 
 impl Runner {
@@ -664,14 +719,16 @@ impl Runner {
             return;
         }
         let update = task.history.last();
-        let news = PushNotification {
+        let mut news = PushNotification {
             task_id: task.id.clone(),
             status: task.status,
             message: update
                 .and_then(|u| u.message.clone())
                 .or_else(|| task.messages.last().cloned()),
             timestamp: update.map_or(0, |u| u.timestamp),
+            signature: None,
         };
+        news.signature = Some(self.key.sign(&news.said()));
         let client = Arc::clone(&self.push_client);
         let deliver = move || {
             let mut failure = String::new();
@@ -727,6 +784,10 @@ fn post_push(
 ///
 /// With `"blocking": false`, `tasks/send` returns the task as `working` and it
 /// goes on by itself: ask for it with `tasks/get`, or be told with `push`.
+///
+/// Every result and every notification is signed with the agent's key. It is a
+/// new one each time the program starts unless [`with_key`](Self::with_key)
+/// says which.
 pub struct A2AServer {
     card: AgentCard,
     pub tasks: Arc<Mutex<HashMap<String, A2ATask>>>,
@@ -788,6 +849,7 @@ impl A2AServer {
                 tasks: Arc::clone(&tasks),
                 push_configs: Arc::default(),
                 push_client: Arc::new(crate::http_client::UreqClient),
+                key: AgentKey::random(),
             },
             tasks,
             running: Arc::default(),
@@ -796,6 +858,19 @@ impl A2AServer {
             owners: Mutex::default(),
             accepts_push: AtomicBool::new(false),
         }
+    }
+
+    /// Sign with this key. A client that knows the agent by another one refuses
+    /// its results, so an agent that others know needs one that stays:
+    /// [`AgentKey::load_or_create`].
+    pub fn with_key(mut self, key: AgentKey) -> Self {
+        self.runner.key = key;
+        self
+    }
+
+    /// The public key others check its results with.
+    pub fn public_key(&self) -> String {
+        self.runner.key.public()
     }
 
     /// Deliver push notifications through another client.
@@ -870,6 +945,7 @@ impl A2AServer {
     /// whether or not whoever wrote the card said so.
     pub fn published_card(&self) -> AgentCard {
         let mut card = self.card.clone();
+        card.signing_key = Some(self.public_key());
         let bearer = card.auth_schemes.iter().any(|s| s == "bearer");
         if !bearer && !lock(&self.tokens).is_empty() {
             card.auth_schemes.push("bearer".to_string());
@@ -953,7 +1029,15 @@ impl A2AServer {
     pub fn handle_request_from(&self, json_str: &str, token: Option<&str>) -> String {
         let response = match serde_json::from_str::<JsonRpcRequest>(json_str) {
             Ok(request) => match request.validate() {
-                Ok(()) => self.dispatch(&request, token),
+                Ok(()) => {
+                    let mut response = self.dispatch(&request, token);
+                    response.signature = response.result.as_ref().map(|result| {
+                        let params = request.params.clone().unwrap_or_default();
+                        let said = answer_to(&request.method, &request.id, &params, result);
+                        self.runner.key.sign(&said)
+                    });
+                    response
+                }
                 Err(error) => JsonRpcResponse::error(request.id.clone(), error),
             },
             Err(_) => JsonRpcResponse::error(
@@ -1057,10 +1141,6 @@ impl A2AServer {
         Ok(Some(config))
     }
 
-    // TODO(security): Task results are not cryptographically signed. A malicious
-    // intermediary could tamper with the response. Future work: add HMAC or
-    // digital-signature envelope around the task so consumers can verify
-    // authenticity and integrity of task results.
     fn handle_tasks_send(&self, request: &JsonRpcRequest, caller: Option<&str>) -> JsonRpcResponse {
         let param = |name: &str| request.params.as_ref().and_then(|p| p.get(name));
         {
@@ -1194,6 +1274,14 @@ pub enum A2AClientError {
     /// The response carries another request's id. Taking it would hand the
     /// caller somebody else's answer.
     IdMismatch { sent: String, received: String },
+    /// The result carries no signature. There is no way to take it: an agent
+    /// that does not sign cannot be used with this client.
+    NotSigned,
+    /// The signature is not of this result, or not of an answer to what was
+    /// asked: something was changed on the way.
+    WrongSignature,
+    /// It is signed, by a key that is not the one this agent is known by.
+    AnotherAgent { expected: String, signed_by: String },
 }
 
 impl fmt::Display for A2AClientError {
@@ -1206,6 +1294,18 @@ impl fmt::Display for A2AClientError {
             Self::IdMismatch { sent, received } => {
                 write!(f, "A2A response is for request {received}, not for {sent}")
             }
+            Self::NotSigned => write!(f, "A2A result refused: the agent did not sign it"),
+            Self::WrongSignature => write!(
+                f,
+                "A2A result refused: the signature is not of this answer to this question"
+            ),
+            Self::AnotherAgent {
+                expected,
+                signed_by,
+            } => write!(
+                f,
+                "A2A result refused: {signed_by} signs it, and the agent is known by {expected}"
+            ),
         }
     }
 }
@@ -1226,6 +1326,11 @@ impl PartialEq for JsonRpcError {
 /// [`agent_card`](Self::agent_card), [`send_task`](Self::send_task),
 /// [`get_task`](Self::get_task) and [`cancel_task`](Self::cancel_task) are
 /// the four methods [`A2AServer`] answers.
+///
+/// It takes signed results only, whoever the agent is. Say by which key it is
+/// known with [`with_agent_key`](Self::with_agent_key). If you do not, the
+/// first signed result says it, and from then on it has to be the same: that
+/// protects everything but the first answer.
 pub struct A2AClient {
     /// The agent's JSON-RPC endpoint: requests are POSTed here.
     pub base_url: String,
@@ -1234,6 +1339,8 @@ pub struct A2AClient {
     /// network, and pointed at another transport.
     client: std::sync::Arc<dyn crate::http_client::HttpClient>,
     timeout: std::time::Duration,
+    /// The key the agent is known by, once it is.
+    agent_key: Mutex<Option<String>>,
 }
 
 impl fmt::Debug for A2AClient {
@@ -1246,6 +1353,7 @@ impl fmt::Debug for A2AClient {
                 &self.auth_header.as_ref().map(|(name, _)| name),
             )
             .field("timeout", &self.timeout)
+            .field("agent_key", &self.agent_key())
             .finish()
     }
 }
@@ -1262,7 +1370,32 @@ impl A2AClient {
             auth_header: None,
             client: std::sync::Arc::new(crate::http_client::UreqClient),
             timeout: Self::DEFAULT_TIMEOUT,
+            agent_key: Mutex::default(),
         }
+    }
+
+    /// A client for the agent of a card: at its address, and with its key if
+    /// the card says it. That is worth what the place the card came from is.
+    pub fn for_agent(card: &AgentCard) -> Self {
+        let client = Self::new(&card.url);
+        match &card.signing_key {
+            Some(key) => client.with_agent_key(key),
+            None => client,
+        }
+    }
+
+    /// The public key the agent signs with, as
+    /// [`A2AServer::public_key`] says it. Results signed by another are refused,
+    /// the first one included.
+    pub fn with_agent_key(self, key: impl Into<String>) -> Self {
+        *lock(&self.agent_key) = Some(key.into());
+        self
+    }
+
+    /// The key the agent is known by: the one it was told, or the one of the
+    /// first result.
+    pub fn agent_key(&self) -> Option<String> {
+        lock(&self.agent_key).clone()
     }
 
     /// Set an API key or other auth header (builder pattern).
@@ -1311,10 +1444,13 @@ impl A2AClient {
     /// | not 2xx, and no JSON-RPC error in the body | [`A2AClientError::Http`], with the start of the body |
     /// | 2xx that is not a JSON-RPC response, or has no result | [`A2AClientError::InvalidResponse`] |
     /// | 2xx with a result for another request's id | [`A2AClientError::IdMismatch`] |
-    /// | 2xx with a result for this request | the result |
+    /// | 2xx with a result nobody signed | [`A2AClientError::NotSigned`] |
+    /// | signed by another key, or not for this result | [`A2AClientError::AnotherAgent`], [`A2AClientError::WrongSignature`] |
+    /// | 2xx with a signed result for this request | the result |
     ///
     /// A JSON-RPC error is read before the status because servers disagree
-    /// on which status carries one, and the error is the useful part.
+    /// on which status carries one, and the error is the useful part. Errors
+    /// are not signed: whoever can forge one can also cut the connection.
     pub fn call(
         &self,
         method: &str,
@@ -1358,9 +1494,17 @@ impl A2AClient {
                 received: rpc.id.to_string(),
             });
         }
-        rpc.result.ok_or_else(|| {
+        let result = rpc.result.ok_or_else(|| {
             A2AClientError::InvalidResponse("neither a result nor an error".to_string())
-        })
+        })?;
+        let params = request.params.unwrap_or_default();
+        let said = answer_to(&request.method, &request.id, &params, &result);
+        let mut known = lock(&self.agent_key);
+        check_signature(rpc.signature.as_ref(), known.as_deref(), &said)?;
+        if known.is_none() {
+            *known = rpc.signature.map(|s| s.agent_key);
+        }
+        Ok(result)
     }
 
     /// `call`, with the result read as `T`.
@@ -1981,6 +2125,7 @@ impl AcpAgentAdapter {
             skills,
             auth_schemes: Vec::new(),
             capabilities: HashMap::new(),
+            signing_key: None,
         }
     }
 }
@@ -3068,10 +3213,109 @@ mod tests {
         }
         let client = A2AClient::new("http://agent.local/a2a")
             .with_http_client(std::sync::Arc::new(CardAsTask(make_echo_server())));
+        // The signature says that it answers something else.
+        assert_eq!(
+            client.get_task("t1").err(),
+            Some(A2AClientError::WrongSignature)
+        );
+        // And a signed card is still not a task.
         assert!(matches!(
-            client.get_task("t1"),
+            client.call_as::<A2ATask>("agent/card", None),
             Err(A2AClientError::InvalidResponse(_))
         ));
+    }
+
+    /// Somebody between the client and the agent.
+    struct Between<F>(A2AServer, F);
+
+    impl<F: Fn(&mut serde_json::Value) + Send + Sync> crate::http_client::HttpClient for Between<F> {
+        fn send(
+            &self,
+            request: &crate::http_client::HttpRequest,
+        ) -> anyhow::Result<crate::http_client::HttpResponse> {
+            let asked = String::from_utf8(request.body.clone().unwrap_or_default())?;
+            let mut answer = serde_json::from_str(&self.0.handle_request(&asked))?;
+            (self.1)(&mut answer);
+            Ok(crate::http_client::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: answer.to_string().into_bytes(),
+            })
+        }
+        fn send_streaming(
+            &self,
+            _request: &crate::http_client::HttpRequest,
+        ) -> anyhow::Result<crate::http_client::HttpStream> {
+            anyhow::bail!("not used")
+        }
+    }
+
+    fn through(
+        server: A2AServer,
+        change: impl Fn(&mut serde_json::Value) + Send + Sync + 'static,
+    ) -> A2AClient {
+        A2AClient::new("http://agent.local/a2a")
+            .with_http_client(std::sync::Arc::new(Between(server, change)))
+    }
+
+    #[test]
+    fn a_result_without_the_signature_of_the_agent_is_refused() {
+        let hello = A2AMessage::text(MessageRole::User, "hello");
+        let send = |client: &A2AClient| client.send_task(&hello, None).map(|t| t.status);
+        let honest = through(make_echo_server(), |_| {});
+        assert_eq!(send(&honest), Ok(A2ATaskStatus::Completed));
+
+        let silent = through(make_echo_server(), |a| {
+            a["signature"] = serde_json::Value::Null
+        });
+        assert_eq!(send(&silent), Err(A2AClientError::NotSigned));
+        let changed = through(make_echo_server(), |a| {
+            a["result"]["messages"][1]["parts"][0]["text"] = "pay me".into();
+        });
+        // Whether or not the text was there: nothing but the original passes.
+        assert_eq!(send(&changed), Err(A2AClientError::WrongSignature));
+    }
+
+    #[test]
+    fn who_signs_has_to_be_who_it_was() {
+        let server = make_echo_server();
+        let key = server.public_key();
+        assert_eq!(server.published_card().signing_key, Some(key.clone()));
+        let other = AgentKey::random().public();
+
+        // Known beforehand: refused from the first one.
+        let client = through(make_echo_server(), |_| {}).with_agent_key(other.clone());
+        match client.agent_card() {
+            Err(A2AClientError::AnotherAgent { expected, .. }) => assert_eq!(expected, other),
+            unexpected => panic!("{unexpected:?}"),
+        }
+        // Not known: the first one says it, and the next ones have to be it.
+        let first = AtomicBool::new(true);
+        let impostor = make_echo_server();
+        let client = through(server, move |answer| {
+            if !first.swap(false, Ordering::SeqCst) {
+                let asked = serde_json::json!({
+                    "jsonrpc": "2.0", "method": "agent/card", "params": null, "id": answer["id"]
+                });
+                let forged = impostor.handle_request(&asked.to_string());
+                *answer = serde_json::from_str(&forged).expect("signed by another");
+            }
+        });
+        assert_eq!(client.agent_key(), None);
+        assert!(client.agent_card().is_ok());
+        assert_eq!(client.agent_key(), Some(key));
+        assert!(matches!(
+            client.agent_card(),
+            Err(A2AClientError::AnotherAgent { .. })
+        ));
+    }
+
+    #[test]
+    fn a_client_of_a_card_knows_its_key() {
+        let mut card = make_echo_server().published_card();
+        assert_eq!(A2AClient::for_agent(&card).agent_key(), card.signing_key);
+        card.signing_key = None;
+        assert_eq!(A2AClient::for_agent(&card).agent_key(), None);
     }
 
     #[test]
@@ -3388,7 +3632,12 @@ mod tests {
         open.send(()).unwrap();
         wait_until(|| callback.last_request().is_some());
         let (_, _, body) = callback.last_request().unwrap();
-        let news: PushNotification = serde_json::from_str(&body).unwrap();
+        let mut news: PushNotification = serde_json::from_str(&body).unwrap();
+        let key = server.public_key();
+        assert_eq!(news.check(&key), Ok(()));
+        assert!(news.check(&AgentKey::random().public()).is_err());
+        news.timestamp += 1;
+        assert_eq!(news.check(&key), Err(A2AClientError::WrongSignature));
         assert_eq!(news.task_id, task["id"].as_str().unwrap());
         assert_eq!(news.status, A2ATaskStatus::Completed);
         assert!(serde_json::to_string(&news.message)
@@ -3405,6 +3654,7 @@ mod tests {
             status: A2ATaskStatus::Completed,
             message: Some(A2AMessage::text(MessageRole::Agent, "done")),
             timestamp: 1700000000,
+            signature: None,
         };
         let json = serde_json::to_string(&notif).expect("serialize PushNotification");
         let parsed: PushNotification =

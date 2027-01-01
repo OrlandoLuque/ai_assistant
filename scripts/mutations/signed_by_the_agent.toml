@@ -1,0 +1,38 @@
+# Un resultado A2A lo firma quien lo da, y se mira.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/signed_by_the_agent.toml
+
+features = "a2a"
+filter = "a2a"
+
+[[mutation]]
+id = "M1"
+file = "src/a2a_protocol.rs"
+invariant = "sin firma no entra"
+before = '''let signature = signature.ok_or(A2AClientError::NotSigned)?;'''
+after = '''let Some(signature) = signature else { return Ok(()) };'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/a2a_signature.rs"
+invariant = "la firma es de eso y no de otra cosa"
+before = '''check().is_some()'''
+after = '''check().is_some() || true'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/a2a_signature.rs"
+invariant = "se firma tambien la pregunta"
+before = '''"params": params, "result": result })'''
+after = '''"params": params.is_null(), "result": result })'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/a2a_signature.rs"
+invariant = "el orden de los campos no cambia la firma"
+before = '''fields.sort_by(|a, b| a.0.cmp(b.0));'''
+after = '''fields.reverse();'''
+occurrences = 1

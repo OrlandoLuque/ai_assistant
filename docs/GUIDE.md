@@ -6912,7 +6912,7 @@ let improved = reflector.apply_rules(&sig, &suggestions);
 
 **What**: Implementation of Google's Agent-to-Agent (A2A) protocol for inter-agent communication. Each agent publishes an AgentCard describing its skills, accepts tasks via JSON-RPC 2.0, and reports results through a well-defined lifecycle.
 
-**Why**: Multi-agent systems need a standard way for agents to discover each other and delegate work. A2A provides that standard, enabling interoperability with any A2A-compliant agent (not just those built with this crate).
+**Why**: Multi-agent systems need a standard way for agents to discover each other and delegate work. A2A provides that standard, and this crate adds a signature to every result. **The client takes signed results only**, so it does not work with agents that do not sign, which today is every agent not built with this crate; its server can be used by any client, which will just not check the signature.
 
 ```rust
 use ai_assistant::{
@@ -6934,7 +6934,7 @@ directory.register(card);
 let found = directory.find_by_skill("summarize");
 
 // Send it a task: JSON-RPC 2.0 over HTTP, through the crate's `HttpClient` port
-let client = A2AClient::new(&found[0].url).with_api_key("Authorization", "Bearer <token>");
+let client = A2AClient::for_agent(found[0]).with_api_key("Authorization", "Bearer <token>");
 match client.send_task(&A2AMessage::text(MessageRole::User, "Summarize this: ..."), None) {
     Ok(task) => {
         // Lifecycle: submitted -> working -> completed / failed / cancelled
@@ -6949,13 +6949,15 @@ match client.send_task(&A2AMessage::text(MessageRole::User, "Summarize this: ...
 }
 ```
 
-**The client sends since V546.** Until then `A2AClient` built the JSON-RPC request and nothing sent it, and the example here used calls that did not exist. `call(method, params)` posts to the agent's endpoint; `agent_card`, `send_task`, `get_task` and `cancel_task` are the four methods `A2AServer` answers. A JSON-RPC error is returned as `A2AClientError::Rpc` **whatever the HTTP status**, a non-2xx without one as `Http` with the start of its body, and a response carrying another request's id as `IdMismatch` rather than as the answer. `with_http_client` swaps the transport, which is how it is tested without a network. `start_task` returns at once with the task under way, and `wait_for_task` asks for it until it ends. It does not stream.
+**The client sends since V546.** Until then `A2AClient` built the JSON-RPC request and nothing sent it, and the example here used calls that did not exist. `call(method, params)` posts to the agent's endpoint; `agent_card`, `send_task`, `get_task` and `cancel_task` are the four methods `A2AServer` answers. A JSON-RPC error is returned as `A2AClientError::Rpc` **whatever the HTTP status**, a non-2xx without one as `Http` with the start of its body, a response carrying another request's id as `IdMismatch`, and a result without a valid signature as `NotSigned`, `WrongSignature` or `AnotherAgent`, never as the answer. `with_http_client` swaps the transport, which is how it is tested without a network. `start_task` returns at once with the task under way, and `wait_for_task` asks for it until it ends. It does not stream.
 
 ### Serving an agent
 
 ```rust
 use std::sync::Arc;
-use ai_assistant::{A2AMessage, A2AServer, AgentCard, AiServer, MessageRole, ServerConfig};
+use ai_assistant::{
+    A2AMessage, A2AServer, AgentCard, AgentKey, AiServer, MessageRole, ServerConfig,
+};
 
 let card = AgentCard::new("echo", "Says it back", "https://agents.example/a2a");
 let agent = A2AServer::new(
@@ -6965,7 +6967,10 @@ let agent = A2AServer::new(
         println!("{} parts", asked.parts.len());
         Ok(A2AMessage::text(MessageRole::Agent, "done"))
     }),
-);
+)
+// The key it signs with. Without this line it is a new one on each start
+.with_key(AgentKey::load_or_create("agent.key")?);
+println!("give this to whoever calls it: {}", agent.public_key());
 // From the first token on, every caller needs one, and only sees its own tasks
 agent.allow_agent_with_token("planner", "<token>")?;
 
@@ -6976,7 +6981,8 @@ let server = AiServer::new(config);
 
 - **Two locks.** The server's own authentication (`ServerConfig::auth`) comes first, for `/a2a` and for the card; add `/.well-known/agent.json` to `AuthConfig::exempt_paths` to publish the card. Then the agent's token, in `X-Agent-Token`, or in `Authorization: Bearer` if that header is absent. Without tokens, `sender_agent` is only what the caller says of itself.
 - **Tasks nobody waits for.** `tasks/send` with `"blocking": false` answers with the task in `Working`, and it goes on, up to 64 at once. `tasks/cancel` marks it as cancelled and throws the answer away; it does not interrupt the agent's function. Tasks are in memory and end with the process.
-- **Push notifications.** `register_push` tells an address when a task changes, with two retries. Callers may ask for it themselves, with `push` in `tasks/send` or with `tasks/pushNotification/set`, only after `accept_push_from_callers(true)`, and only to `https` addresses that are not internal. A public name that resolves to an internal address is not detected, so leave it off if the server can reach something it should not.
+- **Push notifications.** `register_push` tells an address when a task changes, with two retries. Callers may ask for it themselves, with `push` in `tasks/send` or with `tasks/pushNotification/set`, only after `accept_push_from_callers(true)`, and only to `https` addresses that are not internal. A public name that resolves to an internal address is not detected, so leave it off if the server can reach something it should not. Each notification is signed: call `PushNotification::check` with the agent's key before reading it.
+- **What the signature proves.** That the holder of the key gave this result to this question: the method, the id and the parameters are signed with it (Ed25519). It does not prove that the result is right. Tell the client the key with `with_agent_key`, over a channel you trust. If you do not, it keeps the key of the first answer and refuses any other afterwards, so the first answer is the one nobody vouches for. Errors are not signed.
 
 **Feature flag**: `a2a`
 
