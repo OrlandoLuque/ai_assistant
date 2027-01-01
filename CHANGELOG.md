@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v696 (2027-01-01) - V812: los agentes de una sesion en paralelo iban uno detras de otro (0.2.779)
+
+`OrchestrationStrategy::Parallel` repartia varias tareas a la vez, pero `run_tasks` las ejecutaba de una en una. Lo mismo hacia `DagExecutor` con `max_parallel`. Ahora van a la vez, y lo que piden a los modelos pasa por el reparto de motores de V809. Es la cuarta y ultima parte.
+
+### Que cambia
+
+- `AiAssistant::agent_generator()` da a un agente el modelo del asistente: sus motores con sus sitios, o su proveedor, y su cadena de respaldo. `agent_generators()` es lo mismo para un `AgentPool`, donde cada agente puede tener su modelo. Antes habia que escribirlo a mano.
+- `AgentGenerator` devuelve `Result<String, String>`. Antes era solo texto, y lo que dijera un motor caido era la respuesta del agente. Ahora el agente falla con «the model did not answer: ...», y `AutonomousAgent::unanswered()` dice por que. **Equivalencia**: `Arc::new(|m, s| texto)` pasa a `make_response_generator(|m, s| texto)`, que acepta un texto o un `Result`.
+- `MultiAgentSession::run_tasks` ejecuta a la vez lo que la estrategia reparte a la vez; `Sequential` y `Pipeline` siguen de una en una. Los resultados salen en el orden en que acaban. Un agente que revienta es una tarea fallida, y no se lleva la sesion.
+- `DagExecutor::run_to_completion` ejecuta hasta `max_parallel` nodos a la vez, y `step` cuenta los que ya estan en marcha. **Equivalencia**: la funcion que recibe ahora tiene que ser `Sync`.
+- `Ensemble::execute_with_engines` pregunta a los modelos de verdad. Cada uno espera su sitio en un motor de su proveedor, y su plazo cuenta desde que lo tiene.
+
+### Lo que NO es
+
+Dos motores en la misma tarjeta no van mas rapido: se la reparten.
+
+**Verificacion:** Cuatro agentes con un motor simulado de 1 s por respuesta: 4,0 s con un motor y 2,0 s con dos. Con llama3.2:3b en dos Ollama sobre la misma tarjeta: 6,1 s con uno y 6,6 s con dos. Siete mutaciones, las siete vistas; una sobrevivio primero, por una prueba que faltaba. 8.040 pruebas con `full`.
+
 ## [Unreleased] - v695 (2027-01-01) - V811: el proxy mandaba a cada servidor lo que llegara, sin limite (0.2.778)
 
 `ai_proxy` repartia por turnos y sin mirar cuantas peticiones llevaba cada servidor. Ahora reparte con `EnginePool`, la misma pieza que el asistente y el servidor.

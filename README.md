@@ -1719,11 +1719,11 @@ An agent that calls tools until it has the answer, under a policy:
 
 ```rust
 use ai_assistant::autonomous_loop::{AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::make_response_generator;
 use ai_assistant::unified_tools::ToolRegistry;
-use std::sync::Arc;
 
 // Here goes the call to your model. This one always does the same
-let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+let generator = make_response_generator(|conversation: &[ai_assistant::LoopMessage], _: &_| {
     if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
         "Action: final_answer\nAction Input: It is 8".to_string()
     } else {

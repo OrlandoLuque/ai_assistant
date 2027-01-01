@@ -65,6 +65,7 @@ impl EngineConfig {
 }
 
 with_setters!(EngineConfig {
+    with_name -> name: String,
     with_provider -> provider: Option<AiProvider>,
     with_url -> url: Option<String>,
     with_api_key_env -> api_key_env: Option<String>,
@@ -188,6 +189,45 @@ impl Engines {
         config
     }
 
+    /// Asks for one answer, and calls `begins` when there is a place for it. With a
+    /// provider, only the engines that ask that one.
+    #[cfg(feature = "eval")]
+    pub(crate) fn ask(
+        &self,
+        base: &AiConfig,
+        provider: Option<&AiProvider>,
+        prompt: &str,
+        begins: &dyn Fn(),
+    ) -> Result<String> {
+        let mut want = Want::any();
+        if let Some(provider) = provider {
+            let all = self.pool.status().into_iter().enumerate();
+            let of_it = all.filter(|(index, _)| {
+                let asked = self.config(*index, base).provider;
+                asked.display_name() == provider.display_name()
+            });
+            want.only = of_it.map(|(_, engine)| engine.name).collect();
+            if want.only.is_empty() {
+                anyhow::bail!("no engine asks {}", provider.display_name());
+            }
+        }
+        let who = EngineLlmProvider {
+            engines: self.clone(),
+            base: base.clone(),
+            want: want.with_model(Some(base.selected_model.clone()).filter(|m| !m.is_empty())),
+            waits: Arc::default(),
+            injected: None,
+            fallback: None,
+            winner: Arc::default(),
+        };
+        let messages = [ChatMessage::user(prompt)];
+        let answer = who.through(NOBODY_STOPS_IT, |provider| {
+            begins();
+            (provider.generate(&messages, ""), false)
+        })?;
+        Ok(answer.unwrap_or_default())
+    }
+
     /// The engines that ask `provider`, by name. One without a provider asks the one
     /// of the assistant, whichever it is.
     #[cfg(any(test, feature = "server-axum"))]
@@ -231,6 +271,107 @@ pub(crate) fn status_without_a_place(error: &str) -> Option<u16> {
         return Some(503);
     }
     error.contains(EngineError::NONE).then_some(404)
+}
+
+/// Who answers an assistant: whoever was set instead of the library, its engines or
+/// the provider of its configuration, and its fallback chain.
+#[derive(Clone)]
+pub(crate) struct WhoAnswers {
+    pub(crate) engines: Option<Engines>,
+    pub(crate) want: Want,
+    /// True while there is no place for it.
+    pub(crate) waits: Arc<AtomicBool>,
+    pub(crate) injected: Option<Arc<dyn LlmProvider>>,
+    pub(crate) fallback: Vec<(AiProvider, String)>,
+    /// Who answered.
+    pub(crate) winner: Arc<Mutex<Option<String>>>,
+}
+
+impl WhoAnswers {
+    pub(crate) fn want_for(&self, base: &AiConfig) -> Want {
+        let model = Some(base.selected_model.clone()).filter(|model| !model.is_empty());
+        self.want.clone().with_model(model)
+    }
+
+    /// The one that answers with the settings of `base`.
+    pub(crate) fn provider(&self, base: &AiConfig) -> Arc<dyn LlmProvider> {
+        let link = |config: AiConfig| {
+            let label = config.provider.display_name().to_string();
+            let provider: Arc<dyn LlmProvider> = Arc::new(ConfigLlmProvider::new(config));
+            (label, provider)
+        };
+        let others = self.fallback.iter().map(|(provider, model)| {
+            let mut config = base.clone();
+            config.provider = provider.clone();
+            config.selected_model.clone_from(model);
+            link(config)
+        });
+        let chain = |links| FallbackLlmProvider::new(links).with_winner_sink(self.winner.clone());
+        match (&self.engines, &self.injected) {
+            (Some(engines), injected) => Arc::new(EngineLlmProvider {
+                engines: engines.clone(),
+                base: base.clone(),
+                want: self.want_for(base),
+                waits: self.waits.clone(),
+                injected: injected.clone(),
+                fallback: (injected.is_none() && !self.fallback.is_empty())
+                    .then(|| chain(others.collect())),
+                winner: self.winner.clone(),
+            }),
+            (None, Some(provider)) => provider.clone(),
+            (None, None) => Arc::new(chain(
+                std::iter::once(link(base.clone())).chain(others).collect(),
+            )),
+        }
+    }
+
+    /// The model of each agent, with the one of `base` for who has none of its own.
+    #[cfg(feature = "autonomous")]
+    pub(crate) fn generators(
+        self,
+        base: AiConfig,
+    ) -> crate::agent_wiring::ResponseGeneratorFactory {
+        use crate::agentic_loop::{LoopMessage, LoopRole};
+        use crate::autonomous_loop::SamplingParams;
+        Arc::new(move |model| {
+            let (who, mut base) = (self.clone(), base.clone());
+            if let Some(model) = model {
+                base.selected_model = model.to_string();
+            }
+            Arc::new(move |messages: &[LoopMessage], sampling: &SamplingParams| {
+                let mut config = base.clone();
+                if let Some(temperature) = sampling.temperature {
+                    config.temperature = temperature;
+                }
+                config.top_p = sampling.top_p.or(config.top_p);
+                if let Some(tokens) = sampling.max_tokens {
+                    config.max_reply_tokens = u32::try_from(tokens).ok();
+                }
+                let (mut system, mut conversation) = (Vec::new(), Vec::new());
+                for message in messages {
+                    let text = message.content.as_str();
+                    let said = match message.role {
+                        LoopRole::System => {
+                            system.push(text);
+                            continue;
+                        }
+                        LoopRole::Assistant => ChatMessage::assistant(text),
+                        // What a tool gave says in its text which one it was
+                        _ => ChatMessage::user(text),
+                    };
+                    #[cfg(feature = "vision")]
+                    let said = ChatMessage {
+                        images: message.images.clone(),
+                        ..said
+                    };
+                    conversation.push(said);
+                }
+                let provider = who.provider(&config);
+                let answer = provider.generate(&conversation, &system.join("\n\n"));
+                answer.map_err(|why| format!("{why:#}"))
+            })
+        })
+    }
 }
 
 /// Asks the engines, and the fallback chain if none of them answers.
@@ -495,5 +636,125 @@ mod tests {
             assert_eq!(status_without_a_place(&error.to_string()), status);
         }
         assert_eq!(status_without_a_place("HTTP 500: oh"), None);
+    }
+
+    #[cfg(feature = "autonomous")]
+    #[test]
+    fn the_agents_of_an_assistant_ask_its_engines_as_they_sample() {
+        use crate::agent_wiring::chat_to_loop_message as says_it;
+        let (one, two) = (MockHttpServer::start(), MockHttpServer::start());
+        says(&one, "from one");
+        says(&two, "from two");
+        let engines = vec![
+            at("one", &one).with_models(vec!["m".to_string()]),
+            at("two", &two).with_models(vec!["big".to_string()]),
+        ];
+        let ai = assistant(engines, EnginePoolConfig::default());
+        let conversation = [
+            says_it("system", "be brief"),
+            says_it("user", "hi"),
+            says_it("assistant", "[call]"),
+            says_it("tool", "[Tool: x] 7"),
+            says_it("system", "you know this"),
+        ];
+        let sampling = crate::autonomous_loop::SamplingParams::new()
+            .with_temperature(Some(0.25))
+            .with_max_tokens(Some(33));
+        let own = ai.agent_generator();
+        assert_eq!(own(&conversation, &sampling).unwrap(), "from one");
+        let big = ai.agent_generators()(Some("big"));
+        assert_eq!(big(&conversation, &sampling).unwrap(), "from two");
+
+        let (_, _, body) = one.last_request().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (&body["temperature"], &body["max_tokens"]),
+            (&0.25.into(), &33.into())
+        );
+        let sent: Vec<_> = body["messages"].as_array().unwrap().iter().collect();
+        let sent: Vec<_> = sent.iter().map(|m| (&m["role"], &m["content"])).collect();
+        let text = |role: &str, text: &str| (role.into(), text.into());
+        let wanted: Vec<(serde_json::Value, serde_json::Value)> = vec![
+            text("system", "be brief\n\nyou know this"),
+            text("user", "hi"),
+            text("assistant", "[call]"),
+            text("user", "[Tool: x] 7"),
+        ];
+        assert_eq!(sent, wanted.iter().map(|(r, c)| (r, c)).collect::<Vec<_>>());
+
+        let none = ai.agent_generators()(Some("other"));
+        let error = none(&conversation, &sampling).unwrap_err();
+        assert!(error.contains("other"), "{error}");
+    }
+
+    #[cfg(feature = "eval")]
+    #[test]
+    fn the_models_of_an_ensemble_take_their_places() {
+        use crate::model_ensemble::{Ensemble, EnsembleBuilder, EnsembleModel};
+        let (one, two) = (MockHttpServer::start(), MockHttpServer::start());
+        for _ in 0..3 {
+            says(&one, "yes");
+        }
+        let mut cloud = at("two", &two);
+        cloud.provider = Some(AiProvider::Groq);
+        cloud.url = None;
+        let base = AiConfig::default();
+        let engines = vec![at("one", &one), cloud];
+        let engines = Engines::new(engines, EnginePoolConfig::default(), &base).unwrap();
+        let of = |models: &[(&str, &str)]| -> Ensemble {
+            let models = models.iter().map(|(id, of)| EnsembleModel::new(*id, *of));
+            models
+                .fold(EnsembleBuilder::new(), |b, m| b.add_model(m))
+                .build()
+        };
+        let asked = [("a", "lmstudio"), ("b", "lm-studio"), ("c", "LMStudio")];
+        let result = of(&asked).execute_with_engines("yes or no?", &engines, &base);
+        let errors: Vec<_> = result.model_responses.iter().map(|r| &r.error).collect();
+        assert_eq!(result.response, "yes", "{errors:?}");
+        assert!(result.model_responses.iter().all(|r| r.success));
+        // It has one place, so they went one by one and nobody went to the other
+        let status = engines.pool().status();
+        assert_eq!((status[0].served, status[1].served), (3, 0));
+        let mut models: Vec<String> = one
+            .all_requests()
+            .iter()
+            .map(|(_, _, body)| serde_json::from_str::<serde_json::Value>(body).unwrap())
+            .map(|body| body["model"].as_str().unwrap().to_string())
+            .collect();
+        models.sort();
+        assert_eq!(models, ["a", "b", "c"]);
+
+        let result = of(&[("a", "vllm"), ("b", "what")]).execute_with_engines("?", &engines, &base);
+        let errors = result
+            .model_responses
+            .iter()
+            .map(|r| r.error.clone().unwrap());
+        let errors: Vec<String> = errors.collect();
+        assert!(errors[0].contains("no engine asks"), "{errors:?}");
+        assert!(errors[1].contains("what"), "{errors:?}");
+    }
+
+    #[cfg(feature = "eval")]
+    #[test]
+    fn a_model_of_an_ensemble_has_its_time_from_when_it_has_a_place() {
+        use crate::model_ensemble::{Ensemble, EnsembleConfigBuilder, EnsembleModel};
+        use std::time::Duration;
+        let server = MockHttpServer::start();
+        says(&server, "yes");
+        let base = AiConfig::default();
+        let engines = vec![at("one", &server)];
+        let engines = Engines::new(engines, EnginePoolConfig::default(), &base).unwrap();
+        let busy = engines.pool().acquire(&Want::any()).unwrap();
+        let mut ensemble = EnsembleConfigBuilder::new().add_model(EnsembleModel::new("a", ""));
+        ensemble = ensemble.timeout(Duration::from_millis(400));
+        let (engines, ensemble) = (engines.clone(), Ensemble::new(ensemble.build()));
+        let asking = std::thread::spawn(move || {
+            ensemble.execute_with_engines("?", &engines, &AiConfig::default())
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        drop(busy);
+        let result = asking.join().unwrap();
+        assert_eq!(result.response, "yes", "{:?}", result.model_responses);
+        assert!(result.model_responses[0].duration < Duration::from_millis(400));
     }
 }

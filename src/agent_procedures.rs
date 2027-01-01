@@ -614,11 +614,13 @@ mod tests {
     ) -> (AutonomousAgent, Arc<Mutex<Vec<String>>>) {
         let heard = Arc::new(Mutex::new(Vec::new()));
         let log = heard.clone();
-        let model = Arc::new(move |messages: &[LoopMessage], _: &SamplingParams| {
-            let all: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
-            log.lock().unwrap().push(all.join("\n"));
-            says.to_string()
-        });
+        let model = crate::agent_wiring::make_response_generator(
+            move |messages: &[LoopMessage], _: &SamplingParams| {
+                let all: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+                log.lock().unwrap().push(all.join("\n"));
+                says.to_string()
+            },
+        );
         let mut builder = AutonomousAgent::builder("a", model).max_iterations(3);
         if let Some(provider) = provider {
             builder = builder.with_knowledge_provider(provider);
@@ -719,7 +721,9 @@ mod tests {
     fn a_cancelled_run_is_nobodys_failure() {
         let store = store();
         let provider = Arc::new(ProcedureKnowledgeProvider::new(store.clone(), MODEL));
-        let model = Arc::new(|_: &[LoopMessage], _: &SamplingParams| LOOPS.to_string());
+        let model = crate::agent_wiring::make_response_generator(
+            |_: &[LoopMessage], _: &SamplingParams| LOOPS.to_string(),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stopper = stop.clone();
         let mut agent = AutonomousAgent::builder("a", model)

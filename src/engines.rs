@@ -61,6 +61,7 @@ impl Engine {
 }
 
 with_setters!(Engine {
+    with_name -> name: String,
     with_models -> models: Vec<String>,
     with_max_at_once -> max_at_once: usize,
     with_tasks -> tasks: Vec<String>,
@@ -821,6 +822,32 @@ impl<R> Parts<R> {
             return Err(format!("parts {} of {of} failed: {why}", which.join(", ")));
         }
         Ok(self.0.into_iter().flatten().collect())
+    }
+}
+
+/// How many are somewhere at once, in a test.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AtOnce {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+#[cfg(test)]
+impl AtOnce {
+    /// Goes in, waits until there have been `wanted` and goes out.
+    pub(crate) fn meet(&self, wanted: usize) {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        let begun = Instant::now();
+        while self.most() < wanted && begun.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.now.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn most(&self) -> usize {
+        self.most.load(Ordering::SeqCst)
     }
 }
 

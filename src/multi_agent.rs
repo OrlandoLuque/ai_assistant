@@ -200,8 +200,8 @@ pub enum OrchestrationStrategy {
     /// first idle agent.
     Sequential,
     /// As many at once as there are idle agents: every pending task that can
-    /// start gets the first idle agent, highest priority first. Nothing here
-    /// runs them, in parallel or otherwise; it is the caller that does.
+    /// start gets the first idle agent, highest priority first. It is the
+    /// caller that runs them; `MultiAgentSession::run_tasks` does it at once.
     Parallel,
     /// One task at a time, **in the order the tasks were added**, whatever
     /// their priority: a stage is not assigned until the one before it is
@@ -745,6 +745,51 @@ pub struct MultiAgentSessionSummary {
     pub progress: f64,
 }
 
+/// Run an agent while its row says so: started, and then done with its
+/// answer, or failed with why.
+#[cfg(feature = "autonomous")]
+fn run_on_row(
+    agent: &mut AutonomousAgent,
+    board: &Arc<RwLock<TaskBoard>>,
+    description: &str,
+    row: &str,
+) -> Result<String, String> {
+    let tell = |command: BoardCommand| {
+        let mut board = board.write().unwrap_or_else(|e| e.into_inner());
+        let _ = board.execute_command(command);
+    };
+    let cancelled = || {
+        let board = board.read().unwrap_or_else(|e| e.into_inner());
+        let step = board.plan().find_step(row);
+        step.is_some_and(|s| s.status == crate::task_planning::StepStatus::Skipped)
+    };
+    let id = row.to_string();
+    if cancelled() {
+        return Err("the task was cancelled".to_string());
+    }
+    tell(BoardCommand::AssignToAgent {
+        task_id: id.clone(),
+        agent_name: agent.config().name.clone(),
+    });
+    tell(BoardCommand::StartTask { id: id.clone() });
+    agent.follow_task(Arc::clone(board), row);
+    let result = agent.run(description).map(|result| result.output);
+    if cancelled() {
+        return Err("the task was cancelled".to_string());
+    }
+    match &result {
+        Ok(answer) => tell(BoardCommand::CompleteTask {
+            id,
+            result: Some(answer.clone()),
+        }),
+        Err(error) => tell(BoardCommand::FailTask {
+            id,
+            error: error.clone(),
+        }),
+    }
+    result
+}
+
 #[cfg(feature = "autonomous")]
 impl MultiAgentSession {
     /// Create a new multi-agent session.
@@ -828,34 +873,59 @@ impl MultiAgentSession {
         self.orchestrator.auto_assign_tasks()
     }
 
-    /// Assign the tasks that wait and run them, one after another, until none
-    /// can be assigned. Each result is the task's id and what came of it.
+    /// Assign the tasks that wait and run them until none can be assigned: at once the
+    /// ones that the strategy assigns at once, which are several unless it is
+    /// `Sequential` or `Pipeline`. Each result is the task's id and what came of it, in
+    /// the order they ended.
     ///
     /// A task that depends on another runs after it. One whose agent fails is
     /// marked as failed, and its agent gets no more work; what depends on it,
     /// or finds no agent, stays pending, and `summary()` counts it.
     pub fn run_tasks(&mut self) -> Vec<(String, Result<String, String>)> {
         let mut results = Vec::new();
-        loop {
-            let assigned = self.auto_assign();
-            if assigned.is_empty() {
-                return results;
-            }
-            for (task_id, agent_name) in assigned {
-                let description = self
-                    .orchestrator
-                    .get_task(&task_id)
-                    .map(|task| task.description.clone())
-                    .unwrap_or_default();
-                let row = self.rows.get(&task_id).cloned().unwrap_or_default();
-                let result = self.run_on_row(&agent_name, &description, &row);
+        let board = Arc::clone(&self.task_board);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut running = 0usize;
+            loop {
+                for (task_id, name) in self.auto_assign() {
+                    let task = self.orchestrator.get_task(&task_id);
+                    let description = task.map(|t| t.description.clone()).unwrap_or_default();
+                    let row = self.rows.get(&task_id).cloned().unwrap_or_default();
+                    let mut agent = self.agents.remove(&name);
+                    let (tx, board) = (tx.clone(), &board);
+                    running += 1;
+                    scope.spawn(move || {
+                        let result = match &mut agent {
+                            Some(agent) => {
+                                let run = || run_on_row(agent, board, &description, &row);
+                                let run = std::panic::AssertUnwindSafe(run);
+                                std::panic::catch_unwind(run)
+                                    .unwrap_or_else(|_| Err("the agent panicked".to_string()))
+                            }
+                            None => Err(format!("Agent '{name}' not found")),
+                        };
+                        let _ = tx.send((task_id, name, agent, result));
+                    });
+                }
+                if running == 0 {
+                    break;
+                }
+                let Ok((task_id, name, agent, result)) = rx.recv() else {
+                    break;
+                };
+                running -= 1;
+                if let Some(agent) = agent {
+                    self.agents.insert(name, agent);
+                }
                 let _ = match &result {
                     Ok(output) => self.orchestrator.complete_task(&task_id, output),
                     Err(error) => self.orchestrator.fail_task(&task_id, error),
                 };
                 results.push((task_id, result));
             }
-        }
+        });
+        results
     }
 
     /// Run a specific agent on a description of your own, which gets a row on
@@ -873,56 +943,10 @@ impl MultiAgentSession {
             format!("[{}] {}", agent_name, task_description),
             String::new(),
         );
-        self.run_on_row(agent_name, task_description, &row)
-    }
-
-    /// Run an agent while its row says so: started, and then done with its
-    /// answer, or failed with why.
-    fn run_on_row(
-        &mut self,
-        agent_name: &str,
-        description: &str,
-        row: &str,
-    ) -> Result<String, String> {
-        let agent = self
-            .agents
-            .get_mut(agent_name)
-            .ok_or_else(|| format!("Agent '{}' not found", agent_name))?;
-        let board = Arc::clone(&self.task_board);
-        let tell = |command: BoardCommand| {
-            let mut board = board.write().unwrap_or_else(|e| e.into_inner());
-            let _ = board.execute_command(command);
-        };
-        let cancelled = || {
-            let board = board.read().unwrap_or_else(|e| e.into_inner());
-            let step = board.plan().find_step(row);
-            step.is_some_and(|s| s.status == crate::task_planning::StepStatus::Skipped)
-        };
-        let id = row.to_string();
-        if cancelled() {
-            return Err("the task was cancelled".to_string());
+        match self.agents.get_mut(agent_name) {
+            Some(agent) => run_on_row(agent, &self.task_board, task_description, &row),
+            None => Err(format!("Agent '{}' not found", agent_name)),
         }
-        tell(BoardCommand::AssignToAgent {
-            task_id: id.clone(),
-            agent_name: agent_name.to_string(),
-        });
-        tell(BoardCommand::StartTask { id: id.clone() });
-        agent.follow_task(Arc::clone(&self.task_board), row);
-        let result = agent.run(description).map(|result| result.output);
-        if cancelled() {
-            return Err("the task was cancelled".to_string());
-        }
-        match &result {
-            Ok(answer) => tell(BoardCommand::CompleteTask {
-                id,
-                result: Some(answer.clone()),
-            }),
-            Err(error) => tell(BoardCommand::FailTask {
-                id,
-                error: error.clone(),
-            }),
-        }
-        result
     }
 
     /// Process a user command during session execution (pause, resume, cancel, status, etc.).
@@ -5024,7 +5048,48 @@ mod tests {
         use std::sync::Arc;
 
         fn dummy_generator() -> crate::autonomous_loop::AgentGenerator {
-            Arc::new(|_msgs: &[LoopMessage], _| -> String { "Done.".to_string() })
+            crate::agent_wiring::make_response_generator(|_msgs: &[LoopMessage], _| -> String {
+                "Done.".to_string()
+            })
+        }
+
+        #[test]
+        fn the_agents_of_a_session_work_at_once_if_its_strategy_does() {
+            use OrchestrationStrategy::{Parallel, Sequential};
+            for (strategy, most) in [(Parallel, 2), (Sequential, 1)] {
+                let seen = Arc::new(crate::engines::AtOnce::default());
+                let inside = seen.clone();
+                let model = crate::agent_wiring::make_response_generator(move |_, _| {
+                    inside.meet(most);
+                    "Done.".to_string()
+                });
+                let mut session = MultiAgentSession::new("s", strategy, None);
+                for name in ["a", "b"] {
+                    let agent = AutonomousAgentBuilder::new(name, model.clone()).build();
+                    session.add_agent(agent, AgentRole::Executor);
+                }
+                for id in ["one", "two", "three"] {
+                    session.add_task(AgentTask::new(id, "do it"));
+                }
+                let results = session.run_tasks();
+                assert_eq!(results.len(), 3);
+                assert!(results.iter().all(|(_, result)| result.is_ok()));
+                assert_eq!(seen.most(), most);
+                assert_eq!(session.agent_names().len(), 2, "they are back");
+            }
+        }
+
+        #[test]
+        fn an_agent_that_panics_is_a_task_that_fails() {
+            let model = crate::agent_wiring::make_response_generator(|_, _| -> String {
+                panic!("on purpose")
+            });
+            let mut session = MultiAgentSession::new("s", OrchestrationStrategy::Parallel, None);
+            let agent = AutonomousAgentBuilder::new("a", model).build();
+            session.add_agent(agent, AgentRole::Executor);
+            session.add_task(AgentTask::new("one", "do it"));
+            let (_, result) = session.run_tasks().remove(0);
+            assert_eq!(result.unwrap_err(), "the agent panicked");
         }
 
         #[test]
@@ -5061,7 +5126,7 @@ mod tests {
         fn echoing(name: &str) -> crate::autonomous_loop::AutonomousAgent {
             let me = name.to_string();
             let model: crate::autonomous_loop::AgentGenerator =
-                Arc::new(move |messages: &[LoopMessage], _| {
+                crate::agent_wiring::make_response_generator(move |messages: &[LoopMessage], _| {
                     format!("{me}: {}", messages.last().map_or("", |m| &m.content))
                 });
             AutonomousAgentBuilder::new(name, model).build()
@@ -5106,7 +5171,7 @@ mod tests {
             let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = Arc::clone(&turns);
             let model: crate::autonomous_loop::AgentGenerator =
-                Arc::new(move |_: &[LoopMessage], _| {
+                crate::agent_wiring::make_response_generator(move |_: &[LoopMessage], _| {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut board = board.write().unwrap();
                     board.execute_command(BoardCommand::CancelAll).unwrap();
@@ -5139,7 +5204,7 @@ mod tests {
             }
             let asks = || {
                 let model: crate::autonomous_loop::AgentGenerator =
-                    Arc::new(|messages: &[LoopMessage], _| {
+                    crate::agent_wiring::make_response_generator(|messages: &[LoopMessage], _| {
                         let last = messages.last().map_or("", |m| m.content.as_str());
                         if last == "blue" {
                             return "it is blue".to_string();

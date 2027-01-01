@@ -336,27 +336,15 @@ fn verify_file(py: &str, target: &Path, checker: &str) -> bool {
     ok
 }
 
-/// Prefix stamped on a reply when the BACKEND failed rather than the model. A task
-/// whose run contains this was never really attempted, and scoring it as a model
-/// failure would be a lie — categories surface it as an infrastructure error instead.
-pub(crate) const BACKEND_FAILURE_MARKER: &str = "[BACKEND-FAILURE] ";
-
-/// Did this agent run die because the backend fell over, and with what error?
+/// The error of the generation that never returned, if one did not.
 ///
-/// It was `hit_backend_failure`, a `bool`. Every caller then wrote the same
-/// «check the backend log» sentence, because a bool cannot say why.
-///
-/// The error text of the generation that never returned, if one did not.
-///
-/// The text and not just the fact, because since V507 it says WHY --- the
-/// library stopped dropping the cause under `Failed to send request to ...` ---
-/// and `bench_stats::lost_run` reads it to tell a timeout from a crash.
+/// A task whose run has one was never really attempted, and scoring it as a model
+/// failure would be a lie. It gives the text and not just the fact, because since
+/// V507 it says WHY --- the library stopped dropping the cause under `Failed to send
+/// request to ...` --- and `bench_stats::lost_run` reads it to tell a timeout from a
+/// crash.
 pub(crate) fn backend_failure(agent: &AutonomousAgent) -> Option<String> {
-    agent
-        .conversation()
-        .iter()
-        .find_map(|m| m.content.strip_prefix(BACKEND_FAILURE_MARKER))
-        .map(str::to_string)
+    agent.unanswered().map(str::to_string)
 }
 
 /// Extract the balanced `[..]` substring starting at byte offset `start`,
@@ -486,10 +474,8 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
         let prompt_fp = if trace { fingerprint(&prompt) } else { 0 };
         let reply = a.generate_sync(prompt, "");
         a.config = of_the_bench;
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(e) => return format!("{BACKEND_FAILURE_MARKER}{e}"),
-        };
+        // A dead backend must never be scored as a bad model: see `backend_failure`.
+        let reply = reply.map_err(|e| e.to_string())?;
         if trace {
             println!(
                 "    [trace] prompt={:016x} reply={:016x}",
@@ -500,20 +486,14 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
                 println!("{reply}\n    [trace] end of reply");
             }
         }
-        // A dead backend must never be scored as a bad model. `generate_sync`
-        // reports transport failures as an Err, which previously became just another
-        // assistant turn saying "(generation error: …)" — indistinguishable from the
-        // model choosing to answer in prose. Tag it so callers can tell an
-        // INFRASTRUCTURE failure from a capability one.
-        //
         // Local models (especially mid-conversation) tend to emit the tool-call
         // array and then HALLUCINATE the rest of the transcript ("TOOL_RESULT: …",
         // more ASSISTANT turns). Keep only the first tool-call array so the agent
         // parses a clean call and the fabricated continuation is discarded; if the
         // reply is a plain-text final answer, pass it through untouched.
         match first_json_array(&reply) {
-            Some(arr) if arr.contains("\"name\"") => arr,
-            _ => reply,
+            Some(arr) if arr.contains("\"name\"") => Ok(arr),
+            _ => Ok(reply),
         }
     })
 }

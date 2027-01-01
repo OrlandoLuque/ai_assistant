@@ -216,6 +216,28 @@ impl Ensemble {
         self.combine(prompt, responses, start)
     }
 
+    /// Asks the models through `engines`: each one waits for a place where it can run,
+    /// in an engine of its `provider` if it says one, and its `model_timeout` counts
+    /// from there. What a model does not say, such as the temperature, is of `base`.
+    pub fn execute_with_engines(
+        &self,
+        prompt: &str,
+        engines: &crate::Engines,
+        base: &crate::AiConfig,
+    ) -> EnsembleResult {
+        let (engines, base) = (engines.clone(), base.clone());
+        self.ask_each(prompt, move |prompt, id, provider, begins| {
+            let provider = match provider {
+                "" => None,
+                name => Some(crate::AiProvider::from_name(name)?),
+            };
+            let mut base = base.clone();
+            base.selected_model = id.to_string();
+            let answer = engines.ask(&base, provider.as_ref(), prompt, begins);
+            answer.map_err(|why| format!("{why:#}"))
+        })
+    }
+
     /// Execute ensemble on a prompt with `parallel` and `model_timeout`
     /// applied: each model runs in a thread of its own, and one that takes too
     /// long is a failed response. Its thread is not killed, only not waited for.
@@ -223,28 +245,44 @@ impl Ensemble {
     where
         F: Fn(&str, &str, &str) -> Result<String, String> + Send + Sync + 'static,
     {
+        self.ask_each(prompt, move |prompt, id, provider, begins| {
+            begins();
+            generate(prompt, id, provider)
+        })
+    }
+
+    /// `generate` calls its last argument when it starts to count.
+    fn ask_each<F>(&self, prompt: &str, generate: F) -> EnsembleResult
+    where
+        F: Fn(&str, &str, &str, &dyn Fn()) -> Result<String, String> + Send + Sync + 'static,
+    {
         let start = Instant::now();
         let generate = std::sync::Arc::new(generate);
         let ask = |model: &EnsembleModel| {
             let (send, receive) = std::sync::mpsc::channel();
+            let (tell, begun) = std::sync::mpsc::channel();
             let generate = std::sync::Arc::clone(&generate);
             let (prompt, id, provider) =
                 (prompt.to_string(), model.id.clone(), model.provider.clone());
-            let begun = Instant::now();
             std::thread::spawn(move || {
-                let result = generate(&prompt, &id, &provider);
+                let begins = || {
+                    let _ = tell.send(Instant::now());
+                };
+                let result = generate(&prompt, &id, &provider, &begins);
                 // Nobody listens any more if it was late.
-                let _ = send.send((result, begun.elapsed()));
+                let _ = send.send((result, Instant::now()));
             });
             (begun, receive)
         };
         type Asked = (
-            Instant,
-            std::sync::mpsc::Receiver<(Result<String, String>, Duration)>,
+            std::sync::mpsc::Receiver<Instant>,
+            std::sync::mpsc::Receiver<(Result<String, String>, Instant)>,
         );
         let wait = |model: &EnsembleModel, (begun, receive): Asked| {
+            // One that ends without beginning had no place
+            let begun = begun.recv().unwrap_or_else(|_| Instant::now());
             let left = self.config.model_timeout.saturating_sub(begun.elapsed());
-            let (result, took) = receive.recv_timeout(left).unwrap_or_else(|e| {
+            let (result, ended) = receive.recv_timeout(left).unwrap_or_else(|e| {
                 let why = match e {
                     std::sync::mpsc::RecvTimeoutError::Timeout => {
                         format!("no answer in {:?}", self.config.model_timeout)
@@ -253,9 +291,9 @@ impl Ensemble {
                         "the call to the model panicked".to_string()
                     }
                 };
-                (Err(why), begun.elapsed())
+                (Err(why), Instant::now())
             });
-            self.response_of(model, result, took)
+            self.response_of(model, result, ended.saturating_duration_since(begun))
         };
 
         let models = &self.config.models;

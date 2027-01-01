@@ -1012,11 +1012,12 @@ assert_eq!(
 #[rustfmt::skip]
 fn the_guides_16_agents_that_reason_in_text_react_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::autonomous_loop::{AgentEvent, AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::make_response_generator;
 use ai_assistant::unified_tools::ToolRegistry;
 use std::sync::Arc;
 
 // Here goes the call to your model. This one always does the same
-let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+let generator = make_response_generator(|conversation: &[ai_assistant::LoopMessage], _: &_| {
     if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
         "Thought: I have it\nAction: final_answer\nAction Input: It is 8".to_string()
     } else {
@@ -2175,14 +2176,14 @@ assert_eq!(policy.max_runtime_secs, 3600);
 #[test]
 #[rustfmt::skip]
 fn the_guides_53_autonomous_agents_4_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::autonomous_loop::{AgentGenerator, AutonomousAgent, CostConfig};
+use ai_assistant::autonomous_loop::{AutonomousAgent, CostConfig};
+use ai_assistant::make_response_generator;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 // Stand-in for the model: it receives the conversation so far and the sampling
 // parameters and returns the next message. A message with no tool call in it
 // is taken as the final answer.
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| {
+let generator = make_response_generator(|_conversation, _sampling| {
     "It is a single crate: start by splitting its largest module.".to_string()
 });
 
@@ -2237,12 +2238,10 @@ assert!(board.plan().steps.is_empty());
 #[rustfmt::skip]
 fn the_guides_53_autonomous_agents_9_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
-use ai_assistant::{AgentGenerator, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AutonomousAgent};
 
 // Stand-in for your model: it takes the conversation and returns the next message
-let model: AgentGenerator =
-    Arc::new(|_messages, _sampling| "The login endpoint is written.".to_string());
+let model = make_response_generator(|_messages, _sampling| "The login endpoint is written.".to_string());
 let architect = AutonomousAgent::builder("architect", model.clone()).build();
 let developer = AutonomousAgent::builder("developer", model.clone()).build();
 let reviewer = AutonomousAgent::builder("reviewer", model.clone()).build();
@@ -5426,11 +5425,10 @@ assert_eq!(results.len(), 4); // hello, world, rust, again
 #[test]
 #[rustfmt::skip]
 fn the_guides_164_agent_methodology_v62_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::{AgentGenerator, AgentMethodology, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let generator = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 let agent = AutonomousAgent::builder("worker", generator)
     .methodology(AgentMethodology::fast())
     .build();
@@ -5452,11 +5450,10 @@ assert!(!agent.should_review_now(false, false, false));
 #[test]
 #[rustfmt::skip]
 fn the_guides_164_agent_methodology_v62_4_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::{AgentGenerator, AgentMethodology, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let response_gen: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let response_gen = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 
 let agent = AutonomousAgent::builder("analyst", response_gen)
     .methodology(AgentMethodology::research())
@@ -5731,11 +5728,10 @@ assert_eq!(result.iterations, 1);
 #[rustfmt::skip]
 fn the_guides_168_complete_agent_configuration_guide_4_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
-use ai_assistant::{AgentGenerator, AgentMethodology, AgentPolicy, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AgentPolicy, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let generator = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 
 let mut session =
     MultiAgentSession::new("code-review", OrchestrationStrategy::BestFit, None);

@@ -1014,7 +1014,7 @@ mod tests {
             "arguments": { "path": file.to_string_lossy(), "content": "hello" }
         }])
         .to_string();
-        std::sync::Arc::new(move |messages, _| {
+        crate::agent_wiring::make_response_generator(move |messages, _| {
             if messages
                 .iter()
                 .any(|m| m.role == crate::agentic_loop::LoopRole::Tool)
@@ -2871,7 +2871,7 @@ ws ::= " "*"#;
     #[test]
     fn an_agent_has_the_tools_of_the_servers_its_policy_lets_it_use() {
         let model = || -> crate::autonomous_loop::AgentGenerator {
-            std::sync::Arc::new(|messages, _| {
+            crate::agent_wiring::make_response_generator(|messages, _| {
                 let called = messages
                     .iter()
                     .any(|m| m.role == crate::agentic_loop::LoopRole::Tool);

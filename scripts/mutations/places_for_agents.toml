@@ -1,0 +1,86 @@
+# The agents, the ensembles and the graphs that ask several models at once.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/places_for_agents.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+invariant = "a model that did not answer is not an answer"
+before = '''
+                self.unanswered.get_or_insert(why);
+'''
+after = '''
+'''
+filter = "autonomous_loop"
+
+[[mutation]]
+id = "M2"
+file = "src/engine_provider.rs"
+invariant = "an agent samples as it asks"
+before = '''
+                    config.temperature = temperature;
+'''
+after = '''
+                    let _ = temperature;
+'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M3"
+file = "src/engine_provider.rs"
+invariant = "the model of an agent is its own"
+before = '''
+                base.selected_model = model.to_string();
+'''
+after = '''
+                let _ = model;
+'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M4"
+file = "src/engine_provider.rs"
+invariant = "a model of an ensemble goes to an engine of its provider"
+before = '''
+                asked.display_name() == provider.display_name()'''
+after = '''
+                !asked.display_name().is_empty() && !provider.display_name().is_empty()'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M5"
+file = "src/engine_provider.rs"
+invariant = "its time counts from when it has a place"
+before = '''
+        let messages = [ChatMessage::user(prompt)];'''
+after = '''
+        begins();
+        let messages = [ChatMessage::user(prompt)];'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M6"
+file = "src/dag_executor.rs"
+invariant = "what already runs counts for the limit"
+before = '''
+        let free = self.max_parallel.saturating_sub(running.count());'''
+after = '''
+        let free = self.max_parallel.saturating_sub(running.count() * 0);'''
+filter = "dag_executor"
+
+[[mutation]]
+id = "M7"
+file = "src/multi_agent.rs"
+invariant = "an agent goes back to its session"
+before = '''
+                if let Some(agent) = agent {
+                    self.agents.insert(name, agent);
+                }'''
+after = '''
+                if let Some(agent) = agent {
+                    drop((name, agent));
+                }'''
+filter = "multi_agent"

@@ -75,22 +75,38 @@ impl AiAssistant {
         &self,
         base: &crate::config::AiConfig,
     ) -> std::sync::Arc<dyn crate::llm_provider::LlmProvider> {
-        if let Some(engines) = &self.engines {
-            return std::sync::Arc::new(crate::engine_provider::EngineLlmProvider {
-                engines: engines.clone(),
-                base: base.clone(),
-                want: self.want_for(base),
-                waits: self.waits_for_engine.clone(),
-                injected: self.llm_provider.clone(),
-                fallback: (self.llm_provider.is_none() && self.fallback.is_active())
-                    .then(|| self.the_fallback_chain(base)),
-                winner: self.fallback.sink(),
-            });
+        self.who_answers().provider(base)
+    }
+
+    fn who_answers(&self) -> crate::engine_provider::WhoAnswers {
+        crate::engine_provider::WhoAnswers {
+            engines: self.engines.clone(),
+            want: self.engine_want.clone(),
+            waits: self.waits_for_engine.clone(),
+            injected: self.llm_provider.clone(),
+            fallback: self.fallback.active_providers().to_vec(),
+            winner: self.fallback.sink(),
         }
-        if let Some(p) = &self.llm_provider {
-            return p.clone();
-        }
-        std::sync::Arc::new(self.build_default_provider_for(base))
+    }
+
+    /// The model of this assistant for an agent: its engines with their places, or its
+    /// provider, and its fallback chain. How the agent samples goes before what the
+    /// configuration says. What it spends is counted by the agent, in its
+    /// `CostConfig`, and not by this assistant.
+    #[cfg(feature = "autonomous")]
+    pub fn agent_generator(&self) -> crate::autonomous_loop::AgentGenerator {
+        (self.agent_generators())(None)
+    }
+
+    /// The same for an [`AgentPool`](crate::AgentPool), where each agent may have a
+    /// model of its own.
+    #[cfg(feature = "autonomous")]
+    pub fn agent_generators(&self) -> crate::agent_wiring::ResponseGeneratorFactory {
+        let mut who = self.who_answers();
+        // What is shown of the assistant is not what its agents do
+        who.waits = Default::default();
+        who.winner = Default::default();
+        who.generators(self.config.clone())
     }
 
     /// Answer with several engines: one is taken before each answer, and when they
@@ -129,60 +145,7 @@ impl AiAssistant {
     }
 
     fn want_for(&self, base: &crate::config::AiConfig) -> crate::Want {
-        let model = Some(base.selected_model.clone()).filter(|model| !model.is_empty());
-        self.engine_want.clone().with_model(model)
-    }
-
-    /// Build the default generation chain from an explicit `base` config +
-    /// the configured fallback chain as a [`FallbackLlmProvider`]: the primary is a
-    /// `ConfigLlmProvider` over `base` (i.e. exactly `generate_response`),
-    /// followed by one `ConfigLlmProvider` per fallback. Each is labelled with its
-    /// provider display name, and the winner's label is written into
-    /// the failover component's indicator — so behaviour (including the "which provider
-    /// answered" indicator) matches the legacy `try_generate_with_fallback` /
-    /// `generate_sync` fallback loops, now expressed through the port.
-    ///
-    /// [`FallbackLlmProvider`]: crate::llm_provider::FallbackLlmProvider
-    fn build_default_provider_for(
-        &self,
-        base: &crate::config::AiConfig,
-    ) -> crate::llm_provider::FallbackLlmProvider {
-        use crate::llm_provider::{ConfigLlmProvider, FallbackLlmProvider, LlmProvider};
-        use std::sync::Arc;
-
-        let label = base.provider.display_name().to_string();
-        let primary: Arc<dyn LlmProvider> = Arc::new(ConfigLlmProvider::new(base.clone()));
-        let mut chain = vec![(label, primary)];
-        chain.extend(self.fallback_links(base));
-        FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
-    }
-
-    /// The chain without the primary.
-    fn the_fallback_chain(
-        &self,
-        base: &crate::config::AiConfig,
-    ) -> crate::llm_provider::FallbackLlmProvider {
-        let chain = self.fallback_links(base);
-        crate::llm_provider::FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
-    }
-
-    fn fallback_links(
-        &self,
-        base: &crate::config::AiConfig,
-    ) -> Vec<(String, std::sync::Arc<dyn crate::llm_provider::LlmProvider>)> {
-        use crate::llm_provider::{ConfigLlmProvider, LlmProvider};
-        use std::sync::Arc;
-        let mut chain: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
-        for (provider, model) in self.fallback.active_providers() {
-            let mut fb = base.clone();
-            fb.provider = provider.clone();
-            fb.selected_model = model.clone();
-            chain.push((
-                provider.display_name().to_string(),
-                Arc::new(ConfigLlmProvider::new(fb)),
-            ));
-        }
-        chain
+        self.who_answers().want_for(base)
     }
 
     // === Budget ===

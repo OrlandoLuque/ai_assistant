@@ -547,11 +547,14 @@ impl DagExecutor {
         Ok(())
     }
 
-    /// Advance the DAG by one step: find ready nodes, mark up to `max_parallel`
-    /// of them as `Running`, and return their IDs.
+    /// Advance the DAG by one step: find ready nodes, mark as `Running` the ones that
+    /// fit, and return their IDs. No more than `max_parallel` run at once, counting the
+    /// ones that were already running.
     pub fn step(&mut self) -> Vec<DagNodeId> {
-        let ready = self.ready_nodes();
-        let to_start: Vec<DagNodeId> = ready.into_iter().take(self.max_parallel).collect();
+        let running = self.nodes.values();
+        let running = running.filter(|node| node.status == DagNodeStatus::Running);
+        let free = self.max_parallel.saturating_sub(running.count());
+        let to_start: Vec<DagNodeId> = self.ready_nodes().into_iter().take(free).collect();
 
         for id in &to_start {
             let _ = self.start_node(id);
@@ -560,35 +563,43 @@ impl DagExecutor {
         to_start
     }
 
-    /// Synchronously run the DAG to completion using the provided handler.
-    pub fn run_to_completion(&mut self, handler: &dyn Fn(&DagNode) -> Result<Value, String>) {
-        loop {
-            if self.is_complete() {
-                break;
-            }
-
-            let started = self.step();
-            if started.is_empty() {
-                // No progress can be made — break to avoid infinite loop.
-                break;
-            }
-
-            for id in started {
-                // Snapshot the node for the handler (we need &DagNode without
-                // borrowing self mutably).
-                let node_snapshot = self.nodes.get(&id).cloned();
-                if let Some(node) = node_snapshot {
-                    match handler(&node) {
-                        Ok(val) => {
-                            let _ = self.complete_node(&id, val);
-                        }
-                        Err(err) => {
-                            let _ = self.fail_node(&id, &err);
-                        }
-                    }
+    /// Run the DAG to completion with `handler`, which is called in a thread for each
+    /// node, up to `max_parallel` at once. A node starts as soon as it can, without
+    /// waiting for the others. One whose handler panics fails.
+    pub fn run_to_completion(
+        &mut self,
+        handler: &(dyn Fn(&DagNode) -> Result<Value, String> + Sync),
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut running = 0usize;
+            loop {
+                for id in self.step() {
+                    // Snapshot the node for the handler (we need &DagNode without
+                    // borrowing self mutably).
+                    let Some(node) = self.nodes.get(&id).cloned() else {
+                        continue;
+                    };
+                    let tx = tx.clone();
+                    running += 1;
+                    scope.spawn(move || {
+                        let run = std::panic::AssertUnwindSafe(|| handler(&node));
+                        let result = std::panic::catch_unwind(run)
+                            .unwrap_or_else(|_| Err("the handler panicked".to_string()));
+                        let _ = tx.send((id, result));
+                    });
                 }
+                if running == 0 {
+                    break;
+                }
+                let Ok((id, result)) = rx.recv() else { break };
+                running -= 1;
+                let _ = match result {
+                    Ok(value) => self.complete_node(&id, value),
+                    Err(error) => self.fail_node(&id, &error),
+                };
             }
-        }
+        });
     }
 
     /// Returns `true` when every node has reached a terminal state.
@@ -1084,5 +1095,30 @@ mod tests {
 
         dag.add_dependency("nobody", "first");
         assert!(dag.validate().is_err());
+    }
+
+    #[test]
+    fn nodes_run_at_once_up_to_the_limit_and_one_that_panics_fails() {
+        for (limit, most) in [(usize::MAX, 2), (1, 1)] {
+            let seen = crate::engines::AtOnce::default();
+            let mut dag = DagExecutor::new(diamond_dag()).unwrap();
+            dag = dag.with_max_parallel(limit);
+            dag.run_to_completion(&|node| {
+                if ["B", "C"].contains(&node.id.as_str()) {
+                    seen.meet(most);
+                }
+                assert_ne!(node.id.as_str(), "C", "on purpose");
+                Ok(Value::Null)
+            });
+            assert_eq!(seen.most(), most);
+            let of = |id: &str| dag.node_status(&DagNodeId::new(id)).cloned();
+            assert_eq!(of("B"), Some(DagNodeStatus::Completed));
+            assert_eq!(of("C"), Some(DagNodeStatus::Failed));
+        }
+        let mut two = DagDefinition::new();
+        two.add_node(DagNode::new("A", "", ""));
+        two.add_node(DagNode::new("B", "", ""));
+        let mut dag = DagExecutor::new(two).unwrap().with_max_parallel(1);
+        assert_eq!((dag.step().len(), dag.step().len()), (1, 0));
     }
 }

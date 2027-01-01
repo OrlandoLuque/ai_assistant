@@ -1312,7 +1312,8 @@ assistant.set_engines(engines);
 - **By kind of task**: an engine with `tasks` is kept for them, and `set_engine_want(Want::any().with_task(...))` says what this is. Only with `overflow_tasks` does a task go to an engine that is not for it.
 - **One that does not answer**: the request goes to another with the same model, and after `max_failures` in a row it is left alone for `recovery`, as long as there is another. If part of the answer went out, it is an error and not two answers mixed.
 - **A job in parts**: `EnginePool::split` asks for as many parts at once as there are places, tries again the ones that fail and says which are missing.
-- **The same to several**: `EnginePool::ask_all`. It costs as many times as engines, so nothing does it unless you ask.
+- **The same to several**: `EnginePool::ask_all`. It costs as many times as engines, so nothing does it unless you ask. For several models and one combined answer, `Ensemble::execute_with_engines`.
+- **Agents**: `assistant.agent_generator()` is the model of the assistant for an agent, and `assistant.agent_generators()` for an `AgentPool`, where each one may have its own. They take places with everything else, so ten agents on an engine with two places wait their turn.
 
 ### Batch Processing
 Sends multiple requests in parallel for bulk operations.
@@ -1547,11 +1548,12 @@ assert_eq!(
 
 ```rust
 use ai_assistant::autonomous_loop::{AgentEvent, AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::make_response_generator;
 use ai_assistant::unified_tools::ToolRegistry;
 use std::sync::Arc;
 
 // Here goes the call to your model. This one always does the same
-let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+let generator = make_response_generator(|conversation: &[ai_assistant::LoopMessage], _: &_| {
     if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
         "Thought: I have it\nAction: final_answer\nAction Input: It is 8".to_string()
     } else {
@@ -3873,14 +3875,14 @@ println!("Internet: {:?}", profile.policy.internet); // AllowList
 The core execution loop that drives agent behavior:
 
 ```rust
-use ai_assistant::autonomous_loop::{AgentGenerator, AutonomousAgent, CostConfig};
+use ai_assistant::autonomous_loop::{AutonomousAgent, CostConfig};
+use ai_assistant::make_response_generator;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 // Stand-in for the model: it receives the conversation so far and the sampling
 // parameters and returns the next message. A message with no tool call in it
 // is taken as the final answer.
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| {
+let generator = make_response_generator(|_conversation, _sampling| {
     "It is a single crate: start by splitting its largest module.".to_string()
 });
 
@@ -3999,12 +4001,10 @@ Several autonomous agents under one orchestrator, with one task board (requires 
 
 ```rust
 use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
-use ai_assistant::{AgentGenerator, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AutonomousAgent};
 
 // Stand-in for your model: it takes the conversation and returns the next message
-let model: AgentGenerator =
-    Arc::new(|_messages, _sampling| "The login endpoint is written.".to_string());
+let model = make_response_generator(|_messages, _sampling| "The login endpoint is written.".to_string());
 let architect = AutonomousAgent::builder("architect", model.clone()).build();
 let developer = AutonomousAgent::builder("developer", model.clone()).build();
 let reviewer = AutonomousAgent::builder("reviewer", model.clone()).build();
@@ -4020,7 +4020,7 @@ let output = session.run_agent("developer", "Write the login endpoint")?;
 assert_eq!(output, "The login endpoint is written.");
 ```
 
-The session is built directly: `AiAssistant` has no method that creates one (this section showed a `create_multi_agent_session` that never existed). The agents do not talk to each other through it. `run_agent` runs one agent on a description of yours, with a row on the board. `add_task` and `run_tasks` go through the orchestrator: they respect dependencies and priority, and move `summary().progress`.
+The session is built directly: `AiAssistant` has no method that creates one (this section showed a `create_multi_agent_session` that never existed). The agents do not talk to each other through it. `run_agent` runs one agent on a description of yours, with a row on the board. `add_task` and `run_tasks` go through the orchestrator: they respect dependencies and priority, and move `summary().progress`. The agents work at once unless the strategy is `Sequential` or `Pipeline`.
 
 ### Distributed Agents
 
@@ -4924,6 +4924,8 @@ println!("Agreement: {:.0}%", result.agreement * 100.0);
 ```
 
 `execute_concurrently` asks all the models at once (`parallel`) and stops waiting for one after `timeout`. `execute` takes a closure that need not be `Send`, so it goes one by one and waits for each. In both, with fewer than `min_models` answers `response` is empty and `winning_model` is `None`.
+
+With [several engines](#several-engines), `execute_with_engines(prompt, &engines, &assistant.config)` asks the real models: each one waits for a place in an engine of its `provider`, and its time counts from there.
 
 ### Available Strategies
 
@@ -12077,8 +12079,8 @@ is how it finds out how the task ended:
 use std::sync::Arc;
 
 use ai_assistant::{
-    AutonomousAgent, CommandVerifier, LoopMessage, Procedure, ProcedureKnowledgeProvider,
-    RunEvidence, SamplingParams, SharedProceduralStore, TaskGrading,
+    make_response_generator, AutonomousAgent, CommandVerifier, Procedure,
+    ProcedureKnowledgeProvider, RunEvidence, SharedProceduralStore, TaskGrading,
 };
 
 let store = SharedProceduralStore::with_capacity(50);
@@ -12091,7 +12093,7 @@ store.lock().add(Procedure {
 });
 
 // Stand-in for your model: here goes the call to it
-let model = Arc::new(|_: &[LoopMessage], _: &SamplingParams| "Published.".to_string());
+let model = make_response_generator(|_, _| "Published.".to_string());
 let procedures = Arc::new(ProcedureKnowledgeProvider::new(store.clone(), "my-server/my-model"));
 let mut agent = AutonomousAgent::builder("releaser", model)
     .with_knowledge_provider(procedures.clone())
@@ -12461,11 +12463,10 @@ Each phase has `PhaseConfig { enabled, mandatory, max_duration_secs }`:
 `AgentMethodology` describes how an agent should work; `should_review_now` evaluates its seven review conditions and answers yes or no. **The loop does not call it**: `run()` does not read the methodology, so nothing is reviewed until your code asks and acts on the answer. Ask once the agent is running: before `run()` the elapsed time counts from 1970.
 
 ```rust
-use ai_assistant::{AgentGenerator, AgentMethodology, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let generator = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 let agent = AutonomousAgent::builder("worker", generator)
     .methodology(AgentMethodology::fast())
     .build();
@@ -12509,11 +12510,10 @@ let gate = QualityGate {
 ### Wiring with AutonomousAgent
 
 ```rust
-use ai_assistant::{AgentGenerator, AgentMethodology, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let response_gen: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let response_gen = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 
 let agent = AutonomousAgent::builder("analyst", response_gen)
     .methodology(AgentMethodology::research())
@@ -13033,11 +13033,10 @@ assert_eq!(result.iterations, 1);
 
 ```rust
 use ai_assistant::multi_agent::{AgentRole, MultiAgentSession, OrchestrationStrategy};
-use ai_assistant::{AgentGenerator, AgentMethodology, AgentPolicy, AutonomousAgent};
-use std::sync::Arc;
+use ai_assistant::{make_response_generator, AgentMethodology, AgentPolicy, AutonomousAgent};
 
 // Stand-in for the model: conversation and sampling in, next message out
-let generator: AgentGenerator = Arc::new(|_conversation, _sampling| "Done.".to_string());
+let generator = make_response_generator(|_conversation, _sampling| "Done.".to_string());
 
 let mut session =
     MultiAgentSession::new("code-review", OrchestrationStrategy::BestFit, None);

@@ -168,20 +168,36 @@ pub type ResponseGenerator = crate::autonomous_loop::AgentGenerator;
 
 /// Create a response generator from a closure.
 ///
-/// In production, this would call an LLM provider. For testing and wiring,
-/// it accepts any function that maps conversation history to a response string.
+/// It can give the text of the answer, or a `Result` if it may fail, as a model
+/// does. [`AiAssistant::agent_generator`](crate::AiAssistant::agent_generator) is the
+/// one that asks the real one of an assistant.
 ///
 /// The second argument is how the agent's definition asks the model to sample
 /// (V572): temperature, top-p and the most tokens of an answer. A closure
 /// that stands in for a model ignores it; one that calls a model passes it on.
-pub fn make_response_generator<F>(f: F) -> ResponseGenerator
+pub fn make_response_generator<F, A>(f: F) -> ResponseGenerator
 where
-    F: Fn(&[LoopMessage], &crate::autonomous_loop::SamplingParams) -> String
-        + Send
-        + Sync
-        + 'static,
+    F: Fn(&[LoopMessage], &crate::autonomous_loop::SamplingParams) -> A + Send + Sync + 'static,
+    A: IntoAnswer,
 {
-    Arc::new(f)
+    Arc::new(move |messages, sampling| f(messages, sampling).into_answer())
+}
+
+/// What a closure of [`make_response_generator`] can give.
+pub trait IntoAnswer {
+    fn into_answer(self) -> Result<String, String>;
+}
+
+impl IntoAnswer for String {
+    fn into_answer(self) -> Result<String, String> {
+        Ok(self)
+    }
+}
+
+impl IntoAnswer for Result<String, String> {
+    fn into_answer(self) -> Result<String, String> {
+        self
+    }
 }
 
 /// A response generator factory that creates generators for different models.
@@ -2131,7 +2147,7 @@ mod tests {
         let gen = make_response_generator(|msgs, _| format!("Response to {} messages", msgs.len()));
         let msgs = vec![chat_to_loop_message("user", "Hello")];
         let result = gen(&msgs, &Default::default());
-        assert_eq!(result, "Response to 1 messages");
+        assert_eq!(result.unwrap(), "Response to 1 messages");
     }
 
     #[test]
@@ -2143,12 +2159,15 @@ mod tests {
 
         let gen_default = factory(None);
         assert_eq!(
-            gen_default(&[], &Default::default()),
+            gen_default(&[], &Default::default()).unwrap(),
             "Response from default"
         );
 
         let gen_custom = factory(Some("gpt-4"));
-        assert_eq!(gen_custom(&[], &Default::default()), "Response from gpt-4");
+        assert_eq!(
+            gen_custom(&[], &Default::default()).unwrap(),
+            "Response from gpt-4"
+        );
     }
 
     // ---- E4: create_agent_from_definition ----
@@ -3368,7 +3387,7 @@ mod tests {
     #[test]
     fn test_pool_panic_recovery() {
         let factory = make_response_generator_factory(|_| {
-            make_response_generator(|_, _| panic!("test panic"))
+            make_response_generator(|_, _| -> String { panic!("test panic") })
         });
         let mut pool = AgentPool::new(3, factory, ToolRegistry::new());
         pool.register_definition(make_test_definition());
