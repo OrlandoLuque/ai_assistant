@@ -1,0 +1,92 @@
+# What a JSON Schema says reaches the grammar, and the grammar is one that
+# llama.cpp takes and lets only JSON through.
+features = "full,constrained-decoding"
+filter = "constrained_decoding"
+
+[[mutation]]
+id = "M1"
+file = "src/constrained_decoding.rs"
+invariant = "a rule has only the letters that llama.cpp takes in a name"
+before = '''let fits = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };'''
+after = '''let fits = |c: char| if c.is_alphanumeric() { c } else { '_' };'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/constrained_decoding.rs"
+invariant = "two properties whose names are alike do not share a rule"
+before = '''let mut all = std::iter::once(clean.clone()).chain(numbered);
+            let free = all.find(|name| !self.names.contains(name));'''
+after = '''let mut all = std::iter::once(clean.clone()).chain(numbered);
+            let free = all.next();'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/constrained_decoding.rs"
+invariant = "a hyphen and a caret in a set are written as llama.cpp reads them"
+before = '''            '-' | '^' => format!("\\x{:02X}", u32::from(c)),'''
+after = '''            '-' | '^' => format!("\\{c}"),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/constrained_decoding.rs"
+invariant = "what a grammar cannot hold a model to is an error, not passed over"
+before = '''                value.is_some_and(|v| *v != serde_json::Value::Bool(false))
+            }) {'''
+after = '''                value.is_some_and(|v| *v == serde_json::Value::Null)
+            }) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/constrained_decoding.rs"
+invariant = "a string has no line breaks or other control characters in it"
+before = '''let plain = ['"', '\\'].into_iter().chain(control).collect();'''
+after = '''let plain = ['"', '\\'].into_iter().chain(control.take(0)).collect();'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/constrained_decoding.rs"
+invariant = "the lower limit of a number is kept to the digit"
+before = '''                low += 1;
+            }
+            let mut top'''
+after = '''            }
+            let mut top'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/constrained_decoding.rs"
+invariant = "the most items are the ones the schema says"
+before = '''most.map(|most| most - 1));'''
+after = '''most);'''
+occurrences = 1
+
+[[mutation]]
+id = "M8"
+file = "src/constrained_decoding.rs"
+invariant = "any of the optional properties can be the first"
+before = '''for first in 0..may_come.len() {'''
+after = '''for first in 0..1 {'''
+occurrences = 1
+
+[[mutation]]
+id = "M9"
+file = "src/constrained_decoding.rs"
+invariant = "the validator looks at all that the schema says once the value is whole"
+before = '''                    Some(why) => why,
+                    None => return state,'''
+after = '''                    Some(_) | None => return state,'''
+occurrences = 1
+
+[[mutation]]
+id = "M10"
+file = "src/constrained_decoding.rs"
+invariant = "a number that does not fit yet can go on"
+before = '''                    Some(_) if value.is_number() => {'''
+after = '''                    Some(_) if value.is_null() => {'''
+occurrences = 1

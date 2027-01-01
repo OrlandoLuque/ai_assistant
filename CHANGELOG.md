@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v680 (2027-01-01) - V796: la gramatica de un esquema no la aceptaba llama.cpp (0.2.763)
+
+Las gramaticas que salian de un JSON Schema no se habian probado con el motor que las usa. Con llama.cpp delante: una propiedad con guion bajo era un error 400, una con tildes ni la leiamos nosotros, y unas comillas dentro de un `enum` daban un texto que no es JSON.
+
+### Que cambia
+
+- Se aplican `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `const`, `anyOf`, `oneOf`, varios `type`, `$ref` (tambien a si mismo) y `additionalProperties`. Antes se callaban, o el valor podia ser cualquiera.
+- Lo que una gramatica no puede hacer cumplir, como `pattern` o `uniqueItems`, es un error que lo nombra.
+- Textos y numeros son JSON: con sus escapes, sin saltos de linea dentro y sin ceros delante. Los espacios tienen limite, porque un modelo pequeno no paraba de escribirlos.
+- `StreamingValidator` mira todo lo que dice el esquema cuando el valor esta entero, tambien `pattern`, `multipleOf`, `uniqueItems` y `not`.
+- `RepeatKind::Between`, que es nuevo.
+
+### Lo que NO es
+
+Una gramatica no hace que un modelo termine: con un texto sin `maxLength`, TinyLlama repitio cifras hasta quedarse sin tokens en 6 de 8. Con limite, 80 respuestas de 80 cumplen. Kobold.cpp y text-generation-webui reciben la misma gramatica y no se han probado.
+
+**Verificacion:** 10 mutaciones (`schema_to_grammar`): todas se notan. El lote V794-V797 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; 101 pruebas de documentacion, arnes 694 de 694 y las 44 puertas.
+
 ## [Unreleased] - v679 (2027-01-01) - V795: el resumen de una conversacion perdia el numero de pedido (0.2.762)
 
 Al compactar, un modelo local resumia sin el identificador y otro sin el importe, y lo que no esta en el resumen ya no lo sabe nadie.

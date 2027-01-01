@@ -8066,7 +8066,7 @@ if let Some(ref guardrails) = definition.guardrails {
 
 ## 110. Constrained Decoding
 
-**What**: Grammar-guided generation using the GBNF format (GGML BNF, used by llama.cpp and Ollama). Grammars are built programmatically with `GrammarBuilder` or compiled from JSON Schema via `SchemaToGrammar`. The `StreamingValidator` takes the JSON Schema (not a grammar) and is fed the output as it arrives. While an object or an array is incomplete it only checks that the brackets make sense; a wrong type or a missing key is reported when the JSON closes.
+**What**: Grammar-guided generation using the GBNF format (GGML BNF, used by llama.cpp). Grammars are built programmatically with `GrammarBuilder` or compiled from JSON Schema via `SchemaToGrammar`. The `StreamingValidator` takes the JSON Schema (not a grammar) and is fed the output as it arrives. While an object or an array is incomplete it only checks that the brackets make sense; anything of the schema that is not kept is reported when the JSON closes.
 
 **Why**: Free-form LLM output is unreliable for structured tasks (JSON APIs, SQL queries, function calls). Grammar constraints guarantee syntactic validity at the decoding level, eliminating the retry loop of "generate, validate, retry if malformed."
 
@@ -8157,6 +8157,12 @@ assert!(matches!(
 ));
 assert_eq!(validator.feed_token("\"age\": 36}"), ValidationState::Complete);
 ```
+
+**What of a schema is kept**: `type` (one or several), `properties`, `required`, `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum` (and the exclusive ones, for integers), `enum`, `const`, `anyOf`, `oneOf` (as `anyOf`: a grammar cannot tell that only one fits) and `$ref` inside the document, also to itself. What a grammar cannot hold a model to --- `pattern`, `multipleOf`, `uniqueItems`, `not`, several `allOf`, limits with decimals --- is an error of `compile` that names it, never a schema half kept. `StreamingValidator` does check those, once the value is whole. `format` is a note and nobody checks it.
+
+The properties are written in order, the required ones first, and where some are declared no other is added.
+
+**Measured** (2027-01-01, llama.cpp with TinyLlama 1.1B Q2_K, 8 answers for each of 10 schemas): 74 of 80 fit their schema. The other 6 were one schema with a text without `maxLength`, where the model repeated digits until its tokens ran out; with a limit of 20, all 80 fit. **A grammar does not make a model finish**, so give texts and lists a limit. Kobold.cpp and text-generation-webui are sent the same grammar and have not been tried.
 
 **Key types**: `Grammar`, `GrammarRule`, `GrammarAlternative`, `GrammarElement`, `RepeatKind`, `GrammarBuilder`, `SchemaToGrammar`, `StreamingValidator`
 

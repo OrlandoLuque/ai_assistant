@@ -30,6 +30,8 @@ mod inner {
         ZeroOrMore,
         /// One or more repetitions (`+`).
         OneOrMore,
+        /// From the first number of repetitions to the second (`{2,5}`).
+        Between(usize, usize),
     }
 
     impl fmt::Display for RepeatKind {
@@ -37,6 +39,7 @@ mod inner {
             match self {
                 RepeatKind::ZeroOrMore => write!(f, "*"),
                 RepeatKind::OneOrMore => write!(f, "+"),
+                RepeatKind::Between(least, most) => write!(f, "{{{least},{most}}}"),
             }
         }
     }
@@ -124,7 +127,12 @@ mod inner {
                 }
                 GrammarElement::Optional(elem) => {
                     let inner = elem.to_gbnf();
-                    format!("{}?", inner)
+                    match elem.as_ref() {
+                        GrammarElement::Repeat(..) | GrammarElement::Optional(_) => {
+                            format!("({inner})?")
+                        }
+                        _ => format!("{inner}?"),
+                    }
                 }
             }
         }
@@ -135,13 +143,13 @@ mod inner {
         match c {
             '\\' => "\\\\".to_string(),
             ']' => "\\]".to_string(),
-            '-' => "\\-".to_string(),
-            '^' => "\\^".to_string(),
+            // llama.cpp has no `\-` or `\^`, and a bare one means something else
+            '-' | '^' => format!("\\x{:02X}", u32::from(c)),
             '"' => "\\\"".to_string(),
             '\n' => "\\n".to_string(),
             '\r' => "\\r".to_string(),
             '\t' => "\\t".to_string(),
-            ' ' => " ".to_string(),
+            c if c.is_ascii_control() => format!("\\x{:02X}", u32::from(c)),
             other => other.to_string(),
         }
     }
@@ -414,6 +422,23 @@ mod inner {
                 GrammarElement::Optional(inner) => {
                     let mut ends = self.element(inner, at)?;
                     ends.insert(at);
+                    ends
+                }
+                GrammarElement::Repeat(inner, RepeatKind::Between(least, most)) => {
+                    let (mut ends, mut after) = (Ends::new(), Ends::from([at]));
+                    for times in 0..=*most {
+                        if times >= *least {
+                            ends.extend(&after);
+                        }
+                        if times == *most || after.is_empty() {
+                            break;
+                        }
+                        let mut next = Ends::new();
+                        for from in after {
+                            next.extend(self.element(inner, from)?);
+                        }
+                        after = next;
+                    }
                     ends
                 }
                 GrammarElement::Repeat(inner, kind) => {
@@ -691,16 +716,15 @@ mod inner {
                 let (Some(least), Some(most), true) = (least, most, self.takes('}')) else {
                     return self.fail(format!("'{{{written}}}' is not a repetition, up to {MOST}"));
                 };
-                into.extend(std::iter::repeat_n(element.clone(), least));
                 match most {
-                    None => into.push(repeat(RepeatKind::ZeroOrMore)),
+                    None => into.extend([
+                        repeat(RepeatKind::Between(least, least)),
+                        repeat(RepeatKind::ZeroOrMore),
+                    ]),
                     Some(most) if most < least => {
                         return self.fail(format!("'{{{written}}}' is backwards"))
                     }
-                    Some(most) => into.extend(std::iter::repeat_n(
-                        GrammarElement::Optional(Box::new(element)),
-                        most - least,
-                    )),
+                    Some(most) => into.push(repeat(RepeatKind::Between(least, most))),
                 }
             } else {
                 into.push(element);
@@ -914,416 +938,658 @@ mod inner {
     }
 
     /// Compiler that converts a JSON Schema (`serde_json::Value`) into a `Grammar`.
+    ///
+    /// Whatever the grammar lets through fits the schema, and is JSON. It
+    /// understands `type` (one or several), `properties`, `required`,
+    /// `additionalProperties`, `items`, `minItems`, `maxItems`, `minLength`,
+    /// `maxLength`, `minimum`, `maximum` (and the exclusive ones, for integers),
+    /// `enum`, `const`, `anyOf`, `oneOf` and `$ref` inside the document, also to
+    /// itself. What a grammar cannot hold a model to, such as `pattern` or
+    /// `uniqueItems`, is an **error** that names it. `format` is not looked at: for
+    /// JSON Schema it is a note.
+    ///
+    /// It lets through less than the schema in three things: the properties come in
+    /// order, the required ones first; where some are declared no other is
+    /// written; and numbers have up to sixteen digits before the point and fifteen after.
     pub struct SchemaToGrammar;
 
     impl SchemaToGrammar {
         /// Compile a JSON Schema value into a GBNF grammar.
+        ///
+        /// # Errors
+        /// If the schema says something that a grammar cannot hold a model to, or
+        /// that nothing can fit.
         pub fn compile(schema: &serde_json::Value) -> Result<Grammar, AiError> {
-            let mut rules = Vec::new();
-            let mut counter = Counter::new();
-
-            // Always add the whitespace rule
-            rules.push(GrammarRule {
-                name: "ws".to_string(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![GrammarElement::Repeat(
-                        Box::new(GrammarElement::CharSet(vec![' ', '\t', '\n'])),
-                        RepeatKind::ZeroOrMore,
-                    )],
-                }],
+            let mut compiler = SchemaCompiler {
+                document: schema,
+                rules: Vec::new(),
+                names: ["root".to_string()].into(),
+                references: HashMap::new(),
+                depth: 0,
+            };
+            let top = compiler.schema(schema, "root")?;
+            compiler.rules.push(GrammarRule {
+                name: "root".to_string(),
+                alternatives: vec![alternative([named(&top)])],
             });
-
-            let root_rule_name = Self::compile_schema(schema, "root", &mut rules, &mut counter)?;
-
-            // If the root was generated with a different name, alias it
-            if root_rule_name != "root" {
-                rules.push(GrammarRule {
-                    name: "root".to_string(),
-                    alternatives: vec![GrammarAlternative {
-                        elements: vec![GrammarElement::RuleRef(root_rule_name)],
-                    }],
-                });
-            }
-
             Ok(Grammar {
-                rules,
+                rules: compiler.rules,
                 root_rule: "root".to_string(),
             })
         }
+    }
 
-        /// Recursively compile a schema node into grammar rules.
-        /// Returns the rule name for this node.
-        fn compile_schema(
-            schema: &serde_json::Value,
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-            counter: &mut Counter,
-        ) -> Result<String, AiError> {
-            // Handle enum first (can appear on any type)
-            if let Some(enum_values) = schema.get("enum") {
-                return Self::compile_enum(enum_values, name_hint, rules);
-            }
+    /// What a schema can say that decides which values fit it, apart from the notes.
+    const BINDING: [&str; 32] = [
+        "$ref",
+        "type",
+        "enum",
+        "const",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "minItems",
+        "maxItems",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "pattern",
+        "multipleOf",
+        "uniqueItems",
+        "contains",
+        "prefixItems",
+        "patternProperties",
+        "propertyNames",
+        "minProperties",
+        "maxProperties",
+        "not",
+        "if",
+        "dependentRequired",
+        "dependentSchemas",
+    ];
+    /// Those of them that no grammar here can hold a model to.
+    const NOT_HELD: [&str; 13] = [
+        "pattern",
+        "multipleOf",
+        "uniqueItems",
+        "contains",
+        "prefixItems",
+        "patternProperties",
+        "propertyNames",
+        "minProperties",
+        "maxProperties",
+        "not",
+        "if",
+        "dependentRequired",
+        "dependentSchemas",
+    ];
+    /// The most times that something is repeated with a limit, as in llama.cpp.
+    const MOST_REPEATED: usize = 1000;
+    /// Sixteen digits, which is what a number keeps.
+    const BIGGEST: i64 = 9_999_999_999_999_999;
 
-            let type_val = schema.get("type").and_then(|t| t.as_str());
+    fn literal(text: impl Into<String>) -> GrammarElement {
+        GrammarElement::Literal(text.into())
+    }
 
-            match type_val {
-                Some("string") => Self::compile_string(name_hint, rules),
-                Some("number") => Self::compile_number(name_hint, rules),
-                Some("integer") => Self::compile_integer(name_hint, rules),
-                Some("boolean") => Self::compile_boolean(name_hint, rules),
-                Some("null") => Self::compile_null(name_hint, rules),
-                Some("object") => Self::compile_object(schema, name_hint, rules, counter),
-                Some("array") => Self::compile_array(schema, name_hint, rules, counter),
-                Some(unknown) => Err(AiError::ConstrainedDecoding(
-                    ConstrainedDecodingError::SchemaConversionFailed {
-                        path: name_hint.to_string(),
-                        reason: format!("unsupported type: {}", unknown),
-                    },
-                )),
-                None => {
-                    // No type specified: default to any JSON value
-                    Self::compile_any_value(name_hint, rules, counter)
-                }
-            }
-        }
+    fn named(rule: &str) -> GrammarElement {
+        GrammarElement::RuleRef(rule.to_string())
+    }
 
-        fn compile_string(
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-string", name_hint);
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![
-                        GrammarElement::Literal("\"".to_string()),
-                        GrammarElement::Repeat(
-                            Box::new(GrammarElement::NegatedCharSet(vec!['"', '\\'])),
-                            RepeatKind::ZeroOrMore,
-                        ),
-                        GrammarElement::Literal("\"".to_string()),
-                    ],
-                }],
-            });
-            Ok(rule_name)
-        }
+    fn repeated(element: GrammarElement, kind: RepeatKind) -> GrammarElement {
+        GrammarElement::Repeat(Box::new(element), kind)
+    }
 
-        fn compile_number(
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-number", name_hint);
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![
-                        GrammarElement::Optional(Box::new(GrammarElement::Literal(
-                            "-".to_string(),
-                        ))),
-                        GrammarElement::Repeat(
-                            Box::new(GrammarElement::CharRange('0', '9')),
-                            RepeatKind::OneOrMore,
-                        ),
-                        GrammarElement::Optional(Box::new(GrammarElement::Group(vec![
-                            GrammarElement::Literal(".".to_string()),
-                            GrammarElement::Repeat(
-                                Box::new(GrammarElement::CharRange('0', '9')),
-                                RepeatKind::OneOrMore,
-                            ),
-                        ]))),
-                    ],
-                }],
-            });
-            Ok(rule_name)
-        }
+    fn optional(elements: Vec<GrammarElement>) -> GrammarElement {
+        GrammarElement::Optional(Box::new(GrammarElement::Group(elements)))
+    }
 
-        fn compile_integer(
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-integer", name_hint);
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![
-                        GrammarElement::Optional(Box::new(GrammarElement::Literal(
-                            "-".to_string(),
-                        ))),
-                        GrammarElement::Repeat(
-                            Box::new(GrammarElement::CharRange('0', '9')),
-                            RepeatKind::OneOrMore,
-                        ),
-                    ],
-                }],
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_boolean(
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-boolean", name_hint);
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::Literal("true".to_string())],
-                    },
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::Literal("false".to_string())],
-                    },
-                ],
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_null(name_hint: &str, rules: &mut Vec<GrammarRule>) -> Result<String, AiError> {
-            let rule_name = format!("{}-null", name_hint);
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![GrammarElement::Literal("null".to_string())],
-                }],
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_enum(
-            values: &serde_json::Value,
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-        ) -> Result<String, AiError> {
-            let arr = values.as_array().ok_or_else(|| {
-                AiError::ConstrainedDecoding(ConstrainedDecodingError::SchemaConversionFailed {
-                    path: name_hint.to_string(),
-                    reason: "enum must be an array".to_string(),
-                })
-            })?;
-
-            let rule_name = format!("{}-enum", name_hint);
-            let mut alternatives = Vec::new();
-
-            for val in arr {
-                let literal = match val {
-                    serde_json::Value::String(s) => format!("\"{}\"", s),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::Bool(b) => b.to_string(),
-                    serde_json::Value::Null => "null".to_string(),
-                    _ => val.to_string(),
-                };
-                alternatives.push(GrammarAlternative {
-                    elements: vec![GrammarElement::Literal(literal)],
-                });
-            }
-
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives,
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_object(
-            schema: &serde_json::Value,
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-            counter: &mut Counter,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-object", name_hint);
-            let properties = schema
-                .get("properties")
-                .and_then(|p| p.as_object())
-                .cloned()
-                .unwrap_or_default();
-
-            let required: Vec<String> = schema
-                .get("required")
-                .and_then(|r| r.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if properties.is_empty() {
-                // Empty object
-                rules.push(GrammarRule {
-                    name: rule_name.clone(),
-                    alternatives: vec![GrammarAlternative {
-                        elements: vec![
-                            GrammarElement::Literal("{".to_string()),
-                            GrammarElement::RuleRef("ws".to_string()),
-                            GrammarElement::Literal("}".to_string()),
-                        ],
-                    }],
-                });
-                return Ok(rule_name);
-            }
-
-            // Build property rules
-            let mut prop_elements = Vec::new();
-            let mut first = true;
-
-            // Sort properties: required first, then optional
-            let mut prop_names: Vec<String> = properties.keys().cloned().collect();
-            prop_names.sort_by(|a, b| {
-                let a_req = required.contains(a);
-                let b_req = required.contains(b);
-                b_req.cmp(&a_req).then(a.cmp(b))
-            });
-
-            for prop_name in &prop_names {
-                if let Some(prop_schema) = properties.get(prop_name) {
-                    let prop_hint = format!("{}-{}", name_hint, prop_name);
-                    let prop_rule = Self::compile_schema(prop_schema, &prop_hint, rules, counter)?;
-
-                    let mut pair_elements = Vec::new();
-                    if !first {
-                        pair_elements.push(GrammarElement::Literal(",".to_string()));
-                        pair_elements.push(GrammarElement::RuleRef("ws".to_string()));
-                    }
-                    pair_elements.push(GrammarElement::Literal(format!("\"{}\"", prop_name)));
-                    pair_elements.push(GrammarElement::RuleRef("ws".to_string()));
-                    pair_elements.push(GrammarElement::Literal(":".to_string()));
-                    pair_elements.push(GrammarElement::RuleRef("ws".to_string()));
-                    pair_elements.push(GrammarElement::RuleRef(prop_rule));
-
-                    let is_required = required.contains(prop_name);
-                    if is_required || first {
-                        prop_elements.extend(pair_elements);
-                    } else {
-                        prop_elements.push(GrammarElement::Optional(Box::new(
-                            GrammarElement::Group(pair_elements),
-                        )));
-                    }
-                    first = false;
-                }
-            }
-
-            let mut elements = vec![
-                GrammarElement::Literal("{".to_string()),
-                GrammarElement::RuleRef("ws".to_string()),
-            ];
-            elements.extend(prop_elements);
-            elements.push(GrammarElement::RuleRef("ws".to_string()));
-            elements.push(GrammarElement::Literal("}".to_string()));
-
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![GrammarAlternative { elements }],
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_array(
-            schema: &serde_json::Value,
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-            counter: &mut Counter,
-        ) -> Result<String, AiError> {
-            let rule_name = format!("{}-array", name_hint);
-
-            let item_rule = if let Some(items_schema) = schema.get("items") {
-                let item_hint = format!("{}-item", name_hint);
-                Self::compile_schema(items_schema, &item_hint, rules, counter)?
-            } else {
-                // No items schema: any value
-                let item_hint = format!("{}-item", name_hint);
-                Self::compile_any_value(&item_hint, rules, counter)?
-            };
-
-            // Build the repeating part: ("," ws item)*
-            let repeat_name = format!("{}-repeat", rule_name);
-            rules.push(GrammarRule {
-                name: repeat_name.clone(),
-                alternatives: vec![GrammarAlternative {
-                    elements: vec![
-                        GrammarElement::Literal(",".to_string()),
-                        GrammarElement::RuleRef("ws".to_string()),
-                        GrammarElement::RuleRef(item_rule.clone()),
-                    ],
-                }],
-            });
-
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![
-                    // Non-empty array
-                    GrammarAlternative {
-                        elements: vec![
-                            GrammarElement::Literal("[".to_string()),
-                            GrammarElement::RuleRef("ws".to_string()),
-                            GrammarElement::RuleRef(item_rule),
-                            GrammarElement::Repeat(
-                                Box::new(GrammarElement::RuleRef(repeat_name)),
-                                RepeatKind::ZeroOrMore,
-                            ),
-                            GrammarElement::RuleRef("ws".to_string()),
-                            GrammarElement::Literal("]".to_string()),
-                        ],
-                    },
-                    // Empty array
-                    GrammarAlternative {
-                        elements: vec![
-                            GrammarElement::Literal("[".to_string()),
-                            GrammarElement::RuleRef("ws".to_string()),
-                            GrammarElement::Literal("]".to_string()),
-                        ],
-                    },
-                ],
-            });
-            Ok(rule_name)
-        }
-
-        fn compile_any_value(
-            name_hint: &str,
-            rules: &mut Vec<GrammarRule>,
-            counter: &mut Counter,
-        ) -> Result<String, AiError> {
-            let idx = counter.next();
-            let rule_name = format!("{}-value-{}", name_hint, idx);
-
-            // A generic JSON value: string | number | boolean | null
-            let str_rule = Self::compile_string(&format!("{}-s{}", name_hint, idx), rules)?;
-            let num_rule = Self::compile_number(&format!("{}-n{}", name_hint, idx), rules)?;
-            let bool_rule = Self::compile_boolean(&format!("{}-b{}", name_hint, idx), rules)?;
-            let null_rule = Self::compile_null(&format!("{}-nl{}", name_hint, idx), rules)?;
-
-            rules.push(GrammarRule {
-                name: rule_name.clone(),
-                alternatives: vec![
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::RuleRef(str_rule)],
-                    },
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::RuleRef(num_rule)],
-                    },
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::RuleRef(bool_rule)],
-                    },
-                    GrammarAlternative {
-                        elements: vec![GrammarElement::RuleRef(null_rule)],
-                    },
-                ],
-            });
-            Ok(rule_name)
+    fn alternative(elements: impl IntoIterator<Item = GrammarElement>) -> GrammarAlternative {
+        GrammarAlternative {
+            elements: elements.into_iter().collect(),
         }
     }
 
-    /// Simple monotonic counter for generating unique rule names.
-    struct Counter(usize);
+    fn digit() -> GrammarElement {
+        GrammarElement::CharRange('0', '9')
+    }
 
-    impl Counter {
-        fn new() -> Self {
-            Self(0)
+    /// The ways of writing a whole number from `from` to `to`, without zeros in front.
+    fn digits_between(from: u64, to: u64) -> Vec<Vec<GrammarElement>> {
+        fn split(from: &[u8], to: &[u8]) -> Vec<Vec<GrammarElement>> {
+            let (Some((first, after_first)), Some((last, after_last))) =
+                (from.split_first(), to.split_first())
+            else {
+                return vec![Vec::new()];
+            };
+            let rest = after_first.len();
+            let one = |a: u8, b: u8| match a == b {
+                true => literal(char::from(a)),
+                false => GrammarElement::CharRange(a.into(), b.into()),
+            };
+            let then = |digit: u8, ways: Vec<Vec<GrammarElement>>| {
+                let with = ways.into_iter().map(move |mut way| {
+                    way.insert(0, one(digit, digit));
+                    way
+                });
+                with.collect::<Vec<_>>()
+            };
+            if first == last {
+                return then(*first, split(after_first, after_last));
+            }
+            let (mut low, mut high, mut ways) = (*first, *last, Vec::new());
+            if after_first.iter().any(|d| *d != b'0') {
+                ways = then(low, split(after_first, &vec![b'9'; rest]));
+                low += 1;
+            }
+            let mut top = Vec::new();
+            if after_last.iter().any(|d| *d != b'9') {
+                top = then(high, split(&vec![b'0'; rest], after_last));
+                high -= 1;
+            }
+            if low <= high {
+                let mut way = vec![one(low, high)];
+                if rest > 0 {
+                    way.push(repeated(digit(), RepeatKind::Between(rest, rest)));
+                }
+                ways.push(way);
+            }
+            ways.extend(top);
+            ways
+        }
+        let (fewest, most) = (from.to_string().len(), to.to_string().len());
+        let of_length = |length: usize| {
+            let least = if length == 1 {
+                0
+            } else {
+                10u64.pow(length as u32 - 1)
+            };
+            let low = from.max(least).to_string();
+            let high = to.min(10u64.pow(length as u32) - 1).to_string();
+            split(low.as_bytes(), high.as_bytes())
+        };
+        (fewest..=most).flat_map(of_length).collect()
+    }
+
+    struct SchemaCompiler<'s> {
+        document: &'s serde_json::Value,
+        rules: Vec<GrammarRule>,
+        names: std::collections::HashSet<String>,
+        /// The rule of each `$ref`, from before it is written: it can name itself.
+        references: HashMap<&'s str, String>,
+        depth: usize,
+    }
+
+    impl<'s> SchemaCompiler<'s> {
+        fn fail<T>(at: &str, reason: impl Into<String>) -> Result<T, AiError> {
+            Err(AiError::ConstrainedDecoding(
+                ConstrainedDecodingError::SchemaConversionFailed {
+                    path: at.to_string(),
+                    reason: reason.into(),
+                },
+            ))
         }
 
-        fn next(&mut self) -> usize {
-            let val = self.0;
-            self.0 += 1;
-            val
+        /// A name that is free, of letters, digits and hyphens: llama.cpp takes no other.
+        fn name(&mut self, like: &str) -> String {
+            let fits = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
+            let clean: String = like.chars().map(fits).collect();
+            let numbered = (2..).map(|n| format!("{clean}-{n}"));
+            let mut all = std::iter::once(clean.clone()).chain(numbered);
+            let free = all.find(|name| !self.names.contains(name));
+            let free = free.unwrap_or(clean);
+            self.names.insert(free.clone());
+            free
+        }
+
+        fn rule(&mut self, like: &str, alternatives: Vec<GrammarAlternative>) -> String {
+            let name = self.name(like);
+            self.rules.push(GrammarRule {
+                name: name.clone(),
+                alternatives,
+            });
+            name
+        }
+
+        /// The space between two parts: a line and its indent at most, because a
+        /// small model that can go on writing spaces does.
+        fn space(&mut self) -> GrammarElement {
+            if self.names.insert("ws".to_string()) {
+                let indent = GrammarElement::CharSet(vec![' ', '\t']);
+                self.rules.push(GrammarRule {
+                    name: "ws".to_string(),
+                    alternatives: vec![alternative([
+                        GrammarElement::Optional(Box::new(literal("\n"))),
+                        repeated(indent, RepeatKind::Between(0, 20)),
+                    ])],
+                });
+            }
+            named("ws")
+        }
+
+        fn schema(&mut self, schema: &'s serde_json::Value, at: &str) -> Result<String, AiError> {
+            if self.depth == MAX_DEPTH / 4 {
+                return Self::fail(at, "too many schemas one inside another");
+            }
+            self.depth += 1;
+            let rule = self.schema_inside(schema, at);
+            self.depth -= 1;
+            rule
+        }
+
+        fn schema_inside(
+            &mut self,
+            schema: &'s serde_json::Value,
+            at: &str,
+        ) -> Result<String, AiError> {
+            let says = match schema {
+                serde_json::Value::Bool(true) => return Ok(self.any_value()),
+                serde_json::Value::Object(says) => says,
+                _ => return Self::fail(at, format!("nothing fits {schema}")),
+            };
+            if let Some(key) = NOT_HELD.iter().find(|key| {
+                let value = says.get(**key);
+                value.is_some_and(|v| *v != serde_json::Value::Bool(false))
+            }) {
+                return Self::fail(at, format!("a grammar cannot hold a model to `{key}`"));
+            }
+            for key in ["$ref", "const", "enum", "anyOf", "oneOf", "allOf"] {
+                let Some(value) = says.get(key) else { continue };
+                // The type of an `enum` or a `const` says it again
+                let again = |other: &str| other == "type" && matches!(key, "enum" | "const");
+                let other = BINDING
+                    .iter()
+                    .find(|other| **other != key && !again(other) && says.contains_key(**other));
+                if let Some(other) = other {
+                    return Self::fail(at, format!("`{key}` together with `{other}`"));
+                }
+                let options = value.as_array().map(Vec::as_slice).unwrap_or_default();
+                return match key {
+                    "$ref" => self.reference(value, at),
+                    "const" => Ok(self.rule(
+                        &format!("{at}-const"),
+                        vec![alternative([literal(value.to_string())])],
+                    )),
+                    _ if options.is_empty() => Self::fail(at, format!("`{key}` has no options")),
+                    "enum" => {
+                        let values = options
+                            .iter()
+                            .map(|v| alternative([literal(v.to_string())]));
+                        let values = values.collect();
+                        Ok(self.rule(&format!("{at}-enum"), values))
+                    }
+                    "allOf" if options.len() > 1 => {
+                        Self::fail(at, "a grammar cannot hold a model to `allOf`")
+                    }
+                    _ => {
+                        let mut fits = Vec::new();
+                        for (n, option) in options.iter().enumerate() {
+                            let rule = self.schema(option, &format!("{at}-{}", n + 1))?;
+                            fits.push(alternative([named(&rule)]));
+                        }
+                        Ok(self.rule(&format!("{at}-any"), fits))
+                    }
+                };
+            }
+            match says.get("type") {
+                Some(serde_json::Value::String(kind)) => self.of_type(kind, schema, at),
+                Some(serde_json::Value::Array(kinds)) if !kinds.is_empty() => {
+                    let mut fits = Vec::new();
+                    for kind in kinds {
+                        let rule = self.of_type(kind.as_str().unwrap_or_default(), schema, at)?;
+                        fits.push(alternative([named(&rule)]));
+                    }
+                    Ok(self.rule(&format!("{at}-any"), fits))
+                }
+                Some(other) => Self::fail(at, format!("unsupported type: {other}")),
+                None => {
+                    let says_any = |keys: &[&str]| keys.iter().any(|key| says.contains_key(*key));
+                    if says_any(&["properties", "required", "additionalProperties"]) {
+                        self.of_type("object", schema, at)
+                    } else if says_any(&["items", "minItems", "maxItems"]) {
+                        self.of_type("array", schema, at)
+                    } else if let Some(key) = BINDING.iter().find(|key| says.contains_key(**key)) {
+                        Self::fail(at, format!("`{key}` without a `type`"))
+                    } else {
+                        Ok(self.any_value())
+                    }
+                }
+            }
+        }
+
+        fn of_type(
+            &mut self,
+            kind: &str,
+            schema: &'s serde_json::Value,
+            at: &str,
+        ) -> Result<String, AiError> {
+            match kind {
+                "string" => self.string(schema, at),
+                "number" | "integer" => self.number(schema, kind == "integer", at),
+                "object" => self.object(schema, at),
+                "array" => self.array(schema, at),
+                "boolean" => {
+                    let either = ["true", "false"].map(|word| alternative([literal(word)]));
+                    Ok(self.rule(&format!("{at}-boolean"), either.into()))
+                }
+                "null" => {
+                    let null = alternative([literal("null")]);
+                    Ok(self.rule(&format!("{at}-null"), vec![null]))
+                }
+                unknown => Self::fail(at, format!("unsupported type: {unknown}")),
+            }
+        }
+
+        fn reference(&mut self, to: &'s serde_json::Value, at: &str) -> Result<String, AiError> {
+            let to = to.as_str().unwrap_or_default();
+            if let Some(rule) = self.references.get(to) {
+                return Ok(rule.clone());
+            }
+            let pointed = to.strip_prefix('#').and_then(|p| self.document.pointer(p));
+            let Some(pointed) = pointed else {
+                return Self::fail(at, format!("`$ref` to '{to}', which is not in the schema"));
+            };
+            let name = self.name(&format!("ref{}", to.trim_start_matches('#')));
+            self.references.insert(to, name.clone());
+            let inner = self.schema(pointed, &name)?;
+            self.rules.push(GrammarRule {
+                name: name.clone(),
+                alternatives: vec![alternative([named(&inner)])],
+            });
+            Ok(name)
+        }
+
+        /// A limit such as `maxLength`.
+        fn limit(
+            schema: &serde_json::Value,
+            key: &str,
+            at: &str,
+        ) -> Result<Option<usize>, AiError> {
+            let Some(value) = schema.get(key) else {
+                return Ok(None);
+            };
+            match value.as_u64() {
+                Some(n) if n <= MOST_REPEATED as u64 => Ok(Some(n as usize)),
+                _ => Self::fail(
+                    at,
+                    format!("`{key}` is {value}, not one from 0 to {MOST_REPEATED}"),
+                ),
+            }
+        }
+
+        /// `element` from `least` to `most` times.
+        fn times(
+            element: GrammarElement,
+            (least, most): (usize, Option<usize>),
+            at: &str,
+        ) -> Result<Vec<GrammarElement>, AiError> {
+            Ok(match most {
+                Some(most) if most < least => {
+                    return Self::fail(at, format!("at least {least} and at most {most}"))
+                }
+                Some(0) => Vec::new(),
+                Some(most) => vec![repeated(element, RepeatKind::Between(least, most))],
+                None if least == 0 => vec![repeated(element, RepeatKind::ZeroOrMore)],
+                None => vec![
+                    repeated(element.clone(), RepeatKind::Between(least, least)),
+                    repeated(element, RepeatKind::ZeroOrMore),
+                ],
+            })
+        }
+
+        fn string(&mut self, schema: &serde_json::Value, at: &str) -> Result<String, AiError> {
+            if self.names.insert("char".to_string()) {
+                let control = (0..0x20).chain([0x7f]).map(char::from);
+                let plain = ['"', '\\'].into_iter().chain(control).collect();
+                let escaped = GrammarElement::CharSet("\"\\/bfnrt".chars().collect());
+                let hexadecimal =
+                    GrammarElement::CharSet("0123456789abcdefABCDEF".chars().collect());
+                self.rules.push(GrammarRule {
+                    name: "char".to_string(),
+                    alternatives: vec![
+                        alternative([GrammarElement::NegatedCharSet(plain)]),
+                        alternative([literal("\\"), escaped]),
+                        // Only the control ones: half a pair would not be JSON
+                        alternative([
+                            literal("\\u00"),
+                            GrammarElement::CharRange('0', '1'),
+                            hexadecimal,
+                        ]),
+                    ],
+                });
+            }
+            let least = Self::limit(schema, "minLength", at)?.unwrap_or(0);
+            let most = Self::limit(schema, "maxLength", at)?;
+            let mut text = vec![literal("\"")];
+            text.extend(Self::times(named("char"), (least, most), at)?);
+            text.push(literal("\""));
+            Ok(self.rule(&format!("{at}-string"), vec![alternative(text)]))
+        }
+
+        /// The whole numbers between which the limits of a number leave it, if it has any.
+        fn bounds(
+            schema: &serde_json::Value,
+            whole: bool,
+            at: &str,
+        ) -> Result<Option<(i64, i64)>, AiError> {
+            let (mut low, mut high, mut limited) = (-BIGGEST, BIGGEST, false);
+            for key in ["minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum"] {
+                let Some(value) = schema.get(key) else {
+                    continue;
+                };
+                let exclusive = key.starts_with("exclusive");
+                let Some(limit) = value.as_f64() else {
+                    return Self::fail(at, format!("`{key}` is not a number"));
+                };
+                if !whole && (exclusive || limit.fract() != 0.0) {
+                    let why = "the limits of a number have to be whole and not exclusive";
+                    return Self::fail(at, format!("`{key}` is {value}: {why}"));
+                }
+                limited = true;
+                // Exact for those that fit, which are less than 2^54
+                let exact = value.as_i64().unwrap_or(limit.round() as i64);
+                let is_whole = limit.fract() == 0.0;
+                if key.to_lowercase().ends_with("minimum") {
+                    let least = if is_whole { exact } else { limit.ceil() as i64 };
+                    low = low.max(least.saturating_add(i64::from(exclusive && is_whole)));
+                } else {
+                    let most = if is_whole {
+                        exact
+                    } else {
+                        limit.floor() as i64
+                    };
+                    high = high.min(most.saturating_sub(i64::from(exclusive && is_whole)));
+                }
+            }
+            if low > high {
+                return Self::fail(at, "no number of sixteen digits fits its limits");
+            }
+            Ok((limited || whole).then_some((low, high)))
+        }
+
+        fn number(
+            &mut self,
+            schema: &serde_json::Value,
+            whole: bool,
+            at: &str,
+        ) -> Result<String, AiError> {
+            let some_digits = || repeated(digit(), RepeatKind::Between(1, 15));
+            let like = format!("{at}-{}", if whole { "integer" } else { "number" });
+            let Some((low, high)) = Self::bounds(schema, whole, at)? else {
+                let sign = GrammarElement::CharSet(vec!['+', '-']);
+                let mut number = vec![GrammarElement::Optional(Box::new(literal("-")))];
+                let ways = digits_between(0, BIGGEST as u64)
+                    .into_iter()
+                    .map(alternative);
+                number.push(GrammarElement::Choice(ways.collect()));
+                number.push(optional(vec![literal("."), some_digits()]));
+                number.push(optional(vec![
+                    GrammarElement::CharSet(vec!['e', 'E']),
+                    GrammarElement::Optional(Box::new(sign)),
+                    repeated(digit(), RepeatKind::Between(1, 2)),
+                ]));
+                return Ok(self.rule(&like, vec![alternative(number)]));
+            };
+            let mut ways = Vec::new();
+            let mut add = |minus: bool, from: u64, to: u64| {
+                let mut with = |from: u64, to: u64, end: Option<GrammarElement>| {
+                    for way in digits_between(from, to) {
+                        let sign = minus.then(|| literal("-"));
+                        ways.push(alternative(sign.into_iter().chain(way).chain(end.clone())));
+                    }
+                };
+                if whole {
+                    return with(from, to, None);
+                }
+                if from < to {
+                    with(
+                        from,
+                        to - 1,
+                        Some(optional(vec![literal("."), some_digits()])),
+                    );
+                }
+                let zeros = repeated(literal("0"), RepeatKind::Between(1, 15));
+                with(to, to, Some(optional(vec![literal("."), zeros])));
+            };
+            if high >= 0 {
+                add(false, low.max(0).unsigned_abs(), high.unsigned_abs());
+            }
+            if low < 0 {
+                // There is no whole number -0
+                let nearest = high.min(if whole { -1 } else { 0 });
+                add(true, nearest.unsigned_abs(), low.unsigned_abs());
+            }
+            Ok(self.rule(&like, ways))
+        }
+
+        /// `"key": value`, as a rule.
+        fn pair(&mut self, key: GrammarElement, value: &str, at: &str) -> String {
+            let (before, after) = (self.space(), self.space());
+            let pair = alternative([key, before, literal(":"), after, named(value)]);
+            self.rule(&format!("{at}-pair"), vec![pair])
+        }
+
+        fn object(&mut self, schema: &'s serde_json::Value, at: &str) -> Result<String, AiError> {
+            let properties = schema.get("properties").and_then(|p| p.as_object());
+            let required = schema.get("required").and_then(|r| r.as_array());
+            let required: std::collections::BTreeSet<&str> = required
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.as_str())
+                .collect();
+            let others = schema.get("additionalProperties");
+            let space = self.space();
+            let comma = |pair: &str| vec![literal(","), space.clone(), named(pair)];
+
+            // In order, those that have to be there first
+            let mut pairs = [Vec::new(), Vec::new()];
+            let optional_ones = properties.into_iter().flat_map(|p| p.keys());
+            let optional_ones = optional_ones.map(String::as_str);
+            let optional_ones = optional_ones.filter(|key| !required.contains(key));
+            for key in required.iter().copied().chain(optional_ones) {
+                let inside = format!("{at}-{key}");
+                let value = match (properties.and_then(|p| p.get(key)), others) {
+                    (Some(value), _) => self.schema(value, &inside)?,
+                    (None, Some(value)) => self.schema(value, &inside)?,
+                    (None, None) => self.any_value(),
+                };
+                let written = literal(serde_json::Value::from(key).to_string());
+                let pair = self.pair(written, &value, &inside);
+                pairs[usize::from(!required.contains(key))].push(pair);
+            }
+            let [needed, may_come] = pairs;
+
+            let mut inside: Vec<Vec<GrammarElement>> = Vec::new();
+            let none_of = serde_json::Value::Bool(false);
+            if let Some((first, rest)) = needed.split_first() {
+                let mut all = vec![named(first)];
+                all.extend(rest.iter().flat_map(|pair| comma(pair)));
+                all.extend(may_come.iter().map(|pair| optional(comma(pair))));
+                inside.push(all);
+            } else if !may_come.is_empty() {
+                // Any of them can be the first
+                for first in 0..may_come.len() {
+                    let mut all = vec![named(&may_come[first])];
+                    let after = &may_come[first + 1..];
+                    all.extend(after.iter().map(|pair| optional(comma(pair))));
+                    inside.push(all);
+                }
+                inside.push(Vec::new());
+            } else if others == Some(&none_of) {
+                inside.push(Vec::new());
+            } else {
+                let value = match others {
+                    Some(value) => self.schema(value, &format!("{at}-others"))?,
+                    None => self.any_value(),
+                };
+                let key = self.string(&none_of, &format!("{at}-key"))?;
+                let pair = self.pair(named(&key), &value, at);
+                let more = GrammarElement::Group(comma(&pair));
+                inside.push(vec![named(&pair), repeated(more, RepeatKind::ZeroOrMore)]);
+                inside.push(Vec::new());
+            }
+            let whole = inside.into_iter().map(|inside| {
+                let start = [literal("{"), space.clone()];
+                let end = match inside.is_empty() {
+                    true => vec![literal("}")],
+                    false => vec![space.clone(), literal("}")],
+                };
+                alternative(start.into_iter().chain(inside).chain(end))
+            });
+            let whole = whole.collect();
+            Ok(self.rule(&format!("{at}-object"), whole))
+        }
+
+        fn array(&mut self, schema: &'s serde_json::Value, at: &str) -> Result<String, AiError> {
+            let least = Self::limit(schema, "minItems", at)?.unwrap_or(0);
+            let most = Self::limit(schema, "maxItems", at)?;
+            let space = self.space();
+            let mut ways = Vec::new();
+            if most != Some(0) {
+                let item = match schema.get("items") {
+                    Some(items) => self.schema(items, &format!("{at}-item"))?,
+                    None => self.any_value(),
+                };
+                let more = vec![literal(","), space.clone(), named(&item)];
+                let times = (least.saturating_sub(1), most.map(|most| most - 1));
+                let mut all = vec![literal("["), space.clone(), named(&item)];
+                all.extend(Self::times(GrammarElement::Group(more), times, at)?);
+                all.extend([space.clone(), literal("]")]);
+                ways.push(alternative(all));
+            }
+            if least == 0 {
+                ways.push(alternative([literal("["), space, literal("]")]));
+            } else if ways.is_empty() {
+                return Self::fail(at, format!("at least {least} and at most 0"));
+            }
+            Ok(self.rule(&format!("{at}-array"), ways))
+        }
+
+        /// Any JSON value, lists and objects included.
+        fn any_value(&mut self) -> String {
+            const VALUE: &str = "value";
+            if self.names.insert(VALUE.to_string()) {
+                static ANY: serde_json::Value = serde_json::Value::Null;
+                let mut ways = Vec::new();
+                for kind in ["object", "array", "string", "number", "boolean", "null"] {
+                    // Without limits, none of these can fail
+                    if let Ok(rule) = self.of_type(kind, &ANY, VALUE) {
+                        ways.push(alternative([named(&rule)]));
+                    }
+                }
+                self.rules.push(GrammarRule {
+                    name: VALUE.to_string(),
+                    alternatives: ways,
+                });
+            }
+            VALUE.to_string()
         }
     }
 
@@ -1522,7 +1788,31 @@ mod inner {
             self.buffer.push_str(token);
 
             // Try to validate the accumulated buffer
-            self.validate_buffer()
+            let state = self.validate_buffer();
+            if state != ValidationState::Complete {
+                return state;
+            }
+            // It is whole: now all that the schema says can be looked at
+            let why = match serde_json::from_str::<serde_json::Value>(&self.buffer) {
+                Ok(value) => match misfit(&value, &self.schema, &self.schema, 0) {
+                    Some(_) if value.is_number() => {
+                        // 4 does not fit from 10 on, and can go on to be 42
+                        self.completed = false;
+                        return ValidationState::Partial {
+                            expected_next: "more digits".to_string(),
+                        };
+                    }
+                    Some(why) => why,
+                    None => return state,
+                },
+                Err(why) => why.to_string(),
+            };
+            self.completed = false;
+            self.mark_error();
+            ValidationState::Invalid {
+                position: self.buffer.len(),
+                reason: why,
+            }
         }
 
         /// Convert a JSON Schema value to our internal ExpectedType.
@@ -1616,32 +1906,13 @@ mod inner {
         }
 
         fn validate_number_buffer(&mut self, buf: &str, integer_only: bool) -> ValidationState {
-            // A number can be: -?[0-9]+(\.[0-9]+)?
-            let mut valid_so_far = true;
-            let mut has_digit = false;
-            let mut has_dot = false;
-            let mut has_digit_after_dot = false;
-
-            for (i, c) in buf.chars().enumerate() {
-                match c {
-                    '-' if i == 0 => {}
-                    '0'..='9' => {
-                        has_digit = true;
-                        if has_dot {
-                            has_digit_after_dot = true;
-                        }
-                    }
-                    '.' if !integer_only && has_digit && !has_dot => {
-                        has_dot = true;
-                    }
-                    _ => {
-                        valid_so_far = false;
-                        break;
-                    }
-                }
-            }
-
-            if !valid_so_far {
+            let is_number = |text: &str| {
+                let value = serde_json::from_str::<serde_json::Value>(text);
+                value.is_ok_and(|value| value.is_number())
+            };
+            let whole = !buf.contains(['.', 'e', 'E']);
+            let can_go_on = is_number(&format!("{buf}0"));
+            if (integer_only && !whole) || (!is_number(buf) && !can_go_on) {
                 self.mark_error();
                 return ValidationState::Invalid {
                     position: buf.len().saturating_sub(1),
@@ -1652,19 +1923,17 @@ mod inner {
                     },
                 };
             }
-
-            if has_digit && (!has_dot || has_digit_after_dot) {
+            if is_number(buf) {
                 // Could be complete or more digits could follow
                 self.completed = true;
-                ValidationState::Complete
-            } else {
-                ValidationState::Partial {
-                    expected_next: if has_dot {
-                        "digits after decimal point".to_string()
-                    } else {
-                        "digits".to_string()
-                    },
-                }
+                return ValidationState::Complete;
+            }
+            ValidationState::Partial {
+                expected_next: if buf.ends_with('.') {
+                    "digits after decimal point".to_string()
+                } else {
+                    "digits".to_string()
+                },
             }
         }
 
@@ -1733,7 +2002,7 @@ mod inner {
                         // Validate property types
                         for (key, value) in obj {
                             if let Some(prop_schema) = properties.get(key) {
-                                if !value_matches_schema(value, prop_schema) {
+                                if !value_matches_schema(value, prop_schema, &self.schema) {
                                     self.mark_error();
                                     return ValidationState::Invalid {
                                         position: buf.len(),
@@ -1793,7 +2062,7 @@ mod inner {
                         // Validate item types if schema provided
                         if let Some(item_schema) = &items {
                             for (i, item) in arr.iter().enumerate() {
-                                if !value_matches_schema(item, item_schema) {
+                                if !value_matches_schema(item, item_schema, &self.schema) {
                                     self.mark_error();
                                     return ValidationState::Invalid {
                                         position: buf.len(),
@@ -1835,10 +2104,7 @@ mod inner {
         ) -> ValidationState {
             // Check if buf matches any enum value completely
             for val in &values {
-                let serialized = match val {
-                    serde_json::Value::String(s) => format!("\"{}\"", s),
-                    other => other.to_string(),
-                };
+                let serialized = val.to_string();
                 if serialized == buf {
                     self.completed = true;
                     return ValidationState::Complete;
@@ -1852,10 +2118,7 @@ mod inner {
 
             // Could be a partial match in progress
             let any_prefix = values.iter().any(|val| {
-                let serialized = match val {
-                    serde_json::Value::String(s) => format!("\"{}\"", s),
-                    other => other.to_string(),
-                };
+                let serialized = val.to_string();
                 serialized.starts_with(buf)
             });
 
@@ -1984,63 +2247,153 @@ mod inner {
         depth_brace >= 0 && depth_bracket >= 0
     }
 
-    /// Check if a JSON value matches a JSON Schema type definition.
-    fn value_matches_schema(value: &serde_json::Value, schema: &serde_json::Value) -> bool {
-        let type_str = schema.get("type").and_then(|t| t.as_str());
+    /// Whether `value` fits `schema`, whose `$ref` are in `document`.
+    fn value_matches_schema(
+        value: &serde_json::Value,
+        schema: &serde_json::Value,
+        document: &serde_json::Value,
+    ) -> bool {
+        misfit(value, schema, document, 0).is_none()
+    }
 
-        // Handle enum
-        if let Some(enum_vals) = schema.get("enum") {
-            if let Some(arr) = enum_vals.as_array() {
-                return arr.contains(value);
+    /// What of `schema` the value does not fit, if anything: all that
+    /// [`SchemaToGrammar`] understands, and `pattern`, `multipleOf`, `uniqueItems`,
+    /// `allOf` and `not`. Other words are passed over, as JSON Schema says.
+    fn misfit(
+        value: &serde_json::Value,
+        schema: &serde_json::Value,
+        document: &serde_json::Value,
+        depth: usize,
+    ) -> Option<String> {
+        use serde_json::Value;
+        if depth > MAX_DEPTH / 2 {
+            return Some("too many schemas one inside another".to_string());
+        }
+        let fits = |value: &Value, schema: &Value| misfit(value, schema, document, depth + 1);
+        let says = match schema {
+            Value::Bool(false) => return Some("nothing fits here".to_string()),
+            Value::Object(says) => says,
+            _ => return None,
+        };
+        let wrong = |key: &str| Some(format!("it does not fit `{key}`: {}", says[key]));
+        if let Some(to) = says.get("$ref") {
+            let to = to.as_str().and_then(|to| to.strip_prefix('#'));
+            match to.and_then(|to| document.pointer(to)) {
+                Some(there) => {
+                    if let Some(why) = fits(value, there) {
+                        return Some(why);
+                    }
+                }
+                None => return wrong("$ref"),
             }
         }
-
-        match type_str {
-            Some("string") => value.is_string(),
-            Some("number") => value.is_number(),
-            Some("integer") => value.is_i64() || value.is_u64(),
-            Some("boolean") => value.is_boolean(),
-            Some("null") => value.is_null(),
-            Some("object") => {
-                if let Some(obj) = value.as_object() {
-                    // Validate required properties
-                    if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
-                        for req in required {
-                            if let Some(key) = req.as_str() {
-                                if !obj.contains_key(key) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    // Validate property types
-                    if let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) {
-                        for (key, val) in obj {
-                            if let Some(prop_schema) = properties.get(key) {
-                                if !value_matches_schema(val, prop_schema) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    true
-                } else {
-                    false
-                }
-            }
-            Some("array") => {
-                if let Some(arr) = value.as_array() {
-                    if let Some(item_schema) = schema.get("items") {
-                        arr.iter()
-                            .all(|item| value_matches_schema(item, item_schema))
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                }
-            }
+        let is = |kind: &str| match kind {
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_f64().is_some_and(|n| n.fract() == 0.0),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            "object" => value.is_object(),
+            "array" => value.is_array(),
             _ => true, // unknown type => accept
+        };
+        let of_type = match says.get("type") {
+            Some(Value::String(kind)) => is(kind),
+            Some(Value::Array(kinds)) => kinds.iter().filter_map(Value::as_str).any(is),
+            _ => true,
+        };
+        if !of_type {
+            return wrong("type");
+        }
+        let list = |key: &str| says.get(key).and_then(Value::as_array);
+        if list("enum").is_some_and(|values| !values.contains(value)) {
+            return wrong("enum");
+        }
+        if says.get("const").is_some_and(|only| only != value) {
+            return wrong("const");
+        }
+        let fitting = |key: &str| {
+            let options = list(key)?;
+            let fitting = options.iter().filter(|o| fits(value, o).is_none()).count();
+            Some((fitting, options.len()))
+        };
+        if fitting("anyOf").is_some_and(|(fitting, _)| fitting == 0) {
+            return wrong("anyOf");
+        }
+        if fitting("oneOf").is_some_and(|(fitting, _)| fitting != 1) {
+            return wrong("oneOf");
+        }
+        if fitting("allOf").is_some_and(|(fitting, all)| fitting != all) {
+            return wrong("allOf");
+        }
+        if says
+            .get("not")
+            .is_some_and(|not| fits(value, not).is_none())
+        {
+            return wrong("not");
+        }
+
+        let number = |key: &str| says.get(key).and_then(Value::as_f64);
+        if let Some(n) = value.as_f64() {
+            let checks: [(&str, fn(f64, f64) -> bool); 5] = [
+                ("minimum", |n, limit| n >= limit),
+                ("maximum", |n, limit| n <= limit),
+                ("exclusiveMinimum", |n, limit| n > limit),
+                ("exclusiveMaximum", |n, limit| n < limit),
+                ("multipleOf", |n, of| {
+                    ((n / of).round() - n / of).abs() < 1e-9
+                }),
+            ];
+            for (key, check) in checks {
+                if number(key).is_some_and(|limit| !check(n, limit)) {
+                    return wrong(key);
+                }
+            }
+        }
+        let outside = |size: usize, least: &str, most: &str| {
+            if number(least).is_some_and(|limit| (size as f64) < limit) {
+                return wrong(least);
+            }
+            if number(most).is_some_and(|limit| size as f64 > limit) {
+                return wrong(most);
+            }
+            None
+        };
+        match value {
+            Value::String(text) => {
+                let why = outside(text.chars().count(), "minLength", "maxLength");
+                let pattern = says.get("pattern").and_then(Value::as_str);
+                let matched = pattern.map(|p| regex::Regex::new(p).is_ok_and(|p| p.is_match(text)));
+                why.or_else(|| matched.filter(|m| !m).and_then(|_| wrong("pattern")))
+            }
+            Value::Array(items) => {
+                let why = outside(items.len(), "minItems", "maxItems");
+                let unique = says.get("uniqueItems") == Some(&Value::Bool(true));
+                let twice = || (1..items.len()).any(|n| items[..n].contains(&items[n]));
+                let why = why.or_else(|| (unique && twice()).then(|| wrong("uniqueItems"))?);
+                let of = says.get("items");
+                why.or_else(|| {
+                    items
+                        .iter()
+                        .enumerate()
+                        .find_map(|(n, item)| fits(item, of?).map(|why| format!("item {n}: {why}")))
+                })
+            }
+            Value::Object(inside) => {
+                let mut required = list("required").into_iter().flatten();
+                let missing =
+                    required.find(|k| k.as_str().is_some_and(|k| !inside.contains_key(k)));
+                if let Some(missing) = missing {
+                    return Some(format!("there is no {missing}"));
+                }
+                let properties = says.get("properties").and_then(Value::as_object);
+                let others = says.get("additionalProperties");
+                inside.iter().find_map(|(key, value)| {
+                    let of = properties.and_then(|p| p.get(key)).or(others)?;
+                    fits(value, of).map(|why| format!("'{key}': {why}"))
+                })
+            }
+            _ => None,
         }
     }
 
@@ -2533,6 +2886,303 @@ mod inner {
             assert!(gbnf.contains("number"));
             assert!(gbnf.contains("boolean"));
             assert!(gbnf.contains("null"));
+        }
+
+        fn grammar_of(schema: serde_json::Value) -> Grammar {
+            let grammar = SchemaToGrammar::compile(&schema).expect("a grammar");
+            // What is sent is the text: it has to say the same
+            let read = Grammar::from_gbnf(&grammar.to_gbnf()).expect("its text");
+            for rule in &read.rules {
+                let plain = rule
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
+                assert!(plain, "llama.cpp does not take the name {}", rule.name);
+            }
+            read
+        }
+
+        /// The grammar lets through those that fit, and the validator agrees on both.
+        fn check(schema: serde_json::Value, fit: &[&str], do_not: &[&str]) {
+            let grammar = grammar_of(schema.clone());
+            let said = |text: &str| StreamingValidator::new(schema.clone()).feed_token(text);
+            for text in fit {
+                assert!(grammar.matches(text).unwrap(), "{schema} is {text}");
+                assert_eq!(said(text), ValidationState::Complete, "{schema}: {text}");
+            }
+            for text in do_not {
+                assert!(!grammar.matches(text).unwrap(), "{schema} is not {text}");
+                assert_ne!(said(text), ValidationState::Complete, "{schema}: {text}");
+            }
+        }
+
+        #[test]
+        fn what_a_grammar_lets_through_is_json() {
+            check(
+                serde_json::json!({"type": "integer"}),
+                &["0", "-7", "120"],
+                &["007", "-", "1.5", "1e3"],
+            );
+            check(
+                serde_json::json!({"type": "number"}),
+                &["0", "-0.25", "12e-3", "10"],
+                &["01.5", ".5", "1.", "+1"],
+            );
+            check(
+                serde_json::json!({"type": "string"}),
+                &[r#""a \"quoted\" \n ñ \u001f""#, r#""""#],
+                &["\"two\nlines\"", r#""bad \q""#, r#""half a pair \ud800""#],
+            );
+            check(
+                serde_json::json!({"enum": ["bad \"ish\"", 3, null]}),
+                &[r#""bad \"ish\"""#, "3", "null"],
+                &[r#""bad "ish"""#],
+            );
+        }
+
+        #[test]
+        fn the_limits_of_a_schema_are_kept() {
+            check(
+                serde_json::json!({"type": "integer", "minimum": 8, "exclusiveMaximum": 250}),
+                &["8", "9", "10", "99", "100", "199", "249"],
+                &["7", "250", "1000", "-9"],
+            );
+            check(
+                serde_json::json!({"type": "integer", "exclusiveMinimum": -12, "maximum": 0.5}),
+                &["-11", "-1", "0"],
+                &["-12", "1"],
+            );
+            check(
+                serde_json::json!({"type": "number", "minimum": 0, "maximum": 1}),
+                &["0", "0.35", "1", "1.00"],
+                &["1.01", "2", "-0.5"],
+            );
+            check(
+                serde_json::json!({"type": "number", "minimum": -2, "maximum": -1}),
+                &["-1", "-1.5", "-2.0"],
+                &["-0.9", "-2.1", "1.5"],
+            );
+            check(
+                serde_json::json!({"type": "string", "minLength": 2, "maxLength": 3}),
+                &[r#""ab""#, r#""a\nb""#, r#""ñññ""#],
+                &[r#""a""#, r#""abcd""#],
+            );
+            check(
+                serde_json::json!({"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 3}),
+                &["[1,2]", "[1, 2, 3]"],
+                &["[]", "[1]", "[1,2,3,4]"],
+            );
+            check(
+                serde_json::json!({"type": "array", "items": {"type": "integer"}, "minItems": 3}),
+                &["[1,2,3]", "[1,2,3,4,5]"],
+                &["[1,2]"],
+            );
+            check(
+                serde_json::json!({"type": "array", "maxItems": 0}),
+                &["[]"],
+                &["[1]"],
+            );
+        }
+
+        #[test]
+        fn every_whole_number_between_two_is_written_and_no_other() {
+            for (low, high) in [
+                (0, 0),
+                (3, 7),
+                (8, 12),
+                (13, 57),
+                (95, 1204),
+                (100, 999),
+                (-35, 21),
+                (-20, -9),
+            ] {
+                let schema =
+                    serde_json::json!({"type": "integer", "minimum": low, "maximum": high});
+                let grammar = grammar_of(schema);
+                for n in low - 30..high + 30 {
+                    let inside = (low..=high).contains(&n);
+                    assert_eq!(grammar.matches(&n.to_string()).unwrap(), inside, "{n}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_names_of_the_properties_can_be_any() {
+            check(
+                serde_json::json!({
+                    "properties": {"user_name": {"type": "null"}, "user-name": {"type": "null"}, "año \"de\" alta": {"type": "null"}},
+                    "required": ["user_name", "user-name", "año \"de\" alta"],
+                }),
+                &[r#"{"año \"de\" alta":null,"user-name":null,"user_name":null}"#],
+                &[r#"{"user_name":null}"#],
+            );
+        }
+
+        #[test]
+        fn what_is_optional_can_be_left_out() {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": {"a": {"type": "null"}, "b": {"type": "null"}, "c": {"type": "null"}},
+            });
+            let fit = [
+                "{}",
+                r#"{"a":null}"#,
+                r#"{"c":null}"#,
+                r#"{"a":null,"c":null}"#,
+                r#"{ "b": null, "c": null }"#,
+            ];
+            check(
+                schema,
+                &fit,
+                &[r#"{"a":1}"#, r#"{"a":null,}"#, r#"{,"a":null}"#],
+            );
+
+            let free =
+                serde_json::json!({"type": "object", "additionalProperties": {"type": "integer"}});
+            check(free, &["{}", r#"{"x":1,"y z":2}"#], &[r#"{"x":"1"}"#]);
+            let none = serde_json::json!({"type": "object", "additionalProperties": false});
+            check(none, &["{}"], &[r#"{"x":1}"#]);
+            let only_required = serde_json::json!({"type": "object", "required": ["x"]});
+            check(only_required, &[r#"{"x":[1,{"y":"z"}]}"#], &["{}"]);
+        }
+
+        #[test]
+        fn one_of_several_schemas_will_do() {
+            check(
+                serde_json::json!({"anyOf": [{"type": "integer"}, {"const": "none"}]}),
+                &["4", r#""none""#],
+                &[r#""some""#, "null"],
+            );
+            check(
+                serde_json::json!({"type": ["string", "null"], "maxLength": 1}),
+                &["null", r#""a""#],
+                &["1", r#""ab""#],
+            );
+            check(
+                serde_json::json!({"allOf": [{"type": "boolean"}], "description": "a note"}),
+                &["true"],
+                &["1"],
+            );
+            check(
+                serde_json::json!({}),
+                &[r#"{"a":[1,null]}"#, "3"],
+                &["nothing"],
+            );
+        }
+
+        #[test]
+        fn a_schema_can_name_itself() {
+            let tree = serde_json::json!({
+                "$defs": {"node": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "children": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+                    },
+                    "required": ["label"],
+                }},
+                "$ref": "#/$defs/node",
+            });
+            check(
+                tree,
+                &[r#"{"label":"a","children":[{"label":"b"},{"label":"c","children":[]}]}"#],
+                &[
+                    r#"{"label":"a","children":[{}]}"#,
+                    r#"{"label":"a","children":[3]}"#,
+                ],
+            );
+        }
+
+        #[test]
+        fn what_a_grammar_cannot_keep_is_an_error_that_names_it() {
+            for (schema, named) in [
+                (
+                    serde_json::json!({"type": "string", "pattern": "^a"}),
+                    "pattern",
+                ),
+                (
+                    serde_json::json!({"type": "array", "uniqueItems": true}),
+                    "uniqueItems",
+                ),
+                (
+                    serde_json::json!({"type": "number", "maximum": 0.5}),
+                    "maximum",
+                ),
+                (
+                    serde_json::json!({"type": "number", "exclusiveMinimum": 0}),
+                    "exclusiveMinimum",
+                ),
+                (
+                    serde_json::json!({"type": "integer", "minimum": 5, "maximum": 4}),
+                    "limits",
+                ),
+                (
+                    serde_json::json!({"type": "string", "maxLength": 100000}),
+                    "maxLength",
+                ),
+                (
+                    serde_json::json!({"type": "string", "minLength": 3, "maxLength": 2}),
+                    "at least 3",
+                ),
+                (serde_json::json!({"minimum": 5}), "minimum"),
+                (
+                    serde_json::json!({"allOf": [{"type": "string"}, {"type": "string"}]}),
+                    "allOf",
+                ),
+                (
+                    serde_json::json!({"anyOf": [{"type": "null"}], "type": "object"}),
+                    "type",
+                ),
+                (serde_json::json!({"enum": []}), "enum"),
+                (serde_json::json!({"$ref": "#/$defs/none"}), "#/$defs/none"),
+                (serde_json::json!({"type": "date"}), "date"),
+                (serde_json::json!({"properties": {"a": false}}), "root-a"),
+            ] {
+                let error = SchemaToGrammar::compile(&schema).unwrap_err().to_string();
+                assert!(error.contains(named), "{schema}: {error}");
+            }
+            let fine = serde_json::json!({"type": "array", "uniqueItems": false});
+            assert!(SchemaToGrammar::compile(&fine).is_ok());
+        }
+
+        #[test]
+        fn the_validator_keeps_what_a_grammar_cannot() {
+            let said = |schema: serde_json::Value, text: &str| {
+                StreamingValidator::new(schema).feed_token(text) == ValidationState::Complete
+            };
+            let pattern = serde_json::json!({"type": "string", "pattern": "^a+$"});
+            assert!(said(pattern.clone(), r#""aa""#) && !said(pattern, r#""ab""#));
+            let unique = serde_json::json!({"type": "array", "uniqueItems": true});
+            assert!(said(unique.clone(), "[1,2]") && !said(unique, "[1,2,1]"));
+            let not = serde_json::json!({"not": {"type": "string"}, "multipleOf": 0.1});
+            assert!(said(not.clone(), "0.3") && !said(not.clone(), "0.35") && !said(not, r#""a""#));
+            let one = serde_json::json!({"oneOf": [{"type": "integer"}, {"type": "number"}]});
+            assert!(said(one.clone(), "1.5") && !said(one, "1"));
+        }
+
+        #[test]
+        fn a_number_that_is_still_small_can_go_on() {
+            let from_ten = serde_json::json!({"type": "integer", "minimum": 10});
+            let mut validator = StreamingValidator::new(from_ten);
+            assert!(matches!(
+                validator.feed_token("4"),
+                ValidationState::Partial { .. }
+            ));
+            assert_eq!(validator.feed_token("2"), ValidationState::Complete);
+        }
+
+        #[test]
+        fn a_set_is_written_as_llama_cpp_reads_it() {
+            let set = GrammarElement::CharSet(vec!['a', '-', '^', ']', '\u{1}']);
+            assert_eq!(set.to_gbnf(), r"[a\x2D\x5E\]\x01]");
+            let many = GrammarElement::Repeat(Box::new(set), RepeatKind::Between(0, 3));
+            let text = format!(
+                "root ::= {}",
+                GrammarElement::Optional(Box::new(many)).to_gbnf()
+            );
+            assert_eq!(text, r"root ::= ([a\x2D\x5E\]\x01]{0,3})?");
+            let grammar = Grammar::from_gbnf(&text).unwrap();
+            assert!(grammar.matches("a-^").unwrap() && !grammar.matches("a-^]").unwrap());
         }
 
         // ----------------------------------------------------------------
