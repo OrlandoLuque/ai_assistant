@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v685 (2027-01-01) - V801: dos avisos de seguridad renovados con lo que falta para quitarlos (0.2.768)
+
+Las excepciones de `quick-xml` (RUSTSEC-2026-0194 y -0195) vencian el 9 de enero. Se ha mirado otra vez quien la trae: `polars`, y `lance` por `datafusion`.
+
+### Que cambia
+
+- Renovadas hasta el 9 de febrero de 2027. Hacen falta dos versiones de otros, una de `polars` y una de `lance` sobre `datafusion` 56 o posterior.
+- Subir solo `lancedb` no lo arregla, y queda escrito al lado.
+
+### Lo que NO es
+
+No es que el riesgo se haya quitado: las dos siguen en el arbol de quien active `tabular-polars` o `vector-lancedb`.
+
+**Verificacion:** El lote V801-V805 se midio junto: 10.031 pruebas con las features de CI, 8.089 con `full`, 8.591 con la red, 166 ejemplos de la guia que se ejecutan, 709 del arnes, las nueve llamadas de clippy y la matriz de 38 features. Las puertas que fallaron la primera vez (cifras del README y de la web, un ejemplo que cambio de numero y dos mutaciones que apuntaban al modulo retirado) se han vuelto a pasar en verde.
+
 ## [Unreleased] - v684 (2027-01-01) - V800: las cifras publicas eran las de hace 260 versiones (0.2.767)
 
 El README y `TESTING.md` decian 9.400 pruebas, de la 0.2.534. Y `BENCHMARKS.md` solo decia como medir el programa de servidor.

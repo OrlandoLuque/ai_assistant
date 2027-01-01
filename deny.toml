@@ -422,8 +422,20 @@ ignore = [
     # hacen falta. El autor pidio alargar la fecha cinco dias y no mas: es una
     # fecha de REVISION, se vuelve a mirar el 9 de enero.
     #
-    # Re-check by: 2027-01-09 OR cuando polars publique una release cuyo
-    # polars-error no declare object_store, o lo declare >= 0.14.
+    # V801 re-chequeo (2027-01-01): SIGUE SIENDO NECESARIA. polars y polars-io
+    # siguen en 0.55.2, que pide object_store ^0.13.1, y quick-xml sigue sin 0.39.5.
+    # Y la tabla de arriba se equivoca en una fila: subir lancedb a 0.42 NO mueve su
+    # raiz. Medido en el indice:
+    #
+    #     lancedb 0.42.1  ->  datafusion ^55  ->  object_store ^0.13.2
+    #     datafusion 56.0.0 es la primera con object_store ^0.14.2, y ningun lance
+    #     publicado la admite (lance 15.0.0 pide datafusion ^55)
+    #
+    # O sea que hacen falta DOS releases de fuera: una de polars y una de lance.
+    #
+    # Re-check by: 2027-02-09 OR cuando haya publicadas LAS DOS: un polars-error
+    # que no declare object_store, o lo declare >= 0.14, y un lance sobre
+    # datafusion >= 56.
     # Comprobar en este orden:
     #   1. la ultima polars publicada  (crates.io/api/v1/crates/polars)
     #   2. si su polars-error declara object_store, y a que version
@@ -453,8 +465,9 @@ ignore = [
     # la entrada de RUSTSEC-2026-0194 (polars sin release nueva desde 0.55.2, y
     # el `patched` de esta advisory es tambien solo ">= 0.41.0"). Cinco dias mas,
     # a peticion del autor.
-    # Re-check by: 2027-01-09 OR cuando polars publique una release cuyo
-    # polars-error no declare object_store, o lo declare >= 0.14.
+    # V801 re-chequeo (2027-01-01): sigue siendo necesaria, y hacen falta DOS
+    # releases de fuera, la de polars y una de lance: esta en la otra entrada.
+    # Re-check by: 2027-02-09 OR cuando haya publicadas LAS DOS.
     "RUSTSEC-2026-0195",
     # ttf-parser 0.25.1 unmaintained. cargo-deny denies unmaintained where
     # cargo-audit only warns, which is why this is here at all.
