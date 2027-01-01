@@ -891,6 +891,11 @@ jobs:
           cargo check --no-default-features --features "$FEATURES_MIN,feedback-loop" --bin ai_feedback
           cargo check --no-default-features --features "$FEATURES_MIN,prompt-breeder" --bin ai_breeder
           cargo check --no-default-features --features "$FEATURES_MIN,vector-pgvector" --example vector_pgvector_demo
+          # V798: dos de estos tres llevaban tiempo sin compilar. Quedan fuera
+          # `local_chat` y `whisper_local_demo`, que compilan un motor en C++.
+          cargo clippy --no-default-features --features "$FEATURES_MIN,code-sandbox" --example code_sandbox_demo -- -D warnings
+          cargo clippy --no-default-features --features "$FEATURES_MIN,cloud-connectors" --example cloud_connectors_demo -- -D warnings
+          cargo clippy --no-default-features --features "$FEATURES_MIN,server-tls" --example server_tls_demo -- -D warnings
       # V458. Los tres pasos de `clippy` de este fichero (lineas ~155-191)
       # corren sobre `FEATURES_STD`, `FEATURES_NETWORK` y `FEATURES_MIN`, y
       # NINGUNA de estas once esta en `full` --- comprobado una por una en

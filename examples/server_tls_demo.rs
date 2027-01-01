@@ -19,10 +19,7 @@ fn main() {
     // ------------------------------------------------------------------
     println!("--- 1. TlsConfig ---\n");
 
-    let tls_config = TlsConfig {
-        cert_path: "/path/to/server.crt".to_string(),
-        key_path: "/path/to/server.key".to_string(),
-    };
+    let tls_config = TlsConfig::new("/path/to/server.crt", "/path/to/server.key");
 
     println!("  cert_path: {}", tls_config.cert_path);
     println!("  key_path:  {}", tls_config.key_path);
@@ -38,28 +35,27 @@ fn main() {
     // ------------------------------------------------------------------
     println!("\n--- 2. ServerConfig with TLS ---\n");
 
-    let config = ServerConfig {
-        host: "0.0.0.0".to_string(),
-        port: 8443,
-        tls: Some(TlsConfig {
-            cert_path: "./certs/server.crt".to_string(),
-            key_path: "./certs/server.key".to_string(),
-        }),
-        auth: AuthConfig {
-            enabled: true,
-            bearer_tokens: vec!["my-secret-token".to_string()],
-            api_keys: vec!["api-key-12345".to_string()],
-            exempt_paths: vec!["/health".to_string()],
-        },
-        cors: CorsConfig {
-            allowed_origins: vec!["https://myapp.example.com".to_string()],
-            allowed_methods: vec!["GET".to_string(), "POST".to_string(), "OPTIONS".to_string()],
-            allowed_headers: vec!["Content-Type".to_string(), "Authorization".to_string()],
-            max_age_secs: 3600,
-            allow_credentials: true,
-        },
-        ..Default::default()
-    };
+    let auth = AuthConfig::default()
+        .with_enabled(true)
+        .with_bearer_tokens(vec!["my-secret-token".to_string()])
+        .with_api_keys(vec!["api-key-12345".to_string()])
+        .with_exempt_paths(vec!["/health".to_string()]);
+    let words = |all: &[&str]| all.iter().map(|one| one.to_string()).collect::<Vec<_>>();
+    let cors = CorsConfig::default()
+        .with_allowed_origins(words(&["https://myapp.example.com"]))
+        .with_allowed_methods(words(&["GET", "POST", "OPTIONS"]))
+        .with_allowed_headers(words(&["Content-Type", "Authorization"]))
+        .with_max_age_secs(3600)
+        .with_allow_credentials(true);
+    let config = ServerConfig::default()
+        .with_host("0.0.0.0".to_string())
+        .with_port(8443)
+        .with_tls(Some(TlsConfig::new(
+            "./certs/server.crt",
+            "./certs/server.key",
+        )))
+        .with_auth(auth)
+        .with_cors(cors);
 
     println!("  Bind address: {}", config.bind_address());
     println!("  TLS enabled:  {}", config.tls.is_some());
@@ -79,14 +75,12 @@ fn main() {
         http_config.tls.is_some()
     );
 
-    let https_config = ServerConfig {
-        port: 8443,
-        tls: Some(TlsConfig {
-            cert_path: "./certs/server.crt".to_string(),
-            key_path: "./certs/server.key".to_string(),
-        }),
-        ..Default::default()
-    };
+    let https_config = ServerConfig::default()
+        .with_port(8443)
+        .with_tls(Some(TlsConfig::new(
+            "./certs/server.crt",
+            "./certs/server.key",
+        )));
     println!(
         "  HTTPS -> {}  (TLS: {})",
         https_config.bind_address(),

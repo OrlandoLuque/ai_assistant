@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v683 (2027-01-01) - V799: dos ejemplos no compilaban y nadie los compilaba (0.2.766)
+
+`code_sandbox_demo` y `server_tls_demo` construian a mano tipos que dejaron de poder construirse asi. Piden features que no estan en ningun conjunto de CI, asi que nada lo dijo.
+
+### Que cambia
+
+- Usan los metodos `with_*`, como cualquiera desde fuera.
+- CI compila los dos y `cloud_connectors_demo`, con clippy.
+
+### Lo que NO es
+
+`local_chat` y `whisper_local_demo` siguen sin compilarse en CI: cada uno construye un motor en C++.
+
+**Verificacion:** El lote V798-V800 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; arnes 694 de 694, las 44 puertas y las 95 features que se pueden compilar aqui, cada una sola.
+
 ## [Unreleased] - v682 (2027-01-01) - V798: la ventana de procedimientos no servia con cientos de ellos (0.2.765)
 
 Se habia mirado con seis. Con 506 y un historial de 5.000 entradas no habia forma de buscar uno, lo ultimo estaba al final de 5.000 lineas y cada fotograma costaba 29 ms. En una ventana estrecha el boton de recargar quedaba fuera.

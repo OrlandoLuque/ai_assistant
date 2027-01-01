@@ -79,15 +79,12 @@ fn main() {
     let mut custom_interps = HashMap::new();
     custom_interps.insert("python".to_string(), "/usr/bin/python3.11".to_string());
 
-    let custom_config = SandboxConfig {
-        timeout: Duration::from_secs(10),
-        max_output_bytes: 512 * 1024,
-        capture_stderr: true,
-        env_vars: custom_env,
-        work_dir: Some(std::path::PathBuf::from("/tmp/my_sandbox")),
-        interpreters: custom_interps,
-        detect_dangerous: true,
-    };
+    let custom_config = SandboxConfig::default()
+        .with_timeout(Duration::from_secs(10))
+        .with_max_output_bytes(512 * 1024)
+        .with_env_vars(custom_env)
+        .with_work_dir(Some(std::path::PathBuf::from("/tmp/my_sandbox")))
+        .with_interpreters(custom_interps);
     println!("\n  Custom configuration:");
     println!("    Timeout:          {:?}", custom_config.timeout);
     println!(
@@ -192,7 +189,7 @@ fn main() {
     env.insert("MY_PASSWORD".to_string(), "hunter2".to_string());
 
     println!("  Original environment ({} variables):", env.len());
-    for (k, _) in &env {
+    for k in env.keys() {
         let is_sensitive = k.starts_with("AWS_")
             || k.starts_with("OPENAI_")
             || k.starts_with("ANTHROPIC_")
