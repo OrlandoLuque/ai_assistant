@@ -84,6 +84,16 @@ impl ProviderFallback {
         }
     }
 
+    /// The same chain for another conversation, which has its own answer and its own
+    /// provider that gave it.
+    pub(crate) fn apart(&self) -> Self {
+        Self {
+            providers: self.providers.clone(),
+            enabled: self.enabled,
+            last_provider: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Replace the configured chain. Does not enable it.
     pub(crate) fn configure(&mut self, providers: Vec<(AiProvider, String)>) {
         self.providers = providers;

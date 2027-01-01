@@ -45,8 +45,8 @@ use serde::{Deserialize, Serialize};
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::timeout::TimeoutLayer;
 
+use crate::assistant::turn::Exchange;
 use crate::assistant::AiAssistant;
 use crate::server::{authenticate_request, AuthResult, CorsConfig, ServerConfig};
 
@@ -330,6 +330,8 @@ pub enum AppError {
     Internal(String),
     /// Service unavailable (503).
     ServiceUnavailable(String),
+    /// The model said nothing for too long (504).
+    GatewayTimeout(String),
 }
 
 /// JSON error body.
@@ -392,6 +394,9 @@ impl IntoResponse for AppError {
                 Json(ErrorBody { error: msg }),
             )
                 .into_response(),
+            AppError::GatewayTimeout(msg) => {
+                (StatusCode::GATEWAY_TIMEOUT, Json(ErrorBody { error: msg })).into_response()
+            }
             AppError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorBody { error: msg }),
@@ -409,7 +414,34 @@ fn failed_generation(error: String) -> AppError {
             retry_after: 3600,
         };
     }
-    AppError::Internal(format!("Generation error: {error}"))
+    match crate::server::status_code_of_failure(&error) {
+        404 => AppError::NotFound(error),
+        503 => AppError::ServiceUnavailable(error),
+        504 => AppError::GatewayTimeout(error),
+        _ => AppError::Internal(format!("Generation error: {error}")),
+    }
+}
+
+/// Send what the model says as it says it. If nobody listens any more, the model is
+/// told to stop.
+fn forward(
+    mut exchange: Exchange<'_, tokio::sync::Mutex<AiAssistant>>,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+) {
+    use crate::messages::AiResponse;
+    loop {
+        let event = match exchange.next_unless(&|| tx.is_closed()) {
+            Ok(AiResponse::Chunk(token)) => StreamEvent::Token(token),
+            Ok(AiResponse::Complete(text) | AiResponse::Cancelled(text)) => StreamEvent::Done(text),
+            Ok(AiResponse::Error(e)) => StreamEvent::Error(e),
+            Ok(_) => continue,
+            Err(why) => StreamEvent::Error(why.to_string()),
+        };
+        let last = !matches!(event, StreamEvent::Token(_));
+        if tx.blocking_send(event).is_err() || last {
+            return;
+        }
+    }
 }
 
 /// Build an OpenAI-format error response.
@@ -818,6 +850,10 @@ pub struct HealthResponse {
     pub uptime_secs: u64,
     pub active_sessions: usize,
     pub conversation_messages: usize,
+    /// Who answers, and how busy each one is.
+    pub engines: Vec<crate::EngineStatus>,
+    /// Requests waiting for a place in one of them.
+    pub waiting: usize,
 }
 
 /// OpenAI-compatible chat completion request.
@@ -997,6 +1033,14 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
 
     let app = app
         .fallback(fallback_handler)
+        // The innermost: who may not ask is not read
+        .layer(middleware::from_fn_with_state(
+            BodyTimes {
+                each_part: Duration::from_secs(config.read_timeout_secs),
+                all: Duration::from_millis(config.body_read_timeout_ms),
+            },
+            body_in_time_middleware,
+        ))
         .layer(middleware::from_fn(mesh_served_by_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1010,17 +1054,9 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
             state.clone(),
             rate_limit_middleware,
         ))
-        .layer(middleware::from_fn_with_state(
-            Duration::from_millis(config.body_read_timeout_ms),
-            body_in_time_middleware,
-        ))
         .layer(cors_layer)
         .layer(CompressionLayer::new())
         .layer(RequestBodyLimitLayer::new(config.max_body_size))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(config.read_timeout_secs),
-        ))
         .with_state(state);
 
     app
@@ -1028,23 +1064,43 @@ pub fn build_router(state: AppState, config: &ServerConfig) -> Router {
 
 /// Read the whole body before anything else, in the time it is given.
 async fn body_in_time_middleware(
-    State(allowed): State<Duration>,
+    State(times): State<BodyTimes>,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    use futures::StreamExt;
     let (parts, body) = request.into_parts();
     // How big it may be is said by the layer outside this one.
-    match tokio::time::timeout(allowed, axum::body::to_bytes(body, usize::MAX)).await {
-        Ok(Ok(body)) => {
+    let mut body = body.into_data_stream();
+    let read = async {
+        let mut whole = Vec::new();
+        loop {
+            match tokio::time::timeout(times.each_part, body.next()).await {
+                Ok(Some(Ok(part))) => whole.extend_from_slice(&part),
+                Ok(Some(Err(e))) => {
+                    log::debug!("the body of a request could not be read: {e}");
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                Ok(None) => return Ok(whole),
+                Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+            }
+        }
+    };
+    let late = Err(StatusCode::REQUEST_TIMEOUT);
+    match tokio::time::timeout(times.all, read).await.unwrap_or(late) {
+        Ok(body) => {
             let request = axum::extract::Request::from_parts(parts, Body::from(body));
             next.run(request).await
         }
-        Ok(Err(e)) => {
-            log::debug!("the body of a request could not be read: {e}");
-            StatusCode::PAYLOAD_TOO_LARGE.into_response()
-        }
-        Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
+        Err(status) => status.into_response(),
     }
+}
+
+/// How long the body of a request may take.
+#[derive(Clone, Copy)]
+struct BodyTimes {
+    each_part: Duration,
+    all: Duration,
 }
 
 /// Build a `CorsLayer` from the `CorsConfig`.
@@ -1111,6 +1167,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         uptime_secs: state.metrics.started_at.elapsed().as_secs(),
         active_sessions: ass.session_store.sessions.len(),
         conversation_messages: ass.conversation.len(),
+        engines: ass.engines().map(|e| e.pool().status()).unwrap_or_default(),
+        waiting: ass.engines().map_or(0, |e| e.pool().waiting()),
     };
     drop(ass);
     Json(resp)
@@ -1169,32 +1227,21 @@ async fn chat_handler(
     let system_prompt = chat_req.system_prompt;
     let knowledge_context = chat_req.knowledge_context;
 
+    // It closes when this is dropped, and that is when the client leaves
+    let (gone, _here) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let mut ass = assistant.blocking_lock();
-        ass.send_message_with_notes(message, &knowledge_context, &system_prompt, "");
-
-        let model = ass.config.selected_model.clone();
-        loop {
-            match ass.poll_response() {
-                Some(crate::messages::AiResponse::Complete(text)) => {
-                    return Ok(ChatResponse {
-                        content: text,
-                        model,
-                    });
-                }
-                Some(crate::messages::AiResponse::Error(e)) => {
-                    return Err(e);
-                }
-                Some(crate::messages::AiResponse::Cancelled(partial)) => {
-                    return Ok(ChatResponse {
-                        content: partial,
-                        model,
-                    });
-                }
-                Some(_) => continue,
-                None => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+        let mut exchange = Exchange::in_the_conversation(&*assistant);
+        let model = exchange.with(|ass| {
+            ass.send_message_cancellable_with_notes(
+                message,
+                &knowledge_context,
+                &system_prompt,
+                "",
+            );
+            ass.config.selected_model.clone()
+        });
+        let content = exchange.whole_unless(&|| gone.is_closed())?;
+        Ok(ChatResponse { content, model })
     })
     .await
     .map_err(|e| AppError::Internal(format!("Task join error: {}", e)))?;
@@ -1253,41 +1300,13 @@ async fn chat_stream_handler(
     let knowledge_context = chat_req.knowledge_context;
 
     tokio::task::spawn_blocking(move || {
-        let mut ass = assistant.blocking_lock();
-        // Use cancellable send so client disconnect aborts the LLM call.
+        let mut exchange = Exchange::in_the_conversation(&*assistant);
         // system_prompt rides the session_notes slot, mirroring the
-        // non-streaming handler's send_message_with_notes call.
-        let cancel_token = ass.send_message_cancellable_with_notes(
-            message,
-            &knowledge_context,
-            &system_prompt,
-            "",
-        );
-        loop {
-            match ass.poll_response() {
-                Some(crate::messages::AiResponse::Chunk(token)) => {
-                    if tx.blocking_send(StreamEvent::Token(token)).is_err() {
-                        // Client disconnected — cancel the LLM generation
-                        cancel_token.cancel();
-                        break;
-                    }
-                }
-                Some(crate::messages::AiResponse::Complete(text)) => {
-                    let _ = tx.blocking_send(StreamEvent::Done(text));
-                    break;
-                }
-                Some(crate::messages::AiResponse::Error(e)) => {
-                    let _ = tx.blocking_send(StreamEvent::Error(e));
-                    break;
-                }
-                Some(crate::messages::AiResponse::Cancelled(text)) => {
-                    let _ = tx.blocking_send(StreamEvent::Done(text));
-                    break;
-                }
-                Some(_) => continue,
-                None => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
+        // non-streaming handler.
+        exchange.with(|ass| {
+            ass.send_message_cancellable_with_notes(message, &knowledge_context, &system_prompt, "")
+        });
+        forward(exchange, &tx);
     });
 
     // V321: the streamed answer goes through the same output guards the
@@ -1632,47 +1651,21 @@ async fn openai_completions_handler(
 
         // Spawn blocking enrichment + LLM call — sends chunks through channel
         tokio::task::spawn_blocking(move || {
-            let mut ass = assistant.blocking_lock();
             let history = std::mem::take(&mut terms.history);
-            ass.apart(history, |ass| {
+            let mut exchange = Exchange::apart(&*assistant, history);
+            exchange.with(|ass| {
                 terms.put(ass);
                 let knowledge_context = enriched(ass, &enrichment, &stream_user_msg);
-
-                // Generate with streaming + cancellation support.
                 // stream_sys_prompt rides the session_notes slot, mirroring
                 // the non-streaming branch below.
-                let cancel_token = ass.send_message_cancellable_with_notes(
+                ass.send_message_cancellable_with_notes(
                     stream_user_msg,
                     &knowledge_context,
                     &stream_sys_prompt,
                     "",
-                );
-                loop {
-                    match ass.poll_response() {
-                        Some(crate::messages::AiResponse::Chunk(token)) => {
-                            if tx.blocking_send(StreamEvent::Token(token)).is_err() {
-                                // Client disconnected — cancel the LLM generation
-                                cancel_token.cancel();
-                                break;
-                            }
-                        }
-                        Some(crate::messages::AiResponse::Complete(text)) => {
-                            let _ = tx.blocking_send(StreamEvent::Done(text));
-                            break;
-                        }
-                        Some(crate::messages::AiResponse::Error(e)) => {
-                            let _ = tx.blocking_send(StreamEvent::Error(e));
-                            break;
-                        }
-                        Some(crate::messages::AiResponse::Cancelled(text)) => {
-                            let _ = tx.blocking_send(StreamEvent::Done(text));
-                            break;
-                        }
-                        Some(_) => continue,
-                        None => std::thread::sleep(Duration::from_millis(10)),
-                    }
-                }
+                )
             });
+            forward(exchange, &tx);
         });
 
         let id = format!("chatcmpl-{:016x}", created);
@@ -1782,34 +1775,23 @@ async fn openai_completions_handler(
             .into_response();
     }
 
-    // ── Non-streaming path (unchanged logic) ──
+    // ── Non-streaming path ──
+    let (gone, _here) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let mut ass = assistant.blocking_lock();
         let history = std::mem::take(&mut terms.history);
-        let (response_text, model, knowledge_context) = ass.apart(history, |ass| {
+        let mut exchange = Exchange::apart(&*assistant, history);
+        let (model, knowledge_context) = exchange.with(|ass| {
             terms.put(ass);
             let knowledge_context = enriched(ass, &enrichment, &user_message);
-            ass.send_message_with_notes(
+            ass.send_message_cancellable_with_notes(
                 user_message.clone(),
                 &knowledge_context,
                 &system_prompt,
                 "",
             );
-            let response_text = loop {
-                match ass.poll_response() {
-                    Some(crate::messages::AiResponse::Complete(text)) => break Ok(text),
-                    Some(crate::messages::AiResponse::Error(e)) => break Err(e),
-                    Some(crate::messages::AiResponse::Cancelled(partial)) => break Ok(partial),
-                    Some(_) => continue,
-                    None => std::thread::sleep(Duration::from_millis(10)),
-                }
-            };
-            (
-                response_text,
-                ass.config.selected_model.clone(),
-                knowledge_context,
-            )
+            (ass.config.selected_model.clone(), knowledge_context)
         });
+        let response_text = exchange.whole_unless(&|| gone.is_closed());
 
         response_text.map(|text| (text, model, user_message, system_prompt, knowledge_context))
     })
@@ -1826,12 +1808,28 @@ async fn openai_completions_handler(
             );
         }
         Ok(Err(e)) => {
-            return openai_error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Generation error: {}", e),
-                "server_error",
-                "generation_failed",
-            );
+            let (status, kind, code) = match crate::server::status_code_of_failure(&e) {
+                404 => (
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "model_not_found",
+                ),
+                503 => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_error",
+                    "overloaded",
+                ),
+                504 => (StatusCode::GATEWAY_TIMEOUT, "server_error", "timeout"),
+                _ => {
+                    return openai_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Generation error: {}", e),
+                        "server_error",
+                        "generation_failed",
+                    );
+                }
+            };
+            return openai_error_response(status, &e, kind, code);
         }
         Err(e) => {
             return openai_error_response(
@@ -1904,10 +1902,13 @@ struct Terms {
 }
 
 impl Terms {
-    /// Everything but the history, which is what [`AiAssistant::apart`] takes.
+    /// Everything but the history, which is what [`Exchange::apart`] takes.
     fn put(self, ass: &mut AiAssistant) {
+        if let Some(provider) = self.provider {
+            ass.only_engines_of(&provider);
+            ass.config.provider = provider;
+        }
         let config = &mut ass.config;
-        config.provider = self.provider.unwrap_or_else(|| config.provider.clone());
         config.selected_model = self.model.unwrap_or_else(|| config.selected_model.clone());
         config.temperature = self.temperature.unwrap_or(config.temperature);
         self.sampling.put(config);
@@ -2086,31 +2087,16 @@ async fn handle_ws_session(mut socket: WebSocket, state: AppState) {
 
                 // Spawn blocking LLM call — sends chunks through channel
                 tokio::task::spawn_blocking(move || {
-                    let mut ass = assistant.blocking_lock();
-                    ass.send_message_with_notes(message, &knowledge_context, &system_prompt, "");
-                    loop {
-                        match ass.poll_response() {
-                            Some(crate::messages::AiResponse::Chunk(token)) => {
-                                if tx.blocking_send(StreamEvent::Token(token)).is_err() {
-                                    break;
-                                }
-                            }
-                            Some(crate::messages::AiResponse::Complete(text)) => {
-                                let _ = tx.blocking_send(StreamEvent::Done(text));
-                                break;
-                            }
-                            Some(crate::messages::AiResponse::Error(e)) => {
-                                let _ = tx.blocking_send(StreamEvent::Error(e));
-                                break;
-                            }
-                            Some(crate::messages::AiResponse::Cancelled(text)) => {
-                                let _ = tx.blocking_send(StreamEvent::Done(text));
-                                break;
-                            }
-                            Some(_) => continue,
-                            None => std::thread::sleep(Duration::from_millis(10)),
-                        }
-                    }
+                    let mut exchange = Exchange::in_the_conversation(&*assistant);
+                    exchange.with(|ass| {
+                        ass.send_message_cancellable_with_notes(
+                            message,
+                            &knowledge_context,
+                            &system_prompt,
+                            "",
+                        )
+                    });
+                    forward(exchange, &tx);
                 });
 
                 // Forward token events as individual WS messages, through the
@@ -2754,6 +2740,7 @@ impl AxumServer {
     pub fn with_assistant(config: ServerConfig, assistant: AiAssistant) -> Self {
         let config = init_enrichment(config);
         let assistant = crate::server::with_the_budget(&config, assistant);
+        let assistant = crate::server::with_the_engines(&config, assistant);
         let state = build_app_state(config.clone(), assistant);
         Self { config, state }
     }
@@ -2796,6 +2783,10 @@ impl AxumServer {
     /// ignored and the server spoke plain HTTP.
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(why) = crate::server::rag_unavailable(&self.config) {
+            return Err(why.into());
+        }
+        let base = self.state.assistant.lock().await.config.clone();
+        if let Some(why) = crate::server::engines_unusable(&self.config, &base) {
             return Err(why.into());
         }
         if let Some(tls) = self.config.tls.clone() {
@@ -2846,6 +2837,10 @@ impl AxumServer {
         key_path: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(why) = crate::server::rag_unavailable(&self.config) {
+            return Err(why.into());
+        }
+        let base = self.state.assistant.lock().await.config.clone();
+        if let Some(why) = crate::server::engines_unusable(&self.config, &base) {
             return Err(why.into());
         }
         let addr = self.config.bind_address();
@@ -3399,7 +3394,8 @@ mod tests {
             ..Terms::default()
         };
         let theirs = vec![crate::ChatMessage::user("theirs")];
-        let (said, config) = ai.apart(theirs, |ass| {
+        let shared = std::sync::Mutex::new(ai);
+        let (said, config) = Exchange::apart(&shared, theirs).with(|ass| {
             terms.put(ass);
             ass.adaptive_thinking.enabled = true;
             (ass.conversation[0].content.clone(), ass.config.clone())
@@ -3417,9 +3413,78 @@ mod tests {
             (config.top_k, config.stop_sequences),
             (Some(5), vec!["END".to_string()])
         );
+        let ai = shared.into_inner().unwrap();
         assert_eq!(ai.conversation[0].content, "mine");
         assert_eq!(ai.config.selected_model, "house");
         assert!(!ai.adaptive_thinking.enabled);
+    }
+
+    /// Says what it was asked a second and a half later.
+    struct Late;
+
+    impl crate::llm_provider::LlmProvider for Late {
+        fn generate(&self, asked: &[crate::ChatMessage], _: &str) -> anyhow::Result<String> {
+            std::thread::sleep(Duration::from_millis(1500));
+            Ok(asked.iter().map(|m| m.content.as_str()).collect())
+        }
+
+        fn generate_streaming(
+            &self,
+            asked: &[crate::ChatMessage],
+            system: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+        ) -> anyhow::Result<()> {
+            let text = self.generate(asked, system)?;
+            Ok(tx.send(crate::messages::AiResponse::Complete(text))?)
+        }
+
+        fn generate_streaming_cancellable(
+            &self,
+            asked: &[crate::ChatMessage],
+            system: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+            _: &crate::conversation_control::CancellationToken,
+        ) -> anyhow::Result<()> {
+            self.generate_streaming(asked, system, tx)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_to_read_is_for_the_request_and_not_for_the_answer() {
+        use tower::ServiceExt;
+        let config = ServerConfig::default()
+            .with_read_timeout_secs(1)
+            .with_engines(vec![
+                crate::EngineConfig::new("one").with_max_at_once(Some(2))
+            ]);
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(Late));
+        let server = AxumServer::with_assistant(config, ai);
+        let app = build_router(server.state(), server.config());
+        let ask = |body: Body| {
+            let request = axum::http::Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(body);
+            app.clone().oneshot(request.unwrap())
+        };
+        let said = |words: &str| {
+            let body = serde_json::json!({"messages": [{"role": "user", "content": words}]});
+            ask(Body::from(body.to_string()))
+        };
+        let since = std::time::Instant::now();
+        let never = ask(Body::from_stream(futures::stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >()));
+        let (one, two, never) = tokio::join!(said("first"), said("second"), never);
+        assert!(since.elapsed() < Duration::from_millis(2900), "not at once");
+        assert_eq!(never.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        for (answer, words) in [(one, "first"), (two, "second")] {
+            let answer = answer.unwrap();
+            assert_eq!(answer.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await;
+            let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], words);
+        }
     }
 
     #[cfg(feature = "server-cluster")]
@@ -3831,6 +3896,8 @@ mod tests {
             uptime_secs: 60,
             active_sessions: 2,
             conversation_messages: 10,
+            engines: Vec::new(),
+            waiting: 0,
         };
         let json = serde_json::to_string(&resp).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();

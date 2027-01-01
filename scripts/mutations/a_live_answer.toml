@@ -19,10 +19,12 @@ filter = "a_client_that_leaves"
 
 [[mutation]]
 id = "M2"
-file = "src/server.rs"
+file = "src/assistant/turn.rs"
 invariant = "y el modelo para"
-before = '''            cancel.cancel();
-            return StreamEnd::ClientLeft;'''
-after = '''            return StreamEnd::ClientLeft;'''
+before = '''
+        self.cancel_generation();
+        let written'''
+after = '''
+        let written'''
 occurrences = 1
 filter = "a_client_that_leaves_stops_the_model"

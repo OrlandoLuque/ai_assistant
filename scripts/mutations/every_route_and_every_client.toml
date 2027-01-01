@@ -59,23 +59,27 @@ filter = "each_request_is"
 
 [[mutation]]
 id = "M6"
-file = "src/assistant/context.rs"
+file = "src/assistant/turn.rs"
 invariant = "la conversacion de otro no se queda"
-before = '''        self.conversation = conversation;
-        self.config = config;'''
-after = '''        let _ = conversation;
-        self.config = config;'''
+before = '''
+        swap(&mut self.conversation, &mut turn.conversation);
+'''
+after = '''
+        let _ = &turn.conversation;
+'''
 occurrences = 1
 filter = "each_request_is"
 
 [[mutation]]
 id = "M7"
-file = "src/assistant/context.rs"
+file = "src/assistant/turn.rs"
 invariant = "ni sus ajustes"
-before = '''        self.config = config;
-        self.adaptive'''
-after = '''        let _ = config;
-        self.adaptive'''
+before = '''
+        swap(&mut self.config, &mut turn.config);
+'''
+after = '''
+        let _ = &turn.config;
+'''
 occurrences = 1
 filter = "each_request_is"
 

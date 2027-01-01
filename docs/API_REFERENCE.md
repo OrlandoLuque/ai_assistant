@@ -164,7 +164,11 @@ Health check endpoint. Exempt from authentication by default.
   "provider": "Ollama",
   "uptime_secs": 3600,
   "active_sessions": 5,
-  "conversation_messages": 42
+  "conversation_messages": 42,
+  "engines": [
+    { "name": "Ollama", "in_use": 1, "max_at_once": 1, "up": true, "served": 12, "failed": 0 }
+  ],
+  "waiting": 2
 }
 ```
 
@@ -177,6 +181,8 @@ Health check endpoint. Exempt from authentication by default.
 | `uptime_secs` | integer | Server uptime in seconds |
 | `active_sessions` | integer | Number of stored sessions |
 | `conversation_messages` | integer | Messages in current conversation |
+| `engines` | array | Who answers: places taken and in all, whether requests go to it, and how many it has answered and failed |
+| `waiting` | integer | Requests waiting for a place |
 
 ---
 
@@ -662,7 +668,8 @@ somewhere unrelated.
 **Errors**:
 - `400` — Body could not be parsed, or `messages` contains no `user` turn
 - `422` — A message exceeds the server's configured maximum length
-- `504` — Generation timed out
+- `503` — Every engine is busy and too many wait, or it waited too long
+- `504` — The model said nothing for five minutes
 
 ---
 
@@ -698,7 +705,8 @@ text in `response` rather than `message.content`.
 **Errors**:
 - `400` — Body could not be parsed, or `prompt` is missing
 - `422` — The prompt exceeds the server's configured maximum length
-- `504` — Generation timed out
+- `503` — Every engine is busy and too many wait, or it waited too long
+- `504` — The model said nothing for five minutes
 
 **Pointing an existing tool at this server**:
 

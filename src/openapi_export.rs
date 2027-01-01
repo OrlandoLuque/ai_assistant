@@ -690,7 +690,23 @@ pub fn generate_server_api_spec() -> serde_json::Value {
             "provider": { "type": "string" },
             "uptime_secs": { "type": "integer", "format": "int64" },
             "active_sessions": { "type": "integer" },
-            "conversation_messages": { "type": "integer" }
+            "conversation_messages": { "type": "integer" },
+            "engines": {
+                "type": "array",
+                "description": "Who answers, and how busy each one is",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "in_use": { "type": "integer" },
+                        "max_at_once": { "type": "integer" },
+                        "up": { "type": "boolean" },
+                        "served": { "type": "integer" },
+                        "failed": { "type": "integer" }
+                    }
+                }
+            },
+            "waiting": { "type": "integer", "description": "Requests without a place yet" }
         },
         "required": ["status", "uptime_secs"]
     });

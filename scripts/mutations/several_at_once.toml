@@ -1,0 +1,107 @@
+# Several requests at once, and what each one may take.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/several_at_once.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/assistant/turn.rs"
+invariant = "the conversation of the server is one at a time"
+before = '''
+        let wait = freed.wait_while(taken, |taken| *taken);'''
+after = '''
+        let wait = freed.wait_while(taken, |_| false);'''
+filter = "turn::"
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/turn.rs"
+invariant = "a panic gives the conversation back"
+before = '''
+        let back = Back(self, turn);
+        ask(back.0)'''
+after = '''
+        let back = std::mem::ManuallyDrop::new(Back(self, turn));
+        let said = ask(unsafe { &mut *std::ptr::addr_of!(*back.0).cast_mut() });
+        drop(std::mem::ManuallyDrop::into_inner(back));
+        said'''
+filter = "turn::"
+
+[[mutation]]
+id = "M3"
+file = "src/assistant/turn.rs"
+invariant = "what a request asks for is for itself"
+before = '''
+        swap(&mut self.config, &mut turn.config);
+'''
+after = '''
+'''
+filter = "turn::"
+
+[[mutation]]
+id = "M4"
+file = "src/assistant/turn.rs"
+invariant = "who leaves stops waiting"
+before = '''
+            if left() {
+                return Err(Silence::Left);
+            }
+'''
+after = '''
+'''
+filter = "turn::"
+
+[[mutation]]
+id = "M5"
+file = "src/server.rs"
+invariant = "a full queue is not a fault of the server"
+before = '''
+    crate::engine_provider::status_without_a_place(error).unwrap_or(500)'''
+after = '''
+    500'''
+filter = "server::"
+
+[[mutation]]
+id = "M6"
+file = "src/server.rs"
+invariant = "a silent model is not a fault of the server"
+before = '''
+        return 504;'''
+after = '''
+        return 500;'''
+filter = "server::"
+
+[[mutation]]
+id = "M7"
+file = "src/server.rs"
+invariant = "engines that cannot be do not start"
+before = '''
+    crate::Engines::new(config.engines.clone(), config.engine_pool.clone(), base).err()'''
+after = '''
+    crate::Engines::new(config.engines.clone(), config.engine_pool.clone(), base).err().filter(|_| false)'''
+filter = "server::"
+
+[[mutation]]
+id = "M8"
+file = "src/server.rs"
+invariant = "the server asks with the engines of its configuration"
+before = '''
+        Ok(engines) => assistant.set_engines(engines),
+'''
+after = '''
+        Ok(_) => {}
+'''
+filter = "server::"
+
+[[mutation]]
+id = "M9"
+file = "src/server_axum.rs"
+invariant = "a request that does not come is not waited for"
+before = '''
+            match tokio::time::timeout(times.each_part, body.next()).await {'''
+after = '''
+            match tokio::time::timeout(times.all * 9, body.next()).await {'''
+filter = "server_axum::"
+features = "full,server-axum"

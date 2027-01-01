@@ -414,6 +414,8 @@ pub struct AiAssistant {
     engines: Option<crate::Engines>,
     /// What to ask them for, apart from the model.
     engine_want: crate::Want,
+    /// Who is in the conversation that this keeps.
+    talking: turn::Turnstile,
     /// Whether the answer being waited for has no engine yet.
     waits_for_engine: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
@@ -652,6 +654,7 @@ mod procedural_memory;
 mod provider_fallback;
 #[cfg(feature = "rag")]
 mod rag;
+pub(crate) mod turn;
 
 impl AiAssistant {
     /// Create a new AI Assistant with default settings
@@ -700,6 +703,7 @@ impl AiAssistant {
             engines: None,
             engine_want: Default::default(),
             waits_for_engine: Default::default(),
+            talking: Default::default(),
             #[cfg(feature = "tools")]
             mcp_servers: Vec::new(),
             api_key_manager: None,

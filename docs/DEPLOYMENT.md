@@ -201,6 +201,30 @@ let server = AiServer::new(config);
 server.run_blocking()?; // Blocks the current thread
 ```
 
+### Several Requests at Once
+
+Until 0.2.776 the server answered one request at a time, whatever was behind. Now it waits for the model without keeping the others out, and the limit is the one of the engine:
+
+```rust
+use ai_assistant::server::ServerConfig;
+use ai_assistant::{AiProvider, EngineConfig, EnginePoolConfig};
+
+let config = ServerConfig::default()
+    .with_engines(vec![
+        // This machine, with OLLAMA_NUM_PARALLEL=2
+        EngineConfig::new("here").with_max_at_once(Some(2)),
+        EngineConfig::new("next door")
+            .with_provider(Some(AiProvider::Ollama))
+            .with_url(Some("http://192.168.1.20:11434".to_string())),
+    ])
+    .with_engine_pool(EnginePoolConfig::default().with_max_waiting(20));
+```
+
+- **Without `engines`** there is one: the provider of the assistant, which takes one request at a time if it is yours and eight if it is in the cloud. Say `max_at_once` if yours takes more; asking for more than it does only moves the queue inside it.
+- **When all are busy** the request waits. If too many wait already, or it waits too long, the answer is `503`. If no engine has the model, `404`.
+- **`/chat` and `/chat/stream`** write in the one conversation that the server keeps, so those go one after the other. `/v1/chat/completions`, `/api/chat` and `/api/generate` bring their own and go at once.
+- **A client that leaves** in the middle of a stream stops the model. `AxumServer` also notices it when the answer is not a stream.
+
 ### Background Mode
 
 ```rust
@@ -454,7 +478,11 @@ The `GET /health` endpoint returns detailed system status:
   "provider": "Ollama",
   "uptime_secs": 3600,
   "active_sessions": 5,
-  "conversation_messages": 42
+  "conversation_messages": 42,
+  "engines": [
+    { "name": "Ollama", "in_use": 1, "max_at_once": 1, "up": true, "served": 12, "failed": 0 }
+  ],
+  "waiting": 2
 }
 ```
 

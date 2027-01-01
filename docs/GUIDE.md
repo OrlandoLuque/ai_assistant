@@ -4624,6 +4624,10 @@ assert!(handle.url().starts_with("http://127.0.0.1:"));
 handle.shutdown();
 ```
 
+### Several at once
+
+`/v1/chat/completions`, `/api/chat` and `/api/generate` are answered at the same time, as many as `ServerConfig::engines` can take. `/chat` writes in the conversation of the server, one after the other. See [Several Engines](#several-engines) and [the deployment page](DEPLOYMENT.md#several-requests-at-once).
+
 ---
 
 ## 63. Event System

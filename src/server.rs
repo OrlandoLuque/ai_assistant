@@ -43,7 +43,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::assistant::turn::{Exchange, Silence};
 use crate::assistant::AiAssistant;
+use crate::config::AiConfig;
 
 // ============================================================================
 // TLS support (feature-gated)
@@ -311,7 +313,8 @@ pub struct ServerConfig {
     pub port: u16,
     /// Maximum request body size in bytes (default: 1MB).
     pub max_body_size: usize,
-    /// Read timeout in seconds (default: 30).
+    /// The longest that a read of a request may take, in seconds (default: 30). The
+    /// answer has no such limit: it takes what the model takes.
     pub read_timeout_secs: u64,
     /// Authentication configuration.
     pub auth: AuthConfig,
@@ -345,6 +348,12 @@ pub struct ServerConfig {
     /// Cost budget manager (built automatically when enrichment.cost.enabled is true).
     #[serde(skip)]
     pub budget_manager: Option<Arc<Mutex<crate::cost::BudgetManager>>>,
+    /// Who answers. With none (default) there is one: the provider of the assistant,
+    /// which takes one request at a time if it is yours and eight if it is a service
+    /// in the cloud.
+    pub engines: Vec<crate::EngineConfig>,
+    /// Which one of them, and how many wait for their turn and how long.
+    pub engine_pool: crate::EnginePoolConfig,
     /// Trust X-Forwarded-For header for client IP extraction (default: false).
     /// Only enable when behind a trusted reverse proxy.
     #[serde(default)]
@@ -375,6 +384,8 @@ with_setters!(ServerConfig {
     #[cfg(feature = "security")]
     with_guardrail_pipeline -> guardrail_pipeline: Option<Arc<Mutex<crate::guardrail_pipeline::GuardrailPipeline>>>,
     with_budget_manager -> budget_manager: Option<Arc<Mutex<crate::cost::BudgetManager>>>,
+    with_engines -> engines: Vec<crate::EngineConfig>,
+    with_engine_pool -> engine_pool: crate::EnginePoolConfig,
     with_trust_proxy -> trust_proxy: bool,
     #[cfg(feature = "a2a")]
     with_a2a -> a2a: Option<Arc<crate::a2a_protocol::A2AServer>>,
@@ -938,12 +949,46 @@ pub(crate) fn is_over_budget(error: &str) -> bool {
 }
 
 /// The status of a request whose answer never came because of `error`.
-fn status_of_failure(error: &str) -> String {
+pub(crate) fn status_code_of_failure(error: &str) -> u16 {
     if is_over_budget(error) {
-        "429 Too Many Requests".to_string()
-    } else {
-        "500 Internal Server Error".to_string()
+        return 429;
     }
+    if error == Silence::Stalled.to_string() {
+        return 504;
+    }
+    crate::engine_provider::status_without_a_place(error).unwrap_or(500)
+}
+
+fn status_of_failure(error: &str) -> String {
+    let reason = match status_code_of_failure(error) {
+        404 => "404 Not Found",
+        429 => "429 Too Many Requests",
+        503 => "503 Service Unavailable",
+        504 => "504 Gateway Timeout",
+        _ => "500 Internal Server Error",
+    };
+    reason.to_string()
+}
+
+/// The assistant with the engines of the configuration. Without any it asks where it
+/// asked, and only so many at once: they wait here, with a limit, and not in there.
+/// One that came with its own keeps them, if the configuration has none.
+pub(crate) fn with_the_engines(config: &ServerConfig, mut assistant: AiAssistant) -> AiAssistant {
+    if config.engines.is_empty() && assistant.engines().is_some() {
+        return assistant;
+    }
+    let (list, pool) = (config.engines.clone(), config.engine_pool.clone());
+    match crate::Engines::new(list, pool, &assistant.config) {
+        Ok(engines) => assistant.set_engines(engines),
+        // The server does not start with them: see `engines_unusable`
+        Err(why) => log::error!("The engines of the server cannot be used: {why}"),
+    }
+    assistant
+}
+
+/// Why the engines of the configuration cannot be used, if they cannot.
+pub(crate) fn engines_unusable(config: &ServerConfig, base: &AiConfig) -> Option<String> {
+    crate::Engines::new(config.engines.clone(), config.engine_pool.clone(), base).err()
 }
 
 /// What the streaming guards decided about one token.
@@ -1272,6 +1317,8 @@ impl Default for ServerConfig {
             #[cfg(feature = "security")]
             guardrail_pipeline: None,
             budget_manager: None,
+            engines: Vec::new(),
+            engine_pool: Default::default(),
             trust_proxy: false,
             #[cfg(feature = "a2a")]
             a2a: None,
@@ -1334,6 +1381,10 @@ struct HealthResponse {
     uptime_secs: u64,
     active_sessions: usize,
     conversation_messages: usize,
+    /// Who answers, and how busy each one is.
+    engines: Vec<crate::EngineStatus>,
+    /// Requests waiting for a place in one of them.
+    waiting: usize,
 }
 
 /// Error response.
@@ -1775,9 +1826,6 @@ fn maybe_compress_response(body: &str, accept_encoding: Option<&str>) -> (Vec<u8
 // SSE Streaming (item 1.1)
 // ============================================================================
 
-/// Longest silence of the model that a stream waits through.
-const STREAM_STALL: std::time::Duration = std::time::Duration::from_secs(300);
-
 /// Handle a POST /chat/stream request: `send` gets each Server-Sent Event as
 /// the model writes it.
 ///
@@ -1829,18 +1877,19 @@ fn handle_chat_stream(
         ));
     }
 
-    let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-
-    let cancel = ass.send_message_cancellable_with_notes(
-        chat_req.message.clone(),
-        &chat_req.knowledge_context,
-        &chat_req.system_prompt,
-        "",
-    );
+    let mut exchange = Exchange::in_the_conversation(&**assistant);
+    exchange.with(|ass| {
+        ass.send_message_cancellable_with_notes(
+            chat_req.message.clone(),
+            &chat_req.knowledge_context,
+            &chat_req.system_prompt,
+            "",
+        )
+    });
 
     let mut answer = AnswerStream::new(&config.enrichment);
     let mut started = false;
-    let end = stream_the_answer(&mut ass, &cancel, &mut answer, &mut |tokens| {
+    let end = stream_the_answer(&mut exchange, &mut answer, &mut |tokens| {
         for token in tokens {
             started = true;
             let event = serde_json::json!({ "token": token });
@@ -1848,7 +1897,7 @@ fn handle_chat_stream(
         }
         Ok(())
     });
-    drop(ass);
+    drop(exchange);
     match end {
         StreamEnd::Answered(_) => {
             if let Err(e) = send("data: [DONE]\n\n") {
@@ -1880,46 +1929,32 @@ enum StreamEnd {
 
 /// Hand `out` the tokens of the message just sent, as `answer` lets them go.
 fn stream_the_answer(
-    ass: &mut AiAssistant,
-    cancel: &crate::conversation_control::CancellationToken,
+    exchange: &mut Exchange<Mutex<AiAssistant>>,
     answer: &mut AnswerStream,
     out: &mut dyn FnMut(&[String]) -> std::io::Result<()>,
 ) -> StreamEnd {
-    let mut last_word = Instant::now();
     loop {
-        let (tokens, whole) = match ass.poll_response() {
-            Some(crate::messages::AiResponse::Chunk(token)) => (answer.token(token), None),
-            Some(crate::messages::AiResponse::Complete(text))
-            | Some(crate::messages::AiResponse::Cancelled(text)) => {
+        let (tokens, whole) = match exchange.next() {
+            Ok(crate::messages::AiResponse::Chunk(token)) => (answer.token(token), None),
+            Ok(crate::messages::AiResponse::Complete(text))
+            | Ok(crate::messages::AiResponse::Cancelled(text)) => {
                 (answer.finish(&text), Some(text))
             }
-            Some(crate::messages::AiResponse::Error(e)) => {
+            Ok(crate::messages::AiResponse::Error(e)) => {
                 return StreamEnd::Failed(status_of_failure(&e), e);
             }
-            Some(_) => continue,
-            None if !ass.is_generating => {
-                let e = "the model ended without an answer";
-                return StreamEnd::Failed("500 Internal Server Error".into(), e.into());
-            }
-            None if last_word.elapsed() > STREAM_STALL => {
-                cancel.cancel();
-                let e = format!("no word from the model in {}s", STREAM_STALL.as_secs());
-                return StreamEnd::Failed("504 Gateway Timeout".into(), e);
-            }
-            None => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
+            Ok(_) => continue,
+            Err(why) => {
+                let e = why.to_string();
+                return StreamEnd::Failed(status_of_failure(&e), e);
             }
         };
-        last_word = Instant::now();
 
         let Some(tokens) = tokens else {
-            cancel.cancel();
             return StreamEnd::Withheld;
         };
         if let Err(e) = out(&tokens) {
             log::debug!("the client of a stream left: {e}");
-            cancel.cancel();
             return StreamEnd::ClientLeft;
         }
         if let Some(text) = whole {
@@ -2292,7 +2327,7 @@ impl AiServer {
     /// Create a server with a pre-configured assistant.
     pub fn with_assistant(config: ServerConfig, assistant: AiAssistant) -> Self {
         let config = Self::init_enrichment(config);
-        let assistant = with_the_budget(&config, assistant);
+        let assistant = with_the_engines(&config, with_the_budget(&config, assistant));
         #[cfg(feature = "server-tls")]
         let (tls_server_config, tls_error) = match config.tls.as_ref().map(load_tls_config) {
             Some(Ok(loaded)) => (Some(loaded), None),
@@ -2322,13 +2357,17 @@ impl AiServer {
         self.tls_error.as_deref()
     }
 
-    /// An error when the configuration asks for TLS, or for RAG, and there is none.
+    /// An error when the configuration asks for TLS, or for RAG, and there is none, or
+    /// for engines that cannot be.
     fn refuse_what_is_missing(&self) -> std::io::Result<()> {
         let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
         match (&self.tls_error, rag_unavailable(&self.config)) {
             (Some(why), _) => refuse(why),
             (None, Some(why)) => refuse(why),
-            (None, None) => Ok(()),
+            (None, None) => {
+                let base = self.assistant.lock().unwrap_or_else(|e| e.into_inner());
+                engines_unusable(&self.config, &base.config).map_or(Ok(()), |why| refuse(&why))
+            }
         }
     }
 
@@ -3402,6 +3441,8 @@ fn handle_health(
         uptime_secs: metrics.started_at.elapsed().as_secs(),
         active_sessions: ass.session_store.sessions.len(),
         conversation_messages: ass.conversation.len(),
+        engines: ass.engines().map(|e| e.pool().status()).unwrap_or_default(),
+        waiting: ass.engines().map_or(0, |e| e.pool().waiting()),
     };
     (
         "200 OK".to_string(),
@@ -3523,64 +3564,33 @@ fn handle_chat(
         );
     }
 
-    let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-
-    // send_message_with_notes(user_message: String, knowledge_context, session_notes, knowledge_notes)
-    ass.send_message_with_notes(
-        chat_req.message.clone(),
-        &chat_req.knowledge_context,
-        &chat_req.system_prompt,
-        "",
-    );
-
-    // Poll until complete
-    let model = ass.config.selected_model.clone();
-    let gen_start = Instant::now();
-    loop {
-        if gen_start.elapsed() > std::time::Duration::from_secs(300) {
-            return (
-                "504 Gateway Timeout".to_string(),
-                serde_json::to_string(&ErrorResponse {
-                    error: "LLM generation timed out after 300s".to_string(),
-                })
-                .unwrap_or_default(),
-            );
+    let mut exchange = Exchange::in_the_conversation(&**assistant);
+    let model = exchange.with(|ass| {
+        ass.send_message_cancellable_with_notes(
+            chat_req.message.clone(),
+            &chat_req.knowledge_context,
+            &chat_req.system_prompt,
+            "",
+        );
+        ass.config.selected_model.clone()
+    });
+    let answer = exchange.whole();
+    drop(exchange);
+    match answer {
+        Ok(text) => {
+            let resp = ChatResponse {
+                content: guarded_answer(config, text),
+                model,
+            };
+            (
+                "200 OK".to_string(),
+                serde_json::to_string(&resp).unwrap_or_default(),
+            )
         }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text)) => {
-                let resp = ChatResponse {
-                    content: guarded_answer(config, text),
-                    model,
-                };
-                return (
-                    "200 OK".to_string(),
-                    serde_json::to_string(&resp).unwrap_or_default(),
-                );
-            }
-            Some(crate::messages::AiResponse::Error(e)) => {
-                return (
-                    status_of_failure(&e),
-                    serde_json::to_string(&ErrorResponse { error: e }).unwrap_or_default(),
-                );
-            }
-            Some(crate::messages::AiResponse::Cancelled(partial)) => {
-                let resp = ChatResponse {
-                    content: guarded_answer(config, partial),
-                    model,
-                };
-                return (
-                    "200 OK".to_string(),
-                    serde_json::to_string(&resp).unwrap_or_default(),
-                );
-            }
-            Some(_) => {
-                // Chunk — accumulate would be needed for streaming, skip for now
-                continue;
-            }
-            None => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
+        Err(e) => (
+            status_of_failure(&e),
+            serde_json::to_string(&ErrorResponse { error: e }).unwrap_or_default(),
+        ),
     }
 }
 
@@ -3803,29 +3813,6 @@ fn apply_enrichment(ass: &mut AiAssistant, enrichment: &EnrichmentConfig, messag
     String::new()
 }
 
-/// The whole answer to the message just sent, or the status and the reason that
-/// there is none.
-fn wait_for_the_answer(ass: &mut AiAssistant) -> Result<String, (String, String)> {
-    let start = Instant::now();
-    loop {
-        if start.elapsed() > std::time::Duration::from_secs(300) {
-            return Err((
-                "504 Gateway Timeout".to_string(),
-                "LLM generation timed out after 300s".to_string(),
-            ));
-        }
-        match ass.poll_response() {
-            Some(crate::messages::AiResponse::Complete(text))
-            | Some(crate::messages::AiResponse::Cancelled(text)) => return Ok(text),
-            Some(crate::messages::AiResponse::Error(e)) => {
-                return Err((status_of_failure(&e), e));
-            }
-            Some(_) => continue,
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    }
-}
-
 /// Ask the model what a request in OpenAI's dialect asks: its conversation, its
 /// model and its settings, and nothing of what other clients said. Until V692
 /// every client talked in the same conversation, and the model, the temperature,
@@ -3934,8 +3921,8 @@ fn openai_answer(
     }
 
     // -- RAG, settings and answer, on their own --
-    let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-    let (answer, model, knowledge_context) = ass.apart(history, |ass| {
+    let mut exchange = Exchange::apart(&**assistant, history);
+    let (model, knowledge_context) = exchange.with(|ass| {
         if let Some(model) = oai_req.model.as_ref().filter(|m| !m.is_empty()) {
             ass.config.selected_model = model.clone();
         }
@@ -3947,33 +3934,33 @@ fn openai_answer(
         }
         oai_req.sampling.clone().put(&mut ass.config);
         let knowledge = apply_enrichment(ass, &config.enrichment, &user_message);
-        let model = ass.config.selected_model.clone();
-        let answer = if let Some(live) = live {
-            let cancel = ass.send_message_cancellable_with_notes(
-                user_message.clone(),
-                &knowledge,
-                &system_prompt,
-                "",
-            );
-            // The guards that this route has look at whole answers
-            let mut answer = AnswerStream::new(&EnrichmentConfig::default());
-            let mut out = |tokens: &[String]| live(&model, tokens);
-            match stream_the_answer(ass, &cancel, &mut answer, &mut out) {
-                StreamEnd::Answered(text) => Ok(text),
-                StreamEnd::ClientLeft | StreamEnd::Withheld => Ok(String::new()),
-                StreamEnd::Failed(status, error) => Err((status, error)),
-            }
-        } else {
-            ass.send_message_with_notes(user_message.clone(), &knowledge, &system_prompt, "");
-            wait_for_the_answer(ass)
-        };
-        (answer, model, knowledge)
+        ass.send_message_cancellable_with_notes(
+            user_message.clone(),
+            &knowledge,
+            &system_prompt,
+            "",
+        );
+        (ass.config.selected_model.clone(), knowledge)
     });
-    drop(ass); // release assistant lock before output guardrails
+    let answer = if let Some(live) = live {
+        // The guards that this route has look at whole answers
+        let mut answer = AnswerStream::new(&EnrichmentConfig::default());
+        let mut out = |tokens: &[String]| live(&model, tokens);
+        match stream_the_answer(&mut exchange, &mut answer, &mut out) {
+            StreamEnd::Answered(text) => Ok(text),
+            StreamEnd::ClientLeft | StreamEnd::Withheld => Ok(String::new()),
+            StreamEnd::Failed(status, error) => Err((status, error)),
+        }
+    } else {
+        exchange.whole().map_err(|e| (status_of_failure(&e), e))
+    };
+    drop(exchange);
     let response_text = answer.map_err(|(status, e)| {
         let error = match status.as_str() {
             "429 Too Many Requests" => openai_error_json(&e, "rate_limit_error", "budget_exceeded"),
             "504 Gateway Timeout" => openai_error_json(&e, "server_error", "timeout"),
+            "503 Service Unavailable" => openai_error_json(&e, "server_error", "overloaded"),
+            "404 Not Found" => openai_error_json(&e, "invalid_request_error", "model_not_found"),
             _ => openai_error_json(
                 &format!("Generation error: {}", e),
                 "server_error",
@@ -4206,8 +4193,8 @@ fn ollama_generate_blocking(
             .map_err(|e| failed(("400 Bad Request".to_string(), format!("options: {e}"))))?,
         None => AskedSampling::default(),
     };
-    let mut ass = assistant.lock().unwrap_or_else(|e| e.into_inner());
-    let (answer, model) = ass.apart(history, |ass| {
+    let mut exchange = Exchange::apart(&**assistant, history);
+    let model = exchange.with(|ass| {
         if let Some(model) = request["model"].as_str().filter(|m| !m.is_empty()) {
             ass.config.selected_model = model.to_string();
         }
@@ -4219,11 +4206,12 @@ fn ollama_generate_blocking(
             ass.config.max_reply_tokens = u32::try_from(limit).ok();
         }
         sampling.put(&mut ass.config);
-        ass.send_message_with_notes(prompt, "", system, "");
-        (wait_for_the_answer(ass), ass.config.selected_model.clone())
+        ass.send_message_cancellable_with_notes(prompt, "", system, "");
+        ass.config.selected_model.clone()
     });
-    drop(ass);
-    let text = answer.map_err(failed)?;
+    let answer = exchange.whole();
+    drop(exchange);
+    let text = answer.map_err(|e| failed((status_of_failure(&e), e)))?;
     Ok((model, guarded_answer(config, text)))
 }
 
@@ -7124,6 +7112,112 @@ FI4C+rAGMo2tBOcAJgIXkQkBmoqgWcFuqBQ6ID2L+f+x0jYz2DelZ3pI\n\
         let length = body.len();
         let head = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}");
         answer_to(server, &format!("{head}\r\n\r\n{body}"))
+    }
+
+    /// A model that answers when the test lets it.
+    struct Gate {
+        inside: std::sync::mpsc::Sender<()>,
+        open: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl crate::llm_provider::LlmProvider for Gate {
+        fn generate(&self, _: &[crate::ChatMessage], _: &str) -> anyhow::Result<String> {
+            self.inside.send(())?;
+            self.open
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))?;
+            Ok("well".to_string())
+        }
+
+        fn generate_streaming_cancellable(
+            &self,
+            conversation: &[crate::ChatMessage],
+            system: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+            _: &crate::conversation_control::CancellationToken,
+        ) -> anyhow::Result<()> {
+            let text = self.generate(conversation, system)?;
+            Ok(tx.send(crate::messages::AiResponse::Complete(text))?)
+        }
+
+        fn generate_streaming(
+            &self,
+            conversation: &[crate::ChatMessage],
+            system: &str,
+            tx: &std::sync::mpsc::Sender<crate::messages::AiResponse>,
+        ) -> anyhow::Result<()> {
+            self.generate_streaming_cancellable(conversation, system, tx, &Default::default())
+        }
+    }
+
+    #[test]
+    fn several_are_answered_at_once_and_one_too_many_is_told() {
+        let (inside, came) = std::sync::mpsc::channel();
+        let (let_go, open) = std::sync::mpsc::channel();
+        let mut ai = AiAssistant::new();
+        ai.set_llm_provider(Arc::new(Gate {
+            inside,
+            open: Mutex::new(open),
+        }));
+        let config = ServerConfig::default()
+            .with_engines(vec![
+                crate::EngineConfig::new("one").with_max_at_once(Some(2))
+            ])
+            .with_engine_pool(crate::EnginePoolConfig::default().with_max_waiting(1));
+        let server = AiServer::with_assistant(config, ai);
+        let health = || {
+            let answer = answer_to(&server, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+            let body = answer.split("\r\n\r\n").nth(1).unwrap_or_default();
+            let said: serde_json::Value = serde_json::from_str(body).unwrap();
+            (
+                said["engines"][0]["in_use"].as_u64(),
+                said["waiting"].as_u64(),
+            )
+        };
+        let ask = || post(&server, "/api/generate", r#"{"prompt": "hi"}"#);
+        let wait = std::time::Duration::from_secs(20);
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = (0..3).map(|_| scope.spawn(ask)).collect();
+            // Two are with the model at the same time, and the server still answers
+            came.recv_timeout(wait).unwrap();
+            came.recv_timeout(wait).unwrap();
+            let since = Instant::now();
+            while health() != (Some(2), Some(1)) {
+                assert!(since.elapsed() < wait, "{:?}", health());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let fourth = ask();
+            assert!(fourth.starts_with("HTTP/1.1 503"), "{fourth}");
+            for _ in 0..3 {
+                let_go.send(()).unwrap();
+            }
+            for one in asked {
+                let answer = one.join().unwrap();
+                assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            }
+        });
+        assert_eq!(health(), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn it_does_not_start_with_engines_that_cannot_be() {
+        let twice = vec![crate::EngineConfig::new("a"), crate::EngineConfig::new("a")];
+        let config = ServerConfig::default().with_port(0).with_engines(twice);
+        let why = AiServer::new(config).start_background().err().unwrap();
+        assert!(why.to_string().contains("two with that name"), "{why}");
+    }
+
+    #[test]
+    fn each_failure_has_its_status() {
+        for (error, status) in [
+            (crate::EngineError::QueueFull.to_string(), 503),
+            (crate::EngineError::None("model x".into()).to_string(), 404),
+            (Silence::Stalled.to_string(), 504),
+            ("anything else".to_string(), 500),
+        ] {
+            assert_eq!(status_code_of_failure(&error), status, "{error}");
+        }
     }
 
     /// The routes that ask the model something, with a body that says `words`.

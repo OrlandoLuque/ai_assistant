@@ -188,6 +188,18 @@ impl Engines {
         config
     }
 
+    /// The engines that ask `provider`, by name. One without a provider asks the one
+    /// of the assistant, whichever it is.
+    #[cfg(any(test, feature = "server-axum"))]
+    pub(crate) fn of(&self, provider: &AiProvider) -> Vec<String> {
+        let status = self.pool.status().into_iter().zip(self.reach.iter());
+        let of_it = status.filter(|(_, reach)| {
+            let own = reach.provider.as_ref();
+            own.is_none_or(|own| own == provider)
+        });
+        of_it.map(|(engine, _)| engine.name).collect()
+    }
+
     /// Takes a place and says how to ask there.
     pub fn take(&self, base: &AiConfig, want: &Want) -> Result<(Lease, AiConfig), EngineError> {
         let place = self.pool.acquire(want)?;
@@ -207,6 +219,18 @@ impl Engines {
         }
         who
     }
+}
+
+/// The status that an HTTP server gives when there was no place, if `error` is that.
+pub(crate) fn status_without_a_place(error: &str) -> Option<u16> {
+    let busy = [
+        EngineError::QueueFull.to_string(),
+        EngineError::TimedOut.to_string(),
+    ];
+    if busy.iter().any(|why| error.contains(why)) || error.contains(EngineError::DOWN) {
+        return Some(503);
+    }
+    error.contains(EngineError::NONE).then_some(404)
 }
 
 /// Asks the engines, and the fallback chain if none of them answers.
@@ -434,6 +458,9 @@ mod tests {
         assert_eq!(engines.config(1, &base).api_key, "");
         let big = engines.who_could(&base, &Want::model("big"));
         assert_eq!(big, [AiProvider::Groq]);
+        // The first goes where the assistant goes, and the request can change that
+        assert_eq!(engines.of(&AiProvider::Groq), ["here", "cloud"]);
+        assert_eq!(engines.of(&base.provider), ["here"]);
     }
 
     #[test]
@@ -455,5 +482,18 @@ mod tests {
             let error = Engines::new(list, EnginePoolConfig::default(), &base).unwrap_err();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn the_status_says_why_there_was_no_place() {
+        for (error, status) in [
+            (EngineError::QueueFull, Some(503)),
+            (EngineError::TimedOut, Some(503)),
+            (EngineError::Down("model m".into()), Some(503)),
+            (EngineError::None("model m".into()), Some(404)),
+        ] {
+            assert_eq!(status_without_a_place(&error.to_string()), status);
+        }
+        assert_eq!(status_without_a_place("HTTP 500: oh"), None);
     }
 }

@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v694 (2027-01-01) - V810: el servidor contestaba a un cliente cada vez (0.2.777)
+
+El asistente iba detras de un cerrojo que se cogia con la pregunta y se soltaba con la ultima palabra. Dos clientes iban uno detras de otro aunque el motor pudiera con los dos.
+
+### Que cambia
+
+- `/v1/chat/completions`, `/api/chat` y `/api/generate` traen su conversacion y van a la vez, tantas como admitan los motores de `ServerConfig::engines`. `/chat` y `/chat/stream` escriben en la conversacion del servidor y siguen yendo de una en una.
+- Sin `engines` hay uno, el proveedor del asistente: una peticion a la vez si es local y ocho si es de la nube. Lo que no cabe espera; si ya esperan demasiadas es un `503`, y si ningun motor tiene el modelo un `404`.
+- Medido con ocho clientes y el servidor de verdad. Con un motor simulado que tarda un segundo: 8,0 s de una en una, 4,0 s de dos en dos, 2,0 s de cuatro en cuatro y 1,0 s las ocho. Con `llama3.2:3b` en un Ollama que admite cuatro: 7,9 s de una en una y 3,8 s de cuatro en cuatro.
+- `GET /health` dice que motores hay, cuantas peticiones lleva cada uno y cuantas esperan.
+- `AxumServer` cortaba toda respuesta a los 30 segundos. Ahora `read_timeout_secs` y `body_read_timeout_ms` son lo que puede tardar en llegar la peticion, como en `AiServer`, y el modelo tarda lo que tarda.
+- Un cliente que se va deja de ocupar el modelo, tambien en `AxumServer` y por WebSocket.
+
+### Lo que NO es
+
+Con un Ollama que atiende de una en una (`OLLAMA_NUM_PARALLEL=1`) no se gana casi nada: 7,8 s contra 7,3 s. El limite es el del motor.
+
+**Verificacion:** Clippy con los dos conjuntos de CI, la biblioteca entera con `full` y las pruebas de la guia. Nueve mutaciones nuevas y tres antiguas que se movieron, las doce vistas. La bateria completa se paso con V812, el ultimo del lote.
+
 ## [Unreleased] - v693 (2027-01-01) - V809: una peticion podia ir solo a un motor, aunque hubiera tres libres (0.2.776)
 
 Con modelos en varias maquinas, o en la propia y en la nube, el asistente preguntaba siempre al mismo sitio. `EnginePool` lleva la cuenta de los sitios de cada motor y da cada peticion al que mas libre esta.

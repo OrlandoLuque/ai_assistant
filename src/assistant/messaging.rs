@@ -117,6 +117,17 @@ impl AiAssistant {
         self.engine_want = want;
     }
 
+    /// Ask only the engines that ask `provider`. If there are none, its name is in the
+    /// error.
+    #[cfg(feature = "server-axum")]
+    pub(crate) fn only_engines_of(&mut self, provider: &crate::config::AiProvider) {
+        let of_it = self.engines.as_ref().map(|engines| engines.of(provider));
+        self.engine_want.only = match of_it {
+            Some(none) if none.is_empty() => vec![provider.display_name().to_string()],
+            some => some.unwrap_or_default(),
+        };
+    }
+
     fn want_for(&self, base: &crate::config::AiConfig) -> crate::Want {
         let model = Some(base.selected_model.clone()).filter(|model| !model.is_empty());
         self.engine_want.clone().with_model(model)
