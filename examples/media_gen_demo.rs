@@ -7,8 +7,8 @@
 //! Note: actual generation requires API keys for external services.
 
 use ai_assistant::{
-    AspectRatio, DallEProvider, ImageGenConfig, ImageProviderRouter, ImageQuality, RunwayProvider,
-    VideoGenConfig, VideoProviderRouter, VideoResolution,
+    AspectRatio, ImageGenConfig, ImageProviderRouter, ImageQuality, OpenAiImageProvider,
+    RunwayProvider, VideoGenConfig, VideoProviderRouter, VideoResolution,
 };
 
 // The generation configs are `#[non_exhaustive]`: build them from `default()` and
@@ -34,11 +34,11 @@ fn main() {
     println!("  Seed: {:?}", image_config.seed);
     println!("  Guidance scale: {:?}", image_config.guidance_scale);
 
-    // 2. DALL-E provider
-    let dalle = DallEProvider::new("sk-demo-key-not-real");
-    println!("\nDall-E Provider:");
-    println!("  Model: {}", dalle.model);
-    println!("  Endpoint: {}", dalle.endpoint);
+    // 2. OpenAI provider
+    let openai = OpenAiImageProvider::new("sk-demo-key-not-real");
+    println!("\nOpenAI Provider:");
+    println!("  Model: {}", openai.model);
+    println!("  Endpoint: {}", openai.endpoint);
 
     // 3. Image provider router
     let router = ImageProviderRouter::new();
@@ -56,7 +56,7 @@ fn main() {
 
     println!("\nVideo Generation Config:");
     println!(
-        "  Duration: {}s @ {} FPS",
+        "  Duration: {:?} s @ {:?} FPS",
         video_config.duration_seconds, video_config.fps
     );
     println!("  Resolution: {:?}", video_config.resolution);

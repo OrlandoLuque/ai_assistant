@@ -933,7 +933,7 @@ impl Default for PanelStates {
             cloud_path: "/".to_string(),
             cloud_bucket: String::new(),
             media_prompt: String::new(),
-            media_model: "dall-e-3".to_string(),
+            media_model: "gpt-image-2.6-sunburst".to_string(),
             media_results: Vec::new(),
             audio_input_path: String::new(),
             audio_output_text: String::new(),
@@ -3786,12 +3786,11 @@ impl AiGuiApp {
                 .selected_text(&self.panels.media_model)
                 .show_ui(ui, |ui| {
                     for m in &[
-                        "dall-e-3",
-                        "dall-e-2",
+                        "gpt-image-2.6-sunburst",
+                        "gpt-image-2.6-flare",
                         "stable-diffusion",
                         "flux",
                         "runway",
-                        "sora",
                     ] {
                         ui.selectable_value(&mut self.panels.media_model, m.to_string(), *m);
                     }
@@ -3829,15 +3828,14 @@ impl AiGuiApp {
                 ui.add_space(8.0);
                 ui.label("Supported providers:");
                 for (name, desc) in &[
-                    ("DALL-E 3", "OpenAI — highest quality, prompt rewriting"),
-                    ("DALL-E 2", "OpenAI — fast, lower cost"),
+                    ("GPT Image 2.6 Sunburst", "OpenAI — fine detail"),
+                    ("GPT Image 2.6 Flare", "OpenAI — quick tries"),
                     (
                         "Stable Diffusion",
                         "Local or API — open source, customizable",
                     ),
-                    ("Flux", "Replicate — fast, high quality"),
+                    ("Flux", "Black Forest Labs — fast, high quality"),
                     ("Runway", "Video generation from text or image"),
-                    ("Sora", "OpenAI — text-to-video"),
                 ] {
                     egui::Frame::none()
                         .fill(Color32::from_gray(30))

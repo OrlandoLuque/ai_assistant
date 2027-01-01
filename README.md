@@ -221,7 +221,7 @@ surface by surface, and names the test behind each one.
 
 ### More Features
 - **Voice**: speech to text and text to speech, with cloud and local providers
-- **Media generation**: image generation through DALL-E, Stable Diffusion and Replicate; provider traits for image editing and video, whose calls are not written yet
+- **Media generation**: images with OpenAI, Stable Diffusion, Flux, Replicate or a local server; image editing with OpenAI and Stability AI; video with Runway and Replicate. Tested against a simulated server, not against the real services
 - **Event workflows**: graphs of steps with conditions
 - **Prompt signatures**: prompt templates that can be optimized against examples
 - **HITL**: approval gates; without an answer, they refuse

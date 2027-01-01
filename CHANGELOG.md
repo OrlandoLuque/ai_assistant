@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v700 (2027-01-01) - V816: seis proveedores de imagen y video decian que si y no llamaban a nadie (0.2.783)
+
+Flux, el servidor local, la edicion de imagenes (OpenAI y Stability AI) y el video (Runway y Replicate) comprobaban la peticion y devolvian `ProviderUnavailable`. Ahora llaman a su servicio, segun la documentacion oficial de cada uno.
+
+### Que cambia
+
+- OpenAI cerro dall-e-2 y dall-e-3 el 2026-05-12: se usa GPT Image. **Equivalencia**: `DallEProvider` pasa a `OpenAiImageProvider`, `DallEEditProvider` a `OpenAiImageEditProvider`.
+- OpenAI cerro Sora el 2026-09-24. `SoraProvider` se queda, y cada llamada es un error que lo dice.
+- `LocalDiffusionProvider` usa la API de AUTOMATIC1111 (`/sdapi/v1/txt2img`).
+- Un ajuste que el servicio no tiene es un error, y no se calla: una semilla en OpenAI, `fps` en Runway.
+- **Equivalencia**: en `ImageEditConfig`, `strength` y `guidance_scale` son `Option`, y hay `extend` y `reference`. En `VideoGenConfig`, `duration_seconds`, `fps` y `resolution` son `Option`. `VideoJobStatus::Processing` lleva `Option<f32>`. `GeneratedVideo` pierde `duration_seconds` y `resolution`: era lo que se pidio, no lo que llego.
+
+### Lo que NO es
+
+No se ha probado con los servicios de verdad: no hay claves aqui. Las pruebas usan un servidor simulado.
+
+**Verificacion:** 77 pruebas del modulo. Siete mutaciones, las siete vistas. Bateria completa.
+
 ## [Unreleased] - v699 (2027-01-01) - V815: nadie podia saber si un resultado A2A era del agente al que se pregunto (0.2.782)
 
 Un resultado de otro agente se tomaba como venia: cualquiera en medio podia cambiarlo. Ahora cada resultado va firmado (Ed25519) junto con la pregunta, y el cliente rechaza lo que no este firmado. La firma es obligatoria.

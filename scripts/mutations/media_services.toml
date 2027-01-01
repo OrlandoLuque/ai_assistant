@@ -1,0 +1,65 @@
+# Lo que se pide a los servicios de imagen y video, y adonde va la clave.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/media_services.toml
+
+features = "full,media-generation"
+filter = "media_generation"
+
+[[mutation]]
+id = "M1"
+file = "src/media_generation.rs"
+invariant = "la clave de Replicate no va a otra casa"
+before = '''.then_some(key)'''
+after = '''.then_some(key).or(Some(key))'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/media_generation.rs"
+invariant = "lo que el servicio no tiene es un error"
+before = '''settings.iter().find(|(_, set)| *set)'''
+after = '''settings.iter().find(|(_, set)| *set && false)'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/media_generation.rs"
+invariant = "una imagen por llamada"
+before = '''        match config.num_images {
+            1 => Ok(()),'''
+after = '''        match config.num_images {
+            _ if true => Ok(()),
+            1 => Ok(()),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/media_generation.rs"
+invariant = "no se pregunta con la clave a una direccion interna"
+before = '''if !is_safe_url(address) {'''
+after = '''if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/media_generation.rs"
+invariant = "el nombre del trabajo no cambia la direccion"
+before = '''if job.job_id.is_empty() || !job.job_id.chars().all(plain) {'''
+after = '''if job.job_id.is_empty() || !job.job_id.chars().any(plain) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/media_generation.rs"
+invariant = "una imagen borrada por la moderacion no se da por buena"
+before = '''if answer["finish_reason"] == "CONTENT_FILTERED" {'''
+after = '''if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/media_generation.rs"
+invariant = "el tamano es el de la imagen"
+before = '''size.unwrap_or(asked)'''
+after = '''size.map_or(asked, |_| asked)'''
+occurrences = 1

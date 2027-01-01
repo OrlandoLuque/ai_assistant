@@ -1,9 +1,12 @@
 //! Image & Video Generation providers and pipelines.
 //!
 //! Implements v5 roadmap Phase 4 (items 4.1, 4.2, 4.3):
-//! - 4.1: Image generation providers (DALL-E, Stable Diffusion, Flux, Local)
+//! - 4.1: Image generation providers (OpenAI, Stable Diffusion, Flux, Replicate, Local)
 //! - 4.2: Image editing (inpaint, outpaint, style transfer, upscale, etc.)
-//! - 4.3: Video generation providers (Runway, Sora, Replicate)
+//! - 4.3: Video generation providers (Runway, Replicate; OpenAI closed Sora)
+//!
+//! Written from the documentation of each service (read on 2027-01-01) and tested
+//! against a simulated server. None has been tried against the real service.
 //!
 //! Feature-gated behind the `media-generation` feature flag. The outer `#[cfg]`
 //! guard ensures this entire module compiles away when the feature is not enabled.
@@ -15,7 +18,7 @@ mod inner {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::error::{AiError, MediaGenerationError};
-    use crate::http_client::{HttpClient, HttpRequest, UreqClient};
+    use crate::http_client::{HttpClient, HttpMethod, HttpRequest, UreqClient};
 
     // -- SSRF protection helper --------------------------------------------------
 
@@ -63,11 +66,25 @@ mod inner {
 
         let text = String::from_utf8_lossy(&response.body).into_owned();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
-        let said = [&json["error"]["message"], &json["message"], &json["detail"]];
+        let said = [
+            &json["error"]["message"],
+            &json["error"],
+            &json["message"],
+            &json["detail"],
+            &json["errors"][0],
+        ];
         let reason = said.into_iter().find_map(|said| said.as_str());
         let reason = reason.map_or(text, String::from);
         let code = response.status;
         Err(match code {
+            403 if json["name"] == "content_moderation" => {
+                MediaGenerationError::ContentPolicyViolation { reason }.into()
+            }
+            402 | 410 => MediaGenerationError::ProviderUnavailable {
+                provider: provider.to_string(),
+                reason: format!("HTTP {code}: {reason}"),
+            }
+            .into(),
             401 | 403 => MediaGenerationError::ProviderUnavailable {
                 provider: provider.to_string(),
                 reason: format!("authentication failed (HTTP {code}): {reason}"),
@@ -76,7 +93,8 @@ mod inner {
             429 => failed(provider, format!("rate limited (HTTP 429): {reason}")),
             400 => {
                 let lower = format!("{} {}", json["error"]["code"], reason).to_lowercase();
-                if lower.contains("content_policy") || lower.contains("safety") {
+                let policy = ["content_policy", "moderation", "safety"];
+                if policy.iter().any(|word| lower.contains(word)) {
                     MediaGenerationError::ContentPolicyViolation { reason }.into()
                 } else {
                     MediaGenerationError::InvalidParams {
@@ -90,22 +108,37 @@ mod inner {
         })
     }
 
-    /// Brings an image from the address a provider gave, unless it is, or
-    /// redirects to, an internal one. More than 50 MB is an error, and not the
-    /// first 50 of them.
-    fn fetch_image(client: &dyn HttpClient, url: &str, provider: &str) -> Result<Vec<u8>, AiError> {
+    /// Brings a file from the address a provider gave, unless it is, or
+    /// redirects to, an internal one. More than 500 MB is an error, and not the
+    /// first 500 of them. The key goes only where the caller says it may.
+    fn fetch_file(
+        client: &dyn HttpClient,
+        url: &str,
+        provider: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<u8>, AiError> {
         let check = |url: &str| match is_safe_url(url) {
             true => Ok(()),
             false => Err(anyhow::anyhow!(
-                "SSRF blocked: image URL points to a private/internal address"
+                "SSRF blocked: the address is private or internal"
             )),
         };
-        let request = HttpRequest::get(url)
-            .timeout(std::time::Duration::from_secs(60))
-            .max_body_bytes(50_000_000);
+        let mut request = HttpRequest::get(url)
+            .timeout(std::time::Duration::from_secs(300))
+            .max_body_bytes(500_000_000);
+        if let Some(key) = key {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
         crate::ssrf::send_checked(client, request, &check)
             .and_then(|response| response.error_for_status().map(|()| response.body))
-            .map_err(|e| failed(provider, format!("failed to download image: {e:#}")))
+            .map_err(|e| failed(provider, format!("failed to download the file: {e:#}")))
+    }
+
+    /// The key, when the address is one of Replicate's own. A model's answer is
+    /// text that the model wrote: it may name any other server.
+    fn replicate_key<'a>(url: &str, key: &'a str) -> Option<&'a str> {
+        let host = crate::ssrf::extract_host(url).filter(|_| url.starts_with("https://"))?;
+        (host == "replicate.delivery" || host.ends_with(".replicate.delivery")).then_some(key)
     }
 
     // -- Base64 decode helper (no external crate dependency) -------------------
@@ -156,6 +189,197 @@ mod inner {
         }
 
         Ok(output)
+    }
+
+    // -- What every provider checks before it asks -------------------------------
+
+    fn invalid(param: &str, reason: impl Into<String>) -> AiError {
+        MediaGenerationError::InvalidParams {
+            param: param.to_string(),
+            reason: reason.into(),
+        }
+        .into()
+    }
+
+    /// There is something to ask for, and a key to ask with.
+    fn ready(provider: &str, key: &str, prompt: &str) -> Result<(), AiError> {
+        if prompt.is_empty() {
+            return Err(invalid("prompt", "prompt cannot be empty"));
+        }
+        if key.is_empty() {
+            return Err(MediaGenerationError::ProviderUnavailable {
+                provider: provider.to_string(),
+                reason: "no API key configured".to_string(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// A setting that the service has no place for is an error: a picture made
+    /// without it would look as if it had been made with it.
+    fn refuse(provider: &str, settings: &[(&str, bool)]) -> Result<(), AiError> {
+        match settings.iter().find(|(_, set)| *set) {
+            Some((name, _)) => Err(invalid(name, format!("{provider} has no such setting"))),
+            None => Ok(()),
+        }
+    }
+
+    /// `generate_image` gives one image. Asking the service for more would pay
+    /// for images that nobody sees.
+    fn one_image(config: &ImageGenConfig) -> Result<(), AiError> {
+        match config.num_images {
+            1 => Ok(()),
+            n => Err(invalid(
+                "num_images",
+                format!("one image comes back for each call: ask {n} times"),
+            )),
+        }
+    }
+
+    /// The prompt with what the service only takes in words.
+    fn in_words(prompt: &str, style: Option<&dyn fmt::Display>, avoid: Option<&str>) -> String {
+        let mut prompt = prompt.to_string();
+        if let Some(style) = style {
+            prompt.push_str(&format!("\n\nStyle: {style}."));
+        }
+        if let Some(avoid) = avoid {
+            prompt.push_str(&format!("\n\nAvoid: {avoid}."));
+        }
+        prompt
+    }
+
+    // -- What every provider does with a picture ----------------------------------
+
+    /// What a picture is, by its first bytes.
+    fn format_of(bytes: &[u8]) -> Option<ImageFormat> {
+        use crate::document_parsing::{ImageExtractor, ImageFormat as Seen};
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+            return Some(ImageFormat::WebP);
+        }
+        match ImageExtractor::detect_format(bytes)? {
+            Seen::Png => Some(ImageFormat::Png),
+            Seen::Jpeg => Some(ImageFormat::Jpeg),
+            _ => None,
+        }
+    }
+
+    fn mime_of(bytes: &[u8]) -> Result<&'static str, AiError> {
+        match format_of(bytes) {
+            Some(ImageFormat::Png) => Ok("image/png"),
+            Some(ImageFormat::Jpeg) => Ok("image/jpeg"),
+            Some(ImageFormat::WebP) => Ok("image/webp"),
+            _ => Err(invalid("image", "it is not a PNG, a JPEG or a WebP")),
+        }
+    }
+
+    fn data_url(image: &[u8]) -> Result<String, AiError> {
+        let mime = mime_of(image)?;
+        let base64 = crate::data_source_client::base64_encode(image);
+        Ok(format!("data:{mime};base64,{base64}"))
+    }
+
+    /// The picture that came, with the format and the size that it has. Where
+    /// its bytes do not say, with what was asked for.
+    fn picture(
+        bytes: Vec<u8>,
+        asked: (u32, u32),
+        seed: Option<u64>,
+        started: std::time::Instant,
+    ) -> GeneratedImage {
+        use crate::document_parsing::ImageExtractor;
+        let format = format_of(&bytes);
+        let size = match format {
+            Some(ImageFormat::Png) => ImageExtractor::read_png_dimensions(&bytes),
+            Some(ImageFormat::Jpeg) => ImageExtractor::read_jpeg_dimensions(&bytes),
+            _ => None,
+        };
+        let (width, height) = size.unwrap_or(asked);
+        GeneratedImage {
+            bytes,
+            format: format.unwrap_or(ImageFormat::Png),
+            width,
+            height,
+            revised_prompt: None,
+            seed,
+            generation_time_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+
+    /// The picture that comes as text inside of an answer.
+    fn decoded(provider: &str, base64: &serde_json::Value) -> Result<Vec<u8>, AiError> {
+        let base64 = base64
+            .as_str()
+            .ok_or_else(|| failed(provider, "no image in the answer".to_string()))?;
+        base64_decode(base64).map_err(|e| failed(provider, format!("base64 decode failed: {e}")))
+    }
+
+    /// The address of a file that the service made, which is either the answer
+    /// or the first of several.
+    fn first_address<'a>(
+        provider: &str,
+        output: &'a serde_json::Value,
+    ) -> Result<&'a str, AiError> {
+        output
+            .as_str()
+            .or_else(|| output[0].as_str())
+            .ok_or_else(|| failed(provider, "no file in the answer".to_string()))
+    }
+
+    /// A form with files, as `multipart/form-data`.
+    fn form(
+        request: HttpRequest,
+        fields: &[(&str, String)],
+        files: &[(&str, &[u8])],
+    ) -> Result<HttpRequest, AiError> {
+        let boundary = uuid::Uuid::new_v4().simple().to_string();
+        let mut body = Vec::new();
+        for (name, value) in fields {
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .bytes(),
+            );
+        }
+        for (name, bytes) in files {
+            let mime = mime_of(bytes)?;
+            let file = mime.replace('/', ".");
+            body.extend(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; \
+                     filename=\"{file}\"\r\nContent-Type: {mime}\r\n\r\n"
+                )
+                .bytes(),
+            );
+            body.extend_from_slice(bytes);
+            body.extend(b"\r\n");
+        }
+        body.extend(format!("--{boundary}--\r\n").bytes());
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        Ok(request.header("Content-Type", content_type).body(body))
+    }
+
+    /// Asks `look` until it has an answer, `attempts` times at most.
+    fn wait_for<T>(
+        job: &str,
+        attempts: u32,
+        interval_ms: u64,
+        mut look: impl FnMut() -> Result<Option<T>, AiError>,
+    ) -> Result<T, AiError> {
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+            }
+            if let Some(answer) = look()? {
+                return Ok(answer);
+            }
+        }
+        Err(MediaGenerationError::JobTimeout {
+            job_id: job.to_string(),
+            timeout_secs: u64::from(attempts) * interval_ms / 1000,
+        }
+        .into())
     }
 
     // ========================================================================
@@ -411,20 +635,39 @@ mod inner {
 
     // --- Concrete providers -------------------------------------------------
 
-    /// DALL-E image generation provider (OpenAI).
+    /// OpenAI image generation, with its GPT Image models. `dall-e-2` and
+    /// `dall-e-3` are gone: OpenAI closed them on 2026-05-12.
     #[derive(Debug, Clone)]
-    pub struct DallEProvider {
+    pub struct OpenAiImageProvider {
         pub api_key: String,
         pub model: String,
         pub endpoint: String,
     }
 
-    impl DallEProvider {
-        /// Create a new DALL-E provider with the given API key.
+    /// What `GeneratedImage` is made of, from an answer of OpenAI.
+    fn from_openai(
+        client: &dyn HttpClient,
+        provider: &str,
+        answer: &serde_json::Value,
+        asked: (u32, u32),
+        started: std::time::Instant,
+    ) -> Result<GeneratedImage, AiError> {
+        let data = &answer["data"][0];
+        let bytes = match data["url"].as_str() {
+            Some(url) if data["b64_json"].is_null() => fetch_file(client, url, provider, None)?,
+            _ => decoded(provider, &data["b64_json"])?,
+        };
+        let mut image = picture(bytes, asked, None, started);
+        image.revised_prompt = data["revised_prompt"].as_str().map(String::from);
+        Ok(image)
+    }
+
+    impl OpenAiImageProvider {
+        /// Create a new OpenAI image provider with the given API key.
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
-                model: "dall-e-3".to_string(),
+                model: "gpt-image-2.6-sunburst".to_string(),
                 endpoint: "https://api.openai.com/v1/images/generations".to_string(),
             }
         }
@@ -442,95 +685,59 @@ mod inner {
         }
     }
 
-    impl ImageGenerationProvider for DallEProvider {
+    impl ImageGenerationProvider for OpenAiImageProvider {
+        /// The style and the negative prompt go in words, because the service
+        /// has no field for them. A seed or a guidance scale is an error.
         fn generate_image(
             &self,
             prompt: &str,
             config: &ImageGenConfig,
         ) -> Result<GeneratedImage, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
-                }
-                .into());
-            }
-
-            if self.api_key.is_empty() {
-                return Err(MediaGenerationError::ProviderUnavailable {
-                    provider: self.provider_name().to_string(),
-                    reason: "no API key configured".to_string(),
-                }
-                .into());
-            }
-
-            let start = std::time::Instant::now();
-
-            let quality_str = match &config.quality {
-                ImageQuality::HD | ImageQuality::UltraHD => "hd",
-                _ => "standard",
+            ready(name, &self.api_key, prompt)?;
+            one_image(config)?;
+            refuse(
+                name,
+                &[
+                    ("seed", config.seed.is_some()),
+                    ("guidance_scale", config.guidance_scale.is_some()),
+                ],
+            )?;
+            let started = std::time::Instant::now();
+            let quality = match &config.quality {
+                ImageQuality::Draft => "low",
+                ImageQuality::Standard => "medium",
+                ImageQuality::HD => "high",
+                ImageQuality::UltraHD => "max",
             };
-
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
             let body = serde_json::json!({
                 "model": self.model,
-                "prompt": prompt,
-                "n": config.num_images.min(1),
+                "prompt": in_words(prompt, style, config.negative_prompt.as_deref()),
+                "n": 1,
                 "size": format!("{}x{}", config.width, config.height),
-                "quality": quality_str,
-                "response_format": "b64_json"
+                "quality": quality,
+                "output_format": "png",
             });
-
             let request = HttpRequest::post_json(&self.endpoint, &body)
-                .map_err(|e| failed(self.provider_name(), e.to_string()))?
+                .map_err(|e| failed(name, e.to_string()))?
                 .header("Authorization", format!("Bearer {}", self.api_key))
-                .timeout(std::time::Duration::from_secs(120));
-            let json = ask(&UreqClient, request, self.provider_name())?;
-
-            let data = json["data"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "no images in response".to_string(),
-                })?;
-
-            let revised_prompt = data["revised_prompt"].as_str().map(|s| s.to_string());
-
-            let image_bytes = if let Some(b64) = data["b64_json"].as_str() {
-                base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: format!("base64 decode failed: {}", e),
-                })?
-            } else if let Some(url) = data["url"].as_str() {
-                fetch_image(&UreqClient, url, self.provider_name())?
-            } else {
-                return Err(MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "response contains neither b64_json nor url".to_string(),
-                }
-                .into());
-            };
-
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-
-            Ok(GeneratedImage {
-                bytes: image_bytes,
-                format: ImageFormat::Png,
-                width: config.width,
-                height: config.height,
-                revised_prompt,
-                seed: config.seed,
-                generation_time_ms: elapsed_ms,
-            })
+                .timeout(std::time::Duration::from_secs(300));
+            let answer = ask(&UreqClient, request, name)?;
+            let asked = (config.width, config.height);
+            from_openai(&UreqClient, name, &answer, asked, started)
         }
 
         fn provider_name(&self) -> &str {
-            "dall-e"
+            "openai"
         }
 
         fn supported_formats(&self) -> Vec<ImageFormat> {
-            vec![ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP]
+            vec![ImageFormat::Png]
         }
     }
 
@@ -566,68 +773,44 @@ mod inner {
     }
 
     impl ImageGenerationProvider for StableDiffusionProvider {
+        /// The style goes in words, and a quality is an error.
         fn generate_image(
             &self,
             prompt: &str,
             config: &ImageGenConfig,
         ) -> Result<GeneratedImage, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
-                }
-                .into());
-            }
-
-            if self.api_key.is_empty() {
-                return Err(MediaGenerationError::ProviderUnavailable {
-                    provider: self.provider_name().to_string(),
-                    reason: "no API key configured".to_string(),
-                }
-                .into());
-            }
-
-            let start = std::time::Instant::now();
-
-            // Stability AI v2beta API
+            ready(name, &self.api_key, prompt)?;
+            one_image(config)?;
+            refuse(
+                name,
+                &[("quality", config.quality != ImageQuality::Standard)],
+            )?;
+            let started = std::time::Instant::now();
             let url = format!("{}/{}/text-to-image", self.endpoint, self.model);
-
-            let aspect_ratio = if config.width == config.height {
-                "1:1".to_string()
-            } else if config.width > config.height {
-                "16:9".to_string()
-            } else {
-                "9:16".to_string()
-            };
-
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let mut prompts = vec![serde_json::json!({
+                "text": in_words(prompt, style, None),
+                "weight": 1.0,
+            })];
+            if let Some(avoid) = &config.negative_prompt {
+                prompts.push(serde_json::json!({ "text": avoid, "weight": -1.0 }));
+            }
             let mut body = serde_json::json!({
-                "text_prompts": [
-                    {
-                        "text": prompt,
-                        "weight": 1.0
-                    }
-                ],
+                "text_prompts": prompts,
                 "cfg_scale": config.guidance_scale.unwrap_or(7.0),
                 "width": config.width,
                 "height": config.height,
-                "samples": config.num_images.min(4),
-                "steps": 30
+                "samples": 1,
+                "steps": 30,
             });
-
-            if let Some(neg) = &config.negative_prompt {
-                if let Some(arr) = body["text_prompts"].as_array_mut() {
-                    arr.push(serde_json::json!({
-                        "text": neg,
-                        "weight": -1.0
-                    }));
-                }
-            }
             if let Some(seed) = config.seed {
-                body["seed"] = serde_json::json!(seed);
+                body["seed"] = seed.into();
             }
-            // Store aspect_ratio in metadata (not sent to API v1 but logged)
-            let _aspect = aspect_ratio;
 
             let request = HttpRequest::post_json(&url, &body)
                 .map_err(|e| failed(self.provider_name(), e.to_string()))?
@@ -636,47 +819,14 @@ mod inner {
                 .timeout(std::time::Duration::from_secs(120));
             let json = ask(&UreqClient, request, self.provider_name())?;
 
-            let artifacts = json["artifacts"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "no artifacts in response".to_string(),
-                })?;
-
-            let finish_reason = artifacts["finishReason"].as_str().unwrap_or("");
-            if finish_reason == "CONTENT_FILTERED" {
-                return Err(MediaGenerationError::ContentPolicyViolation {
-                    reason: "content was filtered by Stability AI safety system".to_string(),
-                }
-                .into());
+            let artifact = &json["artifacts"][0];
+            if artifact["finishReason"] == "CONTENT_FILTERED" {
+                let reason = "content was filtered by Stability AI safety system".to_string();
+                return Err(MediaGenerationError::ContentPolicyViolation { reason }.into());
             }
-
-            let b64 = artifacts["base64"].as_str().ok_or_else(|| {
-                MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "no base64 data in artifact".to_string(),
-                }
-            })?;
-
-            let image_bytes =
-                base64_decode(b64).map_err(|e| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: format!("base64 decode failed: {}", e),
-                })?;
-
-            let seed_used = artifacts["seed"].as_u64();
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-
-            Ok(GeneratedImage {
-                bytes: image_bytes,
-                format: ImageFormat::Png,
-                width: config.width,
-                height: config.height,
-                revised_prompt: None,
-                seed: seed_used.or(config.seed),
-                generation_time_ms: elapsed_ms,
-            })
+            let bytes = decoded(name, &artifact["base64"])?;
+            let seed = artifact["seed"].as_u64().or(config.seed);
+            Ok(picture(bytes, (config.width, config.height), seed, started))
         }
 
         fn provider_name(&self) -> &str {
@@ -689,11 +839,19 @@ mod inner {
     }
 
     /// Flux image generation provider (Black Forest Labs).
+    ///
+    /// The service takes the request, gives an address to ask at, and keeps the
+    /// image for ten minutes.
     #[derive(Debug, Clone)]
     pub struct FluxProvider {
         pub api_key: String,
         pub model: String,
+        /// The address that the name of the model is added to.
         pub endpoint: String,
+        /// How many times it asks whether the image is ready.
+        pub max_poll_attempts: u32,
+        /// The wait between two of those questions, in milliseconds.
+        pub poll_interval_ms: u64,
     }
 
     impl FluxProvider {
@@ -701,8 +859,10 @@ mod inner {
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
-                model: "flux-1-schnell".to_string(),
-                endpoint: "https://api.bfl.ml/v1/image".to_string(),
+                model: "flux-2-pro".to_string(),
+                endpoint: "https://api.bfl.ai/v1".to_string(),
+                max_poll_attempts: 240,
+                poll_interval_ms: 500,
             }
         }
 
@@ -717,28 +877,94 @@ mod inner {
             self.endpoint = endpoint.into();
             self
         }
+
+        fn generate_with(
+            &self,
+            client: &dyn HttpClient,
+            prompt: &str,
+            config: &ImageGenConfig,
+        ) -> Result<GeneratedImage, AiError> {
+            let name = self.provider_name();
+            config.validate()?;
+            ready(name, &self.api_key, prompt)?;
+            one_image(config)?;
+            // Only `flux-dev` documents a guidance scale.
+            let guided = self.model == "flux-dev";
+            refuse(
+                name,
+                &[
+                    ("negative_prompt", config.negative_prompt.is_some()),
+                    ("quality", config.quality != ImageQuality::Standard),
+                    ("guidance_scale", config.guidance_scale.is_some() && !guided),
+                ],
+            )?;
+            let started = std::time::Instant::now();
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let mut body = serde_json::json!({
+                "prompt": in_words(prompt, style, None),
+                "width": config.width,
+                "height": config.height,
+                "output_format": "png",
+            });
+            if let Some(seed) = config.seed {
+                body["seed"] = seed.into();
+            }
+            if let Some(guidance) = config.guidance_scale {
+                body["guidance"] = guidance.into();
+            }
+            let url = format!("{}/{}", self.endpoint, self.model);
+            let request = HttpRequest::post_json(url, &body)
+                .map_err(|e| failed(name, e.to_string()))?
+                .header("x-key", &self.api_key);
+            let job = ask(client, request, name)?;
+            // The address is another server of theirs, the one that has the job.
+            let address = job["polling_url"]
+                .as_str()
+                .ok_or_else(|| failed(name, "no address to ask at in the answer".to_string()))?;
+            if !is_safe_url(address) {
+                return Err(failed(
+                    name,
+                    "the address to ask at is internal".to_string(),
+                ));
+            }
+            let result = wait_for(
+                address,
+                self.max_poll_attempts,
+                self.poll_interval_ms,
+                || {
+                    let request = HttpRequest::get(address)
+                        .header("x-key", &self.api_key)
+                        .max_redirects(0);
+                    let answer = ask(client, request, name)?;
+                    match answer["status"].as_str().unwrap_or_default() {
+                        "Ready" => Ok(Some(answer["result"].clone())),
+                        "Pending" | "Reasoning" | "Generating" => Ok(None),
+                        status if status.contains("Moderated") => {
+                            let reason = status.to_string();
+                            Err(MediaGenerationError::ContentPolicyViolation { reason }.into())
+                        }
+                        status => Err(failed(name, format!("the job ended as '{status}'"))),
+                    }
+                },
+            )?;
+            let bytes = fetch_file(client, first_address(name, &result["sample"])?, name, None)?;
+            let asked = (config.width, config.height);
+            Ok(picture(bytes, asked, config.seed, started))
+        }
     }
 
     impl ImageGenerationProvider for FluxProvider {
+        /// The style goes in words. A negative prompt, a quality and, except in
+        /// `flux-dev`, a guidance scale are errors: the service has none.
         fn generate_image(
             &self,
             prompt: &str,
             config: &ImageGenConfig,
         ) -> Result<GeneratedImage, AiError> {
-            config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
-                }
-                .into());
-            }
-
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            self.generate_with(&UreqClient, prompt, config)
         }
 
         fn provider_name(&self) -> &str {
@@ -746,11 +972,13 @@ mod inner {
         }
 
         fn supported_formats(&self) -> Vec<ImageFormat> {
-            vec![ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP]
+            vec![ImageFormat::Png]
         }
     }
 
-    /// Local diffusion provider (ComfyUI / SD.Next local HTTP).
+    /// Local diffusion provider: the HTTP API of AUTOMATIC1111, which SD.Next
+    /// and Forge keep (`/sdapi/v1/txt2img`). ComfyUI takes a whole workflow
+    /// instead, and this does not speak that.
     #[derive(Debug, Clone)]
     pub struct LocalDiffusionProvider {
         pub base_url: String,
@@ -766,25 +994,48 @@ mod inner {
     }
 
     impl ImageGenerationProvider for LocalDiffusionProvider {
+        /// The model is the one the server has loaded. The style goes in words,
+        /// and a quality is an error.
         fn generate_image(
             &self,
             prompt: &str,
             config: &ImageGenConfig,
         ) -> Result<GeneratedImage, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
-                }
-                .into());
+            ready(name, "no key needed", prompt)?;
+            one_image(config)?;
+            refuse(
+                name,
+                &[("quality", config.quality != ImageQuality::Standard)],
+            )?;
+            let started = std::time::Instant::now();
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let mut body = serde_json::json!({
+                "prompt": in_words(prompt, style, None),
+                "width": config.width,
+                "height": config.height,
+            });
+            if let Some(avoid) = &config.negative_prompt {
+                body["negative_prompt"] = avoid.as_str().into();
             }
-
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: format!("local server at {} not reachable", self.base_url),
+            if let Some(seed) = config.seed {
+                body["seed"] = seed.into();
             }
-            .into())
+            if let Some(guidance) = config.guidance_scale {
+                body["cfg_scale"] = guidance.into();
+            }
+            let base = self.base_url.trim_end_matches('/');
+            let request = HttpRequest::post_json(format!("{base}/sdapi/v1/txt2img"), &body)
+                .map_err(|e| failed(name, e.to_string()))?
+                .timeout(std::time::Duration::from_secs(600));
+            let answer = ask(&UreqClient, request, name)?;
+            let bytes = decoded(name, &answer["images"][0])?;
+            let asked = (config.width, config.height);
+            Ok(picture(bytes, asked, config.seed, started))
         }
 
         fn provider_name(&self) -> &str {
@@ -792,12 +1043,7 @@ mod inner {
         }
 
         fn supported_formats(&self) -> Vec<ImageFormat> {
-            vec![
-                ImageFormat::Png,
-                ImageFormat::Jpeg,
-                ImageFormat::WebP,
-                ImageFormat::Svg,
-            ]
+            vec![ImageFormat::Png]
         }
     }
 
@@ -886,107 +1132,64 @@ mod inner {
 
         /// Poll the prediction until it reaches a terminal state.
         fn poll_prediction(&self, prediction_url: &str) -> Result<serde_json::Value, AiError> {
-            for attempt in 0..self.max_poll_attempts {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(self.poll_interval_ms));
-                }
-
-                let request = HttpRequest::get(prediction_url)
-                    .header("Authorization", format!("Bearer {}", self.api_token));
-                let json = ask(&UreqClient, request, self.provider_name())?;
-
-                match json["status"].as_str().unwrap_or("") {
-                    "succeeded" => return Ok(json),
-                    status @ ("failed" | "canceled") => {
-                        let said = json["error"].as_str().unwrap_or("unknown error");
-                        let reason = format!("prediction {status}: {said}");
-                        return Err(failed(self.provider_name(), reason));
+            wait_for(
+                prediction_url,
+                self.max_poll_attempts,
+                self.poll_interval_ms,
+                || {
+                    let request = HttpRequest::get(prediction_url)
+                        .header("Authorization", format!("Bearer {}", self.api_token));
+                    let json = ask(&UreqClient, request, self.provider_name())?;
+                    match json["status"].as_str().unwrap_or("") {
+                        "succeeded" => Ok(Some(json)),
+                        status @ ("failed" | "canceled") => {
+                            let said = json["error"].as_str().unwrap_or("unknown error");
+                            let reason = format!("prediction {status}: {said}");
+                            Err(failed(self.provider_name(), reason))
+                        }
+                        // "starting", "processing": not yet.
+                        _ => Ok(None),
                     }
-                    // "starting", "processing" — continue polling
-                    _ => continue,
-                }
-            }
-
-            Err(MediaGenerationError::JobTimeout {
-                job_id: prediction_url.to_string(),
-                timeout_secs: (self.max_poll_attempts as u64 * self.poll_interval_ms) / 1000,
-            }
-            .into())
+                },
+            )
         }
     }
 
     impl ImageGenerationProvider for ReplicateProvider {
+        /// The style goes in words, and a quality is an error.
         fn generate_image(
             &self,
             prompt: &str,
             config: &ImageGenConfig,
         ) -> Result<GeneratedImage, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
+            ready(name, &self.api_token, prompt)?;
+            one_image(config)?;
+            refuse(
+                name,
+                &[("quality", config.quality != ImageQuality::Standard)],
+            )?;
+            let started = std::time::Instant::now();
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let prediction = self.create_prediction(&in_words(prompt, style, None), config)?;
+            let address = match (&prediction["urls"]["get"], &prediction["id"]) {
+                (serde_json::Value::String(url), _) => url.clone(),
+                (_, serde_json::Value::String(id)) => format!("{}/{id}", self.endpoint),
+                _ => {
+                    let reason = "no polling URL in prediction response";
+                    return Err(failed(name, reason.to_string()));
                 }
-                .into());
-            }
-
-            if self.api_token.is_empty() {
-                return Err(MediaGenerationError::ProviderUnavailable {
-                    provider: self.provider_name().to_string(),
-                    reason: "no API token configured".to_string(),
-                }
-                .into());
-            }
-
-            let start = std::time::Instant::now();
-
-            // Step 1: Create prediction
-            let prediction = self.create_prediction(prompt, config)?;
-
-            // Step 2: Get the polling URL
-            let poll_url = prediction["urls"]["get"]
-                .as_str()
-                .or_else(|| prediction["id"].as_str().map(|_| ""))
-                .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "no polling URL in prediction response".to_string(),
-                })?;
-
-            // Build the full poll URL if only an ID was returned
-            let full_poll_url = if poll_url.is_empty() {
-                let id = prediction["id"].as_str().unwrap_or("");
-                format!("{}/{}", self.endpoint, id)
-            } else {
-                poll_url.to_string()
             };
-
-            // Step 3: Poll until done
-            let result = self.poll_prediction(&full_poll_url)?;
-
-            // Step 4: Download the output image
-            let output_url = result["output"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-                .or_else(|| result["output"].as_str())
-                .ok_or_else(|| MediaGenerationError::GenerationFailed {
-                    provider: self.provider_name().to_string(),
-                    reason: "no output URL in prediction result".to_string(),
-                })?;
-
-            let image_bytes = fetch_image(&UreqClient, output_url, self.provider_name())?;
-
-            let elapsed_ms = start.elapsed().as_millis() as u64;
-
-            Ok(GeneratedImage {
-                bytes: image_bytes,
-                format: ImageFormat::Png,
-                width: config.width,
-                height: config.height,
-                revised_prompt: None,
-                seed: config.seed,
-                generation_time_ms: elapsed_ms,
-            })
+            let result = self.poll_prediction(&address)?;
+            let url = first_address(name, &result["output"])?;
+            let key = replicate_key(url, &self.api_token);
+            let bytes = fetch_file(&UreqClient, url, name, key)?;
+            let asked = (config.width, config.height);
+            Ok(picture(bytes, asked, config.seed, started))
         }
 
         fn provider_name(&self) -> &str {
@@ -1091,20 +1294,37 @@ mod inner {
         pub operation: ImageEditOperation,
         /// Text prompt describing the desired edit.
         pub prompt: String,
-        /// Optional mask image bytes (for inpaint/outpaint).
+        /// The picture that says where (for inpaint/outpaint). What marks the
+        /// place is white or transparency: each provider says which.
         pub mask: Option<Vec<u8>>,
-        /// Denoising strength (0.0 = no change, 1.0 = full regeneration).
-        pub strength: f32,
-        /// Classifier-free guidance scale.
-        pub guidance_scale: f32,
+        /// How much may change: 0.0 is nothing and 1.0 is everything. `None`
+        /// leaves it to the service.
+        pub strength: Option<f32>,
+        /// Classifier-free guidance scale. `None` leaves it to the service.
+        pub guidance_scale: Option<f32>,
+        /// How far to go on each side, for an outpaint without a mask.
+        pub extend: Option<Margins>,
+        /// The image that has the style, for a style transfer.
+        pub reference: Option<Vec<u8>>,
+    }
+
+    /// How many pixels to add on each side of an image.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Margins {
+        pub left: u32,
+        pub right: u32,
+        pub up: u32,
+        pub down: u32,
     }
 
     with_setters!(ImageEditConfig {
         with_operation -> operation: ImageEditOperation,
         with_prompt -> prompt: String,
         with_mask -> mask: Option<Vec<u8>>,
-        with_strength -> strength: f32,
-        with_guidance_scale -> guidance_scale: f32,
+        with_strength -> strength: Option<f32>,
+        with_guidance_scale -> guidance_scale: Option<f32>,
+        with_extend -> extend: Option<Margins>,
+        with_reference -> reference: Option<Vec<u8>>,
     });
 
     impl Default for ImageEditConfig {
@@ -1113,8 +1333,10 @@ mod inner {
                 operation: ImageEditOperation::Variation,
                 prompt: String::new(),
                 mask: None,
-                strength: 0.75,
-                guidance_scale: 7.5,
+                strength: None,
+                guidance_scale: None,
+                extend: None,
+                reference: None,
             }
         }
     }
@@ -1122,41 +1344,34 @@ mod inner {
     impl ImageEditConfig {
         /// Validate the configuration.
         pub fn validate(&self) -> Result<(), AiError> {
-            if self.prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "edit prompt cannot be empty".to_string(),
-                }
-                .into());
+            use ImageEditOperation as Op;
+            let in_words = match self.operation {
+                Op::Inpaint | Op::Variation => true,
+                Op::StyleTransfer => self.reference.is_none(),
+                Op::Outpaint | Op::Upscale | Op::RemoveBackground => false,
+            };
+            if in_words && self.prompt.is_empty() {
+                return Err(invalid("prompt", "edit prompt cannot be empty"));
             }
-            if self.strength < 0.0 || self.strength > 1.0 {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "strength".to_string(),
-                    reason: format!("strength {} out of range [0.0, 1.0]", self.strength),
+            for (name, value, most) in [
+                ("strength", self.strength, 1.0),
+                ("guidance_scale", self.guidance_scale, 50.0),
+            ] {
+                if let Some(value) = value.filter(|value| !(0.0..=most).contains(value)) {
+                    let reason = format!("{name} {value} out of range [0.0, {most:.1}]");
+                    return Err(invalid(name, reason));
                 }
-                .into());
             }
-            if self.guidance_scale < 0.0 || self.guidance_scale > 50.0 {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "guidance_scale".to_string(),
-                    reason: format!(
-                        "guidance_scale {} out of range [0.0, 50.0]",
-                        self.guidance_scale
-                    ),
+            let nowhere = match self.operation {
+                Op::Inpaint => self.mask.is_none(),
+                Op::Outpaint => {
+                    self.mask.is_none() && self.extend.unwrap_or_default() == Margins::default()
                 }
-                .into());
-            }
-            // Inpaint and Outpaint require a mask
-            if matches!(
-                self.operation,
-                ImageEditOperation::Inpaint | ImageEditOperation::Outpaint
-            ) && self.mask.is_none()
-            {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "mask".to_string(),
-                    reason: format!("{} requires a mask image", self.operation),
-                }
-                .into());
+                _ => false,
+            };
+            if nowhere {
+                let reason = format!("{} requires a mask image", self.operation);
+                return Err(invalid("mask", reason));
             }
             Ok(())
         }
@@ -1172,20 +1387,45 @@ mod inner {
         ) -> Result<GeneratedImage, AiError>;
     }
 
-    /// DALL-E image editing provider (OpenAI edits endpoint).
+    /// What every editor checks before it asks.
+    fn ready_to_edit(
+        provider: &str,
+        key: &str,
+        image: &[u8],
+        config: &ImageEditConfig,
+    ) -> Result<(), AiError> {
+        config.validate()?;
+        if image.is_empty() {
+            return Err(invalid("image", "source image cannot be empty"));
+        }
+        ready(provider, key, "it is checked with the rest of the settings")
+    }
+
+    /// OpenAI image editing, with its GPT Image models.
+    ///
+    /// The mask is a picture with transparency, of the size of the image, and
+    /// the model takes it as a guide and not as an exact border.
     #[derive(Debug, Clone)]
-    pub struct DallEEditProvider {
+    pub struct OpenAiImageEditProvider {
         pub api_key: String,
+        pub model: String,
         pub endpoint: String,
     }
 
-    impl DallEEditProvider {
-        /// Create a new DALL-E edit provider.
+    impl OpenAiImageEditProvider {
+        /// Create a new OpenAI edit provider.
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
+                model: "gpt-image-2.6-sunburst".to_string(),
                 endpoint: "https://api.openai.com/v1/images/edits".to_string(),
             }
+        }
+
+        /// Set the model (builder pattern).
+        pub fn with_model(mut self, model: impl Into<String>) -> Self {
+            self.model = model.into();
+            self
         }
 
         /// Set the endpoint (builder pattern).
@@ -1195,30 +1435,58 @@ mod inner {
         }
     }
 
-    impl ImageEditProvider for DallEEditProvider {
+    impl ImageEditProvider for OpenAiImageEditProvider {
+        /// Everything except `Upscale`, which the service does not do. To
+        /// extend an image, send it with the new room already around it and a
+        /// mask of that room.
         fn edit_image(
             &self,
             image: &[u8],
             config: &ImageEditConfig,
         ) -> Result<GeneratedImage, AiError> {
-            config.validate()?;
-            if image.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "image".to_string(),
-                    reason: "source image cannot be empty".to_string(),
-                }
-                .into());
+            let name = "openai-edit";
+            ready_to_edit(name, &self.api_key, image, config)?;
+            refuse(
+                name,
+                &[
+                    ("operation", config.operation == ImageEditOperation::Upscale),
+                    ("strength", config.strength.is_some()),
+                    ("guidance_scale", config.guidance_scale.is_some()),
+                    ("extend", config.extend.is_some()),
+                ],
+            )?;
+            let started = std::time::Instant::now();
+            let mut fields = vec![
+                ("model", self.model.clone()),
+                ("output_format", "png".to_string()),
+            ];
+            let cut_out = config.operation == ImageEditOperation::RemoveBackground;
+            if cut_out {
+                fields.push(("background", "transparent".to_string()));
             }
-
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: "dall-e-edit".to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            fields.push((
+                "prompt",
+                match config.prompt.as_str() {
+                    "" => "Remove the background and leave the subject as it is.".to_string(),
+                    prompt => prompt.to_string(),
+                },
+            ));
+            let mut files = vec![("image[]", image)];
+            files.extend(config.reference.as_deref().map(|image| ("image[]", image)));
+            files.extend(config.mask.as_deref().map(|mask| ("mask", mask)));
+            let request = HttpRequest::new(HttpMethod::Post, &self.endpoint)
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .timeout(std::time::Duration::from_secs(300));
+            let answer = ask(&UreqClient, form(request, &fields, &files)?, name)?;
+            from_openai(&UreqClient, name, &answer, (0, 0), started)
         }
     }
 
     /// Stability AI image editing provider.
+    ///
+    /// In the mask, white is what changes and black is what stays. The service
+    /// marks these addresses as on their way out, without a date (read on
+    /// 2027-01-01): when it closes one, the answer is an error that says so.
     #[derive(Debug, Clone)]
     pub struct StabilityEditProvider {
         pub api_key: String,
@@ -1230,7 +1498,7 @@ mod inner {
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
-                endpoint: "https://api.stability.ai/v1/generation".to_string(),
+                endpoint: "https://api.stability.ai/v2beta/stable-image".to_string(),
             }
         }
 
@@ -1242,25 +1510,97 @@ mod inner {
     }
 
     impl ImageEditProvider for StabilityEditProvider {
+        /// `strength` is for `Variation` and `StyleTransfer`, and
+        /// `guidance_scale` for `Variation` only. `Upscale` makes the image four
+        /// times as big and takes no prompt. `StyleTransfer` needs the image
+        /// that has the style, in `reference`, and `Outpaint` how far to go, in
+        /// `extend`.
         fn edit_image(
             &self,
             image: &[u8],
             config: &ImageEditConfig,
         ) -> Result<GeneratedImage, AiError> {
-            config.validate()?;
-            if image.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "image".to_string(),
-                    reason: "source image cannot be empty".to_string(),
+            use ImageEditOperation as Op;
+            let name = "stability-edit";
+            ready_to_edit(name, &self.api_key, image, config)?;
+            let op = &config.operation;
+            let wordless = matches!(op, Op::Upscale | Op::RemoveBackground);
+            refuse(
+                name,
+                &[
+                    (
+                        "strength",
+                        config.strength.is_some()
+                            && !matches!(op, Op::Variation | Op::StyleTransfer),
+                    ),
+                    (
+                        "guidance_scale",
+                        config.guidance_scale.is_some() && *op != Op::Variation,
+                    ),
+                    ("mask", config.mask.is_some() && *op != Op::Inpaint),
+                    ("extend", config.extend.is_some() && *op != Op::Outpaint),
+                    (
+                        "reference",
+                        config.reference.is_some() && *op != Op::StyleTransfer,
+                    ),
+                    ("prompt", wordless && !config.prompt.is_empty()),
+                ],
+            )?;
+            let started = std::time::Instant::now();
+            let mut fields = vec![("output_format", "png".to_string())];
+            if !config.prompt.is_empty() {
+                fields.push(("prompt", config.prompt.clone()));
+            }
+            let mut files = vec![("image", image)];
+            let path = match op {
+                Op::Inpaint => {
+                    files.extend(config.mask.as_deref().map(|mask| ("mask", mask)));
+                    "edit/inpaint"
                 }
-                .into());
+                Op::Outpaint => {
+                    let room = config.extend.ok_or_else(|| {
+                        invalid("extend", "stability-edit asks how far to go on each side")
+                    })?;
+                    fields.extend([
+                        ("left", room.left.to_string()),
+                        ("right", room.right.to_string()),
+                        ("up", room.up.to_string()),
+                        ("down", room.down.to_string()),
+                    ]);
+                    "edit/outpaint"
+                }
+                Op::StyleTransfer => {
+                    let style = config.reference.as_deref().ok_or_else(|| {
+                        invalid("reference", "stability-edit takes the style from an image")
+                    })?;
+                    files = vec![("init_image", image), ("style_image", style)];
+                    if let Some(strength) = config.strength {
+                        fields.push(("change_strength", strength.to_string()));
+                    }
+                    "control/style-transfer"
+                }
+                Op::Upscale => "upscale/fast",
+                Op::RemoveBackground => "edit/remove-background",
+                Op::Variation => {
+                    fields.push(("mode", "image-to-image".to_string()));
+                    fields.push(("strength", config.strength.unwrap_or(0.75).to_string()));
+                    if let Some(guidance) = config.guidance_scale {
+                        fields.push(("cfg_scale", guidance.to_string()));
+                    }
+                    "generate/sd3"
+                }
+            };
+            let request = HttpRequest::new(HttpMethod::Post, format!("{}/{path}", self.endpoint))
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header("Accept", "application/json")
+                .timeout(std::time::Duration::from_secs(300));
+            let answer = ask(&UreqClient, form(request, &fields, &files)?, name)?;
+            if answer["finish_reason"] == "CONTENT_FILTERED" {
+                let reason = "the service blurred the picture".to_string();
+                return Err(MediaGenerationError::ContentPolicyViolation { reason }.into());
             }
-
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: "stability-edit".to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            let bytes = decoded(name, &answer["image"])?;
+            Ok(picture(bytes, (0, 0), answer["seed"].as_u64(), started))
         }
     }
 
@@ -1343,9 +1683,14 @@ mod inner {
     #[derive(Debug, Clone, PartialEq)]
     pub enum VideoJobStatus {
         Queued,
-        Processing { progress_pct: f32 },
+        /// `None` when the service does not say how far it is.
+        Processing {
+            progress_pct: Option<f32>,
+        },
         Complete,
-        Failed { reason: String },
+        Failed {
+            reason: String,
+        },
         Cancelled,
     }
 
@@ -1353,9 +1698,10 @@ mod inner {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 VideoJobStatus::Queued => write!(f, "queued"),
-                VideoJobStatus::Processing { progress_pct } => {
-                    write!(f, "processing ({:.1}%)", progress_pct)
-                }
+                VideoJobStatus::Processing {
+                    progress_pct: Some(done),
+                } => write!(f, "processing ({done:.1}%)"),
+                VideoJobStatus::Processing { progress_pct: None } => write!(f, "processing"),
                 VideoJobStatus::Complete => write!(f, "complete"),
                 VideoJobStatus::Failed { reason } => write!(f, "failed: {}", reason),
                 VideoJobStatus::Cancelled => write!(f, "cancelled"),
@@ -1369,12 +1715,12 @@ mod inner {
     #[non_exhaustive]
     #[derive(Debug, Clone)]
     pub struct VideoGenConfig {
-        /// Desired duration in seconds.
-        pub duration_seconds: f32,
-        /// Frames per second.
-        pub fps: u32,
-        /// Output resolution.
-        pub resolution: VideoResolution,
+        /// Desired duration in seconds. `None` leaves it to the provider.
+        pub duration_seconds: Option<f32>,
+        /// Frames per second. `None` leaves it to the provider.
+        pub fps: Option<u32>,
+        /// Output resolution. `None` leaves it to the provider.
+        pub resolution: Option<VideoResolution>,
         /// Aspect ratio.
         pub aspect_ratio: AspectRatio,
         /// Optional style descriptor.
@@ -1388,9 +1734,9 @@ mod inner {
     impl Default for VideoGenConfig {
         fn default() -> Self {
             Self {
-                duration_seconds: 4.0,
-                fps: 24,
-                resolution: VideoResolution::FHD1080,
+                duration_seconds: None,
+                fps: None,
+                resolution: None,
                 aspect_ratio: AspectRatio::Widescreen,
                 style: None,
                 seed: None,
@@ -1403,17 +1749,17 @@ mod inner {
         /// Chainable setters (the struct is `#[non_exhaustive]`, so start from
         /// [`default`](Default::default) and chain).
         pub fn with_duration_seconds(mut self, v: f32) -> Self {
-            self.duration_seconds = v;
+            self.duration_seconds = Some(v);
             self
         }
 
         pub fn with_fps(mut self, v: u32) -> Self {
-            self.fps = v;
+            self.fps = Some(v);
             self
         }
 
         pub fn with_resolution(mut self, v: VideoResolution) -> Self {
-            self.resolution = v;
+            self.resolution = Some(v);
             self
         }
 
@@ -1441,26 +1787,15 @@ mod inner {
     impl VideoGenConfig {
         /// Validate the configuration.
         pub fn validate(&self) -> Result<(), AiError> {
-            if self.duration_seconds <= 0.0 {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "duration_seconds".to_string(),
-                    reason: "duration must be positive".to_string(),
+            if let Some(seconds) = self.duration_seconds {
+                // Written so that a NaN is out too.
+                if !(seconds > 0.0 && seconds <= 120.0) {
+                    let reason = format!("duration {seconds}s out of range (0, 120]");
+                    return Err(invalid("duration_seconds", reason));
                 }
-                .into());
             }
-            if self.duration_seconds > 120.0 {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "duration_seconds".to_string(),
-                    reason: format!("duration {}s exceeds maximum 120s", self.duration_seconds),
-                }
-                .into());
-            }
-            if self.fps == 0 || self.fps > 120 {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "fps".to_string(),
-                    reason: format!("fps {} out of range [1, 120]", self.fps),
-                }
-                .into());
+            if let Some(fps) = self.fps.filter(|fps| !(1..=120).contains(fps)) {
+                return Err(invalid("fps", format!("fps {fps} out of range [1, 120]")));
             }
             if let AspectRatio::Custom(w, h) = &self.aspect_ratio {
                 if *w == 0 || *h == 0 {
@@ -1531,11 +1866,7 @@ mod inner {
         pub bytes: Vec<u8>,
         /// Container format.
         pub format: VideoFormat,
-        /// Actual duration in seconds.
-        pub duration_seconds: f32,
-        /// Output resolution.
-        pub resolution: VideoResolution,
-        /// Time taken to generate, in milliseconds.
+        /// Time from starting the job to having the video, in milliseconds.
         pub generation_time_ms: u64,
     }
 
@@ -1559,11 +1890,47 @@ mod inner {
 
     // --- Concrete providers -------------------------------------------------
 
-    /// Runway Gen-3 video generation provider.
+    /// The job's name goes in an address: nothing that could change which one.
+    fn job_address(endpoint: &str, job: &VideoJob) -> Result<String, AiError> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if job.job_id.is_empty() || !job.job_id.chars().all(plain) {
+            return Err(invalid("job_id", "it is not the name of a job"));
+        }
+        Ok(format!("{endpoint}/{}", job.job_id))
+    }
+
+    /// The job that the service says it has started.
+    fn started_job(provider: &str, answer: &serde_json::Value) -> Result<VideoJob, AiError> {
+        let id = answer["id"]
+            .as_str()
+            .ok_or_else(|| failed(provider, "no job in the answer".to_string()))?;
+        Ok(VideoJob::new(id, provider))
+    }
+
+    fn finished_video(job: &VideoJob, bytes: Vec<u8>) -> GeneratedVideo {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap_or_default().as_secs();
+        GeneratedVideo {
+            format: match bytes.get(..4) {
+                Some([0x1a, 0x45, 0xdf, 0xa3]) => VideoFormat::WebM,
+                Some(b"GIF8") => VideoFormat::Gif,
+                _ => VideoFormat::Mp4,
+            },
+            bytes,
+            generation_time_ms: now.saturating_sub(job.created_at) * 1000,
+        }
+    }
+
+    /// Runway video generation provider: from words, or from `image_prompt`.
+    ///
+    /// Each model takes its own sizes and durations, and the service refuses
+    /// the rest and says why. Its documentation asks not to look at a job more
+    /// than once every five seconds.
     #[derive(Debug, Clone)]
     pub struct RunwayProvider {
         pub api_key: String,
         pub model: String,
+        pub endpoint: String,
     }
 
     impl RunwayProvider {
@@ -1571,7 +1938,8 @@ mod inner {
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
-                model: "gen-3".to_string(),
+                model: "gen4.5".to_string(),
+                endpoint: "https://api.dev.runwayml.com/v1".to_string(),
             }
         }
 
@@ -1580,39 +1948,131 @@ mod inner {
             self.model = model.into();
             self
         }
+
+        /// Set the endpoint (builder pattern).
+        pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+            self.endpoint = endpoint.into();
+            self
+        }
+
+        fn signed(&self, request: HttpRequest) -> HttpRequest {
+            request
+                .header("Authorization", format!("Bearer {}", self.api_key))
+                .header("X-Runway-Version", "2024-11-06")
+        }
+
+        /// The size in pixels, which is how the service names a proportion.
+        fn ratio(config: &VideoGenConfig) -> Result<String, AiError> {
+            let full = match &config.resolution {
+                None | Some(VideoResolution::HD720) => false,
+                Some(VideoResolution::FHD1080) => true,
+                Some(other) => {
+                    return Err(invalid("resolution", format!("runway has no {other}")));
+                }
+            };
+            let pixels = match (&config.aspect_ratio, full) {
+                (AspectRatio::Widescreen | AspectRatio::Custom(16, 9), false) => "1280:720",
+                (AspectRatio::Widescreen | AspectRatio::Custom(16, 9), true) => "1920:1080",
+                (AspectRatio::Custom(9, 16), false) => "720:1280",
+                (AspectRatio::Custom(9, 16), true) => "1080:1920",
+                (AspectRatio::Square, false) => "960:960",
+                (AspectRatio::Landscape, false) => "1104:832",
+                (AspectRatio::Portrait, false) => "832:1104",
+                // A size of its own, such as 1584:672, goes as it is.
+                (AspectRatio::Custom(w, h), _) if *w >= 100 => return Ok(format!("{w}:{h}")),
+                (ratio, _) => {
+                    let reason = format!("runway has no {ratio} at that resolution");
+                    return Err(invalid("aspect_ratio", reason));
+                }
+            };
+            Ok(pixels.to_string())
+        }
+
+        fn task(
+            &self,
+            client: &dyn HttpClient,
+            job: &VideoJob,
+        ) -> Result<serde_json::Value, AiError> {
+            let url = job_address(&format!("{}/tasks", self.endpoint), job)?;
+            ask(
+                client,
+                self.signed(HttpRequest::get(url)),
+                self.provider_name(),
+            )
+        }
+
+        fn download_with(
+            &self,
+            client: &dyn HttpClient,
+            job: &VideoJob,
+        ) -> Result<GeneratedVideo, AiError> {
+            let task = self.task(client, job)?;
+            let url = first_address(self.provider_name(), &task["output"])?;
+            let bytes = fetch_file(client, url, self.provider_name(), None)?;
+            Ok(finished_video(job, bytes))
+        }
     }
 
     impl VideoGenerationProvider for RunwayProvider {
         fn submit_job(&self, prompt: &str, config: &VideoGenConfig) -> Result<VideoJob, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
+            ready(name, &self.api_key, prompt)?;
+            refuse(name, &[("fps", config.fps.is_some())])?;
+            let seconds = config.duration_seconds.unwrap_or(5.0);
+            if seconds.fract() != 0.0 {
+                return Err(invalid("duration_seconds", "runway takes whole seconds"));
+            }
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let mut body = serde_json::json!({
+                "model": self.model,
+                "promptText": in_words(prompt, style, None),
+                "ratio": Self::ratio(config)?,
+                "duration": seconds as u32,
+            });
+            if let Some(seed) = config.seed {
+                body["seed"] = seed.into();
+            }
+            let path = match &config.image_prompt {
+                Some(image) => {
+                    body["promptImage"] = data_url(image)?.into();
+                    "image_to_video"
                 }
-                .into());
-            }
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+                None => "text_to_video",
+            };
+            let request = HttpRequest::post_json(format!("{}/{path}", self.endpoint), &body)
+                .map_err(|e| failed(name, e.to_string()))?;
+            started_job(name, &ask(&UreqClient, self.signed(request), name)?)
         }
 
-        fn check_status(&self, _job: &VideoJob) -> Result<VideoJobStatus, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+        fn check_status(&self, job: &VideoJob) -> Result<VideoJobStatus, AiError> {
+            let task = self.task(&UreqClient, job)?;
+            Ok(match task["status"].as_str().unwrap_or_default() {
+                "PENDING" | "THROTTLED" => VideoJobStatus::Queued,
+                "RUNNING" => VideoJobStatus::Processing {
+                    progress_pct: task["progress"].as_f64().map(|done| done as f32 * 100.0),
+                },
+                "SUCCEEDED" => VideoJobStatus::Complete,
+                "CANCELLED" => VideoJobStatus::Cancelled,
+                "FAILED" => {
+                    let said = task["failure"].as_str().unwrap_or("it gives no reason");
+                    let code = task["failureCode"].as_str().unwrap_or("no code");
+                    VideoJobStatus::Failed {
+                        reason: format!("{said} ({code})"),
+                    }
+                }
+                other => {
+                    let reason = format!("it says the job is '{other}'");
+                    return Err(failed(self.provider_name(), reason));
+                }
+            })
         }
 
-        fn download_result(&self, _job: &VideoJob) -> Result<GeneratedVideo, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+        fn download_result(&self, job: &VideoJob) -> Result<GeneratedVideo, AiError> {
+            self.download_with(&UreqClient, job)
         }
 
         fn provider_name(&self) -> &str {
@@ -1620,7 +2080,9 @@ mod inner {
         }
     }
 
-    /// OpenAI Sora video generation provider.
+    /// OpenAI Sora. **The service does not exist any more**: OpenAI closed its
+    /// Videos API and the `sora-2` models on 2026-09-24 and names no
+    /// replacement, so every call is an error that says so.
     #[derive(Debug, Clone)]
     pub struct SoraProvider {
         pub api_key: String,
@@ -1632,7 +2094,7 @@ mod inner {
         pub fn new(api_key: impl Into<String>) -> Self {
             Self {
                 api_key: api_key.into(),
-                model: "sora".to_string(),
+                model: "sora-2".to_string(),
             }
         }
 
@@ -1641,39 +2103,27 @@ mod inner {
             self.model = model.into();
             self
         }
+
+        fn closed<T>(&self) -> Result<T, AiError> {
+            Err(MediaGenerationError::ProviderUnavailable {
+                provider: self.provider_name().to_string(),
+                reason: "OpenAI closed its video service on 2026-09-24".to_string(),
+            }
+            .into())
+        }
     }
 
     impl VideoGenerationProvider for SoraProvider {
-        fn submit_job(&self, prompt: &str, config: &VideoGenConfig) -> Result<VideoJob, AiError> {
-            config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
-                }
-                .into());
-            }
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+        fn submit_job(&self, _prompt: &str, _config: &VideoGenConfig) -> Result<VideoJob, AiError> {
+            self.closed()
         }
 
         fn check_status(&self, _job: &VideoJob) -> Result<VideoJobStatus, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            self.closed()
         }
 
         fn download_result(&self, _job: &VideoJob) -> Result<GeneratedVideo, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            self.closed()
         }
 
         fn provider_name(&self) -> &str {
@@ -1681,11 +2131,19 @@ mod inner {
         }
     }
 
-    /// Replicate video generation provider.
+    /// Replicate video generation provider, for any of the models it hosts.
+    ///
+    /// Each model there names its own inputs, and ignores the ones it does not
+    /// know. These are sent, when they are set, with the names most of them
+    /// use: `prompt`, `duration`, `aspect_ratio`, `resolution`, `fps`, `seed`
+    /// and `image`. For a model with other names, [`Self::with_input`].
     #[derive(Debug, Clone)]
     pub struct ReplicateVideoProvider {
         pub api_key: String,
+        /// `owner/model` for an official one, and with `:version` for the rest.
         pub model_id: String,
+        pub endpoint: String,
+        inputs: serde_json::Map<String, serde_json::Value>,
     }
 
     impl ReplicateVideoProvider {
@@ -1694,41 +2152,127 @@ mod inner {
             Self {
                 api_key: api_key.into(),
                 model_id: model_id.into(),
+                endpoint: "https://api.replicate.com/v1/predictions".to_string(),
+                inputs: serde_json::Map::new(),
             }
+        }
+
+        /// Set the endpoint (builder pattern).
+        pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+            self.endpoint = endpoint.into();
+            self
+        }
+
+        /// An input of the model, by the name that its page gives it. It goes
+        /// over the one that the configuration would send.
+        pub fn with_input(
+            mut self,
+            name: impl Into<String>,
+            value: impl Into<serde_json::Value>,
+        ) -> Self {
+            self.inputs.insert(name.into(), value.into());
+            self
+        }
+
+        fn signed(&self, request: HttpRequest) -> HttpRequest {
+            request.header("Authorization", format!("Bearer {}", self.api_key))
+        }
+
+        fn prediction(
+            &self,
+            client: &dyn HttpClient,
+            job: &VideoJob,
+        ) -> Result<serde_json::Value, AiError> {
+            let url = job_address(&self.endpoint, job)?;
+            ask(
+                client,
+                self.signed(HttpRequest::get(url)),
+                self.provider_name(),
+            )
+        }
+
+        fn download_with(
+            &self,
+            client: &dyn HttpClient,
+            job: &VideoJob,
+        ) -> Result<GeneratedVideo, AiError> {
+            let prediction = self.prediction(client, job)?;
+            let name = self.provider_name();
+            if prediction["data_removed"] == true {
+                let reason = "the service keeps a video for an hour, and it is over";
+                return Err(failed(name, reason.to_string()));
+            }
+            let url = first_address(name, &prediction["output"])?;
+            let bytes = fetch_file(client, url, name, replicate_key(url, &self.api_key))?;
+            Ok(finished_video(job, bytes))
         }
     }
 
     impl VideoGenerationProvider for ReplicateVideoProvider {
         fn submit_job(&self, prompt: &str, config: &VideoGenConfig) -> Result<VideoJob, AiError> {
+            let name = self.provider_name();
             config.validate()?;
-            if prompt.is_empty() {
-                return Err(MediaGenerationError::InvalidParams {
-                    param: "prompt".to_string(),
-                    reason: "prompt cannot be empty".to_string(),
+            ready(name, &self.api_key, prompt)?;
+            let style = config
+                .style
+                .as_ref()
+                .map(|style| style as &dyn fmt::Display);
+            let mut input = serde_json::json!({
+                "prompt": in_words(prompt, style, None),
+                "aspect_ratio": config.aspect_ratio.to_string(),
+            });
+            if let Some(seconds) = config.duration_seconds {
+                // A whole number goes as one: many models take nothing else.
+                input["duration"] = match seconds.fract() == 0.0 {
+                    true => (seconds as u32).into(),
+                    false => seconds.into(),
+                };
+            }
+            if let Some(resolution) = &config.resolution {
+                input["resolution"] = resolution.to_string().into();
+            }
+            if let Some(fps) = config.fps {
+                input["fps"] = fps.into();
+            }
+            if let Some(seed) = config.seed {
+                input["seed"] = seed.into();
+            }
+            if let Some(image) = &config.image_prompt {
+                input["image"] = data_url(image)?.into();
+            }
+            for (key, value) in &self.inputs {
+                input[key] = value.clone();
+            }
+            let body = serde_json::json!({ "version": self.model_id, "input": input });
+            let request = HttpRequest::post_json(&self.endpoint, &body)
+                .map_err(|e| failed(name, e.to_string()))?;
+            started_job(name, &ask(&UreqClient, self.signed(request), name)?)
+        }
+
+        fn check_status(&self, job: &VideoJob) -> Result<VideoJobStatus, AiError> {
+            let prediction = self.prediction(&UreqClient, job)?;
+            Ok(match prediction["status"].as_str().unwrap_or_default() {
+                "starting" => VideoJobStatus::Queued,
+                // It does not say how far it is.
+                "processing" => VideoJobStatus::Processing { progress_pct: None },
+                "succeeded" => VideoJobStatus::Complete,
+                "canceled" => VideoJobStatus::Cancelled,
+                "failed" => VideoJobStatus::Failed {
+                    reason: match &prediction["error"] {
+                        serde_json::Value::String(said) => said.clone(),
+                        serde_json::Value::Null => "it gives no reason".to_string(),
+                        other => other.to_string(),
+                    },
+                },
+                other => {
+                    let reason = format!("it says the job is '{other}'");
+                    return Err(failed(self.provider_name(), reason));
                 }
-                .into());
-            }
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+            })
         }
 
-        fn check_status(&self, _job: &VideoJob) -> Result<VideoJobStatus, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
-        }
-
-        fn download_result(&self, _job: &VideoJob) -> Result<GeneratedVideo, AiError> {
-            Err(MediaGenerationError::ProviderUnavailable {
-                provider: self.provider_name().to_string(),
-                reason: "HTTP client not available in this build".to_string(),
-            }
-            .into())
+        fn download_result(&self, job: &VideoJob) -> Result<GeneratedVideo, AiError> {
+            self.download_with(&UreqClient, job)
         }
 
         fn provider_name(&self) -> &str {
@@ -2132,12 +2676,12 @@ mod inner {
         use crate::http_client::{CannedHttpClient, MockHttpServer};
 
         #[test]
-        fn a_refusal_from_dall_e_is_told_apart_from_a_broken_network() {
+        fn a_refusal_from_openai_is_told_apart_from_a_broken_network() {
             let server = MockHttpServer::start();
-            let dall_e = DallEProvider::new("k").with_endpoint(server.url());
+            let openai = OpenAiImageProvider::new("k").with_endpoint(server.url());
             let ask = |status, body: &str| {
                 server.enqueue_text(status, body);
-                dall_e.generate_image("a cat", &ImageGenConfig::default())
+                openai.generate_image("a cat", &ImageGenConfig::default())
             };
             let refused = ask(401, r#"{"error":{"message":"wrong key"}}"#).unwrap_err();
             assert!(matches!(
@@ -2157,14 +2701,401 @@ mod inner {
 
         #[test]
         fn an_image_comes_whole_or_not_at_all() {
-            let fetch = |client: &CannedHttpClient, url: &str| fetch_image(client, url, "p");
+            let fetch = |client: &CannedHttpClient, url: &str| fetch_file(client, url, "p", None);
             let fine = CannedHttpClient::new(200, "png");
             assert_eq!(fetch(&fine, "https://cdn.test/a.png").unwrap(), b"png");
-            assert_eq!(fine.seen().max_body_bytes, 50_000_000);
+            assert_eq!(fine.seen().max_body_bytes, 500_000_000);
             assert!(fetch(&fine, "http://169.254.169.254/a.png").is_err());
             assert_eq!(fine.calls(), 1, "it was not asked");
             let gone = CannedHttpClient::new(404, "<html>gone</html>");
             assert!(fetch(&gone, "https://cdn.test/a.png").is_err());
+        }
+
+        /// What the smallest PNG says of itself: its first bytes and its size.
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            bytes.extend(width.to_be_bytes());
+            bytes.extend(height.to_be_bytes());
+            bytes
+        }
+
+        fn png_as_text(width: u32, height: u32) -> String {
+            crate::data_source_client::base64_encode(png(width, height))
+        }
+
+        fn sent(server: &MockHttpServer) -> serde_json::Value {
+            serde_json::from_str(&server.last_request().unwrap().2).unwrap()
+        }
+
+        #[test]
+        fn a_picture_says_its_own_format_and_size() {
+            let server = MockHttpServer::start();
+            server.enqueue_json(
+                200,
+                serde_json::json!({"data": [{"b64_json": png_as_text(1536, 1024)}]}),
+            );
+            let openai = OpenAiImageProvider::new("k").with_endpoint(server.url());
+            let config = ImageGenConfig::default()
+                .with_quality(ImageQuality::HD)
+                .with_style(Some(ImageStyle::Anime))
+                .with_negative_prompt(Some("blur".to_string()));
+            let image = openai.generate_image("a cat", &config).unwrap();
+            assert_eq!((image.width, image.height), (1536, 1024));
+            let body = sent(&server);
+            assert_eq!(body["quality"], "high");
+            assert_eq!(body["prompt"], "a cat\n\nStyle: anime.\n\nAvoid: blur.");
+            assert!(body.get("response_format").is_none(), "they refuse it now");
+        }
+
+        #[test]
+        fn what_a_service_has_no_place_for_is_an_error_and_not_a_silence() {
+            let server = MockHttpServer::start();
+            let config = ImageGenConfig::default;
+            let openai = OpenAiImageProvider::new("k").with_endpoint(server.url());
+            let flux = FluxProvider::new("k").with_endpoint(server.url());
+            let asked: [(&dyn ImageGenerationProvider, ImageGenConfig, &str); 6] = [
+                (&openai, config().with_seed(Some(1)), "seed"),
+                (
+                    &openai,
+                    config().with_guidance_scale(Some(3.0)),
+                    "guidance_scale",
+                ),
+                (&openai, config().with_num_images(2), "num_images"),
+                (
+                    &flux,
+                    config().with_guidance_scale(Some(3.0)),
+                    "guidance_scale",
+                ),
+                (&flux, config().with_quality(ImageQuality::HD), "quality"),
+                (
+                    &flux,
+                    config().with_negative_prompt(Some("x".into())),
+                    "negative_prompt",
+                ),
+            ];
+            for (provider, config, setting) in asked {
+                let error = provider.generate_image("a cat", &config).unwrap_err();
+                assert!(error.to_string().contains(setting), "{setting}: {error}");
+            }
+            assert_eq!(server.request_count(), 0, "nothing was paid for");
+        }
+
+        #[test]
+        fn flux_waits_at_the_address_it_is_given() {
+            let json = |value: serde_json::Value| (200, value.to_string().into_bytes());
+            let job = json(serde_json::json!({"id": "a", "polling_url": "https://eu.test/x?id=a"}));
+            let done = json(serde_json::json!(
+                {"status": "Ready", "result": {"sample": "https://cdn.test/a.png"}}
+            ));
+            let pending = json(serde_json::json!({"status": "Pending"}));
+            let mut flux = FluxProvider::new("k").with_model("flux-dev");
+            flux.poll_interval_ms = 0;
+            flux.max_poll_attempts = 2;
+            let config = ImageGenConfig::default().with_guidance_scale(Some(3.0));
+            let answers = vec![job.clone(), pending.clone(), done, (200, png(640, 480))];
+            let client = CannedHttpClient::sequence(answers);
+            let image = flux.generate_with(&client, "a cat", &config).unwrap();
+            assert_eq!((image.width, image.height), (640, 480));
+            assert_eq!(client.seen().url, "https://cdn.test/a.png");
+            let key = |request: &HttpRequest| request.headers.iter().any(|(k, _)| k == "x-key");
+            assert!(
+                !key(&client.seen()),
+                "the key is not for who keeps the file"
+            );
+
+            let client = CannedHttpClient::sequence(vec![job.clone(), pending]);
+            let late = flux.generate_with(&client, "a cat", &config).unwrap_err();
+            assert!(matches!(
+                late,
+                AiError::MediaGeneration(MediaGenerationError::JobTimeout { .. })
+            ));
+            let no = json(serde_json::json!({"status": "Content Moderated"}));
+            let client = CannedHttpClient::sequence(vec![job, no]);
+            assert!(matches!(
+                flux.generate_with(&client, "a cat", &config).unwrap_err(),
+                AiError::MediaGeneration(MediaGenerationError::ContentPolicyViolation { .. })
+            ));
+            let inside = json(serde_json::json!({"id": "a", "polling_url": "http://10.0.0.1/x"}));
+            let client = CannedHttpClient::new(200, std::str::from_utf8(&inside.1).unwrap());
+            assert!(flux.generate_with(&client, "a cat", &config).is_err());
+            assert_eq!(client.calls(), 1, "it did not go there with the key");
+        }
+
+        #[test]
+        fn a_local_server_is_asked() {
+            let server = MockHttpServer::start();
+            server.enqueue_json(200, serde_json::json!({"images": [png_as_text(512, 512)]}));
+            let local = LocalDiffusionProvider::new(server.url());
+            let config = ImageGenConfig::default()
+                .with_seed(Some(7))
+                .with_negative_prompt(Some("blur".to_string()));
+            let image = local.generate_image("a cat", &config).unwrap();
+            assert_eq!((image.width, image.height, image.seed), (512, 512, Some(7)));
+            assert!(server
+                .last_request()
+                .unwrap()
+                .1
+                .ends_with("/sdapi/v1/txt2img"));
+            assert_eq!(sent(&server)["negative_prompt"], "blur");
+        }
+
+        fn edit(operation: ImageEditOperation) -> ImageEditConfig {
+            ImageEditConfig::default().with_operation(operation)
+        }
+
+        #[test]
+        fn openai_gets_the_image_the_mask_and_the_words_in_one_form() {
+            let server = MockHttpServer::start();
+            let answer = serde_json::json!({"data": [{"b64_json": png_as_text(64, 64)}]});
+            server.enqueue_json(200, answer);
+            let openai = OpenAiImageEditProvider::new("k").with_endpoint(server.url());
+            let config = edit(ImageEditOperation::Inpaint)
+                .with_prompt("a red door".to_string())
+                .with_mask(Some(png(8, 8)));
+            let image = openai.edit_image(&png(8, 8), &config).unwrap();
+            assert_eq!((image.width, image.height), (64, 64));
+            let body = server.last_request().unwrap().2;
+            for part in [
+                "name=\"image[]\"; filename=\"image.png\"",
+                "name=\"mask\"; filename=\"image.png\"",
+                "name=\"prompt\"\r\n\r\na red door\r\n",
+                "name=\"model\"\r\n\r\ngpt-image-2.6-sunburst\r\n",
+            ] {
+                assert!(body.contains(part), "{part} in {body}");
+            }
+            let bigger = openai.edit_image(&png(8, 8), &edit(ImageEditOperation::Upscale));
+            assert!(bigger.unwrap_err().to_string().contains("operation"));
+            let text = openai.edit_image(b"not a picture", &config);
+            assert!(text.unwrap_err().to_string().contains("image"));
+            assert_eq!(server.request_count(), 1);
+        }
+
+        #[test]
+        fn stability_has_an_address_for_each_edit() {
+            use ImageEditOperation as Op;
+            let server = MockHttpServer::start();
+            let stability = StabilityEditProvider::new("k").with_endpoint(server.url());
+            let fine = serde_json::json!(
+                {"image": png_as_text(32, 32), "finish_reason": "SUCCESS", "seed": 5}
+            );
+            let word = || "a red door".to_string();
+            let room = Margins {
+                left: 200,
+                ..Margins::default()
+            };
+            for (config, path, part) in [
+                (
+                    edit(Op::Inpaint)
+                        .with_prompt(word())
+                        .with_mask(Some(png(8, 8))),
+                    "/edit/inpaint",
+                    "name=\"mask\"",
+                ),
+                (
+                    edit(Op::Outpaint).with_extend(Some(room)),
+                    "/edit/outpaint",
+                    "name=\"left\"\r\n\r\n200\r\n",
+                ),
+                (
+                    edit(Op::StyleTransfer).with_reference(Some(png(9, 9))),
+                    "/control/style-transfer",
+                    "name=\"style_image\"",
+                ),
+                (edit(Op::Upscale), "/upscale/fast", "name=\"image\""),
+                (
+                    edit(Op::RemoveBackground),
+                    "/edit/remove-background",
+                    "name=\"image\"",
+                ),
+                (
+                    edit(Op::Variation)
+                        .with_prompt(word())
+                        .with_strength(Some(0.5)),
+                    "/generate/sd3",
+                    "name=\"strength\"\r\n\r\n0.5\r\n",
+                ),
+            ] {
+                server.enqueue_json(200, fine.clone());
+                let image = stability.edit_image(&png(8, 8), &config).unwrap();
+                assert_eq!((image.width, image.seed), (32, Some(5)));
+                let (_, asked, body) = server.last_request().unwrap();
+                assert!(asked.ends_with(path), "{asked}");
+                assert!(body.contains(part), "{part} in {body}");
+            }
+
+            let strong = edit(Op::Upscale).with_strength(Some(0.5));
+            let error = stability.edit_image(&png(8, 8), &strong).unwrap_err();
+            assert!(error.to_string().contains("strength"));
+            let blurred = serde_json::json!({"image": "aGk=", "finish_reason": "CONTENT_FILTERED"});
+            server.enqueue_json(200, blurred);
+            let moderated = r#"{"id":"1","name":"content_moderation","errors":["no"]}"#;
+            server.enqueue_text(403, moderated);
+            for _ in 0..2 {
+                let error = stability.edit_image(&png(8, 8), &edit(Op::Upscale));
+                assert!(matches!(
+                    error.unwrap_err(),
+                    AiError::MediaGeneration(MediaGenerationError::ContentPolicyViolation { .. })
+                ));
+            }
+            server.enqueue_text(410, r#"{"id":"1","name":"gone","errors":["retired"]}"#);
+            let gone = stability.edit_image(&png(8, 8), &edit(Op::Upscale));
+            let gone = gone.unwrap_err().to_string();
+            assert!(
+                gone.contains("unavailable") && gone.contains("retired"),
+                "{gone}"
+            );
+        }
+
+        #[test]
+        fn runway_makes_a_video_from_words_or_from_an_image() {
+            let server = MockHttpServer::start();
+            let runway = RunwayProvider::new("k").with_endpoint(server.url());
+            let id = "17f20503-6c24-4c16-946b-35dbbce2af2f";
+            server.enqueue_json(200, serde_json::json!({ "id": id }));
+            let config = VideoGenConfig::default().with_aspect_ratio(AspectRatio::Custom(9, 16));
+            let job = runway.submit_job("a cat", &config).unwrap();
+            assert_eq!(job.job_id, id);
+            assert!(server.last_request().unwrap().1.ends_with("/text_to_video"));
+            assert!(server
+                .last_request_head()
+                .unwrap()
+                .to_lowercase()
+                .contains("x-runway-version: 2024-11-06"));
+            let body = sent(&server);
+            assert_eq!(
+                (&body["ratio"], &body["duration"]),
+                (&"720:1280".into(), &5.into())
+            );
+
+            server.enqueue_json(200, serde_json::json!({ "id": id }));
+            let from_image = VideoGenConfig::default().with_image_prompt(Some(png(8, 8)));
+            runway.submit_job("it moves", &from_image).unwrap();
+            assert!(server
+                .last_request()
+                .unwrap()
+                .1
+                .ends_with("/image_to_video"));
+            let image = sent(&server)["promptImage"].as_str().unwrap().to_string();
+            assert!(image.starts_with("data:image/png;base64,"));
+
+            for (answer, status) in [
+                (
+                    serde_json::json!({"status": "THROTTLED"}),
+                    VideoJobStatus::Queued,
+                ),
+                (
+                    serde_json::json!({"status": "RUNNING", "progress": 0.5}),
+                    VideoJobStatus::Processing {
+                        progress_pct: Some(50.0),
+                    },
+                ),
+                (
+                    serde_json::json!({"status": "SUCCEEDED"}),
+                    VideoJobStatus::Complete,
+                ),
+                (
+                    serde_json::json!({"status": "CANCELLED"}),
+                    VideoJobStatus::Cancelled,
+                ),
+                (
+                    serde_json::json!({"status": "FAILED", "failure": "no", "failureCode": "X"}),
+                    VideoJobStatus::Failed {
+                        reason: "no (X)".to_string(),
+                    },
+                ),
+            ] {
+                server.enqueue_json(200, answer);
+                assert_eq!(runway.check_status(&job).unwrap(), status);
+            }
+            server.enqueue_json(200, serde_json::json!({"status": "SOMETHING_NEW"}));
+            assert!(runway.check_status(&job).is_err());
+
+            let before = server.request_count();
+            let elsewhere = VideoJob::new("../organization", "runway");
+            assert!(runway.check_status(&elsewhere).is_err());
+            for (config, setting) in [
+                (VideoGenConfig::default().with_fps(24), "fps"),
+                (
+                    VideoGenConfig::default().with_duration_seconds(4.5),
+                    "duration_seconds",
+                ),
+                (
+                    VideoGenConfig::default().with_resolution(VideoResolution::UHD4K),
+                    "resolution",
+                ),
+            ] {
+                let error = runway.submit_job("a cat", &config).unwrap_err();
+                assert!(error.to_string().contains(setting));
+            }
+            assert_eq!(server.request_count(), before, "nothing was asked");
+        }
+
+        #[test]
+        fn replicate_takes_the_inputs_that_the_model_names() {
+            let server = MockHttpServer::start();
+            server.enqueue_json(201, serde_json::json!({"id": "abc", "status": "starting"}));
+            let replicate = ReplicateVideoProvider::new("k", "owner/model")
+                .with_endpoint(server.url())
+                .with_input("num_frames", 81)
+                .with_input("aspect_ratio", "21:9");
+            let config = VideoGenConfig::default().with_duration_seconds(6.0);
+            let job = replicate.submit_job("a cat", &config).unwrap();
+            let body = sent(&server);
+            assert_eq!(body["version"], "owner/model");
+            let input = serde_json::json!(
+                {"prompt": "a cat", "duration": 6, "num_frames": 81, "aspect_ratio": "21:9"}
+            );
+            assert_eq!(body["input"], input);
+            server.enqueue_json(200, serde_json::json!({"status": "processing"}));
+            let working = VideoJobStatus::Processing { progress_pct: None };
+            assert_eq!(replicate.check_status(&job).unwrap(), working);
+            server.enqueue_json(
+                200,
+                serde_json::json!({"status": "failed", "error": "no GPU"}),
+            );
+            let reason = "no GPU".to_string();
+            let status = replicate.check_status(&job).unwrap();
+            assert_eq!(status, VideoJobStatus::Failed { reason });
+        }
+
+        #[test]
+        fn the_video_comes_from_where_it_is_kept_and_the_key_only_goes_home() {
+            let job = VideoJob::new("abc", "p");
+            let download = |address: &str| {
+                let task = serde_json::json!({"output": [address]}).to_string();
+                let client =
+                    CannedHttpClient::sequence(vec![(200, task.into()), (200, b"mp4".to_vec())]);
+                let replicate = ReplicateVideoProvider::new("k", "owner/model");
+                let video = replicate.download_with(&client, &job).unwrap();
+                assert_eq!(video.bytes, b"mp4");
+                client
+                    .seen()
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k == "Authorization")
+            };
+            assert!(download("https://replicate.delivery/a.mp4"));
+            assert!(!download("https://elsewhere.test/a.mp4"));
+            assert!(!download("https://replicate.delivery.elsewhere.test/a.mp4"));
+
+            let task = serde_json::json!({"output": ["https://cdn.test/a.mp4"]}).to_string();
+            let client = CannedHttpClient::sequence(vec![
+                (200, task.into()),
+                (200, vec![0x1a, 0x45, 0xdf, 0xa3]),
+            ]);
+            let video = RunwayProvider::new("k").download_with(&client, &job);
+            assert_eq!(video.unwrap().format, VideoFormat::WebM);
+            let removed = r#"{"output": null, "data_removed": true}"#;
+            let client = CannedHttpClient::new(200, removed);
+            let gone = ReplicateVideoProvider::new("k", "m").download_with(&client, &job);
+            assert!(gone.unwrap_err().to_string().contains("hour"));
+        }
+
+        #[test]
+        fn sora_says_that_it_is_closed() {
+            let sora = SoraProvider::new("k");
+            let error = sora.submit_job("a cat", &VideoGenConfig::default());
+            assert!(error.unwrap_err().to_string().contains("closed"));
         }
 
         /// The video-analysis example of `docs/GUIDE.md` section 121, as code
@@ -2357,8 +3288,6 @@ mod inner {
                 Ok(GeneratedVideo {
                     bytes: vec![0x00, 0x00, 0x00, 0x1C, 0x66, 0x74, 0x79, 0x70], // MP4 ftyp
                     format: VideoFormat::Mp4,
-                    duration_seconds: 4.0,
-                    resolution: VideoResolution::FHD1080,
                     generation_time_ms: 30000,
                 })
             }
@@ -2517,26 +3446,6 @@ mod inner {
         // -- Concrete provider construction ----------------------------------
 
         #[test]
-        fn test_dalle_provider_defaults() {
-            let p = DallEProvider::new("sk-test");
-            assert_eq!(p.api_key, "sk-test");
-            assert_eq!(p.model, "dall-e-3");
-            assert!(p.endpoint.contains("openai.com"));
-            assert_eq!(p.provider_name(), "dall-e");
-            let fmts = p.supported_formats();
-            assert!(fmts.contains(&ImageFormat::Png));
-        }
-
-        #[test]
-        fn test_dalle_provider_builder() {
-            let p = DallEProvider::new("key")
-                .with_model("dall-e-2")
-                .with_endpoint("http://custom/endpoint");
-            assert_eq!(p.model, "dall-e-2");
-            assert_eq!(p.endpoint, "http://custom/endpoint");
-        }
-
-        #[test]
         fn test_sd_provider_defaults() {
             let p = StableDiffusionProvider::new("sk-stability");
             assert_eq!(p.api_key, "sk-stability");
@@ -2552,33 +3461,6 @@ mod inner {
                 .with_endpoint("http://custom");
             assert_eq!(p.model, "sd-turbo");
             assert_eq!(p.endpoint, "http://custom");
-        }
-
-        #[test]
-        fn test_flux_provider_defaults() {
-            let p = FluxProvider::new("sk-flux");
-            assert_eq!(p.api_key, "sk-flux");
-            assert!(p.model.contains("flux"));
-            assert!(p.endpoint.contains("bfl.ml"));
-            assert_eq!(p.provider_name(), "flux");
-        }
-
-        #[test]
-        fn test_flux_provider_builder() {
-            let p = FluxProvider::new("key")
-                .with_model("flux-pro")
-                .with_endpoint("http://custom");
-            assert_eq!(p.model, "flux-pro");
-            assert_eq!(p.endpoint, "http://custom");
-        }
-
-        #[test]
-        fn test_local_diffusion_provider() {
-            let p = LocalDiffusionProvider::new("http://localhost:8188");
-            assert_eq!(p.base_url, "http://localhost:8188");
-            assert_eq!(p.provider_name(), "local-diffusion");
-            let fmts = p.supported_formats();
-            assert!(fmts.contains(&ImageFormat::Svg));
         }
 
         // -- Image Provider Router -------------------------------------------
@@ -2637,8 +3519,7 @@ mod inner {
             assert_eq!(config.operation, ImageEditOperation::Variation);
             assert!(config.prompt.is_empty());
             assert!(config.mask.is_none());
-            assert!((config.strength - 0.75).abs() < f32::EPSILON);
-            assert!((config.guidance_scale - 7.5).abs() < f32::EPSILON);
+            assert!(config.strength.is_none() && config.guidance_scale.is_none());
         }
 
         #[test]
@@ -2652,7 +3533,7 @@ mod inner {
         fn test_image_edit_config_validate_bad_strength() {
             let config = ImageEditConfig {
                 prompt: "edit me".to_string(),
-                strength: 1.5,
+                strength: Some(1.5),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
@@ -2663,7 +3544,7 @@ mod inner {
         fn test_image_edit_config_validate_bad_guidance() {
             let config = ImageEditConfig {
                 prompt: "edit me".to_string(),
-                guidance_scale: -1.0,
+                guidance_scale: Some(-1.0),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
@@ -2748,24 +3629,6 @@ mod inner {
             assert!(err.to_string().contains("image"));
         }
 
-        #[test]
-        fn test_dalle_edit_provider_construction() {
-            let p = DallEEditProvider::new("sk-edit");
-            assert_eq!(p.api_key, "sk-edit");
-            assert!(p.endpoint.contains("edits"));
-            let p2 = p.with_endpoint("http://custom/edits");
-            assert_eq!(p2.endpoint, "http://custom/edits");
-        }
-
-        #[test]
-        fn test_stability_edit_provider_construction() {
-            let p = StabilityEditProvider::new("sk-stab");
-            assert_eq!(p.api_key, "sk-stab");
-            assert!(p.endpoint.contains("stability.ai"));
-            let p2 = p.with_endpoint("http://custom/edit");
-            assert_eq!(p2.endpoint, "http://custom/edit");
-        }
-
         // ====================================================================
         // 4.3 Video Generation Tests
         // ====================================================================
@@ -2773,9 +3636,8 @@ mod inner {
         #[test]
         fn test_video_gen_config_defaults() {
             let config = VideoGenConfig::default();
-            assert!((config.duration_seconds - 4.0).abs() < f32::EPSILON);
-            assert_eq!(config.fps, 24);
-            assert_eq!(config.resolution, VideoResolution::FHD1080);
+            assert!(config.duration_seconds.is_none() && config.fps.is_none());
+            assert!(config.resolution.is_none());
             assert_eq!(config.aspect_ratio, AspectRatio::Widescreen);
             assert!(config.style.is_none());
             assert!(config.seed.is_none());
@@ -2791,7 +3653,7 @@ mod inner {
         #[test]
         fn test_video_gen_config_validate_zero_duration() {
             let config = VideoGenConfig {
-                duration_seconds: 0.0,
+                duration_seconds: Some(0.0),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
@@ -2801,7 +3663,7 @@ mod inner {
         #[test]
         fn test_video_gen_config_validate_negative_duration() {
             let config = VideoGenConfig {
-                duration_seconds: -5.0,
+                duration_seconds: Some(-5.0),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
@@ -2811,18 +3673,18 @@ mod inner {
         #[test]
         fn test_video_gen_config_validate_too_long() {
             let config = VideoGenConfig {
-                duration_seconds: 200.0,
+                duration_seconds: Some(200.0),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
             assert!(err.to_string().contains("duration"));
-            assert!(err.to_string().contains("exceeds"));
+            assert!(err.to_string().contains("out of range"));
         }
 
         #[test]
         fn test_video_gen_config_validate_zero_fps() {
             let config = VideoGenConfig {
-                fps: 0,
+                fps: Some(0),
                 ..Default::default()
             };
             let err = config.validate().unwrap_err();
@@ -2867,7 +3729,10 @@ mod inner {
         fn test_video_job_status_display() {
             assert_eq!(VideoJobStatus::Queued.to_string(), "queued");
             assert_eq!(
-                VideoJobStatus::Processing { progress_pct: 45.5 }.to_string(),
+                VideoJobStatus::Processing {
+                    progress_pct: Some(45.5)
+                }
+                .to_string(),
                 "processing (45.5%)"
             );
             assert_eq!(VideoJobStatus::Complete.to_string(), "complete");
@@ -2896,7 +3761,9 @@ mod inner {
             let mut job = VideoJob::new("j", "p");
             assert!(!job.is_terminal());
 
-            job.status = VideoJobStatus::Processing { progress_pct: 50.0 };
+            job.status = VideoJobStatus::Processing {
+                progress_pct: Some(50.0),
+            };
             assert!(!job.is_terminal());
 
             job.status = VideoJobStatus::Complete;
@@ -2927,8 +3794,6 @@ mod inner {
 
             let video = provider.download_result(&job).unwrap();
             assert_eq!(video.format, VideoFormat::Mp4);
-            assert_eq!(video.resolution, VideoResolution::FHD1080);
-            assert!((video.duration_seconds - 4.0).abs() < f32::EPSILON);
             assert!(!video.bytes.is_empty());
         }
 
@@ -2964,44 +3829,6 @@ mod inner {
             let config = VideoGenConfig::default();
             let err = provider.submit_job("", &config).unwrap_err();
             assert!(err.to_string().contains("prompt"));
-        }
-
-        // -- Concrete video provider construction ----------------------------
-
-        #[test]
-        fn test_runway_provider_defaults() {
-            let p = RunwayProvider::new("rw-key");
-            assert_eq!(p.api_key, "rw-key");
-            assert_eq!(p.model, "gen-3");
-            assert_eq!(p.provider_name(), "runway");
-        }
-
-        #[test]
-        fn test_runway_provider_builder() {
-            let p = RunwayProvider::new("key").with_model("gen-4");
-            assert_eq!(p.model, "gen-4");
-        }
-
-        #[test]
-        fn test_sora_provider_defaults() {
-            let p = SoraProvider::new("sora-key");
-            assert_eq!(p.api_key, "sora-key");
-            assert_eq!(p.model, "sora");
-            assert_eq!(p.provider_name(), "sora");
-        }
-
-        #[test]
-        fn test_sora_provider_builder() {
-            let p = SoraProvider::new("key").with_model("sora-turbo");
-            assert_eq!(p.model, "sora-turbo");
-        }
-
-        #[test]
-        fn test_replicate_provider_defaults() {
-            let p = ReplicateVideoProvider::new("rep-key", "stability/svd");
-            assert_eq!(p.api_key, "rep-key");
-            assert_eq!(p.model_id, "stability/svd");
-            assert_eq!(p.provider_name(), "replicate");
         }
 
         // -- Video Provider Router -------------------------------------------

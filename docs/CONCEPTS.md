@@ -2646,13 +2646,13 @@ The same zoom-in/zoom-out principle applies to knowledge graph entities. A clust
 
 ## 73. Media Generation Pipeline
 
-**The fundamental idea**: Image and video generation models expose wildly different APIs — DALL-E uses synchronous HTTP, Stable Diffusion uses local inference, Runway returns a job ID that you poll for completion. The media generation pipeline abstracts these differences behind a unified interface: submit a prompt, get back generated media. The pipeline routes requests to the appropriate provider based on configuration, handles polling for asynchronous providers, and normalizes the output format.
+**The fundamental idea**: Image and video generation models expose wildly different APIs — OpenAI answers with the image, Flux gives an address to ask at, Runway returns a job ID that you poll for completion. The media generation pipeline abstracts these differences behind a unified interface: submit a prompt, get back generated media. The pipeline routes requests to the appropriate provider based on configuration, handles polling for asynchronous providers, and normalizes the output format.
 
-**Provider routing**: For images, the pipeline supports providers like DALL-E, Stable Diffusion, and Flux. For video, it supports Runway, Sora, and Replicate. Each provider has different capabilities (resolution ranges, aspect ratios, generation speed), and you choose which one to use by its name. The polling mechanism for video generation handles the inherent asynchrony — video jobs can take minutes to complete, so the pipeline submits the job and checks status at configurable intervals until the output is ready or a timeout is reached.
+**Provider routing**: For images, the pipeline supports OpenAI (GPT Image), Stable Diffusion, Flux, Replicate and a local server. For video, Runway and Replicate. Each provider has different capabilities (resolution ranges, aspect ratios, generation speed), and you choose which one to use by its name. The polling mechanism for video generation handles the inherent asynchrony — video jobs can take minutes to complete, so the pipeline submits the job and checks status at configurable intervals until the output is ready or a timeout is reached.
 
 **Feature flag**: `core`
 
-**In this crate**: the DALL-E, Stable Diffusion and Replicate image providers make their calls. The Flux and local image providers, the image-edit providers and the three video providers (Runway, Sora, Replicate) check the request and return `ProviderUnavailable`.
+**In this crate**: all of them make their calls, and OpenAI and Stability AI also edit images. They are tested against a simulated server and not against the real services. OpenAI closed Sora on 2026-09-24, so `SoraProvider` only says that.
 
 ---
 

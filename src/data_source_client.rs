@@ -843,10 +843,10 @@ impl DataSourceClient {
 // Helpers
 // ============================================================================
 
-/// Simple base64 encoder for Basic auth credentials.
-fn base64_encode(input: &str) -> String {
+/// Base64, with padding.
+pub(crate) fn base64_encode(input: impl AsRef<[u8]>) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = input.as_bytes();
+    let bytes = input.as_ref();
     let mut result = String::new();
     let mut i = 0;
 

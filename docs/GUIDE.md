@@ -7479,16 +7479,16 @@ if let Some(reply) = agent.process_audio(&mut session, &chunk)? {
 
 ## 102. Media Generation
 
-**What**: Multi-provider image generation, image editing (inpaint, outpaint, style transfer, upscale, remove background) and video generation, behind provider traits. **What makes HTTP calls today**: the DALL-E, Stable Diffusion and Replicate image providers. The Flux and local-diffusion image providers, both image-edit providers, and the three video providers (Runway, Sora, Replicate) validate the request and return `ProviderUnavailable`: the types and the job model are in place, the calls are not. Register your own provider to use those paths. Image providers implement the `ImageGenerationProvider` trait and are registered in an `ImageProviderRouter` for unified access. Video generation follows an async job model: submit, poll status, download.
+**What**: Multi-provider image generation, image editing (inpaint, outpaint, style transfer, upscale, remove background) and video generation, behind provider traits. **What makes HTTP calls today**: images from OpenAI (GPT Image), Stable Diffusion, Flux, Replicate and a local server with the AUTOMATIC1111 API; edits at OpenAI and Stability AI; videos at Runway and Replicate. They are written from each service's documentation and tested against a simulated server, not against the real ones. OpenAI closed Sora on 2026-09-24: `SoraProvider` stays and every call is an error that says so. A setting that a service has no place for (a seed at OpenAI, a guidance scale at Flux, `fps` at Runway) is an error too, and not a silence. Image providers implement the `ImageGenerationProvider` trait and are registered in an `ImageProviderRouter` for unified access. Video generation follows an async job model: submit, poll status, download.
 
 **Why**: Generative AI is not limited to text. A unified interface across image and video providers lets you swap backends without changing application code, and the router pattern enables fallback strategies.
 
 ```rust
 use ai_assistant::media_generation::{
-    ImageProviderRouter, DallEProvider, StableDiffusionProvider, FluxProvider,
+    ImageProviderRouter, OpenAiImageProvider, StableDiffusionProvider, FluxProvider,
     ImageGenConfig, ImageQuality, ImageStyle,
-    ImageEditConfig, ImageEditOperation, DallEEditProvider,
-    VideoProviderRouter, RunwayProvider, SoraProvider,
+    ImageEditConfig, ImageEditOperation, ImageEditProvider, StabilityEditProvider,
+    VideoProviderRouter, ReplicateVideoProvider, RunwayProvider,
     VideoGenConfig, VideoGenerationProvider, VideoResolution,
 };
 
@@ -7496,7 +7496,7 @@ use ai_assistant::media_generation::{
 
 // Register multiple image providers in a router
 let mut image_router = ImageProviderRouter::new();
-image_router.register(Box::new(DallEProvider::new("sk-openai-key")));
+image_router.register(Box::new(OpenAiImageProvider::new("sk-openai-key")));
 image_router.register(Box::new(StableDiffusionProvider::new("sk-stability-key")));
 image_router.register(Box::new(FluxProvider::new("sk-flux-key")));
 
@@ -7506,41 +7506,30 @@ let config = ImageGenConfig::default()
     .with_height(1024)
     .with_style(Some(ImageStyle::Photorealistic))
     .with_quality(ImageQuality::HD)
-    .with_num_images(1)
-    .with_negative_prompt(Some("blurry, low quality".to_string()))
-    .with_seed(Some(42))
-    .with_guidance_scale(Some(7.5));
+    .with_negative_prompt(Some("blurry, low quality".to_string()));
 
-let image = image_router.generate("dall-e", "A sunset over the ocean", &config)?;
+let image = image_router.generate("openai", "A sunset over the ocean", &config)?;
 println!("Generated {}x{} image ({} bytes)", image.width, image.height, image.bytes.len());
 
 // --- Image Editing ---
 
-// ImageEditConfig has no setters: start from the default and assign the fields
-let mut edit_config = ImageEditConfig::default();
-edit_config.operation = ImageEditOperation::Upscale;
-edit_config.prompt = "Enhance details and sharpen".to_string();
-edit_config.mask = None;
-edit_config.strength = 0.75;
-edit_config.guidance_scale = 7.5;
-let editor = DallEEditProvider::new("sk-openai-key");
-// editor.edit_image(&source_bytes, &edit_config)?;
-// (the bundled edit providers validate the request and return ProviderUnavailable)
+// Four times as big. Upscale and RemoveBackground take no prompt.
+let edit_config = ImageEditConfig::default().with_operation(ImageEditOperation::Upscale);
+let editor = StabilityEditProvider::new("sk-stability-key");
+let bigger = editor.edit_image(&image.bytes, &edit_config)?;
+println!("Now it is {}x{}", bigger.width, bigger.height);
 
 // --- Video Generation ---
 
 let mut video_router = VideoProviderRouter::new();
 video_router.register(Box::new(RunwayProvider::new("sk-runway-key")));
-video_router.register(Box::new(SoraProvider::new("sk-openai-key")));
+video_router.register(Box::new(ReplicateVideoProvider::new("r8-key", "owner/model")));
 
 let video_config = VideoGenConfig::default()
     .with_duration_seconds(5.0)
-    .with_resolution(VideoResolution::FHD1080)
-    .with_fps(24);
+    .with_resolution(VideoResolution::HD720);
 
-// Submit a video generation job (async workflow). The bundled Runway, Sora and
-// Replicate providers return ProviderUnavailable: the job model is in place, the
-// HTTP calls are not. Register your own VideoGenerationProvider to get a job back.
+// Submit a job. It comes back at once, and the video is made meanwhile.
 let job = video_router.submit("runway", "A cat walking on the moon", &video_config)?;
 // The router only submits; status and download go through the provider
 let runway = video_router.resolve("runway").ok_or("runway is not registered")?;
@@ -7548,7 +7537,7 @@ let status = runway.check_status(&job)?;
 // When complete: let video = runway.download_result(&job)?;
 ```
 
-**Key types**: `ImageProviderRouter`, `ImageGenConfig`, `ImageStyle`, `ImageQuality`, `DallEProvider`, `StableDiffusionProvider`, `FluxProvider`, `LocalDiffusionProvider`, `ImageEditConfig`, `ImageEditOperation`, `VideoProviderRouter`, `RunwayProvider`, `SoraProvider`, `VideoGenConfig`, `VideoResolution`
+**Key types**: `ImageProviderRouter`, `ImageGenConfig`, `ImageStyle`, `ImageQuality`, `OpenAiImageProvider`, `StableDiffusionProvider`, `FluxProvider`, `LocalDiffusionProvider`, `ImageEditConfig`, `ImageEditOperation`, `VideoProviderRouter`, `RunwayProvider`, `ReplicateVideoProvider`, `VideoGenConfig`, `VideoResolution`
 
 **Feature flag**: `media-generation`
 

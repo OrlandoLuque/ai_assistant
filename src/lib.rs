@@ -51,7 +51,7 @@
 //! | `prompt-signatures` | DSPy-style prompt optimization |
 //! | `a2a` | Google Agent-to-Agent protocol |
 //! | `voice-agent` | Real-time bidirectional audio streaming |
-//! | `media-generation` | Image/video generation (DALL-E, SD, Runway) |
+//! | `media-generation` | Image/video generation (OpenAI, SD, Flux, Runway, Replicate) |
 //! | `distillation` | Trajectory collection, dataset building |
 //! | `constrained-decoding` | Grammar-guided generation (GBNF, JSON Schema) |
 //! | `hitl` | Human-in-the-Loop approval gates |
@@ -1676,7 +1676,12 @@ pub use prompt_chaining::{
 // found by the portable kit, the first consumer to ask for one without the
 // other. The module needs no dependency of its own: what `zip` and
 // `pdf-extract` add is gated inside it.
-#[cfg(any(feature = "documents", feature = "vision"))]
+// `media-generation` reads the format and the size of the pictures it brings.
+#[cfg(any(
+    feature = "documents",
+    feature = "vision",
+    feature = "media-generation"
+))]
 pub mod document_parsing;
 #[cfg(feature = "documents")]
 pub mod feed_monitor;
@@ -2854,11 +2859,11 @@ pub mod media_generation;
 
 #[cfg(feature = "media-generation")]
 pub use media_generation::{
-    AspectRatio, DallEEditProvider, DallEProvider, FluxProvider, GeneratedImage, GeneratedVideo,
-    ImageEditConfig, ImageEditOperation, ImageEditProvider, ImageFormat as MediaImageFormat,
-    ImageGenConfig, ImageGenerationProvider, ImageProviderRouter, ImageQuality, ImageStyle,
-    LocalDiffusionProvider, ReplicateVideoProvider, RunwayProvider, SoraProvider,
-    StabilityEditProvider, StableDiffusionProvider, VideoFormat, VideoGenConfig,
+    AspectRatio, FluxProvider, GeneratedImage, GeneratedVideo, ImageEditConfig, ImageEditOperation,
+    ImageEditProvider, ImageFormat as MediaImageFormat, ImageGenConfig, ImageGenerationProvider,
+    ImageProviderRouter, ImageQuality, ImageStyle, LocalDiffusionProvider, Margins,
+    OpenAiImageEditProvider, OpenAiImageProvider, ReplicateVideoProvider, RunwayProvider,
+    SoraProvider, StabilityEditProvider, StableDiffusionProvider, VideoFormat, VideoGenConfig,
     VideoGenerationProvider, VideoJob, VideoJobStatus, VideoProviderRouter, VideoResolution,
 };
 
