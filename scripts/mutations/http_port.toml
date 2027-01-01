@@ -21,19 +21,14 @@ filter = "http_client::tests"
 # vigilarla.
 [[mutation]]
 id = "M1"
-file = "src/http_client.rs"
+file = "src/connection_pool.rs"
 filter = "http_client::tests::test_port_returns_non_2xx_with_its_body"
 invariant = "el no-2xx vuelve como respuesta completa, con estado y cuerpo, y no como un error sin cuerpo --- el cuerpo es donde el proveedor explica por que dijo no"
 # Re-anclada en V431: la configuracion dejo de crear un agente por peticion y
 # pasa por `Agent::configure_request` sobre el compartido. El invariante no ha
 # cambiado --- lo que se vigila es que el `false` siga ahi.
-before = """        let mut config = SHARED_AGENT
-            .configure_request(http_request)
-            .timeout_global(Some(request.timeout))
-            .http_status_as_error(false);"""
-after = """        let mut config = SHARED_AGENT
-            .configure_request(http_request)
-            .timeout_global(Some(request.timeout));"""
+before = """.http_status_as_error(false)"""
+after = """.http_status_as_error(true)"""
 occurrences = 1
 
 # ---------------------------------------------------------------------------
@@ -46,7 +41,7 @@ occurrences = 1
 # servidor contesta 401, que se lee como "la clave esta mal".
 [[mutation]]
 id = "M2"
-file = "src/http_client.rs"
+file = "src/connection_pool.rs"
 filter = "http_client::tests::test_port_sends_custom_headers"
 invariant = "las cabeceras que pone el llamante llegan al cable; sin ellas el puerto no sirve para ningun proveedor que pida autenticacion, y el sintoma es un 401 que parece una clave mala"
 before = """        for (name, value) in &request.headers {
@@ -81,11 +76,11 @@ occurrences = 1
 # proteccion que pidio.
 [[mutation]]
 id = "M4"
-file = "src/http_client.rs"
+file = "src/connection_pool.rs"
 filter = "http_client::tests::test_port_body_limit_fails_instead_of_truncating"
 invariant = "el tope del cuerpo es el que pidio la peticion, no el de la casa"
 before = "            .limit(request.max_body_bytes)"
-after = "            .limit(DEFAULT_MAX_BODY_BYTES)"
+after = "            .limit(50_000_000)"
 occurrences = 1
 
 # ---------------------------------------------------------------------------
@@ -166,8 +161,8 @@ invariant = "el agente es compartido, que es donde vive el pool: tres peticiones
 # una `http::Request` con un agente y ejecutarla con OTRO es un error segun su
 # propia documentacion (`agent.rs:300`), y no salto nada. Anclada ahora donde de
 # verdad decide: el `run`.
-before = """        Self::send_by(&SHARED_AGENT, request, true)"""
-after = """        Self::send_by(&ureq::Agent::new_with_defaults(), request, true)"""
+before = """        crate::connection_pool::global_pool().send(request)"""
+after = """        crate::connection_pool::ConnectionPool::default().send(request)"""
 occurrences = 1
 
 # ===========================================================================
@@ -440,7 +435,7 @@ occurrences = 1
 
 [[mutation]]
 id = "M22"
-file = "src/http_client.rs"
+file = "src/connection_pool.rs"
 features = "full"
 filter = "http_client::tests::test_the_stall_timeout"
 invariant = "el plazo de atasco llega de verdad a `ureq` como `timeout_per_read`; sin esta linea el campo se acepta, se documenta y no hace nada --- que es el modo de fallo caro, porque la peticion sigue funcionando"
@@ -454,7 +449,7 @@ occurrences = 1
 
 [[mutation]]
 id = "M23"
-file = "src/http_client.rs"
+file = "src/connection_pool.rs"
 features = "full"
 filter = "http_client::tests::test_a_slow_but_alive_transfer_is_not_a_stall"
 invariant = "`timeout_per_read` y NO `timeout_recv_body`: el que reinicia la cuenta en cada lectura es el primero; el segundo es un total para el cuerpo, o sea otro plazo total disfrazado"

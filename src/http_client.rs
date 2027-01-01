@@ -595,94 +595,21 @@ pub trait HttpClient: Send + Sync {
     }
 }
 
-/// El agente compartido de todo el proceso, y **el pool de conexiones vive
-/// aqui**.
+/// The client that everything in the crate uses.
 ///
-/// Esto no es una optimizacion especulativa: esta medido. En `ureq` 3,
-/// `ureq::get(url)` construye `Agent::new_with_defaults()` **en cada llamada**
-/// (`lib.rs:662` de ureq 3.5.0), asi que los ~50 sitios de la crate escritos de
-/// esa forma **nunca han reutilizado una conexion**: TCP y TLS completos cada
-/// vez. Y la primera version de este puerto hacia lo mismo, un `Agent` por
-/// `send`.
-///
-/// Con un agente compartido, los 277 sitios de produccion que vayan quedando
-/// detras del puerto comparten pool. Lo que lo hace posible es que `ureq` deja
-/// configurar **por peticion** --- con [`ureq::Agent::configure_request`] --- lo
-/// que antes obligaba a un agente por peticion: plazos, redirecciones y el
-/// `http_status_as_error`. Comprobado en `config.rs`: los cuatro ajustes estan
-/// en el `impl` generico de `ConfigBuilder`, no en el de ambito de agente.
-///
-/// `Agent` es `Clone` y su pool lleva un `Mutex` dentro, asi que compartirlo
-/// entre hilos es su uso previsto.
-static SHARED_AGENT: std::sync::LazyLock<ureq::Agent> =
-    std::sync::LazyLock::new(ureq::Agent::new_with_defaults);
-
-/// Default HTTP client using the `ureq` library.
-///
-/// This is the production client used by all provider functions.
-/// Wraps `ureq::get()` and `ureq::post()` with configurable timeouts.
+/// Its connections are kept and used again, by everyone: see
+/// [`ConnectionPool`](crate::connection_pool::ConnectionPool), and
+/// [`init_global_pool`](crate::connection_pool::init_global_pool) to say how many.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct UreqClient;
-
-impl UreqClient {
-    /// Construye la peticion de `ureq` **ya configurada**, comun a `send` y a
-    /// `send_streaming`.
-    ///
-    /// `http_status_as_error(false)` va aqui y **no es opcional**: es lo que
-    /// hace que el no-2xx vuelva con cuerpo y cabeceras, que es el contrato de
-    /// [`HttpResponse`]. Ponerlo en un solo sitio es el punto del puerto ---
-    /// antes eran diez decisiones sueltas y dos de ellas estaban mal.
-    ///
-    /// La configuracion se aplica **sobre el agente compartido**, no creando uno
-    /// nuevo: ver [`SHARED_AGENT`].
-    fn prepare(request: &HttpRequest, verify: bool) -> Result<ureq::http::Request<Vec<u8>>> {
-        let mut builder = ureq::http::Request::builder()
-            .method(request.method.as_str())
-            .uri(&request.url);
-        for (name, value) in &request.headers {
-            builder = builder.header(name, value);
-        }
-        let http_request = builder
-            .body(request.body.clone().unwrap_or_default())
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "bad {} request for {}: {}",
-                    request.method.as_str(),
-                    request.url,
-                    e
-                )
-            })?;
-
-        let mut config = SHARED_AGENT
-            .configure_request(http_request)
-            .timeout_global(Some(request.timeout))
-            .http_status_as_error(false);
-        if let Some(connect) = request.connect_timeout {
-            config = config.timeout_connect(Some(connect));
-        }
-        // `timeout_per_read` y no `timeout_recv_body`: el que reinicia la cuenta
-        // en cada lectura es este. `timeout_recv_body` es un total para el
-        // cuerpo, o sea otro plazo total --- justo lo que no queremos.
-        if let Some(stall) = request.stall_timeout {
-            config = config.timeout_per_read(Some(stall));
-        }
-        if let Some(max) = request.max_redirects {
-            config = config.max_redirects(max);
-        }
-        if !verify {
-            let tls = ureq::tls::TlsConfig::builder().disable_verification(true);
-            config = config.tls_config(tls.build());
-        }
-        Ok(config.build())
-    }
-}
 
 impl HttpClient for UreqClient {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
-        Self::send_by(&SHARED_AGENT, request, true)
+        crate::connection_pool::global_pool().send(request)
     }
 
     fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
-        Self::open_by(&SHARED_AGENT, request, true)
+        crate::connection_pool::global_pool().send_streaming(request)
     }
 }
 
@@ -695,75 +622,13 @@ impl HttpClient for UreqClient {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnverifiedTlsClient;
 
-static UNVERIFIED_AGENT: std::sync::LazyLock<ureq::Agent> =
-    std::sync::LazyLock::new(ureq::Agent::new_with_defaults);
-
 impl HttpClient for UnverifiedTlsClient {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
-        UreqClient::send_by(&UNVERIFIED_AGENT, request, false)
+        crate::connection_pool::unverified_pool().send(request)
     }
 
     fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
-        UreqClient::open_by(&UNVERIFIED_AGENT, request, false)
-    }
-}
-
-impl UreqClient {
-    fn send_by(agent: &ureq::Agent, request: &HttpRequest, verify: bool) -> Result<HttpResponse> {
-        let mut response = agent
-            .run(Self::prepare(request, verify)?)
-            .with_context(|| format!("{} {}", request.method.as_str(), request.url))?;
-
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_string(),
-                    v.to_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        let body = response
-            .body_mut()
-            .with_config()
-            .limit(request.max_body_bytes)
-            .read_to_vec()
-            .with_context(|| {
-                format!(
-                    "failed to read response body from {} (limit {} bytes)",
-                    request.url, request.max_body_bytes
-                )
-            })?;
-
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-        })
-    }
-
-    fn open_by(agent: &ureq::Agent, request: &HttpRequest, verify: bool) -> Result<HttpStream> {
-        let response = agent
-            .run(Self::prepare(request, verify)?)
-            .with_context(|| format!("{} {} (streaming)", request.method.as_str(), request.url))?;
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str().to_string(),
-                    v.to_str().unwrap_or_default().to_string(),
-                )
-            })
-            .collect();
-        Ok(HttpStream {
-            status,
-            headers,
-            body: Box::new(response.into_body().into_reader()),
-        })
+        crate::connection_pool::unverified_pool().send_streaming(request)
     }
 }
 

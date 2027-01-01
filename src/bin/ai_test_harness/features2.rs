@@ -765,30 +765,18 @@ pub(crate) fn tests_connection_pool() -> CategoryResult {
     println!("\n{}", bold(&cyan("▶ Connection Pool")));
     let mut results = Vec::new();
 
-    results.push(run_test("ConnectionPool creation", || {
-        let _pool = ai_assistant::ConnectionPool::default();
-        Ok(())
-    }));
-
-    results.push(run_test("PoolConfig defaults", || {
-        let config = ai_assistant::PoolConfig::default();
-        assert_test!(
-            config.max_connections_per_host > 0,
-            "should have positive max connections"
-        );
-        assert_test!(
-            config.max_total_connections > 0,
-            "should have positive total max"
-        );
-        Ok(())
-    }));
-
-    results.push(run_test("ConnectionPool stats", || {
-        let pool = ai_assistant::ConnectionPool::default();
-        let stats = pool.stats();
-        assert_eq_test!(stats.total_connections, 0);
-        Ok(())
-    }));
+    results.push(run_test(
+        "a pool is a client, and its failures are errors",
+        || {
+            use ai_assistant::HttpClient;
+            let pool = ai_assistant::ConnectionPool::default();
+            // Port 9 of this machine: nobody listens there
+            let request = ai_assistant::HttpRequest::get("http://127.0.0.1:9/")
+                .timeout(std::time::Duration::from_secs(5));
+            assert_test!(pool.send(&request).is_err(), "nobody answers there");
+            Ok(())
+        },
+    ));
 
     CategoryResult {
         name: "connection_pool".to_string(),

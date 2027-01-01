@@ -661,10 +661,7 @@ pub use streaming::{
     StreamConsumer, StreamError, StreamMetrics, StreamProducer, StreamingConfig,
 };
 
-pub use connection_pool::{
-    global_pool, init_global_pool, ConnectionPool, PoolConfig, PoolStats, PooledConnection,
-    PooledConnectionGuard,
-};
+pub use connection_pool::{global_pool, init_global_pool, ConnectionPool, PoolConfig};
 
 pub use cache_compression::{
     compress, compress_string, decompress, decompress_string, CacheCompressionStats,

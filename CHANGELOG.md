@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v692 (2027-01-01) - V808: el almacen de conexiones no lo usaba ninguna peticion (0.2.775)
+
+`ConnectionPool` prestaba clientes y contaba prestamos, pero las peticiones a los modelos salian por otro lado, con los valores de fabrica de la biblioteca de red.
+
+### Que cambia
+
+- `PoolConfig` manda ahora en todas las peticiones: cuantas conexiones esperan por servidor y en total, y cuanto. Se dice una vez al empezar, con `init_global_pool`.
+- Las conexiones sin comprobar el certificado no se reutilizaban nunca. Ahora si, aparte de las demas.
+- API: se van `PooledConnection`, `PooledConnectionGuard`, `PoolStats`, `cleanup` y `clear`; los limites de tiempo son de cada `HttpRequest`; `keep_alive = false` es `max_idle = 0`; `health_check_interval` no lo leia nadie.
+
+### Lo que NO es
+
+No hace mas rapida una peticion suelta: ahorra abrir la conexion en la siguiente.
+
+**Verificacion:** Tres mutaciones, las tres vistas. El lote V806-V808 se midio junto: bateria completa en local, con 9.977 pruebas del conjunto de CI, 383 de integracion y 704 del arnes.
+
 ## [Unreleased] - v691 (2027-01-01) - V807: un trabajo programado puede tener varios pasos (0.2.774)
 
 `ai_jobs` decia que no sabia ejecutar un `workflow`. Ahora si.

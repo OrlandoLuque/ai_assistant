@@ -1265,7 +1265,17 @@ assert_eq!(outcome.get_content(message), "Explain gravity"); // What to send
 ## 12. Performance Features
 
 ### Connection Pooling
-Reuses HTTP connections instead of creating new ones per request.
+Everything the crate asks over HTTP with `UreqClient` keeps its connections and uses them
+again. Ten wait for each server and fifty in all, for fifteen seconds; to change it, before
+the first request:
+
+```rust
+use ai_assistant::{init_global_pool, PoolConfig};
+
+init_global_pool(PoolConfig::default().with_max_idle_per_host(32))?;
+```
+
+`ConnectionPool::new` gives another one apart, which is an `HttpClient` like any other.
 
 ### Cache Compression
 Compresses cached responses with gzip to save disk space.

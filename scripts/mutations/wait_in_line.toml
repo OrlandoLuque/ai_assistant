@@ -8,9 +8,9 @@ filter = ""
 [[mutation]]
 id = "M1"
 file = "src/connection_pool.rs"
-invariant = "sin conexiones vivas"
-before = '''!self.config.keep_alive || self.waiting()'''
-after = '''self.waiting()'''
+invariant = "cuantas esperan por servidor"
+before = '''.max_idle_connections_per_host(config.max_idle_per_host)'''
+after = ''''''
 occurrences = 1
 filter = "the_connections_wait"
 

@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "ai_assistant"
-version = "0.2.774"
+version = "0.2.775"
 dependencies = [
  "aes-gcm",
  "anyhow",
