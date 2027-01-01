@@ -8,6 +8,23 @@ your machine.
 For how well models answer, which is another matter and is measured, see
 [MODEL_BENCHMARKS.md](MODEL_BENCHMARKS.md).
 
+## One machine, one day
+
+`ai_assistant_standalone` 0.2.764, built as in "Size of a binary" below, on Windows 11
+(2027-01-01), with no model, no documents and no request in progress:
+
+| | |
+|---|---|
+| Size of the binary | 7.8 MiB |
+| From starting it to its first answer on `/health` | 29 to 45 ms, ten starts |
+| Memory (working set), idle | 7.7 MiB |
+| Memory, at most, in 3,000 requests to `/health` | 8.0 MiB |
+| One request to `/health`, one after another | 0.37 ms, each with its own connection |
+
+The last one includes the client, which was a Python script: it is not the most the
+server can do. A conversation, an index or a model in the process take memory of their
+own, which is not here.
+
 ## Micro-benchmarks
 
 Criterion, in `benches/`:
