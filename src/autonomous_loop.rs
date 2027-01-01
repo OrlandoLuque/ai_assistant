@@ -261,6 +261,26 @@ impl SamplingParams {
 /// model is expected to pass it on.
 pub type AgentGenerator = Arc<dyn Fn(&[LoopMessage], &SamplingParams) -> String + Send + Sync>;
 
+pub use crate::agent_definition::ToolCallFormat;
+
+/// What an agent is about to do, or has just done, inside an iteration.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum AgentEvent<'a> {
+    /// The model is about to be asked.
+    Thinking,
+    /// A tool is about to run: the policy and the inspectors let it.
+    ToolCall(&'a ParsedToolCall),
+    /// It has run, with what it gave or why it failed.
+    ToolResult {
+        call: &'a ParsedToolCall,
+        result: Result<&'a str, &'a str>,
+    },
+}
+
+/// Called with each [`AgentEvent`], on the thread that runs the agent.
+pub type EventHook = Arc<dyn Fn(AgentEvent<'_>) + Send + Sync>;
+
 /// Configuration for an autonomous agent.
 #[non_exhaustive]
 pub struct AutonomousAgentConfig {
@@ -305,6 +325,11 @@ pub struct AutonomousAgentConfig {
     /// know. Turn it off if your system prompt says it, or if your generator
     /// passes the tools to the model by itself.
     pub describe_tools: bool,
+    /// How the model is asked to write its tool calls, and how they are read.
+    pub tool_format: ToolCallFormat,
+    /// End the run when a tool fails, instead of showing the error to the model
+    /// and letting it go on. Off by default.
+    pub stop_on_tool_error: bool,
 }
 
 impl Default for AutonomousAgentConfig {
@@ -318,6 +343,8 @@ impl Default for AutonomousAgentConfig {
             parallel_read_only_tools: false,
             repair_unclosed_tool_calls: true,
             describe_tools: true,
+            tool_format: ToolCallFormat::default(),
+            stop_on_tool_error: false,
         }
     }
 }
@@ -481,6 +508,7 @@ pub type IterationHook = Arc<dyn Fn(&AutonomousAgent, &IterationOutcome) + Send 
 
 pub struct AutonomousAgent {
     iteration_hook: Option<IterationHook>,
+    event_hook: Option<EventHook>,
     config: AutonomousAgentConfig,
     policy: AgentPolicy,
     sandbox: Arc<RwLock<SandboxValidator>>,
@@ -842,6 +870,7 @@ impl AutonomousAgent {
         };
 
         // 1. Generate response
+        self.tell(AgentEvent::Thinking);
         let response = (self.response_generator)(&self.conversation, &self.config.sampling);
         if let Some(price) = &self.config.cost_config.model_cost {
             let cost = price(&self.conversation, &response);
@@ -869,13 +898,25 @@ impl AutonomousAgent {
         });
 
         // 3. Parse tool calls
-        let mut parsed = parse_tool_calls(&response);
+        let mut answer = None;
+        let mut parsed = Vec::new();
+        if self.config.tool_format == ToolCallFormat::Text {
+            match parse_text_action(&response, |tool| self.only_parameter(tool)) {
+                Some(TextAction::Call(call)) => parsed.push(call),
+                Some(TextAction::Answer(text)) => answer = Some(text),
+                None => {}
+            }
+        }
+        // A model asked for the text format may write the other anyway.
+        if parsed.is_empty() && answer.is_none() {
+            parsed = parse_tool_calls(&response);
+        }
 
         // 3b. A call written out whole that left one closer open before its
         // final `]` (V511). Without this the reply fell through to step 4 and
         // was taken as the FINAL ANSWER: the model had done the work, and the
         // run ended as if it had decided to stop.
-        if parsed.is_empty() {
+        if parsed.is_empty() && answer.is_none() {
             if let Some(unclosed) = diagnose_unclosed_tool_call(&response) {
                 if self.config.repair_unclosed_tool_calls {
                     if let Some(repaired) = &unclosed.repaired {
@@ -910,6 +951,7 @@ impl AutonomousAgent {
         // inspectors have seen it (V569): an answer one of them blocks is
         // not returned, and the run ends with why.
         if parsed.is_empty() {
+            let response = answer.unwrap_or(response);
             for ins in &self.inspectors {
                 match ins.inspect_output(&response) {
                     crate::inspector::InspectorVerdict::Allow => {}
@@ -948,9 +990,8 @@ impl AutonomousAgent {
 
         // 5. Process each tool call
         #[cfg(feature = "self-correction")]
-        let mut any_tool_succeeded = false;
-        #[cfg(feature = "self-correction")]
-        let mut any_tool_errored = false;
+        let called_before = self.tools_called_log.len();
+        let mut failures: Vec<String> = Vec::new();
 
         // Special case `ask_user` up-front — it short-circuits the iteration
         // regardless of execution mode.
@@ -1062,6 +1103,9 @@ impl AutonomousAgent {
             // 5c. Execute concurrently. ToolHandler is `Arc<dyn Fn + Send +
             // Sync>` (see unified_tools::ToolHandler), so the registry is
             // safely shareable across threads via `&self.tool_registry`.
+            for tc in &parsed {
+                self.tell(AgentEvent::ToolCall(tc));
+            }
             let registry = &self.tool_registry;
             let results: Vec<
                 Result<crate::unified_tools::ToolOutput, crate::unified_tools::ToolError>,
@@ -1084,42 +1128,7 @@ impl AutonomousAgent {
 
             // 5d. Process results in original parsed order.
             for (tc, result) in parsed.iter().zip(results) {
-                match result {
-                    Ok(output) => {
-                        self.tools_called_log.push(tc.name.clone());
-                        #[cfg(feature = "self-correction")]
-                        {
-                            any_tool_succeeded = true;
-                        }
-                        let call_cost = self.config.cost_config.cost_for(&tc.name, &tc.arguments);
-                        self.total_cost += call_cost;
-                        if let Ok(mut sandbox) = self.sandbox.write() {
-                            sandbox.record_cost(call_cost);
-                        }
-                        self.conversation.push(LoopMessage {
-                            role: LoopRole::Tool,
-                            content: format!("[Tool: {}] {}", tc.name, output.content),
-                            tool_calls: None,
-                            tool_results: None,
-                            #[cfg(feature = "vision")]
-                            images: Vec::new(),
-                        });
-                    }
-                    Err(e) => {
-                        #[cfg(feature = "self-correction")]
-                        {
-                            any_tool_errored = true;
-                        }
-                        self.conversation.push(LoopMessage {
-                            role: LoopRole::Tool,
-                            content: format!("[Tool: {} Error] {}", tc.name, e),
-                            tool_calls: None,
-                            tool_results: None,
-                            #[cfg(feature = "vision")]
-                            images: Vec::new(),
-                        });
-                    }
-                }
+                failures.extend(self.record(tc, result));
             }
         } else {
             // Sequential path — preserves the V120 behaviour exactly.
@@ -1155,41 +1164,13 @@ impl AutonomousAgent {
                 }
                 let tool_call = ToolCall::new(&tc.name, arguments);
 
-                match self.tool_registry.execute(&tool_call) {
-                    Ok(output) => {
-                        self.tools_called_log.push(tc.name.clone());
-                        #[cfg(feature = "self-correction")]
-                        {
-                            any_tool_succeeded = true;
-                        }
-                        let call_cost = self.config.cost_config.cost_for(&tc.name, &tc.arguments);
-                        self.total_cost += call_cost;
-                        if let Ok(mut sandbox) = self.sandbox.write() {
-                            sandbox.record_cost(call_cost);
-                        }
-                        self.conversation.push(LoopMessage {
-                            role: LoopRole::Tool,
-                            content: format!("[Tool: {}] {}", tc.name, output.content),
-                            tool_calls: None,
-                            tool_results: None,
-                            #[cfg(feature = "vision")]
-                            images: Vec::new(),
-                        });
-                    }
-                    Err(e) => {
-                        #[cfg(feature = "self-correction")]
-                        {
-                            any_tool_errored = true;
-                        }
-                        self.conversation.push(LoopMessage {
-                            role: LoopRole::Tool,
-                            content: format!("[Tool: {} Error] {}", tc.name, e),
-                            tool_calls: None,
-                            tool_results: None,
-                            #[cfg(feature = "vision")]
-                            images: Vec::new(),
-                        });
-                    }
+                self.tell(AgentEvent::ToolCall(tc));
+                let result = self.tool_registry.execute(&tool_call);
+                let failure = self.record(tc, result);
+                let stop = failure.is_some() && self.config.stop_on_tool_error;
+                failures.extend(failure);
+                if stop {
+                    break;
                 }
             }
         }
@@ -1216,15 +1197,80 @@ impl AutonomousAgent {
         #[cfg(feature = "self-correction")]
         {
             let action_key = canonical_action_key(&parsed);
+            let any_tool_succeeded = self.tools_called_log.len() > called_before;
             self.observe_and_maybe_critique(
                 action_key,
                 response.clone(),
                 any_tool_succeeded,
-                any_tool_errored && !any_tool_succeeded,
+                !failures.is_empty() && !any_tool_succeeded,
             );
         }
 
-        IterationOutcome::Continue
+        match failures.into_iter().next() {
+            Some(failure) if self.config.stop_on_tool_error => IterationOutcome::Error(failure),
+            _ => IterationOutcome::Continue,
+        }
+    }
+
+    fn tell(&self, event: AgentEvent<'_>) {
+        log::debug!("[{}] {event:?}", self.config.name);
+        if let Some(hook) = &self.event_hook {
+            hook(event);
+        }
+    }
+
+    /// Writes down what a tool gave, for the model and for the cost. Returns the
+    /// error, if it failed.
+    fn record(
+        &mut self,
+        call: &ParsedToolCall,
+        result: Result<crate::unified_tools::ToolOutput, crate::unified_tools::ToolError>,
+    ) -> Option<String> {
+        let result = result
+            .map(|output| output.content)
+            .map_err(|e| e.to_string());
+        self.tell(AgentEvent::ToolResult {
+            call,
+            result: result.as_deref().map_err(String::as_str),
+        });
+        let content = match &result {
+            Ok(output) => {
+                self.tools_called_log.push(call.name.clone());
+                let cost = self
+                    .config
+                    .cost_config
+                    .cost_for(&call.name, &call.arguments);
+                self.total_cost += cost;
+                if let Ok(mut sandbox) = self.sandbox.write() {
+                    sandbox.record_cost(cost);
+                }
+                format!("[Tool: {}] {output}", call.name)
+            }
+            Err(e) => format!("[Tool: {} Error] {e}", call.name),
+        };
+        self.conversation.push(LoopMessage {
+            role: LoopRole::Tool,
+            content,
+            tool_calls: None,
+            tool_results: None,
+            #[cfg(feature = "vision")]
+            images: Vec::new(),
+        });
+        let failure = result.err()?;
+        Some(format!("Tool `{}` failed: {failure}", call.name))
+    }
+
+    /// The parameter a bare value is for: the only one that the tool requires,
+    /// or the only one it has.
+    fn only_parameter(&self, tool: &str) -> Option<String> {
+        let Some(def) = self.tool_registry.get(tool) else {
+            return (tool == "ask_user").then(|| "question".to_string());
+        };
+        let only = |required: bool| {
+            let mut names = def.parameters.iter().filter(|p| p.required || !required);
+            names.next().filter(|_| names.next().is_none())
+        };
+        only(true).or_else(|| only(false)).map(|p| p.name.clone())
     }
 
     /// V120: feed an observation to the stuck detector and, if it fires,
@@ -1403,6 +1449,19 @@ impl AutonomousAgent {
         // Always in the same order, for the caches that go by prefix.
         tools.sort_by(|a, b| a.0.cmp(&b.0));
         let listed: Vec<String> = tools.iter().map(|(_, tool)| tool.to_string()).collect();
+        if self.config.tool_format == ToolCallFormat::Text {
+            return format!(
+                "To call a tool, write these three lines and stop there; the result will be \
+                 given to you:\n\
+                 Thought: your reasoning\n\
+                 Action: the name of one tool\n\
+                 Action Input: its arguments as a JSON object, or the bare value if it takes only \
+                 one\n\
+                 When you have the final answer, the action is final_answer and the answer is its \
+                 input. The tools, one per line, with the JSON Schema of their arguments:\n{}",
+                listed.join("\n")
+            );
+        }
         format!(
             "To call tools, reply with ONLY a JSON array (no prose, no code fences) of \
              {{\"name\": <tool>, \"arguments\": {{<args>}}}} objects, and wait for the results. \
@@ -1942,6 +2001,85 @@ pub fn parse_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     Vec::new()
 }
 
+/// What a reply in [`ToolCallFormat::Text`] says to do.
+#[derive(Debug)]
+enum TextAction {
+    Call(ParsedToolCall),
+    Answer(String),
+}
+
+/// The first `Action:` of a reply, with its `Action Input:`. What the model writes
+/// after it is not read: it is often the result it imagines.
+///
+/// `only_parameter` gives the parameter of a tool that a bare value is for.
+fn parse_text_action(
+    response: &str,
+    only_parameter: impl Fn(&str) -> Option<String>,
+) -> Option<TextAction> {
+    // `**Action:** x` is the same thing in bold.
+    fn after<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+        let line = line.trim_start_matches(['*', '#', ' ', '\t']);
+        let head = line.get(..label.len())?;
+        head.eq_ignore_ascii_case(label)
+            .then(|| line[label.len()..].trim_start_matches('*').trim())
+    }
+    fn answer(first: &str, rest: &[&str]) -> Option<TextAction> {
+        let text = format!("{first}\n{}", rest.join("\n")).trim().to_string();
+        (!text.is_empty()).then_some(TextAction::Answer(text))
+    }
+    let mut lines = response.lines();
+    let Some(name) = lines.find_map(|line| after(line, "Action:")) else {
+        let mut lines = response.lines();
+        let first = lines.find_map(|line| after(line, "Final Answer:"))?;
+        return answer(first, &lines.collect::<Vec<_>>());
+    };
+    let name = name.trim_matches(['`', '"', '\'', '*', ' ']).to_string();
+    let rest: Vec<&str> = lines.collect();
+    let input = rest
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .and_then(|at| Some((at, after(rest[at], "Action Input:")?)));
+
+    if name.eq_ignore_ascii_case("final_answer") || name.eq_ignore_ascii_case("finish") {
+        let (at, first) = input?;
+        return answer(first, &rest[at + 1..]);
+    }
+
+    let mut text = String::new();
+    if let Some((at, first)) = input {
+        let ends = |line: &&&str| {
+            ["Observation:", "Thought:", "Action:"]
+                .iter()
+                .all(|label| after(line, label).is_none())
+        };
+        let more = rest[at + 1..].iter().take_while(ends).copied();
+        text = std::iter::once(first)
+            .chain(more)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    let bare = text
+        .trim()
+        .trim_start_matches("```json")
+        .trim_matches('`')
+        .trim();
+    let object = bare
+        .starts_with('{')
+        .then(|| repair_model_json(bare))
+        .and_then(|json| {
+            let end = matching_close(&json, 0, '{', '}')?;
+            serde_json::from_str::<serde_json::Value>(&json[..end]).ok()
+        });
+    let arguments = match (object, only_parameter(&name)) {
+        (Some(object), _) => extract_arguments(Some(&object)),
+        (None, Some(parameter)) if !bare.is_empty() => {
+            HashMap::from([(parameter, bare.to_string())])
+        }
+        _ => HashMap::new(),
+    };
+    Some(TextAction::Call(ParsedToolCall { name, arguments }))
+}
+
 /// The calls that a text ends with, from the start of a line, or those of its
 /// `<tool_call>` tags.
 ///
@@ -2150,6 +2288,7 @@ fn extract_arguments(val: Option<&serde_json::Value>) -> HashMap<String, String>
 /// Builder for constructing an `AutonomousAgent` with a fluent API.
 pub struct AutonomousAgentBuilder {
     iteration_hook: Option<IterationHook>,
+    event_hook: Option<EventHook>,
     name: String,
     max_iterations: Option<usize>,
     system_prompt: String,
@@ -2158,6 +2297,8 @@ pub struct AutonomousAgentBuilder {
     parallel_read_only_tools: bool,
     repair_unclosed_tool_calls: bool,
     describe_tools: bool,
+    tool_format: ToolCallFormat,
+    stop_on_tool_error: bool,
     policy: AgentPolicy,
     sandbox: Option<Arc<RwLock<SandboxValidator>>>,
     tool_registry: ToolRegistry,
@@ -2182,6 +2323,7 @@ impl AutonomousAgentBuilder {
     pub fn new(name: impl Into<String>, response_generator: AgentGenerator) -> Self {
         Self {
             iteration_hook: None,
+            event_hook: None,
             name: name.into(),
             max_iterations: None,
             system_prompt: String::new(),
@@ -2190,6 +2332,8 @@ impl AutonomousAgentBuilder {
             parallel_read_only_tools: false,
             repair_unclosed_tool_calls: true,
             describe_tools: true,
+            tool_format: ToolCallFormat::default(),
+            stop_on_tool_error: false,
             policy: AgentPolicy::default(),
             sandbox: None,
             tool_registry: ToolRegistry::new(),
@@ -2312,6 +2456,25 @@ impl AutonomousAgentBuilder {
         self
     }
 
+    /// How the model writes its tool calls: see [`ToolCallFormat`].
+    pub fn tool_format(mut self, format: ToolCallFormat) -> Self {
+        self.tool_format = format;
+        self
+    }
+
+    /// End the run when a tool fails: see
+    /// [`AutonomousAgentConfig::stop_on_tool_error`].
+    pub fn stop_on_tool_error(mut self, on: bool) -> Self {
+        self.stop_on_tool_error = on;
+        self
+    }
+
+    /// Hear what happens inside each iteration, as it happens.
+    pub fn event_hook(mut self, hook: EventHook) -> Self {
+        self.event_hook = Some(hook);
+        self
+    }
+
     pub fn policy(mut self, policy: AgentPolicy) -> Self {
         self.policy = policy;
         self
@@ -2392,6 +2555,7 @@ impl AutonomousAgentBuilder {
 
         AutonomousAgent {
             iteration_hook: self.iteration_hook,
+            event_hook: self.event_hook,
             config: AutonomousAgentConfig {
                 name: self.name,
                 max_iterations: self.max_iterations.unwrap_or(self.policy.max_iterations),
@@ -2401,6 +2565,8 @@ impl AutonomousAgentBuilder {
                 parallel_read_only_tools: self.parallel_read_only_tools,
                 repair_unclosed_tool_calls: self.repair_unclosed_tool_calls,
                 describe_tools: self.describe_tools,
+                tool_format: self.tool_format,
+                stop_on_tool_error: self.stop_on_tool_error,
             },
             policy: self.policy,
             sandbox,
@@ -4844,5 +5010,135 @@ mod string_state_tests {
         let error = agent.run("go").expect_err("over the limit");
         assert!(error.contains("Cost limit exceeded"), "{error}");
         assert_eq!(agent.iteration(), 3, "0.30 is the first total over 0.25");
+    }
+
+    fn text_agent(
+        replies: &[&str],
+        configure: impl FnOnce(AutonomousAgentBuilder) -> AutonomousAgentBuilder,
+    ) -> AutonomousAgent {
+        let replies: Vec<String> = replies.iter().map(|r| r.to_string()).collect();
+        let turn = std::sync::atomic::AtomicUsize::new(0);
+        let generator: AgentGenerator = Arc::new(move |_, _| {
+            let at = turn.fetch_add(1, Ordering::Relaxed).min(replies.len() - 1);
+            replies[at].clone()
+        });
+        let policy = crate::agent_policy::AgentPolicyBuilder::new()
+            .autonomy(crate::agent_policy::AutonomyLevel::Autonomous)
+            .build();
+        let builder = AutonomousAgentBuilder::new("text", generator)
+            .policy(policy)
+            .max_iterations(5)
+            .tool_registry(ToolRegistry::with_builtins())
+            .tool_format(ToolCallFormat::Text);
+        configure(builder).build()
+    }
+
+    #[test]
+    fn a_call_in_text_runs_and_its_final_answer_is_the_result() {
+        let mut agent = text_agent(
+            &[
+                "Thought: I have to multiply\nAction: calculate\nAction Input: 6 * 7\n\
+                 Observation: 41\nThought: done\nAction: final_answer\nAction Input: 41",
+                "Thought: I know it\n**Action:** final_answer\nAction Input: It is 42.\nReally.",
+            ],
+            |builder| builder,
+        );
+        let done = agent.run("6 * 7?").expect("an answer");
+        // The result the model imagined is not the one it got
+        assert!(agent
+            .conversation()
+            .iter()
+            .any(|m| m.role == LoopRole::Tool && m.content.ends_with("] 42")));
+        assert_eq!(done.output, "It is 42.\nReally.");
+        assert_eq!(done.tools_called, ["calculate"]);
+        let told = &agent.conversation()[0].content;
+        assert!(told.contains("Action Input:") && told.contains("\"calculate\""));
+        assert!(!told.contains("JSON array"), "{told}");
+    }
+
+    #[test]
+    fn the_input_of_a_text_call_is_json_or_the_only_value() {
+        let read = |reply: &str| {
+            let only = |tool: &str| (tool == "one").then(|| "x".to_string());
+            match parse_text_action(reply, only) {
+                Some(TextAction::Call(call)) => (call.name, call.arguments),
+                other => panic!("{other:?}"),
+            }
+        };
+        let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            pairs.iter().map(owned).collect()
+        };
+        let (name, args) =
+            read("Action: `two`\nAction Input: ```json\n{\"a\": \"1\",\n\"b\": 2}\n```");
+        assert_eq!(
+            (name.as_str(), args),
+            ("two", map(&[("a", "1"), ("b", "2")]))
+        );
+        assert_eq!(
+            read("Action: one\nAction Input: a\nb").1,
+            map(&[("x", "a\nb")])
+        );
+        assert_eq!(
+            read("Action: one\nAction Input: a\nThought: b").1,
+            map(&[("x", "a")])
+        );
+        // Which of the two is it? The tool says what is missing
+        assert!(read("Action: two\nAction Input: a").1.is_empty());
+        assert!(read("action: none").1.is_empty());
+        assert!(parse_text_action("The action is clear.", |_| None).is_none());
+        let answer = parse_text_action("Thought: t\nFinal Answer: 42\nor so", |_| None);
+        assert!(matches!(answer, Some(TextAction::Answer(text)) if text == "42\nor so"));
+    }
+
+    #[test]
+    fn a_json_call_runs_in_text_format_and_a_text_call_does_not_in_json() {
+        let json = r#"[{"name": "calculate", "arguments": {"expression": "1 + 1"}}]"#;
+        let text = "Thought: t\nAction: calculate\nAction Input: 1 + 1";
+        let mut agent = text_agent(&[json, "2"], |b| b);
+        assert_eq!(agent.run("t").unwrap().tools_called, ["calculate"]);
+        let mut agent = text_agent(&[text], |b| b.tool_format(ToolCallFormat::Json));
+        assert_eq!(agent.run("t").unwrap().output, text);
+    }
+
+    #[test]
+    fn a_failed_tool_ends_the_run_if_it_was_asked() {
+        let replies = [
+            "Thought: t\nAction: calculate\nAction Input: 1 / 0",
+            "Thought: t\nAction: final_answer\nAction Input: no idea",
+        ];
+        let mut goes_on = text_agent(&replies, |b| b);
+        assert_eq!(goes_on.run("t").unwrap().output, "no idea");
+        let mut stops = text_agent(&replies, |b| b.stop_on_tool_error(true));
+        let why = stops.run("t").unwrap_err();
+        assert!(why.contains("calculate") && why.contains("zero"), "{why}");
+    }
+
+    #[test]
+    fn what_happens_inside_an_iteration_is_told_in_order() {
+        let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let list = told.clone();
+        let hook: EventHook = Arc::new(move |event| {
+            let line = match event {
+                AgentEvent::Thinking => "thinking".to_string(),
+                AgentEvent::ToolCall(call) => format!("calls {}", call.name),
+                AgentEvent::ToolResult { call, result } => format!("{} {result:?}", call.name),
+            };
+            list.lock().unwrap().push(line);
+        });
+        let replies = [
+            "Action: calculate\nAction Input: 2 + 3",
+            "Action: final_answer\nAction Input: 5",
+        ];
+        text_agent(&replies, |b| b.event_hook(hook))
+            .run("t")
+            .unwrap();
+        let expected = [
+            "thinking",
+            "calls calculate",
+            "calculate Ok(\"5\")",
+            "thinking",
+        ];
+        assert_eq!(*told.lock().unwrap(), expected);
     }
 }

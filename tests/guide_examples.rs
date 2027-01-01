@@ -1007,33 +1007,59 @@ assert_eq!(
     Ok(())
 }
 
-/// docs/GUIDE.md, block `16. Agent Framework #1`.
+/// docs/GUIDE.md, block `16. Agents That Reason in Text (ReAct) #1`.
 #[test]
 #[rustfmt::skip]
-fn the_guides_16_agent_framework_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::{ReactAgent, AgentConfig, create_builtin_agent_tools};
+fn the_guides_16_agents_that_reason_in_text_react_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::autonomous_loop::{AgentEvent, AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::unified_tools::ToolRegistry;
+use std::sync::Arc;
 
-let mut agent = ReactAgent::new(
-    AgentConfig::default()
-        .with_max_steps(10)
-        .with_verbose(true),
-);
+// Here goes the call to your model. This one always does the same
+let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+    if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
+        "Thought: I have it\nAction: final_answer\nAction Input: It is 8".to_string()
+    } else {
+        "Thought: I need to calculate\nAction: calculate\nAction Input: 2 + 2 * 3".to_string()
+    }
+});
 
-// Add built-in tools (calculator and string_tool)
-for tool in create_builtin_agent_tools() {
-    agent.add_tool(tool);
+let mut agent = AutonomousAgentBuilder::new("text", generator)
+    .tool_registry(ToolRegistry::with_builtins())
+    .tool_format(ToolCallFormat::Text)
+    .stop_on_tool_error(true) // by default the model sees the error and goes on
+    .event_hook(Arc::new(|event| {
+        if let AgentEvent::ToolCall(call) = event {
+            println!("running {}", call.name);
+        }
+    }))
+    .build();
+
+assert_eq!(agent.run("2 + 2 * 3?")?.output, "It is 8");
+    #[allow(unreachable_code)]
+    Ok(())
 }
 
-// Execute a step
-let observation = agent.execute_step(
-    "I need to calculate".to_string(),
-    "calculator".to_string(),
-    "2 + 2 * 3".to_string(),
-)?;
+/// docs/GUIDE.md, block `16. Agents That Reason in Text (ReAct) #2`.
+#[test]
+#[rustfmt::skip]
+fn the_guides_16_agents_that_reason_in_text_react_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::{TaskPlan, TaskPlanStep};
 
-if agent.should_stop() {
-    println!("Agent finished");
-}
+let read = TaskPlanStep::new("Read the report").with_tool("read_file");
+let sum = TaskPlanStep::new("Summarise it").after(&read.id);
+let (read_id, sum_id) = (read.id.clone(), sum.id.clone());
+
+let mut plan = TaskPlan::new("Report");
+plan.add_step(read);
+plan.add_step(sum);
+assert_eq!(plan.actionable().len(), 1); // the second waits for the first
+
+plan.complete_step_with(&read_id, "12 pages");
+assert_eq!(plan.next_actionable().map(|s| s.id.as_str()), Some(sum_id.as_str()));
+
+plan.fail_step(&sum_id, "the model does not answer");
+println!("{}", plan.to_markdown());
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -2196,7 +2222,7 @@ assert_eq!(board.plan().steps.len(), 1);
 // Undo via interactive commands (English or Spanish)
 // > undo
 // > deshacer
-// Supports reversing: AddTask, StartTask, PauseTask, ResumeTask, CancelTask, CompleteTask
+// Supports reversing: AddTask, StartTask, PauseTask, ResumeTask, CancelTask, CompleteTask, FailTask
 
 // Undo the last command: the message says what was undone
 let undone = board.undo_last()?;

@@ -113,6 +113,9 @@ pub struct AgentSpec {
     /// Autonomy level: "manual", "assisted", "delegated", "independent", "proactive".
     #[serde(default)]
     pub autonomy_level: Option<String>,
+    /// How the agent is asked to write its tool calls: "json" or "text".
+    #[serde(default)]
+    pub tool_format: ToolCallFormat,
     /// Whether the agent can accept image inputs (vision-capable model required).
     #[cfg(feature = "vision")]
     #[serde(default)]
@@ -121,6 +124,20 @@ pub struct AgentSpec {
     #[cfg(feature = "vision")]
     #[serde(default)]
     pub max_images_per_request: Option<usize>,
+}
+
+/// How a model writes its tool calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolCallFormat {
+    /// An array of `{"name": .., "arguments": {..}}`, several at once if it wants.
+    #[default]
+    Json,
+    /// One call each time, in the lines `Thought:`, `Action:` and `Action Input:`
+    /// (ReAct), and the answer as the action `final_answer`. For a model that
+    /// reasons better in words, or does not write JSON well.
+    Text,
 }
 
 /// Reference to a tool the agent may invoke.
@@ -244,6 +261,7 @@ fn every_field() -> AgentDefinition {
             max_tokens: Some(0),
             top_p: Some(0.0),
             autonomy_level: Some(String::new()),
+            tool_format: ToolCallFormat::Json,
             #[cfg(feature = "vision")]
             accepts_images: false,
             #[cfg(feature = "vision")]

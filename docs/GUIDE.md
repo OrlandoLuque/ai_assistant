@@ -1502,36 +1502,65 @@ assert_eq!(
 
 ---
 
-## 16. Agent Framework
+## 16. Agents That Reason in Text (ReAct)
 
-**What**: The pieces of a ReAct loop (Reason-Act-Observe), without the loop. `ReactAgent` writes the system prompt, parses a reply in the `Thought: / Action: / Action Input:` format, executes the tool the reply names and keeps the steps. It does not call a model and it does not iterate: your code sends the prompt, hands the reply back and decides when to stop. For an agent that runs its own loop, with a policy and approvals on every tool call, see section 53 (Autonomous Agents).
+**What**: `AutonomousAgent` asks the model for its tool calls as JSON. With `ToolCallFormat::Text` it asks for the lines of the ReAct pattern instead: `Thought:`, `Action:` and `Action Input:`. The loop, the policy and the approvals are the same: see section 53.
 
-**Why**: Complex tasks often require multiple steps - search, calculate, lookup - before producing a final answer.
+**Why**: Some models do not write JSON well. Measure yours: of the six tried here, from 2B to 13B, none gained a whole task of five with it and one lost almost all ([results](MODEL_BENCHMARKS.md)).
+
+**How it reads the answer**: the first `Action:` counts and nothing after it, because models go on and imagine the result. The input is a JSON object, or the bare value if the tool takes only one. `final_answer` ends the run with its input, and so does a line with `Final Answer:`.
 
 ```rust
-use ai_assistant::{ReactAgent, AgentConfig, create_builtin_agent_tools};
+use ai_assistant::autonomous_loop::{AgentEvent, AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::unified_tools::ToolRegistry;
+use std::sync::Arc;
 
-let mut agent = ReactAgent::new(
-    AgentConfig::default()
-        .with_max_steps(10)
-        .with_verbose(true),
-);
+// Here goes the call to your model. This one always does the same
+let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+    if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
+        "Thought: I have it\nAction: final_answer\nAction Input: It is 8".to_string()
+    } else {
+        "Thought: I need to calculate\nAction: calculate\nAction Input: 2 + 2 * 3".to_string()
+    }
+});
 
-// Add built-in tools (calculator and string_tool)
-for tool in create_builtin_agent_tools() {
-    agent.add_tool(tool);
-}
+let mut agent = AutonomousAgentBuilder::new("text", generator)
+    .tool_registry(ToolRegistry::with_builtins())
+    .tool_format(ToolCallFormat::Text)
+    .stop_on_tool_error(true) // by default the model sees the error and goes on
+    .event_hook(Arc::new(|event| {
+        if let AgentEvent::ToolCall(call) = event {
+            println!("running {}", call.name);
+        }
+    }))
+    .build();
 
-// Execute a step
-let observation = agent.execute_step(
-    "I need to calculate".to_string(),
-    "calculator".to_string(),
-    "2 + 2 * 3".to_string(),
-)?;
+assert_eq!(agent.run("2 + 2 * 3?")?.output, "It is 8");
+```
 
-if agent.should_stop() {
-    println!("Agent finished");
-}
+An agent made from a definition file says it with `tool_format = "text"` in `[agent]`.
+
+### Plans
+
+`TaskPlan` keeps the steps, which go before which, the tool each is meant for and what came out. It does not do them: your program, or the agents of a `MultiAgentSession` through its task board, do.
+
+```rust
+use ai_assistant::{TaskPlan, TaskPlanStep};
+
+let read = TaskPlanStep::new("Read the report").with_tool("read_file");
+let sum = TaskPlanStep::new("Summarise it").after(&read.id);
+let (read_id, sum_id) = (read.id.clone(), sum.id.clone());
+
+let mut plan = TaskPlan::new("Report");
+plan.add_step(read);
+plan.add_step(sum);
+assert_eq!(plan.actionable().len(), 1); // the second waits for the first
+
+plan.complete_step_with(&read_id, "12 pages");
+assert_eq!(plan.next_actionable().map(|s| s.id.as_str()), Some(sum_id.as_str()));
+
+plan.fail_step(&sum_id, "the model does not answer");
+println!("{}", plan.to_markdown());
 ```
 
 ---
@@ -3863,7 +3892,7 @@ assert_eq!(board.plan().steps.len(), 1);
 // Undo via interactive commands (English or Spanish)
 // > undo
 // > deshacer
-// Supports reversing: AddTask, StartTask, PauseTask, ResumeTask, CancelTask, CompleteTask
+// Supports reversing: AddTask, StartTask, PauseTask, ResumeTask, CancelTask, CompleteTask, FailTask
 
 // Undo the last command: the message says what was undone
 let undone = board.undo_last()?;

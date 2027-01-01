@@ -876,8 +876,8 @@ impl MultiAgentSession {
         self.run_on_row(agent_name, task_description, &row)
     }
 
-    /// Run an agent while its row says so: started, and then done, or
-    /// cancelled with a note that says why it failed.
+    /// Run an agent while its row says so: started, and then done with its
+    /// answer, or failed with why.
     fn run_on_row(
         &mut self,
         agent_name: &str,
@@ -913,14 +913,14 @@ impl MultiAgentSession {
             return Err("the task was cancelled".to_string());
         }
         match &result {
-            Ok(_) => tell(BoardCommand::CompleteTask { id }),
-            Err(error) => {
-                tell(BoardCommand::AddNote {
-                    task_id: id.clone(),
-                    note: format!("Failed: {error}"),
-                });
-                tell(BoardCommand::CancelTask { id });
-            }
+            Ok(answer) => tell(BoardCommand::CompleteTask {
+                id,
+                result: Some(answer.clone()),
+            }),
+            Err(error) => tell(BoardCommand::FailTask {
+                id,
+                error: error.clone(),
+            }),
         }
         result
     }

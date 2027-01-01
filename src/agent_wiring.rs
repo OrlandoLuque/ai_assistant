@@ -512,6 +512,8 @@ pub struct AgentCreateOptions {
     pub approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
     /// Called after each iteration of the agent.
     pub iteration_hook: Option<IterationHook>,
+    /// Called with what happens inside each iteration.
+    pub event_hook: Option<EventHook>,
 }
 
 with_setters!(AgentCreateOptions {
@@ -521,6 +523,7 @@ with_setters!(AgentCreateOptions {
     with_adversary_inspector -> adversary_inspector: bool,
     with_approval_handler -> approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
     with_iteration_hook -> iteration_hook: Option<IterationHook>,
+    with_event_hook -> event_hook: Option<EventHook>,
 });
 
 /// Create an AutonomousAgent from an AgentDefinition.
@@ -641,6 +644,7 @@ pub fn create_agent_from_definition_with_options(
         .system_prompt(system_prompt)
         .sampling(sampling_of(def))
         .max_iterations(max_iterations)
+        .tool_format(def.agent.tool_format)
         .policy(policy)
         .sandbox(sandbox)
         .tool_registry(filtered_tools)
@@ -655,6 +659,9 @@ pub fn create_agent_from_definition_with_options(
     }
     if let Some(hook) = options.iteration_hook {
         builder = builder.iteration_hook(hook);
+    }
+    if let Some(hook) = options.event_hook {
+        builder = builder.event_hook(hook);
     }
     if let Some(mailbox) = options.mailbox {
         builder = builder.mailbox(mailbox);
@@ -961,7 +968,7 @@ impl Default for SupervisorConfig {
     }
 }
 
-pub use crate::autonomous_loop::IterationHook;
+pub use crate::autonomous_loop::{AgentEvent, EventHook, IterationHook};
 
 /// What a running agent says of itself after an iteration.
 struct Progress {
@@ -1404,6 +1411,7 @@ impl AgentPool {
                     adversary_inspector: false,
                     approval_handler: None,
                     iteration_hook: Some(hook),
+                    event_hook: None,
                 };
                 match create_agent_from_definition_with_options(&def, gen, &tools, options) {
                     Ok(mut agent) => agent.run(&prompt),
@@ -2157,6 +2165,7 @@ mod tests {
                 max_tokens: Some(1000),
                 top_p: None,
                 autonomy_level: Some("balanced".to_string()),
+                tool_format: Default::default(),
                 #[cfg(feature = "vision")]
                 accepts_images: false,
                 #[cfg(feature = "vision")]
@@ -3543,6 +3552,7 @@ mod tests {
             adversary_inspector: false,
             approval_handler: None,
             iteration_hook: None,
+            event_hook: None,
         };
 
         let result = create_agent_from_definition_with_options(&def, gen, &registry, options);

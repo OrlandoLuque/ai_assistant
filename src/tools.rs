@@ -556,8 +556,7 @@ pub fn create_builtin_tools() -> Vec<(ToolDefinition, ToolHandler)> {
                 .with_category("utility"),
             Box::new(|call: &ToolCall| {
                 let expr = call.get_string("expression").unwrap_or_default();
-                // Simple evaluation (in production, use a proper math parser)
-                match simple_eval(expr) {
+                match crate::unified_tools::evaluate_math(expr) {
                     Ok(result) => ToolResult::success(&call.id, &call.name, &result.to_string()),
                     Err(e) => ToolResult::error(&call.id, &call.name, &e),
                 }
@@ -590,43 +589,6 @@ pub fn create_builtin_tools() -> Vec<(ToolDefinition, ToolHandler)> {
             }),
         ),
     ]
-}
-
-/// Simple expression evaluator (basic implementation)
-fn simple_eval(expr: &str) -> Result<f64, String> {
-    // Very basic: only handles simple arithmetic
-    // In production, use a library like `meval`
-    let expr = expr.replace(' ', "");
-
-    // Try to parse as number
-    if let Ok(n) = expr.parse::<f64>() {
-        return Ok(n);
-    }
-
-    // Simple operations
-    for op in ['+', '-', '*', '/'] {
-        if let Some(pos) = expr.rfind(op) {
-            if pos > 0 {
-                let left = simple_eval(&expr[..pos])?;
-                let right = simple_eval(&expr[pos + 1..])?;
-                return match op {
-                    '+' => Ok(left + right),
-                    '-' => Ok(left - right),
-                    '*' => Ok(left * right),
-                    '/' => {
-                        if right == 0.0 {
-                            Err("Division by zero".to_string())
-                        } else {
-                            Ok(left / right)
-                        }
-                    }
-                    _ => Err("Unknown operator".to_string()),
-                };
-            }
-        }
-    }
-
-    Err(format!("Cannot evaluate: {}", expr))
 }
 
 // ============================================================================
@@ -1151,14 +1113,6 @@ mod tests {
         let call = ToolCall::new("echo", HashMap::new());
         let result = registry.execute(&call);
         assert!(result.success);
-    }
-
-    #[test]
-    fn test_simple_eval() {
-        assert_eq!(simple_eval("2+3").unwrap(), 5.0);
-        assert_eq!(simple_eval("10-4").unwrap(), 6.0);
-        assert_eq!(simple_eval("3*4").unwrap(), 12.0);
-        assert_eq!(simple_eval("15/3").unwrap(), 5.0);
     }
 
     #[test]

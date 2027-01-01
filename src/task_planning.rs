@@ -82,8 +82,15 @@ pub struct PlanStep {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// The steps that go before this one.
     pub blocked_by: Vec<String>,
     pub assignee: Option<String>,
+    /// The tool it is meant to be done with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// What came out of it, for the steps that go after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
     pub metadata: HashMap<String, String>,
 }
 
@@ -106,6 +113,8 @@ impl PlanStep {
             completed_at: None,
             blocked_by: Vec::new(),
             assignee: None,
+            tool: None,
+            result: None,
             metadata: HashMap::new(),
         }
     }
@@ -136,6 +145,37 @@ impl PlanStep {
         self.children.push(child);
         self.updated_at = Utc::now();
         self
+    }
+
+    /// Say which tool it is meant to be done with.
+    #[must_use]
+    pub fn with_tool(mut self, tool: &str) -> Self {
+        self.tool = Some(tool.to_string());
+        self
+    }
+
+    /// Put it after another step, by its id.
+    #[must_use]
+    pub fn after(mut self, id: &str) -> Self {
+        self.put_after(id);
+        self
+    }
+
+    fn put_after(&mut self, id: &str) {
+        if !self.blocked_by.iter().any(|one| one == id) {
+            self.blocked_by.push(id.to_string());
+        }
+    }
+
+    /// Whether it can start: it has not, and what goes before it is done, was
+    /// skipped or is no longer in the plan.
+    fn is_ready(&self, plan_steps: &[PlanStep]) -> bool {
+        self.status == StepStatus::Pending
+            && self.blocked_by.iter().all(|id| {
+                find_in_steps(plan_steps, id).is_none_or(|step| {
+                    matches!(step.status, StepStatus::Completed | StepStatus::Skipped)
+                })
+            })
     }
 
     /// Returns true if this step has no children (is a leaf node).
@@ -272,9 +312,20 @@ impl PlanStep {
             StepStatus::InProgress => "[~]",
             StepStatus::Blocked => "[!]",
             StepStatus::Failed { .. } => "[x!]",
-            StepStatus::Pending | StepStatus::Skipped => "[ ]",
+            StepStatus::Skipped => "[-]",
+            StepStatus::Pending => "[ ]",
         };
         lines.push(format!("{}- {} {}", indent, marker, self.title));
+        let said = [
+            ("tool", self.tool.as_deref()),
+            ("failed", self.status.error()),
+            ("result", self.result.as_deref()),
+        ];
+        for (what, text) in said {
+            if let Some(text) = text {
+                lines.push(format!("{indent}  > {what}: {text}"));
+            }
+        }
 
         for note in &self.notes {
             lines.push(format!("{}  > {}", indent, note.content));
@@ -285,25 +336,14 @@ impl PlanStep {
         }
     }
 
-    /// Find the first pending leaf whose blocked_by list is empty or all
-    /// referenced steps are Done (resolved in the context of a full plan).
-    fn first_actionable_leaf<'a>(&'a self, plan_steps: &[PlanStep]) -> Option<&'a PlanStep> {
-        if self.is_leaf() && self.status == StepStatus::Pending {
-            let all_resolved = self.blocked_by.iter().all(|blocker_id| {
-                find_in_steps(plan_steps, blocker_id)
-                    .map(|s| s.status == StepStatus::Completed)
-                    .unwrap_or(true)
-            });
-            if all_resolved {
-                return Some(self);
-            }
+    /// The leaves that can start.
+    fn collect_ready<'a>(&'a self, plan_steps: &[PlanStep], out: &mut Vec<&'a PlanStep>) {
+        if self.is_leaf() && self.is_ready(plan_steps) {
+            out.push(self);
         }
         for child in &self.children {
-            if let Some(found) = child.first_actionable_leaf(plan_steps) {
-                return Some(found);
-            }
+            child.collect_ready(plan_steps, out);
         }
-        None
     }
 }
 
@@ -430,6 +470,43 @@ impl TaskPlan {
         }
     }
 
+    /// Mark a step as done, with what came out of it.
+    pub fn complete_step_with(&mut self, id: &str, result: &str) -> bool {
+        let done = self.complete_step(id);
+        if let Some(step) = self.find_step_mut(id) {
+            step.result = Some(result.to_string());
+        }
+        done
+    }
+
+    /// Mark a step as failed, and why. What goes after it cannot start.
+    pub fn fail_step(&mut self, id: &str, error: &str) -> bool {
+        if let Some(step) = self.find_step_mut(id) {
+            step.status = StepStatus::Failed {
+                error: error.to_string(),
+            };
+            step.updated_at = Utc::now();
+            self.updated_at = Utc::now();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Put a step after another. It stays pending, and
+    /// [`next_actionable`](Self::next_actionable) gives it when the other is done.
+    /// To hold one that is under way, [`block_step`](Self::block_step).
+    pub fn put_after(&mut self, id: &str, goes_before: &str) -> bool {
+        if let Some(step) = self.find_step_mut(id) {
+            step.put_after(goes_before);
+            step.updated_at = Utc::now();
+            self.updated_at = Utc::now();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Mark a step as InProgress.
     pub fn start_step(&mut self, id: &str) -> bool {
         if let Some(step) = self.find_step_mut(id) {
@@ -446,9 +523,7 @@ impl TaskPlan {
     pub fn block_step(&mut self, id: &str, blocked_by: &str) -> bool {
         if let Some(step) = self.find_step_mut(id) {
             step.status = StepStatus::Blocked;
-            if !step.blocked_by.contains(&blocked_by.to_string()) {
-                step.blocked_by.push(blocked_by.to_string());
-            }
+            step.put_after(blocked_by);
             step.updated_at = Utc::now();
             self.updated_at = Utc::now();
             true
@@ -474,6 +549,7 @@ impl TaskPlan {
         if let Some(step) = self.find_step_mut(id) {
             step.status = StepStatus::Pending;
             step.completed_at = None;
+            step.result = None;
             step.updated_at = Utc::now();
             self.updated_at = Utc::now();
             true
@@ -541,15 +617,19 @@ impl TaskPlan {
         result
     }
 
-    /// Find the first actionable step: a pending leaf whose blocked_by
-    /// dependencies are all Done (or empty).
-    pub fn next_actionable(&self) -> Option<&PlanStep> {
+    /// The steps that can start now: pending leaves with nothing left to do
+    /// before them.
+    pub fn actionable(&self) -> Vec<&PlanStep> {
+        let mut ready = Vec::new();
         for step in &self.steps {
-            if let Some(found) = step.first_actionable_leaf(&self.steps) {
-                return Some(found);
-            }
+            step.collect_ready(&self.steps, &mut ready);
         }
-        None
+        ready
+    }
+
+    /// The first of them.
+    pub fn next_actionable(&self) -> Option<&PlanStep> {
+        self.actionable().into_iter().next()
     }
 
     /// Returns true if all steps are Done or Skipped.
@@ -1397,5 +1477,59 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].2.total_steps, 2);
         assert_eq!(summaries[0].2.done, 1);
+    }
+
+    #[test]
+    fn a_step_waits_for_the_ones_before_it_and_gets_their_result() {
+        let read = PlanStep::new("Read").with_tool("read_file");
+        let sum = PlanStep::new("Sum");
+        let tell = PlanStep::new("Tell").after(&read.id).after(&sum.id);
+        let (a, b, c) = (read.id.clone(), sum.id.clone(), tell.id.clone());
+        let mut plan = TaskPlan::new("p");
+        for step in [tell, read, sum] {
+            plan.add_step(step);
+        }
+        let next = |plan: &TaskPlan| -> Vec<String> {
+            plan.actionable().iter().map(|s| s.title.clone()).collect()
+        };
+        assert_eq!(next(&plan), ["Read", "Sum"]);
+        assert!(plan.complete_step_with(&a, "3 lines"));
+        assert!(plan.skip_step(&b));
+        assert_eq!(next(&plan), ["Tell"]);
+        assert_eq!(
+            plan.find_step(&a).and_then(|s| s.result.as_deref()),
+            Some("3 lines")
+        );
+
+        assert!(plan.fail_step(&a, "no such file"));
+        assert!(next(&plan).is_empty(), "what it needed failed");
+        let text = plan.to_markdown();
+        for said in [
+            "[x!] Read",
+            "tool: read_file",
+            "failed: no such file",
+            "[-] Sum",
+        ] {
+            assert!(text.contains(said), "{said} in {text}");
+        }
+        assert!(plan.reset_step(&a) && plan.find_step(&a).is_some_and(|s| s.result.is_none()));
+        assert!(
+            plan.put_after(&a, &c),
+            "no order is checked: it is who plans who knows"
+        );
+        assert!(!plan.fail_step("none", "") && !plan.put_after("none", &a));
+        assert!(!plan.complete_step_with("none", ""));
+    }
+
+    #[test]
+    fn a_plan_saved_before_tools_and_results_is_read() {
+        let mut saved = serde_json::to_value(PlanStep::new("s")).unwrap();
+        let fields = saved.as_object_mut().unwrap();
+        assert!(
+            fields.remove("tool").is_none(),
+            "an empty one is not written"
+        );
+        let step: PlanStep = serde_json::from_value(saved).unwrap();
+        assert_eq!((step.tool, step.result), (None, None));
     }
 }

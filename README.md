@@ -4,7 +4,7 @@
 
 # ai_assistant
 
-A Rust library for LLM integration — local and cloud. 19 named providers and any OpenAI-compatible one, retrieval over your documents, agents and tools, guardrails, checks against sources, academic search, and an MCP server and client. Single crate, no Python or Node needed, 616K lines across 593 source files.
+A Rust library for LLM integration — local and cloud. 19 named providers and any OpenAI-compatible one, retrieval over your documents, agents and tools, guardrails, checks against sources, academic search, and an MCP server and client. Single crate, no Python or Node needed, 616K lines across 592 source files.
 
 ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
@@ -233,7 +233,7 @@ surface by surface, and names the test behind each one.
 - **10,023 tests** under the feature set CI runs. `--features full` on its own builds 8,081 of
   them and the eight-feature minimum 5,779, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
-- **593 source files**, 616K lines. This line used to claim the whole tree was complete, with
+- **592 source files**, 616K lines. This line used to claim the whole tree was complete, with
   nothing half-finished in it, and that was false — capability built and never connected is the
   recurring defect class here. The honest version is that it gets hunted in documented sweeps
   and then gated: `docs/CAPABILITIES.md` marks what is `hecho` / `parcial` / `no`, and
@@ -1713,35 +1713,29 @@ let sentiment = SchemaBuilder::sentiment_analysis();
 let entities = SchemaBuilder::entity_extraction();
 ```
 
-### Agent Framework
+### Agents
 
-Multi-step task execution:
+An agent that calls tools until it has the answer, under a policy:
 
 ```rust
-use ai_assistant::{create_builtin_agent_tools, AgentConfig, ReactAgent};
+use ai_assistant::autonomous_loop::{AutonomousAgentBuilder, ToolCallFormat};
+use ai_assistant::unified_tools::ToolRegistry;
+use std::sync::Arc;
 
-let mut agent = ReactAgent::new(
-    AgentConfig::default()
-        .with_max_steps(10)
-        .with_verbose(true),
-);
+// Here goes the call to your model. This one always does the same
+let generator = Arc::new(|conversation: &[ai_assistant::LoopMessage], _: &_| {
+    if conversation.iter().any(|m| m.content.contains("[Tool: calculate] 8")) {
+        "Action: final_answer\nAction Input: It is 8".to_string()
+    } else {
+        "Thought: I need to calculate\nAction: calculate\nAction Input: 2 + 2 * 3".to_string()
+    }
+});
 
-// Add tools
-for tool in create_builtin_agent_tools() {
-    agent.add_tool(tool);
-}
-
-// Execute step
-let observation = agent.execute_step(
-    "I need to calculate".to_string(),
-    "calculator".to_string(),
-    "2 + 2 * 3".to_string(),
-)?;
-
-// Check state
-if agent.should_stop() {
-    println!("Agent finished");
-}
+let mut agent = AutonomousAgentBuilder::new("helper", generator)
+    .tool_registry(ToolRegistry::with_builtins())
+    .tool_format(ToolCallFormat::Text) // or Json, the default
+    .build();
+assert_eq!(agent.run("2 + 2 * 3?")?.output, "It is 8");
 ```
 
 ### Embedding Cache

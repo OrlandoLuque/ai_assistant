@@ -225,6 +225,14 @@ pub(crate) fn bench_label() -> String {
     )
 }
 
+/// `AI_BENCH_TEXT_TOOLS=1`: the agent of `agentic_code` calls its tools in text.
+pub(crate) fn tool_format() -> ai_assistant::ToolCallFormat {
+    match std::env::var("AI_BENCH_TEXT_TOOLS").as_deref() {
+        Ok("1") => ai_assistant::ToolCallFormat::Text,
+        _ => ai_assistant::ToolCallFormat::Json,
+    }
+}
+
 /// Whether the harness's agents close a tool call left one closer short
 /// (`repair_unclosed_tool_calls`). Introduced by V513 to measure that choice.
 ///

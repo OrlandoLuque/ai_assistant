@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v690 (2027-01-01) - V806: habia dos agentes de mas y ninguno hablaba con un modelo (0.2.773)
+
+`ReactAgent` y `PlanningAgent` llevaban la cuenta de los pasos y el modelo lo tenia que poner quien los usara. `AutonomousAgent` y `TaskPlan` ya hacen ese trabajo de verdad.
+
+### Que cambia
+
+- Lo que tenian de util esta ahora en los que se quedan: el agente que razona en texto (`Thought` / `Action` / `Action Input`), con `ToolCallFormat::Text`; un aviso por cada paso, con `event_hook`; parar en el primer error de una herramienta, con `stop_on_tool_error`; y en `TaskPlan`, el resultado de cada tarea, las que fallan y `next_actionable`.
+- Medido con seis modelos en las cinco tareas de programar del arnes, tres veces cada uno: el texto empata o gana en cinco y en `codellama:13b` no sirve (0,33 contra 4,00 sobre 5, porque lo explica y no llama a nada). De fabrica sigue siendo JSON.
+- API: `ReactAgent` es `AutonomousAgent`; `AgentTool` es `ToolDef`; `PlanningAgent` es `TaskPlan`; `AgentCallback` y `LoggingCallback` son `EventHook`; `create_builtin_agent_tools` es `ToolRegistry::with_builtins`; `evaluate_expression` es `evaluate_math`; `CompleteTask { id }` es `{ id, result }`.
+- Se van sin sustituto, porque nadie los leia o los rellenaba: `AgentConfig::{max_retries, verbose}`, las variables de `AgentContext`, `AgentExecutor` y `AgentResult::total_tokens`.
+
+### Lo que NO es
+
+Cinco tareas y tres veces dicen si un formato funciona con un modelo. No dicen cual de dos que empatan es mejor.
+
+**Verificacion:** Siete mutaciones, las siete vistas. El lote V806-V808 se midio junto: bateria completa en local, con 9.977 pruebas del conjunto de CI, 383 de integracion y 704 del arnes.
+
 ## [Unreleased] - v689 (2027-01-01) - V805: habia dos modulos de la casa y el que se usaba era el corto (0.2.772)
 
 `mcp_home_tools` tenia su propia copia de los tipos, la comprobacion de la direccion y el cliente de Home Assistant. El servidor HTTP ofrecia siempre esas herramientas, contra `homeassistant.local` y sin token.

@@ -1,0 +1,66 @@
+# One agent and one plan: what the other ones did, these do.
+features = "full"
+filter = "string_state_tests"
+
+[[mutation]]
+id = "M1"
+file = "src/autonomous_loop.rs"
+invariant = "what the model imagines after its first action is not read"
+before = '''let more = rest[at + 1..].iter().take_while(ends).copied();'''
+after = '''let more = rest[at + 1..].iter().filter(|_| ends(&&"x")).copied();'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/autonomous_loop.rs"
+invariant = "a bare value goes to the only parameter"
+before = '''names.next().filter(|_| names.next().is_none())'''
+after = '''names.next().filter(|_| names.next().is_some())'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/autonomous_loop.rs"
+invariant = "a failed tool ends the run only if it was asked"
+before = '''Some(failure) if self.config.stop_on_tool_error => IterationOutcome::Error(failure),'''
+after = '''Some(failure) if false => IterationOutcome::Error(failure),'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/autonomous_loop.rs"
+invariant = "the results of the tools are told"
+before = '''        self.tell(AgentEvent::ToolResult {
+            call,
+            result: result.as_deref().map_err(String::as_str),
+        });'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/autonomous_loop.rs"
+invariant = "the final answer is what comes after final_answer"
+before = '''        return answer(first, &rest[at + 1..]);'''
+after = '''        return None;'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/task_planning.rs"
+invariant = "a step waits for the ones before it"
+before = '''self.status == StepStatus::Pending
+            && self.blocked_by'''
+after = '''self.status == StepStatus::Pending
+            || self.blocked_by'''
+occurrences = 1
+filter = "task_"
+
+[[mutation]]
+id = "M7"
+file = "src/task_board.rs"
+invariant = "a task that failed is not one that was done"
+before = '''self.plan.fail_step(&id, &error);'''
+after = '''self.plan.complete_step(&id);'''
+occurrences = 1
+filter = "task_"

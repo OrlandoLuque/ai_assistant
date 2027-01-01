@@ -174,6 +174,12 @@ pub enum BoardCommand {
     },
     CompleteTask {
         id: String,
+        /// What came out of it, if there is something to keep.
+        result: Option<String>,
+    },
+    FailTask {
+        id: String,
+        error: String,
     },
     PauseTask {
         id: String,
@@ -341,17 +347,23 @@ impl TaskBoard {
                 }
             }
 
-            BoardCommand::CompleteTask { id } => {
-                self.plan.complete_step(&id);
-                let new_status = self
-                    .plan
-                    .find_step(&id)
-                    .map(|s| s.status.clone())
-                    .unwrap_or(StepStatus::Completed);
+            BoardCommand::CompleteTask { id, result } => {
+                let old = self.status_of(&id)?;
+                match result {
+                    Some(result) => self.plan.complete_step_with(&id, &result),
+                    None => self.plan.complete_step(&id),
+                };
                 if let Some(state) = self.execution_state.get_mut(&id) {
                     state.progress = 1.0;
                 }
-                self.notify_changed(&id, StepStatus::InProgress, new_status);
+                self.notify_changed(&id, old, StepStatus::Completed);
+                Ok(())
+            }
+
+            BoardCommand::FailTask { id, error } => {
+                let old = self.status_of(&id)?;
+                self.plan.fail_step(&id, &error);
+                self.notify_changed(&id, old, StepStatus::Failed { error });
                 Ok(())
             }
 
@@ -378,8 +390,9 @@ impl TaskBoard {
             }
 
             BoardCommand::CancelTask { id } => {
+                let old = self.status_of(&id)?;
                 self.plan.skip_step(&id);
-                self.notify_changed(&id, StepStatus::Pending, StepStatus::Skipped);
+                self.notify_changed(&id, old, StepStatus::Skipped);
                 Ok(())
             }
 
@@ -414,14 +427,18 @@ impl TaskBoard {
                 task_id,
                 depends_on,
             } => {
-                self.plan.block_step(&task_id, &depends_on);
+                self.status_of(&depends_on)?;
+                self.status_of(&task_id)?;
+                self.plan.put_after(&task_id, &depends_on);
                 Ok(())
             }
 
             BoardCommand::AddNote { task_id, note } => {
                 let sn = crate::task_planning::StepNote::new(&note);
-                self.plan.add_note(&task_id, sn);
-                Ok(())
+                match self.plan.add_note(&task_id, sn) {
+                    true => Ok(()),
+                    false => Err(format!("Task not found: {task_id}")),
+                }
             }
 
             BoardCommand::UpdateProgress {
@@ -492,21 +509,13 @@ impl TaskBoard {
 
     /// Get all tasks that can be started now (pending, no unresolved deps).
     pub fn next_actionable(&self) -> Vec<&PlanStep> {
-        self.plan
-            .steps
-            .iter()
-            .filter(|s| {
-                s.status == StepStatus::Pending
-                    && s.blocked_by.iter().all(|dep_id| {
-                        self.plan
-                            .find_step(dep_id)
-                            .map(|d| {
-                                d.status == StepStatus::Completed || d.status == StepStatus::Skipped
-                            })
-                            .unwrap_or(true)
-                    })
-            })
-            .collect()
+        self.plan.actionable()
+    }
+
+    fn status_of(&self, id: &str) -> Result<StepStatus, String> {
+        let step = self.plan.find_step(id);
+        step.map(|s| s.status.clone())
+            .ok_or_else(|| format!("Task not found: {id}"))
     }
 
     /// Get tasks assigned to a specific agent.
@@ -634,10 +643,12 @@ impl TaskBoard {
                 }
             }
 
-            BoardCommand::CompleteTask { id } => {
+            BoardCommand::CompleteTask { id, .. } | BoardCommand::FailTask { id, .. } => {
                 if let Some(step) = self.plan.find_step_mut(&id) {
                     let old = step.status.clone();
                     step.status = StepStatus::InProgress;
+                    step.completed_at = None;
+                    step.result = None;
                     self.notify_changed(&id, old, StepStatus::InProgress);
                     Ok(format!("Undone: task '{}' reverted to InProgress", id))
                 } else {
@@ -906,7 +917,10 @@ mod tests {
         );
 
         board
-            .execute_command(BoardCommand::CompleteTask { id: id.clone() })
+            .execute_command(BoardCommand::CompleteTask {
+                id: id.clone(),
+                result: None,
+            })
             .unwrap();
         assert_eq!(
             board.plan().find_step(&id).unwrap().status,
@@ -1031,7 +1045,7 @@ mod tests {
             .execute_command(BoardCommand::StartTask { id: id.clone() })
             .unwrap();
         board
-            .execute_command(BoardCommand::CompleteTask { id })
+            .execute_command(BoardCommand::CompleteTask { id, result: None })
             .unwrap();
 
         assert_eq!(listener.event_count(), 3); // added + changed + changed
@@ -1220,7 +1234,10 @@ mod tests {
             .execute_command(BoardCommand::StartTask { id: id.clone() })
             .unwrap();
         board
-            .execute_command(BoardCommand::CompleteTask { id: id.clone() })
+            .execute_command(BoardCommand::CompleteTask {
+                id: id.clone(),
+                result: None,
+            })
             .unwrap();
 
         let result = board.undo_last();
@@ -1239,5 +1256,65 @@ mod tests {
         assert!(json["summary"]["total_tasks"].as_u64().is_some());
         assert!(json["steps"].as_array().is_some());
         assert!(json["agent_assignments"].as_object().is_some());
+    }
+
+    #[test]
+    fn a_dependency_waits_for_the_other_and_then_can_start() {
+        let mut board = sample_board();
+        let ids: Vec<String> = board.plan().steps.iter().map(|s| s.id.clone()).collect();
+        let (first, second) = (ids[0].clone(), ids[1].clone());
+        board
+            .execute_command(BoardCommand::AddDependency {
+                task_id: second.clone(),
+                depends_on: first.clone(),
+            })
+            .unwrap();
+        let can_start = |board: &TaskBoard| board.next_actionable().iter().any(|s| s.id == second);
+        assert!(!can_start(&board));
+        let result = Some("done".to_string());
+        board
+            .execute_command(BoardCommand::CompleteTask {
+                id: first.clone(),
+                result,
+            })
+            .unwrap();
+        assert!(can_start(&board));
+        assert_eq!(
+            board.plan().find_step(&first).unwrap().result.as_deref(),
+            Some("done")
+        );
+        board.undo_last().unwrap();
+        assert!(!can_start(&board));
+
+        let error = "no".to_string();
+        board
+            .execute_command(BoardCommand::FailTask {
+                id: first.clone(),
+                error,
+            })
+            .unwrap();
+        assert_eq!(
+            board.plan().find_step(&first).unwrap().status.error(),
+            Some("no")
+        );
+        assert!(!can_start(&board));
+        for command in [
+            BoardCommand::CompleteTask {
+                id: "x".to_string(),
+                result: None,
+            },
+            BoardCommand::CancelTask {
+                id: "x".to_string(),
+            },
+            BoardCommand::AddDependency {
+                task_id: first,
+                depends_on: "x".to_string(),
+            },
+        ] {
+            assert!(
+                board.execute_command(command).is_err(),
+                "there is no such task"
+            );
+        }
     }
 }

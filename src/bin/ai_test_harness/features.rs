@@ -775,42 +775,20 @@ pub(crate) fn tests_agent() -> CategoryResult {
     println!("\n{}", bold(&cyan("▶ Agent Framework")));
     let mut results = Vec::new();
 
-    results.push(run_test("AgentConfig defaults", || {
-        let config = ai_assistant::AgentConfig::default();
-        assert_test!(config.max_steps > 0);
-        Ok(())
-    }));
-
-    results.push(run_test("AgentContext variables", || {
-        let mut ctx = ai_assistant::AgentContext::new();
-        ctx.set("key", "value");
-        assert_eq_test!(ctx.get("key"), Some(&"value".to_string()));
-        ctx.add_observation("I found something");
-        assert_eq_test!(ctx.observations.len(), 1);
-        Ok(())
-    }));
-
-    results.push(run_test("PlanningAgent steps", || {
-        let config = ai_assistant::AgentConfig::default();
-        let mut agent = ai_assistant::PlanningAgent::new(config);
-        agent.add_step("Research the topic");
-        agent.add_step("Write the code");
-        agent.add_step("Test the code");
-        assert_eq_test!(agent.plan().len(), 3);
-        assert_test!(!agent.is_complete());
-
-        agent.complete_step(0, "Done researching".to_string());
-        assert_test!(!agent.is_complete());
-        Ok(())
-    }));
-
-    results.push(run_test("PlanningAgent next_step", || {
-        let config = ai_assistant::AgentConfig::default();
-        let mut agent = ai_assistant::PlanningAgent::new(config);
-        agent.add_step("Step 1");
-        agent.add_step("Step 2");
-        let next = agent.next_step();
-        assert_test!(next.is_some(), "should have next step");
+    results.push(run_test("a plan gives the steps that can start", || {
+        use ai_assistant::{TaskPlan, TaskPlanStep};
+        let research = TaskPlanStep::new("Research the topic");
+        let write = TaskPlanStep::new("Write the code").after(&research.id);
+        let (first, second) = (research.id.clone(), write.id.clone());
+        let mut plan = TaskPlan::new("work");
+        plan.add_step(research);
+        plan.add_step(write);
+        let next = |plan: &TaskPlan| plan.next_actionable().map(|step| step.id.clone());
+        assert_eq_test!(next(&plan), Some(first.clone()));
+        assert_test!(plan.complete_step_with(&first, "three sources"));
+        assert_eq_test!(next(&plan), Some(second.clone()));
+        assert_test!(plan.fail_step(&second, "it does not compile"));
+        assert_test!(!plan.is_complete() && next(&plan).is_none());
         Ok(())
     }));
 

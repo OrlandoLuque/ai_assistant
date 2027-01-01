@@ -51,6 +51,35 @@ Rules:
 - Use RELATIVE paths only (no absolute paths, no ".." segments).
 - When the task is fully complete and verified, reply with a short plain-text confirmation and NO JSON array."#;
 
+/// The prompt above, or the same with the calls in text.
+fn agent_system_prompt() -> String {
+    if crate::bench_util::tool_format() == ai_assistant::ToolCallFormat::Json {
+        return AGENT_SYSTEM_PROMPT.to_string();
+    }
+    let (start, rest) = AGENT_SYSTEM_PROMPT
+        .split_once("To call tools,")
+        .unwrap_or((AGENT_SYSTEM_PROMPT, ""));
+    let tools = rest
+        .split_once("Available tools:")
+        .map_or("", |(_, tools)| tools);
+    let text = format!(
+        "{start}To call a tool, write these three lines and stop there; the result will be given to you. Example:
+Thought: I write the file first.
+Action: write_file
+Action Input: {{\"path\":\"solution.py\",\"content\":\"def add(a, b):\\n    return a + b\\n\"}}
+
+Available tools:{tools}"
+    );
+    text.replace(
+        "- When you act, output ONLY the JSON array \u{2014} nothing before or after it, no code fences.",
+        "- One action each time.",
+    )
+    .replace(
+        "reply with a short plain-text confirmation and NO JSON array.",
+        "the action is final_answer and its input a short confirmation.",
+    )
+}
+
 struct AgenticTask {
     name: &'static str,
     /// Files pre-created in the workspace before the agent runs (path, content).
@@ -451,6 +480,8 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
         // IDENTICAL prompt — when two runs diverge, this says whether the prompt
         // had already drifted (harness state leaking in) or the same prompt came
         // back different (the seed is not reaching the backend).
+        // AGENTIC_TRACE=full prints the reply too: whether a low score is the
+        // model's or of what reads it can only be seen there.
         let trace = std::env::var("AGENTIC_TRACE").is_ok();
         let prompt_fp = if trace { fingerprint(&prompt) } else { 0 };
         let reply = a.generate_sync(prompt, "");
@@ -465,6 +496,9 @@ pub(crate) fn make_generator(assistant: Arc<Mutex<ai_assistant::AiAssistant>>) -
                 prompt_fp,
                 fingerprint(&reply)
             );
+            if std::env::var("AGENTIC_TRACE").as_deref() == Ok("full") {
+                println!("{reply}\n    [trace] end of reply");
+            }
         }
         // A dead backend must never be scored as a bad model. `generate_sync`
         // reports transport failures as an Err, which previously became just another
@@ -674,7 +708,8 @@ fn run_one_task(py: &'static str, task: &AgenticTask) -> Result<(), String> {
         // measured with.
         .describe_tools(false)
         .max_iterations(MAX_ITERS)
-        .system_prompt(AGENT_SYSTEM_PROMPT)
+        .tool_format(crate::bench_util::tool_format())
+        .system_prompt(agent_system_prompt())
         .policy(policy)
         .tool_registry(registry)
         .mode(OperationMode::Autonomous)

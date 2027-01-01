@@ -35,7 +35,8 @@
 13. Decision Trees #4
 14. Tool Use / Tool Registry #1
 15. Function Calling (OpenAI-compatible) #1
-16. Agent Framework #1
+16. Agents That Reason in Text (ReAct) #1
+16. Agents That Reason in Text (ReAct) #2
 18. Persistence & Export #1
 19. Vision & Multimodal #1
 20. Structured Output #1

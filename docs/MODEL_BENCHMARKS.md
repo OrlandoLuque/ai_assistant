@@ -83,6 +83,23 @@ A third one since V514: `AI_BENCH_REPAIR_UNCLOSED=0` stops the agent from closin
 the model left one `}` or `"` short (on by default, like the library); the label says
 `repair_unclosed=on` or `off`, and a `REPAIRED` line counts the calls it closed. Turn it off to
 measure the model's own reliability; entries before 2026-12-09 were all measured with it off.
+And a fourth since V806: `AI_BENCH_TEXT_TOOLS=1` makes the agent of `agentic_code` ask for its
+calls in text (`Thought:` / `Action:` / `Action Input:`) and not in JSON. Measured on 2027-01-01,
+Ollama, temperature 0.5, three runs per task, out of five:
+
+| | JSON | text |
+|---|---|---|
+| `llama3.2:3b` | 2.00 | 2.00 |
+| `gemma2:2b` | 2.00 | 1.67 |
+| `mistral:7b-instruct` | 4.00 | 3.33 |
+| `qwen2.5-coder:7b-instruct` | 5.00 | 4.67 |
+| `llama3.1:8b` | 4.00 | 4.33 |
+| `codellama:13b` | 4.00 | 0.33 |
+
+With five tasks, a third of a task is one run, so the first five rows are a tie. The last one is
+not: read with `AGENTIC_TRACE=full`, in text `codellama:13b` explains the task, says it has done
+it and calls nothing. JSON stays as the default.
+
 Y **un techo que no es un knob**, porque hasta V488 no se podía tocar: la biblioteca corta una
 petición de generación no-*streaming* a los **120 s** (180 s si lleva imágenes). Una ejecución
 cortada ahí **sale del denominador**, así que una categoría cuyo agente entra en bucle pierde

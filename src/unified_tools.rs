@@ -1379,7 +1379,8 @@ impl Default for UnifiedProviderRegistry {
 
 /// Create the standard set of built-in tools.
 ///
-/// Includes: `get_current_time`, `calculate`, `string_length`, `validate_json`.
+/// Includes: `get_current_time`, `calculate`, `string_length`, `change_text`,
+/// `validate_json`.
 pub fn builtin_tools() -> Vec<(ToolDef, ToolHandler)> {
     vec![
         // get_current_time
@@ -1389,34 +1390,11 @@ pub fn builtin_tools() -> Vec<(ToolDef, ToolHandler)> {
                 .category("system")
                 .build(),
             Arc::new(|call: &ToolCall| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let format = call.get_string("format").unwrap_or("iso8601");
-                let content = match format {
-                    "unix" => now.as_secs().to_string(),
-                    "human" => {
-                        let secs = now.as_secs();
-                        let days = secs / 86400;
-                        let hours = (secs % 86400) / 3600;
-                        let mins = (secs % 3600) / 60;
-                        let s = secs % 60;
-                        format!(
-                            "Day {} since epoch, {:02}:{:02}:{:02} UTC",
-                            days, hours, mins, s
-                        )
-                    }
-                    _ => {
-                        // iso8601-ish
-                        let secs = now.as_secs();
-                        let days = secs / 86400;
-                        let time_secs = secs % 86400;
-                        let hours = time_secs / 3600;
-                        let mins = (time_secs % 3600) / 60;
-                        let s = time_secs % 60;
-                        // Simple epoch-based date (not calendar-accurate, but functional)
-                        format!("epoch+{}d {:02}:{:02}:{:02}Z", days, hours, mins, s)
-                    }
+                let now = chrono::Utc::now();
+                let content = match call.get_string("format").unwrap_or("iso8601") {
+                    "unix" => now.timestamp().to_string(),
+                    "human" => now.format("%A, %-d %B %Y, %H:%M:%S UTC").to_string(),
+                    _ => now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 };
                 Ok(ToolOutput::text(content))
             }),
@@ -1456,6 +1434,37 @@ pub fn builtin_tools() -> Vec<(ToolDef, ToolHandler)> {
                     format!("{} bytes, {} characters", len, chars),
                     serde_json::json!({ "bytes": len, "characters": chars }),
                 ))
+            }),
+        ),
+        // change_text
+        (
+            ToolBuilder::new("change_text", "Change a whole text")
+                .required_string("text", "The text")
+                .required_enum(
+                    "how",
+                    "What to do",
+                    ["upper", "lower", "reverse", "trim"]
+                        .map(String::from)
+                        .to_vec(),
+                )
+                .category("text")
+                .build(),
+            Arc::new(|call: &ToolCall| {
+                let text = call
+                    .get_string("text")
+                    .ok_or_else(|| ToolError::MissingParameter("text".to_string()))?;
+                let changed = match call.get_string("how") {
+                    Some("upper") => text.to_uppercase(),
+                    Some("lower") => text.to_lowercase(),
+                    Some("reverse") => text.chars().rev().collect(),
+                    Some("trim") => text.trim().to_string(),
+                    other => {
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "how = {other:?}: upper, lower, reverse or trim"
+                        )))
+                    }
+                };
+                Ok(ToolOutput::text(changed))
             }),
         ),
         // validate_json
@@ -1545,9 +1554,9 @@ fn tokenize_math(expr: &str) -> Result<Vec<MathToken>, String> {
                         i += 1;
                     }
                     if i == start {
-                        // It's just a minus operator with no immediate number
-                        tokens.push(MathToken::Number(0.0));
-                        tokens.push(MathToken::Minus);
+                        // What follows is not a number: `-(1 + 2)`
+                        tokens.push(MathToken::Number(-1.0));
+                        tokens.push(MathToken::Star);
                     } else {
                         let num_str: String = chars[start..i].iter().collect();
                         let num: f64 = num_str
@@ -2274,7 +2283,7 @@ mod tests {
 
         let call = ToolCall::new("get_current_time", HashMap::new());
         let result = reg.execute(&call).unwrap();
-        assert!(result.content.contains("epoch+"));
+        assert!(chrono::DateTime::parse_from_rfc3339(&result.content).is_ok());
     }
 
     // --- ProviderRegistry ---

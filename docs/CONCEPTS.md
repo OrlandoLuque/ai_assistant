@@ -1689,7 +1689,7 @@ The task board implements a command history pattern for undo support. Every `Boa
 | PauseTask | Revert to InProgress |
 | ResumeTask | Revert to Blocked |
 | CancelTask | Revert to Pending |
-| CompleteTask | Revert to InProgress |
+| CompleteTask, FailTask | Revert to InProgress |
 
 Some commands (RemoveTask, PauseAll) are inherently irreversible and return an error if undo is attempted.
 

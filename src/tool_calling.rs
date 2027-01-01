@@ -513,8 +513,7 @@ impl CommonTools {
                     .and_then(|v| v.as_str())
                     .ok_or("Missing expression")?;
 
-                // Simple expression evaluator
-                evaluate_expression(expr)
+                crate::unified_tools::evaluate_math(expr).map(|value| value.to_string())
             })
     }
 
@@ -569,67 +568,6 @@ impl CommonTools {
                 ))
             })
     }
-}
-
-/// Simple expression evaluator
-fn evaluate_expression(expr: &str) -> Result<String, String> {
-    // Remove whitespace
-    let expr = expr.replace(' ', "");
-
-    // Simple parser for basic operations
-    if let Some(pos) = expr.rfind('+') {
-        let (left, right) = expr.split_at(pos);
-        let left_val: f64 = evaluate_expression(left)?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        let right_val: f64 = evaluate_expression(&right[1..])?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        return Ok((left_val + right_val).to_string());
-    }
-
-    if let Some(pos) = expr.rfind('-') {
-        if pos > 0 {
-            let (left, right) = expr.split_at(pos);
-            let left_val: f64 = evaluate_expression(left)?
-                .parse()
-                .map_err(|_| "Invalid number")?;
-            let right_val: f64 = evaluate_expression(&right[1..])?
-                .parse()
-                .map_err(|_| "Invalid number")?;
-            return Ok((left_val - right_val).to_string());
-        }
-    }
-
-    if let Some(pos) = expr.rfind('*') {
-        let (left, right) = expr.split_at(pos);
-        let left_val: f64 = evaluate_expression(left)?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        let right_val: f64 = evaluate_expression(&right[1..])?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        return Ok((left_val * right_val).to_string());
-    }
-
-    if let Some(pos) = expr.rfind('/') {
-        let (left, right) = expr.split_at(pos);
-        let left_val: f64 = evaluate_expression(left)?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        let right_val: f64 = evaluate_expression(&right[1..])?
-            .parse()
-            .map_err(|_| "Invalid number")?;
-        if right_val == 0.0 {
-            return Err("Division by zero".to_string());
-        }
-        return Ok((left_val / right_val).to_string());
-    }
-
-    // Try parsing as number
-    expr.parse::<f64>()
-        .map(|n| n.to_string())
-        .map_err(|_| format!("Invalid expression: {}", expr))
 }
 
 #[cfg(test)]
@@ -915,12 +853,6 @@ mod tests {
     fn test_common_tools_datetime() {
         let dt = CommonTools::datetime();
         assert_eq!(dt.name, "datetime");
-    }
-
-    #[test]
-    fn test_evaluate_expression() {
-        assert_eq!(evaluate_expression("2+3").unwrap(), "5");
-        assert_eq!(evaluate_expression("10/2").unwrap(), "5");
     }
 
     #[test]

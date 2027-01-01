@@ -861,8 +861,6 @@ pub use crawl_policy::{
 // =============================================================================
 
 #[cfg(feature = "multi-agent")]
-pub mod agent;
-#[cfg(feature = "multi-agent")]
 pub mod agent_memory;
 #[cfg(feature = "multi-agent")]
 pub mod multi_agent;
@@ -890,13 +888,6 @@ pub use task_decomposition::{
 pub use agent_memory::{
     MemoryEntry as AgentMemoryEntry, MemoryError, MemoryStats as AgentMemoryStats,
     MemoryType as AgentMemoryType, SharedMemory, ThreadSafeMemory,
-};
-
-#[cfg(feature = "multi-agent")]
-pub use agent::{
-    create_builtin_agent_tools, AgentCallback, AgentConfig, AgentContext, AgentExecutor,
-    AgentResult, AgentState, AgentStep, AgentTool, LoggingCallback, PlanStep, PlanningAgent,
-    ReactAgent,
 };
 
 // =============================================================================
@@ -1155,10 +1146,10 @@ pub use user_interaction::{
 
 #[cfg(feature = "autonomous")]
 pub use autonomous_loop::{
-    AgentControl, AgentGenerator, AgentResult as AutonomousAgentResult,
+    AgentControl, AgentEvent, AgentGenerator, AgentResult as AutonomousAgentResult,
     AgentState as AutonomousAgentState, AutonomousAgent, AutonomousAgentBuilder,
-    AutonomousAgentConfig, ChainedKnowledgeProvider, InterAgentMessage, IterationOutcome,
-    KnowledgeProvider, SamplingParams,
+    AutonomousAgentConfig, ChainedKnowledgeProvider, EventHook, InterAgentMessage,
+    IterationOutcome, KnowledgeProvider, SamplingParams,
 };
 
 // Aliased: the crate root already exports an unrelated `Suggestion` from the
@@ -2901,8 +2892,8 @@ pub use distillation::{
 pub mod agent_definition;
 
 pub use agent_definition::{
-    AgentDefinition, AgentDefinitionLoader, AgentSpec, GuardrailSpec, MemorySpec, ToolRef,
-    UnknownFields, ValidationWarning, WarningSeverity,
+    AgentDefinition, AgentDefinitionLoader, AgentSpec, GuardrailSpec, MemorySpec, ToolCallFormat,
+    ToolRef, UnknownFields, ValidationWarning, WarningSeverity,
 };
 
 #[cfg(feature = "autonomous")]
