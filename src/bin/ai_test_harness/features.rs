@@ -452,11 +452,7 @@ pub(crate) fn tests_fallback() -> CategoryResult {
     results.push(run_test("with no engine up it is an error", || {
         use ai_assistant::{Engine, EngineError, EnginePool, Want};
         let pool = EnginePool::new(vec![Engine::new("only")]);
-        for _ in 0..3 {
-            pool.acquire(&Want::any())
-                .map_err(|e| e.to_string())?
-                .failed();
-        }
+        pool.set_up(0, false);
         let none = pool.acquire(&Want::any());
         assert_test!(matches!(none, Err(EngineError::Down(_))), "it is down");
         Ok(())

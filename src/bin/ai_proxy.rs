@@ -39,10 +39,11 @@ mod filters;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ai_assistant::{Engine, EngineError, EngineOrder, EnginePool, EnginePoolConfig, Lease, Want};
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -87,7 +88,8 @@ struct CliArgs {
 #[derive(Clone)]
 struct ProxyState {
     backends: Arc<Vec<Backend>>,
-    next_index: Arc<AtomicUsize>,
+    /// Who is free among them, who is up and who waits. Same order.
+    pool: EnginePool,
     session_affinity: Arc<DashMap<String, usize>>,
     api_key: Option<String>,
     /// V149 F1: rules for computing the `x-mesh-served-by` header
@@ -119,6 +121,27 @@ struct ProxyState {
     /// SSE/NDJSON. Anti slow-loris bound; defaults to
     /// [`DEFAULT_STREAM_CHUNK_TIMEOUT`].
     stream_chunk_timeout: Duration,
+}
+
+impl ProxyState {
+    /// With these backends, and the rest as when nobody says anything.
+    fn over(backends: Vec<Backend>, policy: RoutingPolicy, waiting: EnginePoolConfig) -> Self {
+        Self {
+            pool: pool_of(&backends, policy, waiting),
+            backends: Arc::new(backends),
+            session_affinity: Arc::new(DashMap::new()),
+            api_key: None,
+            served_by_config: Arc::new(ServedByConfig::default()),
+            self_addr: Arc::new("127.0.0.1:0".to_string()),
+            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
+            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
+            policy,
+            metrics: Arc::new(ProxyMetrics::default()),
+            model_polling_enabled: false,
+            aggregated_models: Arc::new(AggregatedModelsCache::default()),
+            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
+        }
+    }
 }
 
 /// Configuration for the `x-mesh-served-by` response header (V149 F1).
@@ -584,10 +607,24 @@ fn inject_streaming_disabled(resp: &mut Response, reason: &'static str) {
     }
 }
 
+/// How many requests a backend gets at once if the file does not say.
+const DEFAULT_MAX_AT_ONCE: usize = 32;
+
+/// The pool of some backends. Which models they have is not in it: they say so
+/// themselves, and here one that says nothing has none.
+fn pool_of(backends: &[Backend], policy: RoutingPolicy, waiting: EnginePoolConfig) -> EnginePool {
+    let engines = backends.iter().map(|backend| {
+        Engine::new(backend.addr.clone())
+            .with_max_at_once(backend.max_at_once)
+            .with_weight(backend.weight)
+    });
+    EnginePool::with_config(engines.collect(), waiting.with_order(policy.order()))
+}
+
 struct Backend {
     addr: String,
     weight: u32,
-    healthy: AtomicBool,
+    max_at_once: usize,
     /// V149 F4: models declared by config (`[[backends]].models`).
     /// Static — never mutated after construction.
     static_models: Vec<String>,
@@ -608,7 +645,7 @@ impl Backend {
         Self {
             addr,
             weight: 1,
-            healthy: AtomicBool::new(true),
+            max_at_once: DEFAULT_MAX_AT_ONCE,
             static_models: Vec::new(),
             advertised_models: parking_lot::RwLock::new(Vec::new()),
             model_poll_failures: AtomicU32::new(0),
@@ -622,7 +659,7 @@ impl Backend {
         Self {
             addr,
             weight: 1,
-            healthy: AtomicBool::new(true),
+            max_at_once: DEFAULT_MAX_AT_ONCE,
             static_models,
             advertised_models: parking_lot::RwLock::new(Vec::new()),
             model_poll_failures: AtomicU32::new(0),
@@ -633,6 +670,12 @@ impl Backend {
     /// Its share of the requests: see [`BackendSection::weight`].
     fn weighing(mut self, weight: u32) -> Self {
         self.weight = weight.max(1);
+        self
+    }
+
+    /// How many requests it gets at once: see [`BackendSection::max_at_once`].
+    fn holding(mut self, max_at_once: usize) -> Self {
+        self.max_at_once = max_at_once;
         self
     }
 
@@ -663,15 +706,18 @@ impl Backend {
 /// V149 F4: routing policy. Default preserves V78 behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum RoutingPolicy {
-    /// Round-robin across all healthy backends. Model-agnostic.
+    /// The one with the smallest part of its places taken, and in turns when they
+    /// are equal. Model-agnostic.
     #[default]
+    Freest,
+    /// Round-robin across all healthy backends. Model-agnostic.
     RoundRobin,
     /// Walk backends in config order; first healthy wins.
     /// Model-agnostic.
     LocalFirst,
     /// Restrict candidates to backends that advertise the requested
-    /// model, then round-robin across them. If no model field is
-    /// present in the request, falls back to round-robin across all
+    /// model, then the freest of them. If no model field is
+    /// present in the request, it is the freest of all
     /// healthy backends so non-chat endpoints still work.
     ModelAware,
     /// V155 (follow-up V149 #4): composite of model_aware + local_first.
@@ -687,13 +733,23 @@ enum RoutingPolicy {
 impl RoutingPolicy {
     fn parse(s: &str) -> Result<Self, String> {
         match s {
+            "freest" => Ok(Self::Freest),
             "round_robin" => Ok(Self::RoundRobin),
             "local_first" => Ok(Self::LocalFirst),
             "model_aware" => Ok(Self::ModelAware),
             "model_aware_local_first" => Ok(Self::ModelAwareLocalFirst),
             other => Err(format!(
-                "Invalid routing policy '{other}'. Expected one of: round_robin, local_first, model_aware, model_aware_local_first"
+                "Invalid routing policy '{other}'. Expected one of: freest, round_robin, local_first, model_aware, model_aware_local_first"
             )),
+        }
+    }
+
+    /// Which one goes among those that can.
+    fn order(self) -> EngineOrder {
+        match self {
+            Self::Freest | Self::ModelAware => EngineOrder::Freest,
+            Self::RoundRobin => EngineOrder::Turns,
+            Self::LocalFirst | Self::ModelAwareLocalFirst => EngineOrder::First,
         }
     }
 
@@ -710,6 +766,7 @@ impl RoutingPolicy {
 /// a histogram library at this stage.
 #[derive(Default)]
 struct ProxyMetrics {
+    requests_freest: AtomicU64,
     requests_round_robin: AtomicU64,
     requests_local_first: AtomicU64,
     requests_model_aware: AtomicU64,
@@ -745,6 +802,7 @@ struct ProxyMetrics {
 impl ProxyMetrics {
     fn record_routing(&self, policy: RoutingPolicy) {
         let c = match policy {
+            RoutingPolicy::Freest => &self.requests_freest,
             RoutingPolicy::RoundRobin => &self.requests_round_robin,
             RoutingPolicy::LocalFirst => &self.requests_local_first,
             RoutingPolicy::ModelAware => &self.requests_model_aware,
@@ -844,73 +902,79 @@ fn push_model_name(out: &mut Vec<String>, name: &str) {
     }
 }
 
-/// V149 F4: backend pick driven by the configured routing policy.
-/// `model_hint` carries the `model` field extracted from the request
-/// body (when the policy or call site cares); pass `None` for paths
-/// that have no body or aren't chat-shaped.
+/// A place in a backend for a request, waiting for it if they are all busy. Whoever
+/// gets it has to keep it until the answer is over.
 ///
-/// Returns `Err(envelope)` only for `ModelAware` when no backend
-/// advertises the requested model — the OpenAI 404 envelope tells
-/// callers their model isn't available anywhere in the mesh.
+/// `avoid` is the backend that has just failed with this same request.
 // Err carries a ready-built Response by design (see check_request_id_dedupe).
 #[allow(clippy::result_large_err)]
-fn pick_by_policy(state: &ProxyState, model_hint: Option<&str>) -> Result<usize, Response> {
+async fn take_place(
+    state: &ProxyState,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    avoid: Option<String>,
+) -> Result<Lease, Response> {
     state.metrics.record_routing(state.policy);
-    match state.policy {
-        RoutingPolicy::RoundRobin => Ok(pick_healthy_backend(state)),
-        RoutingPolicy::LocalFirst => {
-            for (idx, b) in state.backends.iter().enumerate() {
-                if b.healthy.load(Ordering::Relaxed) {
-                    return Ok(idx);
-                }
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let model = state
+        .policy
+        .is_model_aware()
+        .then(|| extract_model_from_body(body));
+    let only = backends_with(state, model.flatten().as_deref())?;
+    // A session goes where it went, except with the policies that go by the model:
+    // the session would undo them
+    let session = text("x-session-id").filter(|_| !state.policy.is_model_aware());
+    let before = session.and_then(|id| state.session_affinity.get(id).map(|index| *index));
+    let before = before.filter(|index| state.pool.is_up(*index) && avoid.is_none());
+    let only = before.map_or(only, |index| vec![state.backends[index].addr.clone()]);
+    let want = Want::any()
+        .with_only(only)
+        .with_avoid(avoid)
+        .with_user(text("authorization").map(str::to_string));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let waiting = state.pool.acquire_then(want, move |place| {
+        // If the client left, the place goes back by itself
+        let _ = tx.send(place);
+    });
+    let late = EngineError::TimedOut;
+    let place = match tokio::time::timeout(state.pool.config().max_wait, rx).await {
+        Ok(Ok(place)) => place,
+        Ok(Err(_)) | Err(_) => Err(late),
+    };
+    drop(waiting);
+    let place = place.map_err(|why| {
+        let (message, code) = match &why {
+            EngineError::Down(_) | EngineError::None(_) => {
+                ("No healthy backends available".to_string(), None)
             }
-            // All unhealthy — return first; caller checks.
-            Ok(0)
-        }
-        RoutingPolicy::ModelAware => {
-            let candidates = model_aware_candidates(state, model_hint)?;
-            match candidates {
-                // No model hint — fall back to round-robin so non-chat
-                // endpoints still work.
-                None => Ok(pick_healthy_backend(state)),
-                Some(c) => Ok(pick_in_turn(state, &c).unwrap_or(c[0])),
-            }
-        }
-        RoutingPolicy::ModelAwareLocalFirst => {
-            let candidates = model_aware_candidates(state, model_hint)?;
-            match candidates {
-                None => Ok(pick_healthy_backend(state)),
-                // First in config order (candidates preserve enumerate
-                // order), giving deterministic sticky routing.
-                Some(c) => Ok(c[0]),
-            }
-        }
+            why => (why.to_string(), Some("overloaded")),
+        };
+        let kind = OpenAiErrorKind::ServiceUnavailable;
+        let mut r = openai_error(StatusCode::SERVICE_UNAVAILABLE, kind, message, code);
+        inject_self_served_by(&mut r, state);
+        r
+    })?;
+    if let Some(id) = session {
+        state.session_affinity.insert(id.to_string(), place.index());
     }
+    Ok(place)
 }
 
-/// Shared candidate selection for the model-aware policies. Returns:
-/// - `Ok(None)` when there is no model hint (caller falls back to RR),
-/// - `Ok(Some(idxs))` with the healthy backends advertising the model,
-///   in config order,
-/// - `Err(envelope)` (404 `model_not_in_mesh`) when a model was given
-///   but no healthy backend advertises it.
+/// The backends that have a model, by address. Empty is any of them, which is what
+/// there is when no model is said.
+///
+/// # Errors
+///
+/// A 404 when none has it. If the ones that do are down, that is for the pool to say.
 #[allow(clippy::result_large_err)]
-fn model_aware_candidates(
-    state: &ProxyState,
-    model_hint: Option<&str>,
-) -> Result<Option<Vec<usize>>, Response> {
-    let Some(model) = model_hint else {
-        return Ok(None);
+fn backends_with(state: &ProxyState, model: Option<&str>) -> Result<Vec<String>, Response> {
+    let Some(model) = model else {
+        return Ok(Vec::new());
     };
-    let candidates: Vec<usize> = state
-        .backends
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| b.healthy.load(Ordering::Relaxed))
-        .filter(|(_, b)| b.advertises_model(model))
-        .map(|(idx, _)| idx)
-        .collect();
-    if candidates.is_empty() {
+    let with_it = state.backends.iter().filter(|b| b.advertises_model(model));
+    let with_it: Vec<String> = with_it.map(|b| b.addr.clone()).collect();
+    if with_it.is_empty() {
         state
             .metrics
             .model_aware_no_match_total
@@ -924,7 +988,117 @@ fn model_aware_candidates(
         inject_self_served_by(&mut r, state);
         return Err(r);
     }
-    Ok(Some(candidates))
+    Ok(with_it)
+}
+
+/// Send a request to a backend that has a place for it. If it cannot even be
+/// reached, it counts as down and another one gets the request.
+///
+/// The place comes with the answer because it is taken until the answer is over.
+#[allow(clippy::result_large_err)]
+async fn ask_a_backend(
+    state: &ProxyState,
+    parts: &axum::http::request::Parts,
+    body: Vec<u8>,
+    outbound_hops: u32,
+) -> Result<(reqwest::Response, Lease), Response> {
+    let path = parts.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    let Ok(method) = reqwest::Method::from_bytes(parts.method.as_str().as_bytes()) else {
+        return Err(method_not_allowed(state));
+    };
+    use axum::http::Method;
+    let known = [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::DELETE,
+        Method::PATCH,
+        Method::HEAD,
+    ];
+    if !known.contains(&parts.method) {
+        return Err(method_not_allowed(state));
+    }
+    // Everything but the host and the hops, which are ours to say
+    let headers: Vec<(&str, &str)> = parts
+        .headers
+        .iter()
+        .filter(|(name, _)| **name != header::HOST && name.as_str() != X_FORWARD_HOPS)
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+        .collect();
+
+    let client = reqwest::Client::new();
+    let mut avoid = None;
+    loop {
+        let again = avoid.is_some();
+        let place = take_place(state, &parts.headers, &body, avoid).await?;
+        let addr = state.backends[place.index()].addr.clone();
+        let mut request = client.request(method.clone(), format!("http://{addr}{path}"));
+        for (name, value) in &headers {
+            request = request.header(*name, *value);
+        }
+        request = request.header(X_FORWARD_HOPS, outbound_hops.to_string());
+        if !body.is_empty() {
+            request = request.body(body.clone());
+        }
+        let error = match request.send().await {
+            Ok(answer) => return Ok((answer, place)),
+            Err(error) => error,
+        };
+        let unreachable = error.is_connect();
+        if unreachable || error.is_timeout() {
+            state.pool.set_up(place.index(), false);
+        }
+        place.failed();
+        let others = state.pool.status().iter().any(|backend| backend.up);
+        if unreachable && !again && others {
+            avoid = Some(addr);
+            continue;
+        }
+        let mut r = openai_error(
+            StatusCode::BAD_GATEWAY,
+            OpenAiErrorKind::Server,
+            format!("Backend error: {error}"),
+            None,
+        );
+        inject_served_by(&mut r, &addr, &state.served_by_config);
+        return Err(r);
+    }
+}
+
+/// Give the place back, saying how it went.
+fn finished(place: Lease, status: StatusCode, whole: bool) {
+    match whole && !status.is_server_error() {
+        true => place.worked(),
+        false => place.failed(),
+    }
+}
+
+fn method_not_allowed(state: &ProxyState) -> Response {
+    let mut r = openai_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        OpenAiErrorKind::InvalidRequest,
+        "Method not allowed",
+        None,
+    );
+    inject_self_served_by(&mut r, state);
+    r
+}
+
+/// `body`, keeping `place` taken until it is over or the client leaves.
+fn holding_the_place(body: Body, place: Lease) -> Body {
+    use futures::StreamExt;
+    Body::from_stream(async_stream::stream! {
+        let place = place;
+        let mut body = body.into_data_stream();
+        while let Some(part) = body.next().await {
+            let broken = part.is_err();
+            yield part;
+            if broken {
+                return;
+            }
+        }
+        place.worked();
+    })
 }
 
 #[derive(Serialize)]
@@ -1062,8 +1236,8 @@ struct TlsSection {
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 struct RoutingSection {
-    /// One of: `round_robin` (default), `local_first`, `model_aware`.
-    /// Parsed by F4. F1 declares the field for schema stability.
+    /// One of: `freest` (default), `round_robin`, `local_first`, `model_aware`,
+    /// `model_aware_local_first`. Parsed by F4. F1 declares the field for schema stability.
     #[serde(default)]
     policy: Option<String>,
     /// If `true` (default), the `x-mesh-served-by` header on responses
@@ -1080,6 +1254,13 @@ struct RoutingSection {
     /// Default 8. Exceeding returns 508 Loop Detected. Consumed by F3.
     #[serde(default)]
     max_forward_hops: Option<u32>,
+    /// How many requests wait when all the backends are busy. One more gets a 503.
+    /// 64 if it is not said.
+    #[serde(default)]
+    max_waiting: Option<usize>,
+    /// How long one waits, in seconds, before its 503. 300 if it is not said.
+    #[serde(default)]
+    max_wait_secs: Option<u64>,
     /// V149 F4: force-enable periodic `/v1/models` polling of
     /// backends from the health-check loop. Automatically `true`
     /// when `policy = "model_aware"`. Otherwise defaults to `false`.
@@ -1120,6 +1301,10 @@ struct BackendSection {
     /// go by the order of the file and not by this.
     #[serde(default = "default_backend_weight")]
     weight: u32,
+    /// How many requests it gets at once; the others wait. 32 if it is not said:
+    /// give an engine of your own as many as it can do together.
+    #[serde(default)]
+    max_at_once: Option<usize>,
     /// V149 F4: statically-declared model ids advertised by this
     /// backend. Useful when the backend doesn't speak `/v1/models`
     /// or the operator wants to pin routing without polling.
@@ -1289,6 +1474,10 @@ struct Effective {
     backend_models: Vec<Option<Vec<String>>>,
     /// Their weights, parallel to `backend_addrs` too.
     backend_weights: Vec<u32>,
+    /// And how many requests each gets at once.
+    backend_places: Vec<usize>,
+    /// How many requests wait for a backend, and how long.
+    waiting: EnginePoolConfig,
     health_interval: u64,
     api_key: Option<String>,
     /// Consumed by WS-2/WS-3/WS-5 in follow-up workstreams.
@@ -1317,6 +1506,7 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
     let mut backend_addrs: Vec<String> = Vec::new();
     let mut backend_models: Vec<Option<Vec<String>>> = Vec::new();
     let mut backend_weights: Vec<u32> = Vec::new();
+    let mut backend_places: Vec<usize> = Vec::new();
     let mut health_interval: u64 = 30;
     let mut api_key: Option<String> = None;
     let mut middleware = MiddlewareSection::default();
@@ -1363,6 +1553,14 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
                     ));
                 }
                 backend_weights.push(b.weight);
+                let places = b.max_at_once.unwrap_or(DEFAULT_MAX_AT_ONCE);
+                if places == 0 {
+                    return Err(format!(
+                        "[[backends]] {}: max_at_once 0 would send it nothing; take it out instead",
+                        b.addr
+                    ));
+                }
+                backend_places.push(places);
             }
         }
 
@@ -1395,6 +1593,7 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
         // length (CLI cannot declare static models — that's TOML-only).
         backend_models = vec![None; backend_addrs.len()];
         backend_weights = vec![1; backend_addrs.len()];
+        backend_places.clear();
     }
     if let Some(hi) = cli.health_interval {
         health_interval = hi;
@@ -1464,6 +1663,7 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
         backend_models.resize(backend_addrs.len(), None);
     }
     backend_weights.resize(backend_addrs.len(), 1);
+    backend_places.resize(backend_addrs.len(), DEFAULT_MAX_AT_ONCE);
 
     // V149 F4: resolve routing policy. CLI > config > default.
     let policy_str = cli
@@ -1475,12 +1675,22 @@ fn merge_cli_and_config(cli: &CliArgs, file: Option<ProxyConfig>) -> Result<Effe
         Some(s) => RoutingPolicy::parse(s)?,
     };
 
+    let mut waiting = EnginePoolConfig::default();
+    if let Some(most) = routing.max_waiting {
+        waiting.max_waiting = most;
+    }
+    if let Some(secs) = routing.max_wait_secs {
+        waiting.max_wait = Duration::from_secs(secs);
+    }
+
     Ok(Effective {
         host,
         port,
         backend_addrs,
         backend_models,
         backend_weights,
+        backend_places,
+        waiting,
         health_interval,
         api_key,
         middleware,
@@ -2272,8 +2482,11 @@ fn main() -> ExitCode {
         .iter()
         .zip(effective.backend_models.iter())
         .zip(effective.backend_weights.iter())
-        .map(|((addr, models), weight)| {
-            Backend::with_models(addr.clone(), models.clone().unwrap_or_default()).weighing(*weight)
+        .zip(effective.backend_places.iter())
+        .map(|(((addr, models), weight), places)| {
+            Backend::with_models(addr.clone(), models.clone().unwrap_or_default())
+                .weighing(*weight)
+                .holding(*places)
         })
         .collect();
 
@@ -2319,19 +2532,13 @@ fn main() -> ExitCode {
         .unwrap_or(DEFAULT_STREAM_CHUNK_TIMEOUT);
 
     let state = ProxyState {
-        backends: Arc::new(backends),
-        next_index: Arc::new(AtomicUsize::new(0)),
-        session_affinity: Arc::new(DashMap::new()),
         api_key: effective.api_key,
         served_by_config,
         self_addr,
-        dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
         max_forward_hops,
-        policy,
-        metrics: Arc::new(ProxyMetrics::default()),
         model_polling_enabled,
-        aggregated_models: Arc::new(AggregatedModelsCache::default()),
         stream_chunk_timeout,
+        ..ProxyState::over(backends, policy, effective.waiting)
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2531,9 +2738,19 @@ fn build_proxy_router(state: ProxyState) -> Router {
 /// any Prometheus-compatible scraper picks it up; no client lib needed.
 async fn proxy_metrics_handler(State(state): State<ProxyState>) -> Response {
     let m = state.metrics.as_ref();
+    let in_use = state.pool.status().into_iter().map(|backend| {
+        // As the header says who served: the address may not be for everybody
+        let who = compute_served_by_value(&backend.name, &state.served_by_config);
+        format!(
+            "proxy_backend_in_use{{backend=\"{who}\"}} {}\n",
+            backend.in_use
+        )
+    });
+    let in_use: String = in_use.collect();
     let body = format!(
         "# HELP proxy_requests_by_policy Number of routing decisions, labeled by policy\n\
          # TYPE proxy_requests_by_policy counter\n\
+         proxy_requests_by_policy{{policy=\"freest\"}} {}\n\
          proxy_requests_by_policy{{policy=\"round_robin\"}} {}\n\
          proxy_requests_by_policy{{policy=\"local_first\"}} {}\n\
          proxy_requests_by_policy{{policy=\"model_aware\"}} {}\n\
@@ -2563,7 +2780,13 @@ async fn proxy_metrics_handler(State(state): State<ProxyState>) -> Response {
          proxy_stream_guard_blocks_total {}\n\
          # HELP proxy_stream_guard_flags_total V160: pieces of streamed answers let through with something suspicious in them\n\
          # TYPE proxy_stream_guard_flags_total counter\n\
-         proxy_stream_guard_flags_total {}\n",
+         proxy_stream_guard_flags_total {}\n\
+         # HELP proxy_waiting Requests waiting for a place in a backend\n\
+         # TYPE proxy_waiting gauge\n\
+         proxy_waiting {}\n\
+         # HELP proxy_backend_in_use Requests that each backend has now\n\
+         # TYPE proxy_backend_in_use gauge\n{}",
+        m.requests_freest.load(Ordering::Relaxed),
         m.requests_round_robin.load(Ordering::Relaxed),
         m.requests_local_first.load(Ordering::Relaxed),
         m.requests_model_aware.load(Ordering::Relaxed),
@@ -2578,6 +2801,8 @@ async fn proxy_metrics_handler(State(state): State<ProxyState>) -> Response {
         m.stream_disabled_output_guard.load(Ordering::Relaxed),
         m.stream_guard_blocks.load(Ordering::Relaxed),
         m.stream_guard_flags.load(Ordering::Relaxed),
+        state.pool.waiting(),
+        in_use,
     );
     Response::builder()
         .status(StatusCode::OK)
@@ -2658,8 +2883,8 @@ async fn proxy_models_handler(State(state): State<ProxyState>, req: Request) -> 
 fn build_aggregated_models_body(state: &ProxyState) -> Vec<u8> {
     use std::collections::BTreeMap;
     let mut union: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for b in state.backends.iter() {
-        if !b.healthy.load(Ordering::Relaxed) {
+    for (index, b) in state.backends.iter().enumerate() {
+        if !state.pool.is_up(index) {
             continue;
         }
         let served = compute_served_by_value(&b.addr, &state.served_by_config);
@@ -2701,9 +2926,10 @@ async fn proxy_health_handler(State(state): State<ProxyState>) -> Json<ProxyHeal
     let backends: Vec<BackendStatus> = state
         .backends
         .iter()
-        .map(|b| BackendStatus {
+        .enumerate()
+        .map(|(index, b)| BackendStatus {
             addr: b.addr.clone(),
-            healthy: b.healthy.load(Ordering::Relaxed),
+            healthy: state.pool.is_up(index),
             models_advertised: b.known_models(),
         })
         .collect();
@@ -2768,15 +2994,7 @@ async fn proxy_forward_handler(State(state): State<ProxyState>, req: Request) ->
         return resp;
     }
 
-    // V149 F4: buffer the body now so we can peek at the `model`
-    // field for ModelAware routing before picking a backend. Previous
-    // versions read the body after selection; the reorder is free
-    // (the body was always being buffered later anyway).
-    let session_id = req
-        .headers()
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    // The body first: the policies that go by the model look for it in there
     let (parts, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
         Ok(b) => b.to_vec(),
@@ -2792,180 +3010,62 @@ async fn proxy_forward_handler(State(state): State<ProxyState>, req: Request) ->
         }
     };
 
-    // Determine backend: session affinity wins for non-ModelAware
-    // policies; ModelAware always re-routes by the request's `model`
-    // field (a sticky session shouldn't override model awareness, or
-    // the policy is meaningless).
-    let model_hint = if state.policy.is_model_aware() {
-        extract_model_from_body(&body_bytes)
-    } else {
-        None
+    let (resp, place) = match ask_a_backend(&state, &parts, body_bytes, outbound_hops).await {
+        Ok(answer) => answer,
+        Err(r) => return r,
     };
+    let backend_addr = state.backends[place.index()].addr.clone();
+    let mut resp = {
+        let status = StatusCode::from_u16(resp.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
-    let backend_idx = if !state.policy.is_model_aware() {
-        if let Some(ref sid) = session_id {
-            if let Some(idx) = state.session_affinity.get(sid).map(|r| *r) {
-                if state.backends[idx].healthy.load(Ordering::Relaxed) {
-                    idx
-                } else {
-                    match pick_by_policy(&state, model_hint.as_deref()) {
-                        Ok(i) => i,
-                        Err(resp) => return resp,
-                    }
-                }
-            } else {
-                let idx = match pick_by_policy(&state, model_hint.as_deref()) {
-                    Ok(i) => i,
-                    Err(resp) => return resp,
-                };
-                state.session_affinity.insert(sid.clone(), idx);
-                idx
-            }
-        } else {
-            match pick_by_policy(&state, model_hint.as_deref()) {
-                Ok(i) => i,
-                Err(resp) => return resp,
+        let mut response_builder = Response::builder().status(status);
+        for (name, value) in resp.headers().iter() {
+            if let Ok(v) = value.to_str() {
+                response_builder = response_builder.header(name.as_str(), v);
             }
         }
-    } else {
-        match pick_by_policy(&state, model_hint.as_deref()) {
-            Ok(i) => i,
-            Err(resp) => return resp,
-        }
-    };
 
-    let backend = &state.backends[backend_idx];
-    if !backend.healthy.load(Ordering::Relaxed) {
-        let mut r = openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            OpenAiErrorKind::ServiceUnavailable,
-            "No healthy backends available",
-            None,
-        );
-        inject_self_served_by(&mut r, &state);
-        return r;
-    }
-
-    // Forward the request
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-
-    let target_url = format!("http://{}{}", backend.addr, path);
-
-    // Build forwarded request
-    let client = reqwest::Client::new();
-    let mut builder = match parts.method {
-        axum::http::Method::GET => client.get(&target_url),
-        axum::http::Method::POST => client.post(&target_url),
-        axum::http::Method::PUT => client.put(&target_url),
-        axum::http::Method::DELETE => client.delete(&target_url),
-        axum::http::Method::PATCH => client.patch(&target_url),
-        axum::http::Method::HEAD => client.head(&target_url),
-        _ => {
-            let mut r = openai_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                OpenAiErrorKind::InvalidRequest,
-                "Method not allowed",
-                None,
+        // V150: if the upstream advertises a streaming content-type,
+        // pipe the body through `streaming_body_with_chunk_timeout`
+        // instead of bufferizing. The free path has no output guard
+        // pipeline so streaming is always safe here.
+        if upstream_is_streaming(resp.headers()) {
+            let body = streaming_body_with_chunk_timeout(
+                resp,
+                state.stream_chunk_timeout,
+                state.metrics.clone(),
             );
-            inject_self_served_by(&mut r, &state);
-            return r;
-        }
-    };
-
-    // Copy headers (except host and the inbound x-forward-hops, which
-    // we overwrite below so a downstream backend sees the canonical
-    // incremented value).
-    for (name, value) in parts.headers.iter() {
-        if name == header::HOST {
-            continue;
-        }
-        if name.as_str().eq_ignore_ascii_case(X_FORWARD_HOPS) {
-            continue;
-        }
-        if let Ok(v) = value.to_str() {
-            builder = builder.header(name.as_str(), v);
-        }
-    }
-    // V149 F3: advertise our outbound hop count.
-    builder = builder.header(X_FORWARD_HOPS, outbound_hops.to_string());
-
-    // Body was buffered above (V149 F4 model peek).
-    if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes);
-    }
-
-    // V149 F1: capture backend addr so we can attach the
-    // `x-mesh-served-by` header to every response (success or error)
-    // that reached this backend selection.
-    let backend_addr = backend.addr.clone();
-
-    // Send to backend
-    let mut resp = match builder.send().await {
-        Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-            let mut response_builder = Response::builder().status(status);
-            for (name, value) in resp.headers().iter() {
-                if let Ok(v) = value.to_str() {
-                    response_builder = response_builder.header(name.as_str(), v);
-                }
+            let body = holding_the_place(body, place);
+            response_builder.body(body).unwrap_or_else(|_| {
+                openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    OpenAiErrorKind::Server,
+                    "Internal error",
+                    None,
+                )
+            })
+        } else {
+            let bytes = resp.bytes().await;
+            finished(place, status, bytes.is_ok());
+            match bytes {
+                Ok(bytes) => response_builder
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| {
+                        openai_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            OpenAiErrorKind::Server,
+                            "Internal error",
+                            None,
+                        )
+                    }),
+                Err(e) => openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    OpenAiErrorKind::Server,
+                    format!("Backend read error: {e}"),
+                    None,
+                ),
             }
-
-            // V150: if the upstream advertises a streaming content-type,
-            // pipe the body through `streaming_body_with_chunk_timeout`
-            // instead of bufferizing. The free path has no output guard
-            // pipeline so streaming is always safe here.
-            if upstream_is_streaming(resp.headers()) {
-                let body = streaming_body_with_chunk_timeout(
-                    resp,
-                    state.stream_chunk_timeout,
-                    state.metrics.clone(),
-                );
-                response_builder.body(body).unwrap_or_else(|_| {
-                    openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        OpenAiErrorKind::Server,
-                        "Internal error",
-                        None,
-                    )
-                })
-            } else {
-                match resp.bytes().await {
-                    Ok(bytes) => response_builder
-                        .body(Body::from(bytes))
-                        .unwrap_or_else(|_| {
-                            openai_error(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                OpenAiErrorKind::Server,
-                                "Internal error",
-                                None,
-                            )
-                        }),
-                    Err(e) => openai_error(
-                        StatusCode::BAD_GATEWAY,
-                        OpenAiErrorKind::Server,
-                        format!("Backend read error: {e}"),
-                        None,
-                    ),
-                }
-            }
-        }
-        Err(e) => {
-            // Mark backend as unhealthy on connection error
-            if e.is_connect() || e.is_timeout() {
-                backend.healthy.store(false, Ordering::Relaxed);
-            }
-            openai_error(
-                StatusCode::BAD_GATEWAY,
-                OpenAiErrorKind::Server,
-                format!("Backend error: {e}"),
-                None,
-            )
         }
     };
     inject_served_by(&mut resp, &backend_addr, &state.served_by_config);
@@ -3120,9 +3220,10 @@ async fn gateway_health_handler(State(ctx): State<GatewayContext>) -> Json<Proxy
         .proxy
         .backends
         .iter()
-        .map(|b| BackendStatus {
+        .enumerate()
+        .map(|(index, b)| BackendStatus {
             addr: b.addr.clone(),
-            healthy: b.healthy.load(Ordering::Relaxed),
+            healthy: ctx.proxy.pool.is_up(index),
             models_advertised: b.known_models(),
         })
         .collect();
@@ -3608,129 +3709,28 @@ async fn forward_core(
     body_bytes: Vec<u8>,
     outbound_hops: u32,
 ) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>, String), Response> {
-    let session_id = parts
-        .headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    // V149 F4: ModelAware needs the request's model field; cheap peek
-    // since the body is already buffered by the caller.
-    let model_hint = if state.policy.is_model_aware() {
-        extract_model_from_body(&body_bytes)
-    } else {
-        None
-    };
-
-    let backend_idx = if !state.policy.is_model_aware() {
-        if let Some(ref sid) = session_id {
-            if let Some(idx) = state.session_affinity.get(sid).map(|r| *r) {
-                if state.backends[idx].healthy.load(Ordering::Relaxed) {
-                    idx
-                } else {
-                    pick_by_policy(state, model_hint.as_deref())?
-                }
-            } else {
-                let idx = pick_by_policy(state, model_hint.as_deref())?;
-                state.session_affinity.insert(sid.clone(), idx);
-                idx
-            }
-        } else {
-            pick_by_policy(state, model_hint.as_deref())?
-        }
-    } else {
-        pick_by_policy(state, model_hint.as_deref())?
-    };
-    let backend = &state.backends[backend_idx];
-    if !backend.healthy.load(Ordering::Relaxed) {
-        let mut r = openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            OpenAiErrorKind::ServiceUnavailable,
-            "No healthy backends available",
-            None,
-        );
-        inject_self_served_by(&mut r, state);
-        return Err(r);
-    }
-    let backend_addr = backend.addr.clone();
-
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let target_url = format!("http://{}{}", backend.addr, path);
-    let client = reqwest::Client::new();
-    let mut builder = match parts.method {
-        axum::http::Method::GET => client.get(&target_url),
-        axum::http::Method::POST => client.post(&target_url),
-        axum::http::Method::PUT => client.put(&target_url),
-        axum::http::Method::DELETE => client.delete(&target_url),
-        axum::http::Method::PATCH => client.patch(&target_url),
-        axum::http::Method::HEAD => client.head(&target_url),
-        _ => {
-            let mut r = openai_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                OpenAiErrorKind::InvalidRequest,
-                "Method not allowed",
-                None,
-            );
-            inject_served_by(&mut r, &backend_addr, &state.served_by_config);
-            return Err(r);
-        }
-    };
-    for (name, value) in parts.headers.iter() {
-        if name == header::HOST {
-            continue;
-        }
-        if name.as_str().eq_ignore_ascii_case(X_FORWARD_HOPS) {
-            continue;
-        }
-        if let Ok(v) = value.to_str() {
-            builder = builder.header(name.as_str(), v);
+    let (resp, place) = ask_a_backend(state, parts, body_bytes, outbound_hops).await?;
+    let backend_addr = state.backends[place.index()].addr.clone();
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut headers = axum::http::HeaderMap::new();
+    for (name, value) in resp.headers().iter() {
+        if let (Ok(hn), Ok(hv)) = (
+            axum::http::HeaderName::from_bytes(name.as_ref()),
+            axum::http::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            headers.insert(hn, hv);
         }
     }
-    // V149 F3: advertise the proxy's outbound hop count.
-    builder = builder.header(X_FORWARD_HOPS, outbound_hops.to_string());
-    if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes);
-    }
-
-    match builder.send().await {
-        Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let mut headers = axum::http::HeaderMap::new();
-            for (name, value) in resp.headers().iter() {
-                if let (Ok(hn), Ok(hv)) = (
-                    axum::http::HeaderName::from_bytes(name.as_ref()),
-                    axum::http::HeaderValue::from_bytes(value.as_bytes()),
-                ) {
-                    headers.insert(hn, hv);
-                }
-            }
-            match resp.bytes().await {
-                Ok(bytes) => Ok((status, headers, bytes.to_vec(), backend_addr)),
-                Err(e) => {
-                    let mut r = openai_error(
-                        StatusCode::BAD_GATEWAY,
-                        OpenAiErrorKind::Server,
-                        format!("Backend read error: {e}"),
-                        None,
-                    );
-                    inject_served_by(&mut r, &backend_addr, &state.served_by_config);
-                    Err(r)
-                }
-            }
-        }
+    let bytes = resp.bytes().await;
+    finished(place, status, bytes.is_ok());
+    match bytes {
+        Ok(bytes) => Ok((status, headers, bytes.to_vec(), backend_addr)),
         Err(e) => {
-            if e.is_connect() || e.is_timeout() {
-                backend.healthy.store(false, Ordering::Relaxed);
-            }
             let mut r = openai_error(
                 StatusCode::BAD_GATEWAY,
                 OpenAiErrorKind::Server,
-                format!("Backend error: {e}"),
+                format!("Backend read error: {e}"),
                 None,
             );
             inject_served_by(&mut r, &backend_addr, &state.served_by_config);
@@ -3759,119 +3759,12 @@ async fn forward_core_streamable(
     // What to do with the answer besides handing it over. `None`: nothing.
     work: Option<AnswerWork>,
 ) -> Response {
-    let session_id = parts
-        .headers
-        .get("x-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
-
-    let model_hint = if state.policy.is_model_aware() {
-        extract_model_from_body(&body_bytes)
-    } else {
-        None
+    let asked = ask_a_backend(state, parts, body_bytes, outbound_hops).await;
+    let (resp, place) = match asked {
+        Ok(answer) => answer,
+        Err(r) => return r,
     };
-
-    let backend_idx = if !state.policy.is_model_aware() {
-        if let Some(ref sid) = session_id {
-            if let Some(idx) = state.session_affinity.get(sid).map(|r| *r) {
-                if state.backends[idx].healthy.load(Ordering::Relaxed) {
-                    idx
-                } else {
-                    match pick_by_policy(state, model_hint.as_deref()) {
-                        Ok(i) => i,
-                        Err(r) => return r,
-                    }
-                }
-            } else {
-                let idx = match pick_by_policy(state, model_hint.as_deref()) {
-                    Ok(i) => i,
-                    Err(r) => return r,
-                };
-                state.session_affinity.insert(sid.clone(), idx);
-                idx
-            }
-        } else {
-            match pick_by_policy(state, model_hint.as_deref()) {
-                Ok(i) => i,
-                Err(r) => return r,
-            }
-        }
-    } else {
-        match pick_by_policy(state, model_hint.as_deref()) {
-            Ok(i) => i,
-            Err(r) => return r,
-        }
-    };
-    let backend = &state.backends[backend_idx];
-    if !backend.healthy.load(Ordering::Relaxed) {
-        let mut r = openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            OpenAiErrorKind::ServiceUnavailable,
-            "No healthy backends available",
-            None,
-        );
-        inject_self_served_by(&mut r, state);
-        return r;
-    }
-    let backend_addr = backend.addr.clone();
-
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    let target_url = format!("http://{}{}", backend.addr, path);
-    let client = reqwest::Client::new();
-    let mut builder = match parts.method {
-        axum::http::Method::GET => client.get(&target_url),
-        axum::http::Method::POST => client.post(&target_url),
-        axum::http::Method::PUT => client.put(&target_url),
-        axum::http::Method::DELETE => client.delete(&target_url),
-        axum::http::Method::PATCH => client.patch(&target_url),
-        axum::http::Method::HEAD => client.head(&target_url),
-        _ => {
-            let mut r = openai_error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                OpenAiErrorKind::InvalidRequest,
-                "Method not allowed",
-                None,
-            );
-            inject_served_by(&mut r, &backend_addr, &state.served_by_config);
-            return r;
-        }
-    };
-    for (name, value) in parts.headers.iter() {
-        if name == header::HOST {
-            continue;
-        }
-        if name.as_str().eq_ignore_ascii_case(X_FORWARD_HOPS) {
-            continue;
-        }
-        if let Ok(v) = value.to_str() {
-            builder = builder.header(name.as_str(), v);
-        }
-    }
-    builder = builder.header(X_FORWARD_HOPS, outbound_hops.to_string());
-    if !body_bytes.is_empty() {
-        builder = builder.body(body_bytes);
-    }
-
-    let resp = match builder.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            if e.is_connect() || e.is_timeout() {
-                backend.healthy.store(false, Ordering::Relaxed);
-            }
-            let mut r = openai_error(
-                StatusCode::BAD_GATEWAY,
-                OpenAiErrorKind::Server,
-                format!("Backend error: {e}"),
-                None,
-            );
-            inject_served_by(&mut r, &backend_addr, &state.served_by_config);
-            return r;
-        }
-    };
+    let backend_addr = state.backends[place.index()].addr.clone();
 
     let status =
         StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -3914,6 +3807,7 @@ async fn forward_core_streamable(
                 state.metrics.clone(),
             ),
         };
+        let body = holding_the_place(body, place);
         response_builder.body(body).unwrap_or_else(|_| {
             openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -3923,7 +3817,9 @@ async fn forward_core_streamable(
             )
         })
     } else {
-        match resp.bytes().await {
+        let bytes = resp.bytes().await;
+        finished(place, status, bytes.is_ok());
+        match bytes {
             Ok(bytes) => {
                 // It was asked to stream and it did not: the same is done with it.
                 let mut bytes = bytes.to_vec();
@@ -4198,34 +4094,6 @@ fn write_audit(
 }
 
 // ============================================================================
-// Backend selection
-// ============================================================================
-
-/// The next healthy backend, each one as many times as it weighs.
-fn pick_healthy_backend(state: &ProxyState) -> usize {
-    let healthy: Vec<usize> = (0..state.backends.len())
-        .filter(|&idx| state.backends[idx].healthy.load(Ordering::Relaxed))
-        .collect();
-    // All unhealthy — return first anyway (handler will check)
-    pick_in_turn(state, &healthy).unwrap_or(0)
-}
-
-/// Whose turn it is among `candidates`, each one as many times as it weighs.
-fn pick_in_turn(state: &ProxyState, candidates: &[usize]) -> Option<usize> {
-    let weight = |idx: usize| state.backends[idx].weight as usize;
-    let total: usize = candidates.iter().map(|&idx| weight(idx)).sum();
-    if total == 0 {
-        return None;
-    }
-    let mut turn = state.next_index.fetch_add(1, Ordering::Relaxed) % total;
-    candidates.iter().copied().find(|&idx| {
-        let is_it = turn < weight(idx);
-        turn = turn.saturating_sub(weight(idx));
-        is_it
-    })
-}
-
-// ============================================================================
 // Health check loop
 // ============================================================================
 
@@ -4251,9 +4119,9 @@ async fn health_check_loop(state: ProxyState, interval: Duration) {
     loop {
         tokio::time::sleep(interval).await;
 
-        for backend in state.backends.iter() {
+        for (index, backend) in state.backends.iter().enumerate() {
             let healthy = is_healthy(&client, &backend.addr).await;
-            let was_healthy = backend.healthy.swap(healthy, Ordering::Relaxed);
+            let was_healthy = state.pool.set_up(index, healthy);
             if was_healthy != healthy {
                 if healthy {
                     eprintln!("[health] Backend {} is now HEALTHY", backend.addr);
@@ -4463,7 +4331,8 @@ fn print_usage() {
     eprintln!("  --disable-cache               Force response cache off");
     eprintln!("  --cost-snapshot <PATH>        Path to cost-dashboard snapshot (budget mw)");
     eprintln!(
-        "  --routing-policy <POLICY>     One of: round_robin (default), local_first, model_aware"
+        "  --routing-policy <POLICY>     One of: freest (default), round_robin, local_first,\n\
+                                          model_aware, model_aware_local_first"
     );
     eprintln!("  --tls-cert <PATH>             PEM cert chain (HTTPS; needs server-axum-tls)");
     eprintln!("  --tls-key <PATH>              PEM private key (HTTPS; both required to enable)");
@@ -4487,6 +4356,7 @@ mod tests {
     // only way to build them here.
     #![allow(clippy::field_reassign_with_default)]
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// What a third party's SDK actually receives from `/v1/models`.
     ///
@@ -4557,22 +4427,11 @@ mod tests {
                 "upstream:1".to_string(),
                 vec!["llama3".to_string(), "".to_string()],
             );
-            backend.healthy.store(true, Ordering::Relaxed);
-            let state = ProxyState {
-                backends: Arc::new(vec![backend]),
-                next_index: Arc::new(AtomicUsize::new(0)),
-                session_affinity: Arc::new(DashMap::new()),
-                api_key: None,
-                served_by_config: Arc::new(ServedByConfig::default()),
-                self_addr: Arc::new("127.0.0.1:0".to_string()),
-                dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-                max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-                policy: RoutingPolicy::RoundRobin,
-                metrics: Arc::new(ProxyMetrics::default()),
-                model_polling_enabled: false,
-                aggregated_models: Arc::new(AggregatedModelsCache::default()),
-                stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-            };
+            let state = ProxyState::over(
+                vec![backend],
+                RoutingPolicy::RoundRobin,
+                EnginePoolConfig::default(),
+            );
             let body = build_aggregated_models_body(&state);
             let json: serde_json::Value =
                 serde_json::from_slice(&body).expect("the catalogue must be valid JSON");
@@ -4645,30 +4504,25 @@ mod tests {
         assert!(parse_args(&a).is_err());
     }
 
+    /// Who gets the next request, if each one ends before the next.
+    fn next(state: &ProxyState) -> usize {
+        state.pool.acquire(&Want::any()).unwrap().index()
+    }
+
     #[test]
-    fn test_pick_healthy_backend_round_robin() {
-        let state = ProxyState {
-            backends: Arc::new(vec![
+    fn test_next_backend_round_robin() {
+        let state = ProxyState::over(
+            vec![
                 Backend::new("a:8090".to_string()),
                 Backend::new("b:8090".to_string()),
                 Backend::new("c:8090".to_string()),
-            ]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
-        let idx0 = pick_healthy_backend(&state);
-        let idx1 = pick_healthy_backend(&state);
-        let idx2 = pick_healthy_backend(&state);
+            ],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
+        let idx0 = next(&state);
+        let idx1 = next(&state);
+        let idx2 = next(&state);
         // Should cycle through 0, 1, 2
         assert_eq!(idx0, 0);
         assert_eq!(idx1, 1);
@@ -4676,49 +4530,29 @@ mod tests {
     }
 
     #[test]
-    fn test_pick_healthy_backend_skips_unhealthy() {
-        let state = ProxyState {
-            backends: Arc::new(vec![
+    fn test_next_backend_skips_unhealthy() {
+        let state = ProxyState::over(
+            vec![
                 Backend::new("a:8090".to_string()),
                 Backend::new("b:8090".to_string()),
                 Backend::new("c:8090".to_string()),
-            ]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
+            ],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
         // Mark first backend as unhealthy
-        state.backends[0].healthy.store(false, Ordering::Relaxed);
-        let idx = pick_healthy_backend(&state);
+        state.pool.set_up(0, false);
+        let idx = next(&state);
         assert_eq!(idx, 1); // Skips 0, picks 1
     }
 
     #[test]
     fn test_build_proxy_router() {
-        let state = ProxyState {
-            backends: Arc::new(vec![Backend::new("localhost:8090".to_string())]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
+        let state = ProxyState::over(
+            vec![Backend::new("localhost:8090".to_string())],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
         let _router = build_proxy_router(state);
         // Should not panic
     }
@@ -5553,6 +5387,15 @@ mod tests {
             "only here if not said"
         );
         let none = merged("[[backends]]\naddr = \"a:1\"\nweight = 0\n");
+        let places = "[[backends]]\naddr = \"a:1\"\nmax_at_once = ";
+        assert!(merged(&format!("{places}0\n")).is_err());
+        let said = merged(&format!(
+            "[routing]\nmax_waiting = 3\nmax_wait_secs = 7\n{places}5\n"
+        ));
+        let said = said.unwrap();
+        assert_eq!(said.backend_places, [5]);
+        assert_eq!(said.waiting.max_waiting, 3);
+        assert_eq!(said.waiting.max_wait, Duration::from_secs(7));
         assert!(none.err().unwrap().contains("weight"));
         let pass = merged(&format!("{two}[audit]\non_middleware_error = \"pass\"\n"));
         assert!(pass.err().unwrap().contains("on_middleware_error"));
@@ -5719,21 +5562,11 @@ mod tests {
     #[cfg(feature = "security")]
     #[test]
     fn test_build_gateway_context_all_middlewares_off() {
-        let proxy = ProxyState {
-            backends: Arc::new(vec![Backend::new("10.0.0.1:8090".to_string())]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
+        let proxy = ProxyState::over(
+            vec![Backend::new("10.0.0.1:8090".to_string())],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
         let m = MiddlewareSection::default();
         let a = AuditSection::default();
         let ctx = build_gateway_context(proxy, &m, &a).unwrap();
@@ -5746,21 +5579,11 @@ mod tests {
     #[cfg(feature = "security")]
     #[test]
     fn test_build_gateway_context_cache_and_rate_limiter_built() {
-        let proxy = ProxyState {
-            backends: Arc::new(vec![Backend::new("10.0.0.1:8090".to_string())]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
+        let proxy = ProxyState::over(
+            vec![Backend::new("10.0.0.1:8090".to_string())],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
         let mut m = MiddlewareSection::default();
         m.enable_cache = true;
         m.cache_max_entries = Some(64);
@@ -5776,21 +5599,11 @@ mod tests {
     #[cfg(feature = "security")]
     #[test]
     fn test_build_gateway_router_has_health_route() {
-        let proxy = ProxyState {
-            backends: Arc::new(vec![Backend::new("10.0.0.1:8090".to_string())]),
-            next_index: Arc::new(AtomicUsize::new(0)),
-            session_affinity: Arc::new(DashMap::new()),
-            api_key: None,
-            served_by_config: Arc::new(ServedByConfig::default()),
-            self_addr: Arc::new("127.0.0.1:0".to_string()),
-            dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-            max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-            policy: RoutingPolicy::RoundRobin,
-            metrics: Arc::new(ProxyMetrics::default()),
-            model_polling_enabled: false,
-            aggregated_models: Arc::new(AggregatedModelsCache::default()),
-            stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
-        };
+        let proxy = ProxyState::over(
+            vec![Backend::new("10.0.0.1:8090".to_string())],
+            RoutingPolicy::RoundRobin,
+            EnginePoolConfig::default(),
+        );
         let ctx = build_gateway_context(
             proxy,
             &MiddlewareSection::default(),
@@ -5909,19 +5722,8 @@ mod tests {
             policy: RoutingPolicy,
         ) -> ProxyState {
             ProxyState {
-                backends: Arc::new(backends),
-                next_index: Arc::new(AtomicUsize::new(0)),
-                session_affinity: Arc::new(DashMap::new()),
                 api_key: api_key.map(|s| s.to_string()),
-                served_by_config: Arc::new(ServedByConfig::default()),
-                self_addr: Arc::new("127.0.0.1:0".to_string()),
-                dedupe: Arc::new(DedupeCache::new(DEDUPE_MAX_ENTRIES, DEDUPE_TTL)),
-                max_forward_hops: DEFAULT_MAX_FORWARD_HOPS,
-                policy,
-                metrics: Arc::new(ProxyMetrics::default()),
-                model_polling_enabled: false,
-                aggregated_models: Arc::new(AggregatedModelsCache::default()),
-                stream_chunk_timeout: DEFAULT_STREAM_CHUNK_TIMEOUT,
+                ..ProxyState::over(backends, policy, EnginePoolConfig::default())
             }
         }
 
@@ -6417,7 +6219,7 @@ mod tests {
                 let state = make_state("127.0.0.1:1", None);
                 // Mark the backend as unhealthy so forward_core short-circuits
                 // BEFORE any TCP attempt (the test must be deterministic).
-                state.backends[0].healthy.store(false, Ordering::Relaxed);
+                state.pool.set_up(0, false);
                 let ctx = build_gateway_context(
                     state,
                     &MiddlewareSection::default(),
@@ -7095,7 +6897,7 @@ mod tests {
                 let (b_addr, _b_sh) = spawn_mock_backend(chat_ok_response).await;
                 let backends = vec![Backend::new(a_addr.clone()), Backend::new(b_addr.clone())];
                 let state = make_state_full(backends, None, RoutingPolicy::LocalFirst);
-                state.backends[0].healthy.store(false, Ordering::Relaxed);
+                state.pool.set_up(0, false);
                 let router = router_from_state(state);
 
                 let resp = router.oneshot(chat_req(chat_body("hi"))).await.unwrap();
@@ -7617,7 +7419,7 @@ mod tests {
                     .read_fresh(AGGREGATED_MODELS_TTL)
                     .is_some());
                 // Simulate a health transition by flipping the flag + invalidating.
-                state.backends[0].healthy.store(false, Ordering::Relaxed);
+                state.pool.set_up(0, false);
                 state.aggregated_models.invalidate();
                 assert!(state
                     .aggregated_models
@@ -8191,13 +7993,107 @@ mod tests {
             let dealt = |state: &ProxyState| {
                 let mut got = [0; 3];
                 for _ in 0..60 {
-                    got[pick_healthy_backend(state)] += 1;
+                    got[super::next(state)] += 1;
                 }
                 got
             };
             assert_eq!(dealt(&state), [30, 10, 20]);
-            state.backends[0].healthy.store(false, Ordering::Relaxed);
+            state.pool.set_up(0, false);
             assert_eq!(dealt(&state), [0, 20, 40]);
+        }
+
+        /// A backend that takes its time, and how many requests it had at once.
+        async fn slow_backend(delay: Duration) -> (String, Arc<AtomicUsize>) {
+            let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let seen = most.clone();
+            let app = Router::new().fallback(move || {
+                let (now, most) = (now.clone(), most.clone());
+                async move {
+                    most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    now.fetch_sub(1, Ordering::SeqCst);
+                    chat_ok_response()
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            (addr, seen)
+        }
+
+        async fn statuses(state: ProxyState, clients: usize) -> Vec<u16> {
+            let router = router_from_state(state);
+            let asked = (0..clients).map(|i| {
+                let asked = router
+                    .clone()
+                    .oneshot(chat_req(chat_body(&format!("q{i}"))));
+                async move { asked.await.unwrap().status().as_u16() }
+            });
+            let mut statuses = futures::future::join_all(asked).await;
+            statuses.sort();
+            statuses
+        }
+
+        #[test]
+        fn each_backend_gets_as_many_at_once_as_it_can_and_the_rest_wait() {
+            rt().block_on(async {
+                let delay = Duration::from_millis(60);
+                let (big, had_big) = slow_backend(delay).await;
+                let (small, had_small) = slow_backend(delay).await;
+                let backends = || {
+                    vec![
+                        Backend::new(big.clone()).holding(3),
+                        Backend::new(small.clone()).holding(1),
+                    ]
+                };
+                let most = |queue| EnginePoolConfig::default().with_max_waiting(queue);
+                let state = ProxyState::over(backends(), RoutingPolicy::Freest, most(64));
+                assert_eq!(statuses(state.clone(), 12).await, [200; 12]);
+                let had = |seen: &AtomicUsize| seen.load(Ordering::SeqCst);
+                assert_eq!((had(&had_big), had(&had_small)), (3, 1));
+                assert!(state
+                    .pool
+                    .status()
+                    .iter()
+                    .all(|backend| backend.in_use == 0));
+                // Four places and a queue of two: the other two are told so
+                let state = ProxyState::over(backends(), RoutingPolicy::Freest, most(2));
+                let got = statuses(state, 8).await;
+                assert_eq!(got, [200, 200, 200, 200, 200, 200, 503, 503]);
+            });
+        }
+
+        #[test]
+        fn a_session_goes_where_it_went() {
+            rt().block_on(async {
+                let (one, _shutdown) = spawn_mock_backend(chat_ok_response).await;
+                let (two, _shutdown) = spawn_mock_backend(chat_ok_response).await;
+                let backends = vec![Backend::new(one), Backend::new(two)];
+                let state = make_state_full(backends, None, RoutingPolicy::RoundRobin);
+                let served = |state: &ProxyState| -> Vec<u64> {
+                    state.pool.status().iter().map(|b| b.served).collect()
+                };
+                for _ in 0..4 {
+                    let session = vec![("x-session-id", "ana".to_string())];
+                    let request = chat_req_with_headers(chat_body("q"), session);
+                    let answer = router_from_state(state.clone()).oneshot(request).await;
+                    assert_eq!(answer.unwrap().status(), 200);
+                }
+                assert_eq!(served(&state), [4, 0]);
+                statuses(state.clone(), 2).await;
+                assert_ne!(served(&state)[1], 0);
+            });
+        }
+
+        #[test]
+        fn a_request_that_could_not_be_sent_goes_to_another() {
+            rt().block_on(async {
+                let (addr, _shutdown) = spawn_mock_backend(chat_ok_response).await;
+                let backends = vec![Backend::new("127.0.0.1:1".to_string()), Backend::new(addr)];
+                let state = make_state_full(backends, None, RoutingPolicy::LocalFirst);
+                assert_eq!(statuses(state.clone(), 1).await, [200]);
+                assert!(!state.pool.is_up(0) && state.pool.is_up(1));
+            });
         }
 
         #[test]

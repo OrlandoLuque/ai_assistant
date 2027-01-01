@@ -10,7 +10,7 @@
 
 API gateway that sits in front of `ai_assistant` servers, or of other HTTP servers that speak the format of OpenAI. Two feature profiles:
 
-- `--features server-axum` — router + round-robin LB + session affinity + health checks + optional Bearer auth (V77 parity).
+- `--features server-axum` — router + load balancing with limits + session affinity + health checks + optional Bearer auth (V77 parity).
 - `--features "server-axum,security"` — full gateway: rate limit, PII/toxicity/attack guards, budget enforcement, LRU cache, JSONL audit log (V78).
 
 ## Build
@@ -52,7 +52,9 @@ A streamed answer (`stream: true`) goes through the same filters and is charged 
 
 ## Backends
 
-Any server that speaks the format of OpenAI. It is up if `/health` answers well or, if it has no such route (Ollama does not), if `/v1/models` does. `weight` is its share when the requests are dealt in turns.
+Any server that speaks the format of OpenAI. It is up if `/health` answers well or, if it has no such route (Ollama does not), if `/v1/models` does. `weight` is its share when the requests are dealt in turns, and `max_at_once` how many it gets together (32 if it is not said).
+
+A request goes to the freest backend. When they are all full it waits: up to `max_waiting` requests in `[routing]` (64), for up to `max_wait_secs` (300). After that it is a 503. A backend that cannot be reached counts as down, and its request goes to another one. One that gives three errors of its own in a row (5xx) gets nothing for half a minute, if there is another.
 
 It listens on `127.0.0.1:8080` if nothing is said. With `bind = "0.0.0.0:8080"` it listens on the whole network: set an API key.
 

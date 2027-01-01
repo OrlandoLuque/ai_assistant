@@ -1,0 +1,67 @@
+# The backends of the proxy and who waits for them.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/places_in_the_proxy.toml
+
+bin = "ai_proxy"
+features = "server-axum,security"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/bin/ai_proxy.rs"
+invariant = "a backend gets no more than it can"
+before = '''
+            .with_max_at_once(backend.max_at_once)
+'''
+after = '''
+            .with_max_at_once(64)
+'''
+
+[[mutation]]
+id = "M2"
+file = "src/bin/ai_proxy.rs"
+invariant = "the weight of the file is the one that counts"
+before = '''
+            .with_weight(backend.weight)
+'''
+after = '''
+'''
+
+[[mutation]]
+id = "M3"
+file = "src/bin/ai_proxy.rs"
+invariant = "the file says how many wait"
+before = '''
+        waiting.max_waiting = most;'''
+after = '''
+        let _ = most;'''
+
+[[mutation]]
+id = "M4"
+file = "src/bin/ai_proxy.rs"
+invariant = "what could not be sent goes to another"
+before = '''
+        if unreachable && !again && others {'''
+after = '''
+        if false && unreachable && !again && others {'''
+
+[[mutation]]
+id = "M5"
+file = "src/bin/ai_proxy.rs"
+invariant = "one that cannot be reached is down"
+before = '''
+            state.pool.set_up(place.index(), false);
+        }
+        place.failed();'''
+after = '''
+        }
+        place.failed();'''
+
+[[mutation]]
+id = "M6"
+file = "src/bin/ai_proxy.rs"
+invariant = "a session goes where it went"
+before = '''
+    let only = before.map_or(only, |index| vec![state.backends[index].addr.clone()]);'''
+after = '''
+    let only = before.map_or(only, |_| Vec::new());'''

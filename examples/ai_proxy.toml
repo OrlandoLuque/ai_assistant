@@ -27,10 +27,12 @@ health_check_interval_secs = 10
 # [[backends]] — upstream ai_assistant_server nodes
 # ---------------------------------------------------------------------------
 # At least one backend is required. `weight` is its share when the requests are
-# dealt in turns: one with 2 gets twice as many as one with 1.
+# dealt in turns: one with 2 gets twice as many as one with 1. `max_at_once` is how
+# many it gets together (32 if it is not said); the others wait for a place.
 [[backends]]
 addr = "10.0.0.1:8090"
 weight = 1
+max_at_once = 4
 
 [[backends]]
 addr = "10.0.0.2:8090"
@@ -107,21 +109,28 @@ on_middleware_error = "block"
 # ---------------------------------------------------------------------------
 # [routing] — V149 federation hygiene
 # ---------------------------------------------------------------------------
-# Optional. Defaults preserve V78 behavior (round-robin, addr-exposing
-# served-by header, max 8 forward hops, no model polling).
+# Optional. By default: the freest backend, the addr-exposing
+# served-by header, max 8 forward hops, no model polling.
 [routing]
-# One of: round_robin (default) | local_first | model_aware
+# One of: freest (default) | round_robin | local_first | model_aware
 #         | model_aware_local_first
+# - freest: the one with the smallest part of its places taken, and in turns
+#   when they are equal. Model-agnostic.
 # - round_robin: even fanout across healthy backends, model-agnostic.
 # - local_first: walk backends in config order; first healthy wins.
 # - model_aware: restrict candidates to backends advertising the
-#   requested model, then round-robin across them. Auto-enables
+#   requested model, then the freest of them. Auto-enables
 #   /v1/models polling.
 # - model_aware_local_first: like model_aware, but pick the FIRST
-#   advertiser in config order instead of round-robin — deterministic
+#   advertiser in config order instead of the freest — deterministic
 #   sticky routing where a primary serves a model and others are warm
 #   standbys. Auto-enables /v1/models polling.
-policy = "round_robin"
+policy = "freest"
+
+# When all the backends are busy, how many requests wait (one more gets a 503)
+# and for how many seconds. These are the defaults.
+# max_waiting = 64
+# max_wait_secs = 300
 
 # Whether x-mesh-served-by exposes the literal addr (true, default)
 # or a 12-hex-char opaque id (false). Set to false in deployments

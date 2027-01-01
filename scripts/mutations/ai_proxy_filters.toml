@@ -138,8 +138,8 @@ occurrences = 1
 id = "M16"
 file = "src/bin/ai_proxy.rs"
 invariant = "el reparto sigue los pesos"
-before = '''    let weight = |idx: usize| state.backends[idx].weight as usize;'''
-after = '''    let weight = |idx: usize| state.backends[idx].weight.min(1) as usize;'''
+before = '''            .with_weight(backend.weight)'''
+after = '''            .with_weight(backend.weight.min(1))'''
 occurrences = 1
 
 [[mutation]]

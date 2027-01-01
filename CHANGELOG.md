@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v695 (2027-01-01) - V811: el proxy mandaba a cada servidor lo que llegara, sin limite (0.2.778)
+
+`ai_proxy` repartia por turnos y sin mirar cuantas peticiones llevaba cada servidor. Ahora reparte con `EnginePool`, la misma pieza que el asistente y el servidor.
+
+### Que cambia
+
+- `max_at_once` en cada `[[backends]]`: cuantas peticiones lleva a la vez (32 si no se dice). Las demas esperan; `max_waiting` (64) y `max_wait_secs` (300), en `[routing]`, dicen cuantas y cuanto. Pasado eso, `503`.
+- De fabrica va al mas libre (`policy = "freest"`). `round_robin` sigue estando, pero hay que pedirlo. `model_aware` va al mas libre de los que tienen el modelo.
+- Si no se llega a un servidor, la peticion va a otro. Antes era un `502` y el siguiente cliente ya no lo intentaba.
+- `GET /metrics` dice cuantas esperan y cuantas lleva cada uno.
+- `EnginePool`: a un motor que falla varias veces seguidas se le deja un rato solo si hay otro. Si es el unico se le pregunta igual: su error dice mas que «no hay ninguno», y puede haber vuelto.
+- Si el modelo solo lo tiene un servidor caido es un `503` y no un `404`: el modelo existe, pero ahora no esta.
+
+### Lo que NO es
+
+Una respuesta que se corta a medias no se repite en otro servidor: el cliente ya ha recibido una parte.
+
+**Verificacion:** 145 pruebas del proxy, con seguridad y sin ella. Ocho mutaciones, las ocho vistas; dos sobrevivieron primero, por dos pruebas que faltaban. La bateria completa se paso con V812, el ultimo del lote.
+
 ## [Unreleased] - v694 (2027-01-01) - V810: el servidor contestaba a un cliente cada vez (0.2.777)
 
 El asistente iba detras de un cerrojo que se cogia con la pregunta y se soltaba con la ultima palabra. Dos clientes iban uno detras de otro aunque el motor pudiera con los dos.

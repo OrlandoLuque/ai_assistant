@@ -97,7 +97,8 @@ pub struct EnginePoolConfig {
     /// Who waits goes up one priority each time this passes.
     #[serde(rename = "patience_secs", with = "secs")]
     pub patience: Duration,
-    /// After this many failures in a row an engine is left alone for `recovery`.
+    /// After this many failures in a row an engine is left alone for `recovery`, if
+    /// there is another that can.
     pub max_failures: u32,
     #[serde(rename = "recovery_secs", with = "secs")]
     pub recovery: Duration,
@@ -522,10 +523,17 @@ impl EnginePool {
         now: Instant,
     ) -> Result<Option<usize>, EngineError> {
         let (mut able, mut others) = able(&state.slots, want)?;
-        let up = |index: &usize| state.slots[*index].up(now);
         if !self.shared.config.overflow_tasks {
             others.clear();
         }
+        // One that has failed is left alone only if there is another: asking it says
+        // more than «nobody is up», and it may be back
+        let mut all = able.iter().chain(&others);
+        let some = all.any(|index| state.slots[*index].up(now));
+        let up = |index: &usize| match some {
+            true => state.slots[*index].up(now),
+            false => state.slots[*index].healthy,
+        };
         able.retain(up);
         others.retain(up);
         if able.is_empty() && others.is_empty() {
@@ -970,19 +978,25 @@ mod tests {
     fn one_that_fails_is_left_alone_for_a_while() {
         let config = EnginePoolConfig::default()
             .with_max_failures(2)
-            .with_recovery(Duration::from_millis(80));
-        let pool = EnginePool::with_config(vec![Engine::new("e")], config);
+            .with_recovery(Duration::from_millis(80))
+            .with_order(EngineOrder::First);
+        let pool = EnginePool::with_config(vec![Engine::new("e"), Engine::new("f")], config);
         pool.acquire(&Want::any()).unwrap().failed();
         pool.acquire(&Want::any()).unwrap().worked();
         pool.acquire(&Want::any()).unwrap().failed();
         pool.acquire(&Want::any()).unwrap().failed();
-        let down = pool.acquire(&Want::any()).unwrap_err();
-        assert!(matches!(down, EngineError::Down(_)));
+        assert_eq!(goes_to(&pool, &Want::any()), "f");
+        // With nobody else it is asked all the same
+        pool.set_up(1, false);
+        assert!(!pool.status()[0].up);
+        assert_eq!(goes_to(&pool, &Want::any()), "e");
+        pool.set_up(1, true);
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(goes_to(&pool, &Want::any()), "e");
         pool.set_up(0, false);
-        assert!(!pool.status()[0].up);
-        assert!(pool.acquire(&Want::any()).is_err());
+        pool.set_up(1, false);
+        let down = pool.acquire(&Want::any()).unwrap_err();
+        assert!(matches!(down, EngineError::Down(_)));
     }
 
     #[test]

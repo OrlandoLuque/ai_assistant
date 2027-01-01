@@ -1310,7 +1310,7 @@ assistant.set_engines(engines);
 
 - **Limits**: each engine does `max_at_once` (1 if it is yours and 8 in the cloud, unless you say it). Up to `max_waiting` wait, for up to `max_wait`. One more is an error.
 - **By kind of task**: an engine with `tasks` is kept for them, and `set_engine_want(Want::any().with_task(...))` says what this is. Only with `overflow_tasks` does a task go to an engine that is not for it.
-- **One that does not answer**: the request goes to another with the same model, and after `max_failures` in a row it is left alone for `recovery`. If part of the answer went out, it is an error and not two answers mixed.
+- **One that does not answer**: the request goes to another with the same model, and after `max_failures` in a row it is left alone for `recovery`, as long as there is another. If part of the answer went out, it is an error and not two answers mixed.
 - **A job in parts**: `EnginePool::split` asks for as many parts at once as there are places, tries again the ones that fail and says which are missing.
 - **The same to several**: `EnginePool::ask_all`. It costs as many times as engines, so nothing does it unless you ask.
 

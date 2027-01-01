@@ -184,3 +184,13 @@ before = '''
 after = '''
         if let Some(why) = self.shed(&request).filter(|_| false) {'''
 filter = "priority_queue"
+
+[[mutation]]
+id = "M18"
+file = "src/engines.rs"
+invariant = "the only one there is gets asked even after failing"
+before = '''
+            false => state.slots[*index].healthy,'''
+after = '''
+            false => false,'''
+filter = "engines::"
