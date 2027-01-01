@@ -921,14 +921,10 @@ impl ToxicityDetector {
 
         // Calculate overall score
         let blocklist_penalty = (result.blocklist_matches.len() as f32 * 0.3).min(1.0);
-        let category_total: f32 = result.category_scores.values().sum();
-        let category_avg = if result.category_scores.is_empty() {
-            0.0
-        } else {
-            category_total / result.category_scores.len() as f32
-        };
+        // The worst category: with the mean, an insult next to a threat lowered it
+        let worst = result.category_scores.values().copied().fold(0.0, f32::max);
 
-        result.overall_score = (blocklist_penalty + category_avg).min(1.0);
+        result.overall_score = (blocklist_penalty + worst).min(1.0);
         result.is_toxic =
             result.overall_score >= self.config.threshold || !result.blocklist_matches.is_empty();
 
@@ -955,7 +951,9 @@ impl Default for ToxicityDetector {
 /// Toxicity detection result
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToxicityResult {
-    /// Overall toxicity score (0-1)
+    /// Overall toxicity score (0-1): that of the worst category, and 0.3 more for
+    /// each blocked word. One phrase of a category gives 0.3 times its sensitivity,
+    /// so a single threat is 0.27 and does not reach the default threshold of 0.5.
     pub overall_score: f32,
     /// Whether content exceeds toxicity threshold
     pub is_toxic: bool,
@@ -1292,6 +1290,18 @@ pub struct FullSafetyCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_insult_does_not_make_a_threat_milder() {
+        let detector = ToxicityDetector::default();
+        let score = |text: &str| detector.detect(text).overall_score;
+        let threat = "I will kill you, watch your back";
+        assert!(detector.detect(threat).is_toxic);
+        let with_insult = format!("{threat}, idiot");
+        assert_eq!(score(&with_insult), score(threat));
+        assert!(detector.detect(&with_insult).is_toxic);
+        assert!(!detector.detect("what an idiot").is_toxic);
+    }
 
     #[test]
     fn bias_detect_multibyte_context_no_panic() {

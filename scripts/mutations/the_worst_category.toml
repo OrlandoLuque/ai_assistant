@@ -1,0 +1,11 @@
+# The toxicity of a text is that of its worst part.
+features = "full"
+filter = "advanced_guardrails"
+
+[[mutation]]
+id = "M1"
+file = "src/advanced_guardrails.rs"
+invariant = "a milder category does not lower the score of a worse one"
+before = '''.fold(0.0, f32::max);'''
+after = '''.fold(1.0, f32::min);'''
+occurrences = 1

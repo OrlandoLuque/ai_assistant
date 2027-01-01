@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v681 (2027-01-01) - V797: un insulto al lado de una amenaza la hacia menos grave (0.2.764)
+
+`ToxicityDetector` hacia la media de las categorias: una amenaza que se bloqueaba sola pasaba si llevaba un insulto detras.
+
+### Que cambia
+
+- La nota es la de la peor categoria.
+
+### Lo que NO es
+
+El umbral no cambia: una sola amenaza da 0,27, no llega a 0,5 y solo avisa. Ahora lo dice donde se declara.
+
+**Verificacion:** 1 mutacion (`the_worst_category`): se nota. El lote V794-V797 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; 101 pruebas de documentacion, arnes 694 de 694 y las 44 puertas.
+
 ## [Unreleased] - v680 (2027-01-01) - V796: la gramatica de un esquema no la aceptaba llama.cpp (0.2.763)
 
 Las gramaticas que salian de un JSON Schema no se habian probado con el motor que las usa. Con llama.cpp delante: una propiedad con guion bajo era un error 400, una con tildes ni la leiamos nosotros, y unas comillas dentro de un `enum` daban un texto que no es JSON.
