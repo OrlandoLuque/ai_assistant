@@ -1228,6 +1228,8 @@ pub mod pii_detection;
 pub(crate) mod pii_patterns;
 #[cfg(feature = "security")]
 pub mod security;
+#[cfg(feature = "security")]
+mod threats;
 
 #[cfg(feature = "security")]
 pub use security::{

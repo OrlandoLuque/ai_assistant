@@ -1,0 +1,43 @@
+# One threat said outright to a person is enough; one said of a thing is not one.
+features = "full"
+filter = "threat"
+
+[[mutation]]
+id = "M1"
+file = "src/threats.rs"
+invariant = "a threat denied in Spanish is not one"
+before = '''if !denied(&text[..m.start()]) && follows('''
+after = '''if follows('''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/threats.rs"
+invariant = "the word after decides: an email, a process"
+before = '''&& follows(&text[m.end()..], &rule.next) {'''
+after = '''{'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/advanced_guardrails.rs"
+invariant = "one clear threat gives the whole sensitivity"
+before = '''category_score = f32::max(category_score, sensitivity);'''
+after = '''category_score += 0.3 * sensitivity;'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/content_moderation.rs"
+invariant = "two flags that overlap are taken out once"
+before = '''Some(last) if flag.start < last.1 =>'''
+after = '''Some(last) if flag.start < last.0 =>'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/content_moderation.rs"
+invariant = "the moderator looks for the same threats"
+before = '''for at in crate::threats::clear_threats(text) {'''
+after = '''for at in crate::threats::clear_threats("") {'''
+occurrences = 1

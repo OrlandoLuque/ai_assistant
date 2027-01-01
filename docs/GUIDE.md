@@ -6004,7 +6004,7 @@ assert_eq!(summary.total_evaluations, 2);
 | `ContentLengthGuard` | Both | Maximum character count |
 | `RateLimitGuard` | PreSend | Sliding-window request rate; a refused request does not count |
 | `PatternGuard` | Both | Substring blocklist matching |
-| `ToxicityGuard` | Output (PostReceive) | Toxicity via `ToxicityDetector` |
+| `ToxicityGuard` | Output (PostReceive) | Toxicity via `ToxicityDetector`: a threat said outright to a person («I will kill you», «te voy a matar») blocks by itself, also when a story quotes it; an insult or a hint only warns |
 | `PiiGuard` | Both | PII via `PiiDetector` |
 | `AttackGuard` | PreSend | Prompt injection via `AttackDetector` |
 

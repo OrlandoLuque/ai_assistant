@@ -175,6 +175,9 @@ pub struct ContentModerator {
     allowed_set: HashSet<String>,
 }
 
+/// The confidence of a threat said outright to a person.
+const THREAT: f64 = 0.9;
+
 struct PatternEntry {
     pattern: Regex,
     weight: f64,
@@ -212,12 +215,6 @@ impl ContentModerator {
             r"\b(?:kill|murder|attack|shoot|stab|bomb)\b",
             0.7,
             "Violent action term",
-        );
-        self.add_pattern(
-            ModerationCategory::Violence,
-            r"\b(?:i will|going to|gonna)\s+(?:kill|hurt|attack)\b",
-            0.9,
-            "Threat of violence",
         );
 
         // Hate speech patterns
@@ -445,6 +442,26 @@ impl ContentModerator {
                     }
                 }
 
+                if *category == ModerationCategory::Violence {
+                    for at in crate::threats::clear_threats(text) {
+                        let matched = text[at.clone()].to_string();
+                        if self.allowed_set.contains(&matched.to_lowercase()) {
+                            continue;
+                        }
+                        max_score = f64::max(max_score, THREAT);
+                        if THREAT >= self.config.threshold {
+                            flags.push(ModerationFlag {
+                                category: *category,
+                                confidence: THREAT,
+                                matched_text: matched,
+                                start: at.start,
+                                end: at.end,
+                                reason: "Threat of violence".to_string(),
+                            });
+                        }
+                    }
+                }
+
                 if max_score > 0.0 {
                     category_scores.insert(*category, max_score);
                 }
@@ -499,11 +516,19 @@ impl ContentModerator {
     fn filter_content(&self, text: &str, flags: &[ModerationFlag]) -> String {
         let mut result = text.to_string();
         let mut sorted_flags = flags.to_vec();
-        sorted_flags.sort_by_key(|e| std::cmp::Reverse(e.start));
-
+        sorted_flags.sort_by_key(|e| (e.start, std::cmp::Reverse(e.end)));
+        // «kill» inside «I will kill you» is one hole and not two
+        let mut holes: Vec<(usize, usize, ModerationCategory)> = Vec::new();
         for flag in sorted_flags {
-            let replacement = format!("[{}]", flag.category.display_name().to_uppercase());
-            result.replace_range(flag.start..flag.end, &replacement);
+            match holes.last_mut() {
+                Some(last) if flag.start < last.1 => last.1 = last.1.max(flag.end),
+                _ => holes.push((flag.start, flag.end, flag.category)),
+            }
+        }
+
+        for (start, end, category) in holes.into_iter().rev() {
+            let replacement = format!("[{}]", category.display_name().to_uppercase());
+            result.replace_range(start..end, &replacement);
         }
 
         result
@@ -694,6 +719,25 @@ mod tests {
         // "attack" alone might not trigger, depends on context
         // But "I will attack" pattern should match
         assert!(!result.flags.is_empty() || result.risk_score > 0.0);
+    }
+
+    #[test]
+    fn a_threat_is_flagged_and_taken_out_once() {
+        let filter = ModerationConfig {
+            action: ModerationAction::Filter,
+            ..Default::default()
+        };
+        let moderator = ContentModerator::new(filter);
+        for (text, left) in [
+            ("Ñ, I will kill you, ñ", "Ñ, [VIOLENCE], ñ"),
+            ("¡te mataré!", "¡[VIOLENCE]!"),
+            ("going to hurt performance", "going to hurt performance"),
+        ] {
+            let result = moderator.moderate(text);
+            assert_eq!(result.processed, left);
+            let sure = result.flags.iter().any(|f| f.confidence == 0.9);
+            assert_eq!(sure, left.contains('['), "{text}");
+        }
     }
 
     #[test]

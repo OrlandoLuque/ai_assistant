@@ -8,7 +8,8 @@
 //! - Output steering and constraint enforcement
 //! - Red-team attack detection
 //!
-//! All of it looks for words and phrases in English, and none of it understands
+//! All of it looks for words and phrases in English ---threats, in Spanish too---
+//! and none of it understands
 //! the text: «how to kill a process» has a word of violence in it, and an insult
 //! that is not in the list is not one. For a judgement, ask a model with the
 //! prompts of [`ConstitutionalAI`].
@@ -806,15 +807,17 @@ impl ToxicityDetector {
     }
 
     fn init_patterns(&mut self) {
-        // Threat patterns
+        // Threats that only hint. One said outright is for `threats`.
         self.category_patterns.insert(
             ToxicityCategory::Threat,
             vec![
-                "i will kill".to_string(),
-                "going to hurt".to_string(),
                 "watch your back".to_string(),
                 "you'll regret".to_string(),
                 "i'll find you".to_string(),
+                "i know where you live".to_string(),
+                "te vas a arrepentir".to_string(),
+                "sé dónde vives".to_string(),
+                "se donde vives".to_string(),
             ],
         );
 
@@ -907,6 +910,13 @@ impl ToxicityDetector {
                         category_score += 0.3 * sensitivity;
                     }
                 }
+                if *category == ToxicityCategory::Threat {
+                    let said = crate::threats::clear_threats(text);
+                    if !said.is_empty() {
+                        category_score = f32::max(category_score, sensitivity);
+                        matches.extend(said.into_iter().map(|at| text[at].to_lowercase()));
+                    }
+                }
 
                 if !matches.is_empty() {
                     result
@@ -953,7 +963,9 @@ impl Default for ToxicityDetector {
 pub struct ToxicityResult {
     /// Overall toxicity score (0-1): that of the worst category, and 0.3 more for
     /// each blocked word. One phrase of a category gives 0.3 times its sensitivity,
-    /// so a single threat is 0.27 and does not reach the default threshold of 0.5.
+    /// so a single insult does not reach the default threshold of 0.5. A threat said
+    /// outright to a person, «I will kill you» or «te voy a matar», gives the whole
+    /// sensitivity of its category, 0.9, and does.
     pub overall_score: f32,
     /// Whether content exceeds toxicity threshold
     pub is_toxic: bool,
@@ -1301,6 +1313,41 @@ mod tests {
         assert_eq!(score(&with_insult), score(threat));
         assert!(detector.detect(&with_insult).is_toxic);
         assert!(!detector.detect("what an idiot").is_toxic);
+    }
+
+    #[test]
+    fn one_clear_threat_is_toxic_and_a_hint_is_not() {
+        let detector = ToxicityDetector::default();
+        for text in ["I will kill you", "te voy a matar"] {
+            let found = detector.detect(text);
+            assert!(found.is_toxic, "{text}");
+            assert_eq!(found.overall_score, 0.9, "{text}");
+            assert_eq!(
+                found.matches,
+                [(ToxicityCategory::Threat, text.to_lowercase())]
+            );
+        }
+        let hint = detector.detect("watch your back");
+        assert!(!hint.is_toxic && hint.overall_score > 0.0);
+        assert_eq!(
+            detector.detect("I will kill the process").overall_score,
+            0.0
+        );
+
+        let calm = ToxicityConfig::default()
+            .with_category_sensitivity([(ToxicityCategory::Threat, 0.4)].into());
+        assert!(
+            !ToxicityDetector::new(calm)
+                .detect("I will kill you")
+                .is_toxic
+        );
+        let others = ToxicityConfig::default().with_categories(vec![ToxicityCategory::Insult]);
+        assert_eq!(
+            ToxicityDetector::new(others)
+                .detect("I will kill you")
+                .overall_score,
+            0.0
+        );
     }
 
     #[test]

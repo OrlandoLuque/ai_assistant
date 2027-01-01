@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v686 (2027-01-01) - V802: te voy a matar solo avisaba (0.2.769)
+
+Una amenaza dicha a las claras contaba como un insulto y el guardian la dejaba pasar con un aviso.
+
+### Que cambia
+
+- Una amenaza clara a una persona bloquea ella sola, en ingles y en espanol. Lo que no es a nadie (`this will kill the process`, `me muero de risa`) no cuenta.
+- La moderacion usa las mismas frases, y dos avisos sobre el mismo trozo de texto son uno.
+
+### Lo que NO es
+
+Un insulto sigue avisando. Una amenaza citada en un cuento tambien bloquea, y una insinuada no: son frases, no comprension.
+
+**Verificacion:** Cinco mutaciones, las cinco vistas. El lote V801-V805 se midio junto: 10.031 pruebas con las features de CI, 8.089 con `full`, 8.591 con la red, 166 ejemplos de la guia que se ejecutan, 709 del arnes, las nueve llamadas de clippy y la matriz de 38 features. Las puertas que fallaron la primera vez (cifras del README y de la web, un ejemplo que cambio de numero y dos mutaciones que apuntaban al modulo retirado) se han vuelto a pasar en verde.
+
 ## [Unreleased] - v685 (2027-01-01) - V801: dos avisos de seguridad renovados con lo que falta para quitarlos (0.2.768)
 
 Las excepciones de `quick-xml` (RUSTSEC-2026-0194 y -0195) vencian el 9 de enero. Se ha mirado otra vez quien la trae: `polars`, y `lance` por `datafusion`.
