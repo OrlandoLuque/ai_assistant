@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v679 (2027-01-01) - V795: el resumen de una conversacion perdia el numero de pedido (0.2.762)
+
+Al compactar, un modelo local resumia sin el identificador y otro sin el importe, y lo que no esta en el resumen ya no lo sabe nadie.
+
+### Que cambia
+
+- Lo que se le pide al modelo dice que conserve nombres, identificadores, cantidades y fechas tal como estan.
+
+### Lo que NO es
+
+Es una instruccion, no una garantia. Medido con dos modelos y una conversacion: siete datos de siete.
+
+**Verificacion:** El lote V794-V797 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; 101 pruebas de documentacion, arnes 694 de 694 y las 44 puertas.
+
 ## [Unreleased] - v678 (2027-01-01) - V794: un agente daba por respuesta final la llamada que tenia que hacer (0.2.761)
 
 La biblioteca pide las llamadas en una lista, y qwen2.5:14b y llama3.2:3b escriben el objeto suelto. Se tomaba como respuesta: cero herramientas ejecutadas. Salio al probar con modelos de verdad lo que solo tenia pruebas con respuestas escritas a mano.

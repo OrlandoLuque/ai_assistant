@@ -79,6 +79,11 @@ impl ConversationSummarizer {
             SummaryStyle::Narrative => prompt.push_str("Provide a narrative summary.\n"),
         }
 
+        // Measured: without this, one model lost the order number and another the amount
+        prompt.push_str(
+            "Keep every name, identifier, amount and date in it, written as in the conversation.\n",
+        );
+
         if self.config.include_key_points {
             prompt.push_str("Include key points discussed.\n");
         }
@@ -203,6 +208,7 @@ mod tests {
         let prompt = summarizer.build_summary_prompt(&messages);
         assert!(prompt.contains("What is AI?"));
         assert!(prompt.contains("Summarize"));
+        assert!(prompt.contains("Keep every name, identifier, amount and date"));
     }
 
     #[test]
