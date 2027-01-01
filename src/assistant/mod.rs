@@ -1806,6 +1806,50 @@ mod tests {
     }
 
     #[test]
+    fn the_model_is_told_how_long_to_answer_and_nothing_is_cut() {
+        use crate::regeneration::LengthPreference;
+        let hard = "Compare the advantages of CRDTs vs OT for collaborative editing";
+        let mut ai = AiAssistant::new();
+        ai.config.max_reply_tokens = Some(77);
+        let told = |ai: &mut AiAssistant, query: &str| {
+            let (prompt, config) = ai.apply_adaptive_thinking(query, "Base.".to_string());
+            assert_eq!(config.max_reply_tokens, Some(77));
+            let all = [
+                LengthPreference::Short,
+                LengthPreference::Long,
+                LengthPreference::VeryLong,
+            ];
+            let said = all
+                .into_iter()
+                .find(|l| prompt.contains(l.to_instruction()));
+            assert_eq!(said.is_some(), prompt.contains("If the user asks"));
+            said
+        };
+        assert_eq!(told(&mut ai, hard), None, "adaptive thinking is off");
+        ai.enable_adaptive_thinking();
+        assert_eq!(told(&mut ai, hard), Some(LengthPreference::Long));
+        assert_eq!(
+            told(&mut ai, "What is Rust?"),
+            Some(LengthPreference::Short)
+        );
+
+        // What the user said goes first
+        ai.preferences.response_style = ResponseStyle::Concise;
+        assert_eq!(told(&mut ai, hard), None);
+        ai.preferences.response_style = ResponseStyle::Normal;
+        ai.preferences.response_length = Some(LengthPreference::VeryShort);
+        assert_eq!(told(&mut ai, hard), None);
+        ai.preferences.response_length = None;
+
+        let only_hard = [(crate::ThinkingDepth::Complex, LengthPreference::VeryLong)];
+        ai.adaptive_thinking.length_map = Some(only_hard.into());
+        assert_eq!(told(&mut ai, hard), Some(LengthPreference::VeryLong));
+        assert_eq!(told(&mut ai, "What is Rust?"), None);
+        ai.adaptive_thinking.adjust_length = false;
+        assert_eq!(told(&mut ai, hard), None);
+    }
+
+    #[test]
     fn test_classify_query_returns_strategy() {
         let ai = AiAssistant::new();
         // Simple greeting should produce a strategy (doesn't matter which, just that it works)

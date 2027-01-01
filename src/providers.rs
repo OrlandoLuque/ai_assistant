@@ -244,7 +244,14 @@ pub fn build_system_prompt_with_notes(
         ));
     }
 
+    if let Some(length) = preferences.response_length {
+        prompt.push_str("\n\n");
+        prompt.push_str(length.to_instruction());
+    }
+    let has_length = preferences.response_length.is_some();
     match preferences.response_style {
+        crate::session::ResponseStyle::Concise | crate::session::ResponseStyle::Detailed
+            if has_length => {}
         crate::session::ResponseStyle::Concise => prompt.push_str("\n\nBe brief and concise."),
         crate::session::ResponseStyle::Detailed => {
             prompt.push_str("\n\nProvide detailed explanations.")
@@ -3595,6 +3602,24 @@ mod tests {
             result.contains("Some knowledge."),
             "prompt should contain knowledge text"
         );
+    }
+
+    #[test]
+    fn the_length_asked_for_replaces_the_one_of_the_style() {
+        let mut prefs = UserPreferences::default();
+        prefs.response_length = Some(crate::regeneration::LengthPreference::VeryShort);
+        for style in [
+            ResponseStyle::Normal,
+            ResponseStyle::Detailed,
+            ResponseStyle::Concise,
+        ] {
+            prefs.response_style = style;
+            let said = build_system_prompt("Base.", &prefs, "");
+            assert_eq!(said, "Base.\n\nBe extremely brief, 1-2 sentences max.");
+        }
+        prefs.response_style = ResponseStyle::Technical;
+        let said = build_system_prompt("Base.", &prefs, "");
+        assert!(said.contains("1-2 sentences") && said.contains("technical details"));
     }
 
     #[test]

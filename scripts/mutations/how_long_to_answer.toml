@@ -1,0 +1,29 @@
+# The model is told how long to answer; what the user said of it goes first.
+features = "full"
+filter = "length"
+
+[[mutation]]
+id = "M1"
+file = "src/providers.rs"
+invariant = "the length asked for replaces the one of the style"
+before = '''let has_length = preferences.response_length.is_some();'''
+after = '''let has_length = false;'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/assistant/context.rs"
+invariant = "the user's preference goes before the one of the depth"
+before = '''strategy.length.filter(|_| !said)'''
+after = '''strategy.length.filter(|_| said || !said)'''
+occurrences = 1
+filter = "the_model_is_told"
+
+[[mutation]]
+id = "M3"
+file = "src/adaptive_thinking.rs"
+invariant = "`adjust_length = false` says nothing"
+before = '''_ if !self.config.adjust_length => None,'''
+after = '''_ if self.config.adjust_length && false => None,'''
+occurrences = 1
+filter = "the_model_is_told"

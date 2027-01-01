@@ -1474,10 +1474,10 @@ assistant.set_adaptive_thinking(config);
     Ok(())
 }
 
-/// docs/GUIDE.md, block `39. Adaptive Thinking #5`.
+/// docs/GUIDE.md, block `39. Adaptive Thinking #6`.
 #[test]
 #[rustfmt::skip]
-fn the_guides_39_adaptive_thinking_5_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+fn the_guides_39_adaptive_thinking_6_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::adaptive_thinking::{AdaptiveThinkingConfig, RagTierPriority};
 
 // The setting is stored (and serialised with the rest of the configuration).
@@ -1489,10 +1489,10 @@ assert_eq!(config.rag_tier_priority, RagTierPriority::Highest);
     Ok(())
 }
 
-/// docs/GUIDE.md, block `39. Adaptive Thinking #7`.
+/// docs/GUIDE.md, block `39. Adaptive Thinking #8`.
 #[test]
 #[rustfmt::skip]
-fn the_guides_39_adaptive_thinking_7_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+fn the_guides_39_adaptive_thinking_8_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::{AiAssistant, MockLlmProvider, ThinkingDepth};
 use std::sync::Arc;
 use std::time::Duration;

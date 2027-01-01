@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v687 (2027-01-01) - V803: al modelo se le pide una respuesta corta o larga, no se le corta (0.2.770)
+
+El pensamiento adaptativo calculaba un limite de tokens que nadie aplicaba. Aplicarlo habria cortado respuestas a medias.
+
+### Que cambia
+
+- Se le dice al modelo si se quiere corta o larga y el se gestiona. `preferences.response_length` manda sobre lo que salga de la pregunta.
+- API: `ThinkingStrategy::max_tokens` es `length`, `adjust_max_tokens` es `adjust_length` y `max_tokens_map` es `length_map`.
+- Medido con cuatro modelos de 1B a 14B, 18 puntos de preguntas faciles y 63 de dificiles. Obedecen: en las faciles, corta baja la mediana de 34 a 14 tokens en el de 3B y de 54 a 14 en el de 14B, con 18 de 18 igual.
+- En las dificiles, pedirla corta quita aciertos (de 61 a 52 sobre 63 en el de 14B), asi que de fabrica solo se pide en las faciles.
+
+### Lo que NO es
+
+No hay limite: un modelo puede no hacer caso. `max_reply_tokens` sigue estando para quien quiera cortar.
+
+**Verificacion:** Tres mutaciones, las tres vistas. El lote V801-V805 se midio junto: 10.031 pruebas con las features de CI, 8.089 con `full`, 8.591 con la red, 166 ejemplos de la guia que se ejecutan, 709 del arnes, las nueve llamadas de clippy y la matriz de 38 features. Las puertas que fallaron la primera vez (cifras del README y de la web, un ejemplo que cambio de numero y dos mutaciones que apuntaban al modulo retirado) se han vuelto a pasar en verde.
+
 ## [Unreleased] - v686 (2027-01-01) - V802: te voy a matar solo avisaba (0.2.769)
 
 Una amenaza dicha a las claras contaba como un insulto y el guardian la dejaba pasar con un aviso.

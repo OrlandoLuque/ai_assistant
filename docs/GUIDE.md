@@ -2346,11 +2346,11 @@ Export in Prometheus format for Grafana dashboards.
 
 ## 39. Adaptive Thinking
 
-**What**: Automatically adjusts the reasoning depth, temperature, max tokens, RAG tier, and chain-of-thought prompting based on heuristic analysis of the user's query — without any LLM call.
+**What**: Automatically adjusts the reasoning depth, temperature, answer length, RAG tier, and chain-of-thought prompting based on heuristic analysis of the user's query — without any LLM call.
 
-**Why**: A greeting like "hi" doesn't need low-temperature chain-of-thought reasoning, and a deep comparison query shouldn't use high temperature with minimal tokens. Adaptive thinking makes every query use the right parameters automatically, improving both quality and efficiency.
+**Why**: A greeting like "hi" doesn't need low-temperature chain-of-thought reasoning, and a deep comparison query shouldn't get a one-line answer at a high temperature. Adaptive thinking makes every query use the right parameters automatically, improving both quality and efficiency.
 
-**How it works here**: The `QueryClassifier` analyzes structural signals (word count, question marks, comparison/analysis keywords, concept count, multi-part detection) combined with intent detection from `IntentClassifier` to produce a `ThinkingStrategy`. This strategy is applied before the LLM call — modifying the system prompt, temperature, and max tokens.
+**How it works here**: The `QueryClassifier` analyzes structural signals (word count, question marks, comparison/analysis keywords, concept count, multi-part detection) combined with intent detection from `IntentClassifier` to produce a `ThinkingStrategy`. This strategy is applied before the LLM call — modifying the system prompt and the temperature. The length is an indication to the model («Keep the response short and concise.»), never a limit: no answer is cut for it.
 
 ### Enable Adaptive Thinking
 
@@ -2365,13 +2365,13 @@ assistant.enable_adaptive_thinking();
 // Now every send_message call automatically classifies the query
 // and adjusts parameters before the LLM call
 assistant.send_message("hello".to_string(), "");
-// → Trivial: temp=0.8, max_tokens=256, no CoT
+// → Trivial: temp=0.8, asked for a short answer, no CoT
 
 assistant.send_message(
     "Compare the advantages of CRDTs vs OT for collaborative editing".to_string(),
     ""
 );
-// → Complex: temp=0.4, max_tokens=4096, step-by-step CoT injected
+// → Complex: temp=0.4, asked for a detailed answer, step-by-step CoT injected
 ```
 
 ### Manual Classification
@@ -2438,6 +2438,19 @@ let config = AdaptiveThinkingConfig::default()
 
 assistant.set_adaptive_thinking(config);
 ```
+
+### How Long the Answer Should Be
+
+The model is told whether the answer should be short or long, and minds it itself. By default that comes from how hard the query is; `length_map` changes it per depth and `adjust_length = false` says nothing. What you set in `preferences.response_length` goes first, and works with adaptive thinking off too:
+
+```rust
+use ai_assistant::{AiAssistant, LengthPreference};
+
+let mut assistant = AiAssistant::new();
+assistant.preferences.response_length = Some(LengthPreference::VeryShort);
+```
+
+To put a hard limit on what a model may write, that is `config.max_reply_tokens`, and it does cut.
 
 ### RAG Tier Priority
 

@@ -1173,7 +1173,7 @@ Not all queries deserve the same computational effort. Asking "hello" should pro
 
 **What gets adjusted**:
 1. **Temperature**: decreases with depth (creative for chat, precise for reasoning)
-2. **max_tokens**: a suggestion for your program; it is not applied
+2. **Length**: the model is asked for a short answer on trivial and simple queries, and for a long one on complex and expert ones. It is asked, not cut: there is no token limit. What the user wants goes first
 3. **RAG tier**: a suggestion. `rag_tiers::tier_for_thinking` weighs it with the tier you chose, and your program gives the result to the pipeline
 4. **System prompt**: CoT instructions injected for Complex/Expert queries
 5. **Model profile**: a suggestion for your program; it is not applied
@@ -1182,7 +1182,7 @@ Not all queries deserve the same computational effort. Asking "hello" should pro
 
 ```text
 User query → QueryClassifier (heuristic) → ThinkingStrategy
-    → adjust temp, tokens, prompt, RAG tier
+    → adjust temp, length, prompt, RAG tier
     → LLM call with adapted parameters
     → ThinkingTagParser strips <think> tags from stream
     → visible response to user, reasoning stored separately

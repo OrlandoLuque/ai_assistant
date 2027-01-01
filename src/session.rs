@@ -23,6 +23,10 @@ pub struct UserPreferences {
     pub target_ship: Option<String>,
     /// Preferred response style
     pub response_style: ResponseStyle,
+    /// How long the answers should be. Said to the model instead of what
+    /// `Concise` or `Detailed` say, and ahead of what adaptive thinking would.
+    #[serde(default)]
+    pub response_length: Option<crate::regeneration::LengthPreference>,
     /// User's budget (if mentioned)
     pub budget: Option<String>,
     /// Areas of interest

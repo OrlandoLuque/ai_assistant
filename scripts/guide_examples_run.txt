@@ -50,8 +50,8 @@
 39. Adaptive Thinking #2
 39. Adaptive Thinking #3
 39. Adaptive Thinking #4
-39. Adaptive Thinking #5
-39. Adaptive Thinking #7
+39. Adaptive Thinking #6
+39. Adaptive Thinking #8
 41. Retry with Backoff #1
 42. Conversation Compaction #1
 43. API Key Rotation #1

@@ -8,7 +8,7 @@
 //!
 //! This module provides:
 //! - **Query classification** via heuristics (no LLM call) into 5 depth levels
-//! - **Strategy selection** that maps depth to temperature, max_tokens, RAG tier, and CoT prompts
+//! - **Strategy selection** that maps depth to temperature, answer length, RAG tier, and CoT prompts
 //! - **Thinking tag parsing** for models that emit `<think>...</think>` blocks (DeepSeek-R1, QwQ)
 //!
 //! ## Architecture
@@ -52,6 +52,7 @@
 //! ```
 
 use crate::intent::IntentClassifier;
+use crate::regeneration::LengthPreference;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -180,7 +181,7 @@ pub struct ClassificationSignals {
 /// Complete strategy for processing a query, produced by `QueryClassifier::classify`.
 ///
 /// Contains the determined depth plus all parameter adjustments to apply
-/// before the LLM call: temperature, max_tokens, RAG tier hint, and
+/// before the LLM call: temperature, answer length, RAG tier hint, and
 /// system prompt additions for chain-of-thought reasoning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThinkingStrategy {
@@ -190,8 +191,8 @@ pub struct ThinkingStrategy {
     pub confidence: f32,
     /// Suggested temperature override for generation.
     pub temperature: f32,
-    /// Suggested max_tokens (None = use provider/profile default).
-    pub max_tokens: Option<u32>,
+    /// How long the model is asked to answer (`None`: nothing is said of it).
+    pub length: Option<LengthPreference>,
     /// Suggested RAG complexity level (maps to `QueryComplexity` in rag_tiers).
     /// Values: "simple", "standard", "complex", "reasoning".
     pub rag_complexity_hint: String,
@@ -217,6 +218,7 @@ pub struct ThinkingStrategy {
 /// `#[non_exhaustive]`, so `AdaptiveThinkingConfig { enabled: true, .. }` does
 /// not compile outside the crate — which is what the previous wording asked for.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct AdaptiveThinkingConfig {
     /// Master enable/disable switch. Default: `false`.
@@ -265,16 +267,18 @@ pub struct AdaptiveThinkingConfig {
     /// `rag_tiers::tier_for_thinking`.
     pub rag_tier_priority: RagTierPriority,
 
-    /// Whether to adjust max_tokens based on depth.
-    pub adjust_max_tokens: bool,
+    /// Whether to tell the model how long to answer, by depth. It is an
+    /// indication, never a limit: no answer is cut for it. The user's own
+    /// preference of length, when there is one, goes first.
+    pub adjust_length: bool,
 
     /// Custom temperature overrides per depth level.
     /// If None, uses built-in defaults.
     pub temperature_map: Option<HashMap<ThinkingDepth, f32>>,
 
-    /// Custom max_tokens overrides per depth level.
-    /// If None, uses built-in defaults.
-    pub max_tokens_map: Option<HashMap<ThinkingDepth, u32>>,
+    /// The length to ask for at each depth. A depth that is not in the map gets
+    /// none. If None, uses built-in defaults.
+    pub length_map: Option<HashMap<ThinkingDepth, LengthPreference>>,
 
     /// Custom CoT instructions per depth level (for language/style customization).
     /// If None, uses built-in English defaults.
@@ -294,9 +298,9 @@ with_setters!(AdaptiveThinkingConfig {
     with_factual_temperature -> factual_temperature: f32,
     with_adjust_rag_tier -> adjust_rag_tier: bool,
     with_rag_tier_priority -> rag_tier_priority: RagTierPriority,
-    with_adjust_max_tokens -> adjust_max_tokens: bool,
+    with_adjust_length -> adjust_length: bool,
     with_temperature_map -> temperature_map: Option<HashMap<ThinkingDepth, f32>>,
-    with_max_tokens_map -> max_tokens_map: Option<HashMap<ThinkingDepth, u32>>,
+    with_length_map -> length_map: Option<HashMap<ThinkingDepth, LengthPreference>>,
     with_cot_instructions_override -> cot_instructions_override: Option<HashMap<ThinkingDepth, String>>,
 });
 
@@ -315,9 +319,9 @@ impl Default for AdaptiveThinkingConfig {
             factual_temperature: 0.3,
             adjust_rag_tier: true,
             rag_tier_priority: RagTierPriority::Adaptive,
-            adjust_max_tokens: true,
+            adjust_length: true,
             temperature_map: None,
-            max_tokens_map: None,
+            length_map: None,
             cot_instructions_override: None,
         }
     }
@@ -637,14 +641,10 @@ impl QueryClassifier {
                 0.7
             };
 
-        let max_tokens = if self.config.adjust_max_tokens {
-            self.config
-                .max_tokens_map
-                .as_ref()
-                .and_then(|m| m.get(&depth).copied())
-                .or_else(|| Self::default_max_tokens(depth))
-        } else {
-            None
+        let length = match &self.config.length_map {
+            _ if !self.config.adjust_length => None,
+            Some(map) => map.get(&depth).copied(),
+            None => Self::default_length(depth),
         };
 
         let rag_complexity_hint = if self.config.adjust_rag_tier {
@@ -671,7 +671,7 @@ impl QueryClassifier {
             depth,
             confidence,
             temperature,
-            max_tokens,
+            length,
             rag_complexity_hint,
             system_prompt_addition,
             profile_suggestion,
@@ -759,13 +759,11 @@ impl QueryClassifier {
         }
     }
 
-    fn default_max_tokens(depth: ThinkingDepth) -> Option<u32> {
+    fn default_length(depth: ThinkingDepth) -> Option<LengthPreference> {
         match depth {
-            ThinkingDepth::Trivial => Some(256),
-            ThinkingDepth::Simple => Some(1024),
-            ThinkingDepth::Moderate => Some(2048),
-            ThinkingDepth::Complex => Some(4096),
-            ThinkingDepth::Expert => None, // unlimited
+            ThinkingDepth::Trivial | ThinkingDepth::Simple => Some(LengthPreference::Short),
+            ThinkingDepth::Moderate => None,
+            ThinkingDepth::Complex | ThinkingDepth::Expert => Some(LengthPreference::Long),
         }
     }
 

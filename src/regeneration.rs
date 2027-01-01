@@ -2,6 +2,7 @@
 //!
 //! Allows regenerating responses with user feedback to improve results.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -52,8 +53,10 @@ pub enum ResponseStyle {
     Factual,
 }
 
-/// Length preference
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How long an answer should be. The model is told and minds it itself: nothing
+/// is cut. Used when asking again, by [`crate::UserPreferences::response_length`]
+/// and by adaptive thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum LengthPreference {
     VeryShort,

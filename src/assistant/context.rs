@@ -5,8 +5,8 @@ impl AiAssistant {
 
     /// Enable adaptive thinking with default configuration.
     ///
-    /// When enabled, the assistant automatically adjusts temperature, max_tokens,
-    /// RAG tier, and system prompt based on query complexity classification.
+    /// When enabled, the assistant automatically adjusts temperature and
+    /// system prompt (reasoning, and how long to answer) to how hard the query is.
     pub fn enable_adaptive_thinking(&mut self) {
         self.adaptive_thinking.enabled = true;
     }
@@ -74,6 +74,18 @@ impl AiAssistant {
             prompt.push_str("\n\n--- REASONING INSTRUCTIONS ---\n");
             prompt.push_str(&strategy.system_prompt_addition);
             prompt.push_str("\n--- END REASONING INSTRUCTIONS ---\n");
+        }
+
+        // What the user said of the length goes first, and is already in the prompt
+        let said = self.preferences.response_length.is_some()
+            || matches!(
+                self.preferences.response_style,
+                ResponseStyle::Concise | ResponseStyle::Detailed
+            );
+        if let Some(length) = strategy.length.filter(|_| !said) {
+            prompt.push_str("\n\n");
+            prompt.push_str(length.to_instruction());
+            prompt.push_str(" If the user asks for a particular length, follow that instead.");
         }
 
         // Initialize thinking tag parser if configured for transparent parsing
