@@ -1,0 +1,35 @@
+# The house: one trait, opened as the settings say, or not at all.
+features = "full,home-automation"
+filter = "home_automation"
+
+[[mutation]]
+id = "M1"
+file = "src/home_automation/backend.rs"
+invariant = "without an address there is no house"
+before = '''let mut config = Self::default().with_base_url(said("AI_HOME_URL")?);'''
+after = '''let mut config = Self::default().with_base_url(said("AI_HOME_URL").unwrap_or_default());'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/home_automation/home_assistant_backend.rs"
+invariant = "Home Assistant refuses the encoded address of a cloud's metadata"
+before = '''validate_backend_url(&config.base_url)?;'''
+after = '''let _ = validate_backend_url(&config.base_url);'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/home_automation/backend.rs"
+invariant = "what is encrypted is not opened without encryption"
+before = '''if !self.token.is_empty() || !plain {'''
+after = '''if !self.token.is_empty() || (plain && false) {'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/home_automation/mqtt_backend.rs"
+invariant = "the list asks the broker when nothing is registered"
+before = '''if empty && asks && self.config.discovery_enabled {'''
+after = '''if !empty && asks && self.config.discovery_enabled {'''
+occurrences = 1

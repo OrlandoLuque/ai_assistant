@@ -5,24 +5,34 @@ use serde::{Deserialize, Serialize};
 /// State of a home automation device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceState {
+    /// Entity ID (e.g., "light.living_room", "climate.bedroom").
     pub entity_id: String,
+    /// Friendly name.
     pub name: String,
+    /// Current state ("on", "off", "25.3", "heating", "idle", etc.).
     pub state: String,
+    /// Device-specific attributes (brightness, color_temp, temperature, etc.).
     pub attributes: serde_json::Value,
+    /// Last state change timestamp (ISO 8601).
     pub last_changed: String,
 }
 
 /// Configuration for a home automation backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct HomeConfig {
     /// What [`HomeConfig::open`] opens: `home_assistant`, `openhab` or `mqtt`.
     pub backend_type: String,
     /// The address of the server, or of the MQTT broker.
     pub base_url: String,
+    /// Access token, for Home Assistant and OpenHAB.
     #[serde(skip_serializing)]
     pub token: String,
+    /// Verify the server's certificate. Off, anyone on the way can pass for it
+    /// and get the token.
     pub verify_ssl: bool,
+    /// HTTP timeout in seconds.
     pub timeout_secs: u64,
 }
 
@@ -47,30 +57,34 @@ impl Default for HomeConfig {
 }
 
 impl HomeConfig {
+    /// The settings of the environment, for the servers: `AI_HOME_URL`, and with it
+    /// `AI_HOME_TYPE` (`home_assistant` if it is not there) and `AI_HOME_TOKEN`.
+    /// `None` without the address: there is no house to guess.
+    pub fn from_env() -> Option<Self> {
+        Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let said = |name| var(name).filter(|value| !value.trim().is_empty());
+        let mut config = Self::default().with_base_url(said("AI_HOME_URL")?);
+        if let Some(kind) = said("AI_HOME_TYPE") {
+            config.backend_type = kind;
+        }
+        config.token = said("AI_HOME_TOKEN").unwrap_or_default();
+        Some(config)
+    }
+
     /// The backend that `backend_type` says, with the rest of the settings.
     ///
     /// # Errors
     ///
     /// If there is no such type, or it cannot do what is set here: MQTT does not
-    /// use a token, and always verifies the certificate. For the rest of its
+    /// use a token, and only speaks `mqtt://`, without encryption. For the rest of its
     /// settings, and for CoAP, whose devices are registered one by one, make the
     /// backend itself.
     pub fn open(&self) -> Result<Box<dyn HomeBackend>, String> {
         match self.backend_type.as_str() {
-            #[cfg(feature = "tools")]
-            "home_assistant" => {
-                let config = crate::mcp_home_tools::HomeConfig {
-                    backend_type: self.backend_type.clone(),
-                    base_url: self.base_url.clone(),
-                    token: self.token.clone(),
-                    verify_ssl: self.verify_ssl,
-                    timeout_secs: self.timeout_secs,
-                };
-                let backend = crate::mcp_home_tools::HomeAssistantBackend::new(&config);
-                Ok(Box::new(backend))
-            }
-            #[cfg(not(feature = "tools"))]
-            "home_assistant" => Err("Home Assistant needs the `tools` feature".to_string()),
+            "home_assistant" => Ok(Box::new(super::HomeAssistantBackend::new(self)?)),
             "openhab" => {
                 let token = Some(self.token.clone()).filter(|token| !token.is_empty());
                 let config = super::OpenHabConfig::default()
@@ -81,14 +95,18 @@ impl HomeConfig {
                 Ok(Box::new(super::OpenHabBackend::new(config)?))
             }
             "mqtt" | "mqtt_bridge" => {
-                if !self.token.is_empty() || !self.verify_ssl {
+                let plain = self.base_url.starts_with("mqtt://");
+                if !self.token.is_empty() || !plain {
                     return Err(
-                        "MQTT takes its login from MqttConfig, not a token, and always \
-                                verifies the certificate"
+                        "MQTT takes its login from MqttConfig, not a token, and only speaks \
+                                mqtt://, which is not encrypted"
                             .to_string(),
                     );
                 }
-                let config = super::MqttConfig::default().with_broker_url(self.base_url.clone());
+                let config = super::MqttConfig::default()
+                    .with_broker_url(self.base_url.clone())
+                    .with_use_tls(false)
+                    .with_allow_insecure_mqtt(true);
                 Ok(Box::new(super::MqttHomeBackend::new(config)?))
             }
             other => Err(format!(
@@ -98,10 +116,16 @@ impl HomeConfig {
     }
 }
 
-/// Abstraction over home automation platforms.
+/// Abstraction over home automation platforms. Calls may come from several
+/// threads at once: a backend with state of its own locks it itself.
 pub trait HomeBackend: Send + Sync {
+    /// List all devices, or those of a domain: light, switch, sensor, climate,
+    /// cover, media_player, fan, lock, scene, automation, binary_sensor...
     fn list_devices(&self, domain: Option<&str>) -> Result<Vec<DeviceState>, String>;
+    /// The state of one device.
     fn get_device(&self, entity_id: &str) -> Result<DeviceState, String>;
+    /// Call a service («turn_on», «set_temperature») of a domain («light») on a
+    /// device, with the data of that service, if any (brightness, temperature).
     fn call_service(
         &self,
         domain: &str,
@@ -109,7 +133,9 @@ pub trait HomeBackend: Send + Sync {
         entity_id: &str,
         data: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, String>;
+    /// List the scenes.
     fn list_scenes(&self) -> Result<Vec<DeviceState>, String>;
+    /// List the automations.
     fn list_automations(&self) -> Result<Vec<DeviceState>, String>;
 }
 
@@ -240,5 +266,122 @@ mod backend_url_tests {
         assert!(validate_backend_url("http://10.0.0.5/").is_ok());
         assert!(validate_backend_url("http://homeassistant.local:8123/").is_ok());
         assert!(validate_backend_url("https://api.example.com/").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_an_address_there_is_no_house() {
+        let from = |vars: &[(&str, &str)]| {
+            HomeConfig::from_vars(|name| {
+                let found = vars.iter().find(|(n, _)| *n == name);
+                found.map(|(_, value)| value.to_string())
+            })
+        };
+        assert!(from(&[("AI_HOME_TOKEN", "t")]).is_none());
+        assert!(from(&[("AI_HOME_URL", " ")]).is_none());
+        let url = ("AI_HOME_URL", "http://h");
+        let plain = from(&[url]).unwrap();
+        assert_eq!(
+            (plain.backend_type.as_str(), plain.token.as_str()),
+            ("home_assistant", "")
+        );
+        let all = from(&[url, ("AI_HOME_TYPE", "openhab"), ("AI_HOME_TOKEN", "t")]).unwrap();
+        let said = (
+            all.base_url.as_str(),
+            all.backend_type.as_str(),
+            all.token.as_str(),
+        );
+        assert_eq!(said, ("http://h", "openhab", "t"));
+    }
+
+    #[test]
+    fn test_invalid_entity_id() {
+        assert!(validate_entity_id("no_dot_here").is_err());
+        assert!(validate_entity_id("light.living").is_ok());
+        assert!(validate_entity_id("../../etc/passwd").is_err());
+        assert!(validate_entity_id("light.a/b").is_err());
+    }
+
+    #[test]
+    fn test_validate_domain() {
+        assert!(validate_domain("light").is_ok());
+        assert!(validate_domain("climate").is_ok());
+        assert!(validate_domain("media_player").is_ok());
+        assert!(validate_domain("").is_err());
+        assert!(validate_domain("light;DROP TABLE").is_err());
+    }
+
+    #[test]
+    fn test_validate_service_name() {
+        assert!(validate_service_name("turn_on").is_ok());
+        assert!(validate_service_name("set_temperature").is_ok());
+        assert!(validate_service_name("").is_err());
+        assert!(validate_service_name("turn_on; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn the_backend_that_was_said_is_the_one_opened() {
+        let open = |kind: &str, url: &str| {
+            let config = HomeConfig {
+                backend_type: kind.to_string(),
+                base_url: url.to_string(),
+                timeout_secs: 5,
+                ..Default::default()
+            };
+            config.open()
+        };
+        let refused = |kind: &str, url: &str| open(kind, url).err().unwrap_or_default();
+        assert!(refused("generic_rest", "http://localhost").contains("openhab"));
+        // There is no encryption in the MQTT of here: better now than at each order.
+        assert!(refused("mqtt", "mqtts://localhost:8883").contains("mqtt://"));
+        let list = r#"[{"friendly_name": "desk", "type": "Router"}]"#;
+        let broker = super::super::mqtt_client::fake::Broker::start(
+            0,
+            vec![("zigbee2mqtt/bridge/devices", list)],
+        );
+        let house = open("mqtt", &broker.url).unwrap();
+        assert_eq!(house.list_devices(None).unwrap()[0].name, "desk");
+        let config = HomeConfig {
+            backend_type: "mqtt".to_string(),
+            base_url: broker.url.clone(),
+            token: "t".to_string(),
+            ..Default::default()
+        };
+        assert!(config.open().is_err(), "MQTT has no token");
+
+        let metadata = refused("home_assistant", "http://2852039166");
+        assert!(metadata.contains("Blocked"), "{metadata}");
+
+        // The answer of a device of each: only the right one asks for it so.
+        let asked = |kind: &str, answer: &str| {
+            use std::io::{BufRead, BufReader, Write};
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.local_addr().unwrap());
+            let answer = answer.to_string();
+            let served = std::thread::spawn(move || {
+                let (mut client, _) = server.accept().unwrap();
+                let mut lines = BufReader::new(client.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                let _ = lines.find(|line| line.as_ref().is_ok_and(|l| l.is_empty()));
+                let size = answer.len();
+                write!(
+                    client,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {size}\r\n\r\n{answer}"
+                )
+                .unwrap();
+                first
+            });
+            let backend = open(kind, &url).unwrap();
+            let listed = backend.list_devices(None);
+            (served.join().unwrap(), listed.unwrap().len())
+        };
+        let (path, _) = asked("home_assistant", "[]");
+        assert!(path.starts_with("GET /api/states "), "{path}");
+        let (path, _) = asked("openhab", "[]");
+        assert!(path.starts_with("GET /rest/items"), "{path}");
     }
 }

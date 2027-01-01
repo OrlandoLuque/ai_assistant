@@ -6,7 +6,8 @@
 //! `mqtt://` only: with `use_tls`, which is the default, a command is an error.
 //!
 //! The devices are the ones in [`MqttHomeBackend::registry`]:
-//! [`MqttHomeBackend::discover`] puts there those that Zigbee2MQTT announces.
+//! [`MqttHomeBackend::discover`] puts there those that Zigbee2MQTT announces, and
+//! while there is none, asking for a device or the list calls it.
 
 use super::backend::{
     validate_backend_url, validate_domain, validate_entity_id, validate_service_name, DeviceState,
@@ -20,6 +21,9 @@ use std::sync::{Arc, Mutex};
 // ============================================================================
 // Configuration
 // ============================================================================
+
+/// The broker keeps the list of devices, so it arrives at once.
+const DISCOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// MQTT backend configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +327,21 @@ impl MqttHomeBackend {
         Ok(count)
     }
 
+    /// The registry, after asking the broker if it is empty and it can be asked.
+    fn known(&self) -> Result<std::sync::MutexGuard<'_, DeviceRegistry>, String> {
+        let lock = || {
+            self.registry
+                .lock()
+                .map_err(|e| format!("Lock error: {}", e))
+        };
+        let empty = lock()?.list(None).is_empty();
+        let asks = matches!(self.config.topic_convention, TopicConvention::Zigbee2Mqtt);
+        if empty && asks && self.config.discovery_enabled {
+            self.discover(DISCOVERY_WAIT)?;
+        }
+        lock()
+    }
+
     /// Get a reference to the device registry.
     pub fn registry(&self) -> &Arc<Mutex<DeviceRegistry>> {
         &self.registry
@@ -478,10 +497,7 @@ impl HomeBackend for MqttHomeBackend {
         if let Some(d) = domain {
             validate_domain(d)?;
         }
-        let registry = self
-            .registry
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
+        let registry = self.known()?;
         Ok(registry
             .list(domain)
             .into_iter()
@@ -497,10 +513,7 @@ impl HomeBackend for MqttHomeBackend {
 
     fn get_device(&self, entity_id: &str) -> Result<DeviceState, String> {
         validate_entity_id(entity_id)?;
-        let registry = self
-            .registry
-            .lock()
-            .map_err(|e| format!("Lock error: {}", e))?;
+        let registry = self.known()?;
         registry
             .get(entity_id)
             .map(|e| DeviceState {

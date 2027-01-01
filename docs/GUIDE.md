@@ -13219,7 +13219,7 @@ Events are marked as untrusted: `[EXTERNAL EVENT — untrusted data]`. Prompt in
 
 **Feature flag**: `home-automation` (this section and the six that follow).
 
-Build and check the MQTT messages that control devices without Home Assistant. The crate has no MQTT client: publishing the message, and subscribing to the broker, is your client's part.
+Control devices through an MQTT broker, without Home Assistant. Each order opens a connection, and is an error if the broker does not say it has it. Only `mqtt://`, without encryption: with `use_tls`, the default, orders are refused.
 
 ```rust
 use ai_assistant::{HomeBackend, MqttConfig, MqttHomeBackend, TopicConvention};
@@ -13232,8 +13232,8 @@ let config = MqttConfig::default()
 
 let backend = MqttHomeBackend::new(config)?;
 
-// The backend holds no connection to the broker: your MQTT client subscribes to
-// zigbee2mqtt/bridge/devices and hands the payload over. A fixed one stands in here
+// The list of devices is asked to Zigbee2MQTT the first time it is needed. Others
+// can be registered by hand, and then it is not asked
 let payload = r#"[{"friendly_name": "living_room", "type": "Router",
                    "definition": {"description": "LED light bulb"}}]"#;
 {
@@ -13246,7 +13246,7 @@ let devices = backend.list_devices(None)?;
 assert_eq!(devices.len(), 1);
 assert_eq!(devices[0].entity_id, "light.living_room");
 
-// Validates, rate-limits and BUILDS the command; publishing it is up to your client
+// Checks it, limits how many there are in a minute, and sends it
 let command = backend.call_service("light", "turn_on", "light.living_room", None)?;
 assert_eq!(command["topic"], "zigbee2mqtt/living_room/set");
 assert_eq!(command["payload"]["state"], "ON");

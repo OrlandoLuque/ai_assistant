@@ -9,6 +9,7 @@ pub mod coap_backend;
 pub mod custom_device;
 pub mod discovery;
 pub mod event_listener;
+pub mod home_assistant_backend;
 pub mod mqtt_backend;
 mod mqtt_client;
 pub mod openhab_backend;
@@ -27,6 +28,7 @@ pub use event_listener::{
     parse_ha_state_changed, parse_openhab_state_changed, DeviceStateChange, EventListenerConfig,
     HomeEventListenerManager, ListenerSource, ListenerStatus,
 };
+pub use home_assistant_backend::HomeAssistantBackend;
 pub use mqtt_backend::{
     DeviceRegistry, MqttConfig, MqttHomeBackend, RegistryEntry, TopicConvention,
 };

@@ -81,8 +81,11 @@ Claude Desktop, Claude Code and the rest of the MCP ecosystem use to launch a lo
 server. It registers the library's real tool sets: 22 tools in a full build (config, tasks,
 knowledge and research), plus the tables you load with `--table`. The groups that execute
 something (benchmarks, events, containers) stay off until you turn them on in
-`mcp-publish.json`, next to the executable. Agents, home and voice also need something
-that only a program of yours can give them.
+`mcp-publish.json`, next to the executable. Agents and voice also need something
+that only a program of yours can give them. Home needs the `home-automation` feature and
+the address of the house in the environment: `AI_HOME_URL`, and if they apply `AI_HOME_TYPE`
+(`home_assistant`, which is the default, `openhab` or `mqtt`) and `AI_HOME_TOKEN`.
+`ai_assistant_server` reads the same three, and without an address it has no home tools.
 
 ```bash
 cargo run --bin ai_mcp_server --features tools -- --list-tools

@@ -372,13 +372,26 @@ fn build_server(opts: &Options) -> (McpServer, Vec<String>) {
         absent.push("containers tools: built without the `containers` feature".to_string());
     }
 
+    // --- The house, when the environment says where it is ---
+    if publish.publishes(ToolGroup::Home) {
+        #[cfg(feature = "home-automation")]
+        let opened = ai_assistant::HomeConfig::from_env()
+            .ok_or("set AI_HOME_URL, and AI_HOME_TOKEN if it asks for one".to_string())
+            .and_then(|config| config.open())
+            .map(|house| ai_assistant::register_home_tools(&mut server, house.into()));
+        #[cfg(not(feature = "home-automation"))]
+        let opened: Result<(), _> = Err("built without the `home-automation` feature".to_string());
+        if let Err(why) = opened {
+            absent.push(format!("home tools: asked for, but {why}"));
+        }
+    }
+
     // --- Groups that need something this server cannot build ---
     //
     // Not an oversight and not laziness: each of these takes a dependency that
     // has to come from outside. The agent pool needs a response generator (an
-    // LLM), home automation needs a backend that talks to real devices, and the
-    // speaker gate needs a verifier trained on someone's voice. A standalone
-    // stdio server has no way to conjure any of them.
+    // LLM), and the speaker gate needs a verifier trained on someone's voice. A
+    // standalone stdio server has no way to conjure either of them.
     //
     // This is the same shape as the research tools before V310: a complete
     // `register_*` that nothing could call because its dependency lived
@@ -390,7 +403,6 @@ fn build_server(opts: &Options) -> (McpServer, Vec<String>) {
             ToolGroup::Agents,
             "a response generator to drive the agents",
         ),
-        (ToolGroup::Home, "a backend connected to real devices"),
         (ToolGroup::Voice, "a speaker verifier enrolled on a voice"),
     ] {
         if publish.publishes(group) {

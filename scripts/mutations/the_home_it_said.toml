@@ -7,10 +7,10 @@ filter = ""
 
 [[mutation]]
 id = "M1"
-file = "src/mcp_home_tools.rs"
+file = "src/home_automation/backend.rs"
 invariant = "no todas son Home Assistant"
-before = '''if self.backend_type == "home_assistant" {'''
-after = '''if true {'''
+before = '''match self.backend_type.as_str() {'''
+after = '''match "home_assistant" {'''
 occurrences = 1
 filter = "the_backend_that_was_said"
 
@@ -18,7 +18,7 @@ filter = "the_backend_that_was_said"
 id = "M2"
 file = "src/home_automation/backend.rs"
 invariant = "MQTT no usa token"
-before = '''if !self.token.is_empty() || !self.verify_ssl {'''
-after = '''if false {'''
+before = '''if !self.token.is_empty() || !plain {'''
+after = '''if !plain {'''
 occurrences = 1
 filter = "the_backend_that_was_said"

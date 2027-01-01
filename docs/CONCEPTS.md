@@ -4349,7 +4349,7 @@ Stopping an answer halfway should stop the work behind it too. What had arrived 
 
 ## 226. MCP Home Automation Tools
 
-10 MCP tools for home automation via `HomeBackend` trait: `home_list_devices` (filter by domain: light, switch, sensor, climate, cover, fan, lock, media_player), `home_get_device`, `home_turn_on` (with brightness/color_temp/temperature), `home_turn_off`, `home_toggle`, `home_set_value` (generic service call for climate.set_temperature, cover.set_position, etc.), `home_list_scenes`, `home_activate_scene`, `home_list_automations`, `home_trigger_automation`. Primary implementation: `HomeAssistantBackend` (REST API with Bearer auth). Security: SSRF protection (blocks 169.254.x metadata), entity_id path traversal prevention, domain/service name validation (alphanumeric only), configurable timeout. Feature flag: `home-automation`.
+10 MCP tools for home automation via `HomeBackend` trait: `home_list_devices` (filter by domain: light, switch, sensor, climate, cover, fan, lock, media_player), `home_get_device`, `home_turn_on` (with brightness/color_temp/temperature), `home_turn_off`, `home_toggle`, `home_set_value` (generic service call for climate.set_temperature, cover.set_position, etc.), `home_list_scenes`, `home_activate_scene`, `home_list_automations`, `home_trigger_automation`. Backends: Home Assistant (REST API with Bearer auth), OpenHAB and MQTT. The servers open the one that `AI_HOME_URL`, `AI_HOME_TYPE` and `AI_HOME_TOKEN` say; without an address there are no home tools. Security: SSRF protection (blocks 169.254.x metadata), entity_id path traversal prevention, domain/service name validation (alphanumeric only), configurable timeout. Feature flag: `home-automation`.
 
 ## 227. Universal Event System
 

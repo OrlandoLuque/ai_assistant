@@ -2940,14 +2940,10 @@ pub use home_automation::{
     discover_services, parse_ha_state_changed, parse_openhab_state_changed, validate_custom_device,
     AlertCondition, CoapBackend, CoapConfig, CoapDeviceEntry, CommandTarget,
     CustomDeviceDefinition, DeviceRegistry, DeviceState as HomeDeviceState, DeviceStateChange,
-    DiscoveredService, DiscoveredServiceType, EventListenerConfig, HomeBackend, HomeConfig,
-    HomeEventListenerManager, ListenerSource, ListenerStatus, MqttConfig, MqttHomeBackend,
-    OpenHabBackend, OpenHabConfig, StateSource, ThresholdAlert, TopicConvention,
+    DiscoveredService, DiscoveredServiceType, EventListenerConfig, HomeAssistantBackend,
+    HomeBackend, HomeConfig, HomeEventListenerManager, ListenerSource, ListenerStatus, MqttConfig,
+    MqttHomeBackend, OpenHabBackend, OpenHabConfig, StateSource, ThresholdAlert, TopicConvention,
 };
-
-// Keep the HA backend re-export from mcp_home_tools for backwards compat
-#[cfg(all(feature = "tools", feature = "home-automation"))]
-pub use mcp_home_tools::HomeAssistantBackend;
 
 // =============================================================================
 // MCP VOICE TOOLS (speaker enrollment, identification, voice cloning)

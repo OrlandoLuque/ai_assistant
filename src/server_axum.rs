@@ -2976,14 +2976,14 @@ fn build_unified_mcp_server(
     // ── Home automation tools ────────────────────────────────────────
     #[cfg(all(feature = "tools", feature = "home-automation"))]
     {
-        // Home automation tools need a HomeBackend — use HomeAssistantBackend with default config
-        let ha_config = crate::mcp_home_tools::HomeConfig::default();
-        match ha_config.open() {
-            Ok(backend) => {
-                crate::mcp_home_tools::register_home_tools(&mut mcp, backend);
+        // Only with a house to talk to: see HomeConfig::from_env
+        match crate::home_automation::HomeConfig::from_env().map(|config| config.open()) {
+            Some(Ok(backend)) => {
+                crate::mcp_home_tools::register_home_tools(&mut mcp, backend.into());
                 log::info!("MCP: Home automation tools");
             }
-            Err(e) => log::warn!("MCP: no home automation tools: {e}"),
+            Some(Err(e)) => log::warn!("MCP: no home automation tools: {e}"),
+            None => log::info!("MCP: no home automation tools: AI_HOME_URL is not set"),
         }
     }
 
