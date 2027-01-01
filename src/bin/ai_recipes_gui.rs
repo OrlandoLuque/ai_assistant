@@ -50,7 +50,7 @@ impl Default for RecipesAuditApp {
 impl eframe::App for RecipesAuditApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let done = window::path_field(ui, "Recipes dir:", &mut self.dir_input, 520.0);
                 if ui.button("Reload").clicked() || done {
                     self.reload();

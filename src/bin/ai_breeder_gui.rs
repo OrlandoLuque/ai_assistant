@@ -378,7 +378,7 @@ impl eframe::App for BreederApp {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut done = false;
                 done |= window::path_field(ui, "Checkpoint:", &mut self.ckpt_path, 340.0);
                 done |= window::path_field(ui, "Ledger:", &mut self.ledger_path, 280.0);

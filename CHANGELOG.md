@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v682 (2027-01-01) - V798: la ventana de procedimientos no servia con cientos de ellos (0.2.765)
+
+Se habia mirado con seis. Con 506 y un historial de 5.000 entradas no habia forma de buscar uno, lo ultimo estaba al final de 5.000 lineas y cada fotograma costaba 29 ms. En una ventana estrecha el boton de recargar quedaba fuera.
+
+### Que cambia
+
+- Un buscador por identificador, nombre o condicion.
+- El historial empieza por lo ultimo y pinta 500 entradas como mucho, y lo dice. Cada fotograma cuesta 5 ms, medido en desarrollo.
+- El campo de la ruta deja sitio al boton y la barra pasa a otra linea si no cabe: en esta ventana y en las otras nueve que usan el mismo campo.
+- El estado va abajo, como en las demas.
+
+### Lo que NO es
+
+Se ha mirado en tres tamanos, uno de ellos al 150 %, y de las otras nueve solo la de la realimentacion. Sigue siendo de solo lectura.
+
+**Verificacion:** El lote V798-V800 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; arnes 694 de 694, las 44 puertas y las 95 features que se pueden compilar aqui, cada una sola.
+
 ## [Unreleased] - v681 (2027-01-01) - V797: un insulto al lado de una amenaza la hacia menos grave (0.2.764)
 
 `ToxicityDetector` hacia la media de las categorias: una amenaza que se bloqueaba sola pasaba si llevaba un insulto detras.

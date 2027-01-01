@@ -64,7 +64,7 @@ impl Default for AuditApp {
 impl eframe::App for AuditApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let done = window::path_field(ui, "Log dir:", &mut self.dir_input, 520.0);
                 if ui.button("Reload").clicked() || done {
                     self.reload();

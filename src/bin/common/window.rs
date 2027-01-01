@@ -47,10 +47,12 @@ pub fn path_given(n: usize, otherwise: impl Into<String>) -> String {
         .unwrap_or_else(|| otherwise.into())
 }
 
-/// A path to write. True when it is done: with Enter there is no need to go to
-/// the button.
+/// A path to write, as wide as `width` at most: it leaves room for the button that
+/// comes after it. True when it is done: with Enter there is no need to go to the
+/// button.
 pub fn path_field(ui: &mut egui::Ui, label: &str, path: &mut String, width: f32) -> bool {
     ui.label(label);
+    let width = width.min((ui.available_width() - 90.0).max(80.0));
     let field = ui.add(egui::TextEdit::singleline(path).desired_width(width));
     field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
 }

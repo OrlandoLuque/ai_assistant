@@ -233,7 +233,7 @@ impl eframe::App for SkillsApp {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let done = window::path_field(ui, "Skills dir:", &mut self.skills_dir, 320.0);
                 if ui.button("Reload").clicked() || done {
                     self.reload();

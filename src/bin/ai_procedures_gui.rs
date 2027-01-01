@@ -37,6 +37,8 @@ struct ProceduresAuditApp {
     history: Vec<HistoryEntry>,
     unreadable_history_lines: usize,
     selected: Option<String>,
+    /// What the procedures of the list have in their id, name or condition.
+    search: String,
     status: String,
 }
 
@@ -54,6 +56,7 @@ impl Default for ProceduresAuditApp {
             history: Vec::new(),
             unreadable_history_lines: 0,
             selected: None,
+            search: String::new(),
             status: String::new(),
         };
         if PathBuf::from(&app.file_input).is_file() {
@@ -108,6 +111,13 @@ fn about(model: &str) -> &str {
     }
 }
 
+/// Whether the id, the name or the condition of `p` has every word of `search`.
+fn mentions(p: &Procedure, search: &str) -> bool {
+    let text = format!("{} {} {}", p.id, p.name, p.condition).to_lowercase();
+    let search = search.to_lowercase();
+    search.split_whitespace().all(|word| text.contains(word))
+}
+
 fn models_of(p: &Procedure) -> Vec<String> {
     let mut models: std::collections::BTreeSet<String> =
         p.outcomes_by_model.keys().cloned().collect();
@@ -154,15 +164,14 @@ fn describe(event: &HistoryEvent) -> String {
 impl eframe::App for ProceduresAuditApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Store file:");
-                ui.add(egui::TextEdit::singleline(&mut self.file_input).desired_width(520.0));
-                if ui.button("Reload").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                let asked = window::path_field(ui, "Store file:", &mut self.file_input, 520.0);
+                if ui.button("Reload").clicked() || asked {
                     self.reload();
                 }
-                ui.label(&self.status);
             });
         });
+        window::status_bar(ctx, &self.status);
 
         egui::SidePanel::left("procedures-list")
             .resizable(true)
@@ -184,11 +193,24 @@ impl eframe::App for ProceduresAuditApp {
                         "pending proposals"
                     )
                 ));
+                ui.horizontal(|ui| {
+                    ui.label("Find:");
+                    let field = egui::TextEdit::singleline(&mut self.search);
+                    ui.add(field.desired_width(f32::INFINITY));
+                });
+                let found: Vec<&Procedure> = store
+                    .all()
+                    .iter()
+                    .filter(|p| mentions(p, &self.search))
+                    .collect();
+                if found.len() < store.len() {
+                    ui.label(format!("{} of {}", found.len(), store.len()));
+                }
                 ui.separator();
                 let mut clicked = None;
                 let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
                 list.show(ui, |ui| {
-                    for p in store.all() {
+                    for p in found {
                         let pending = p
                             .proposals
                             .iter()
@@ -386,7 +408,7 @@ impl ProceduresAuditApp {
             .filter(|e| e.procedure_id == p.id)
             .collect();
         ui.strong(format!(
-            "History ({}, times in UTC)",
+            "History ({}, the last one first, times in UTC)",
             counted(mine.len(), "entry", "entries")
         ));
         if self.unreadable_history_lines > 0 {
@@ -398,7 +420,8 @@ impl ProceduresAuditApp {
                 ),
             );
         }
-        for e in mine {
+        window::says_what_is_missing(ui, mine.len());
+        for e in mine.iter().rev().take(window::MOST_ROWS) {
             ui.label(format!(
                 "{}  {}  {}",
                 e.at.format("%Y-%m-%d %H:%M"),
@@ -406,5 +429,24 @@ impl ProceduresAuditApp {
                 describe(&e.event)
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_procedure_is_found_by_any_of_its_words() {
+        let p: Procedure = serde_json::from_value(serde_json::json!({
+            "id": "refund-7", "name": "Devolución", "condition": "the client asks for money",
+            "steps": [], "success_count": 0, "failure_count": 0, "confidence": 0.5,
+            "created_from": [], "tags": []
+        }))
+        .unwrap();
+        for search in ["", "  ", "REFUND", "devolución client", "money"] {
+            assert!(mentions(&p, search), "{search}");
+        }
+        assert!(!mentions(&p, "refund flights"));
     }
 }

@@ -95,7 +95,7 @@ impl eframe::App for LogViewerApp {
 
         // Top bar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let done = window::path_field(ui, "Source:", &mut self.source_path, 520.0);
                 if ui.button("Load").clicked() || done {
                     self.load_source(self.following.is_some());

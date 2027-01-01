@@ -278,7 +278,7 @@ impl eframe::App for SynthApp {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut done = false;
                 done |= window::path_field(ui, "Ledger:", &mut self.ledger_path, 420.0);
                 if ui.button("Reload").clicked() || done {

@@ -136,7 +136,7 @@ impl ReviewApp {
 impl eframe::App for ReviewApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let done = window::path_field(ui, "Directory:", &mut self.dir_input, 420.0);
                 if ui.button("Reload").clicked() || done {
                     self.reload();

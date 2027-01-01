@@ -231,7 +231,7 @@ impl eframe::App for FeedbackApp {
         }
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut done = false;
                 done |= window::path_field(ui, "Dispatch:", &mut self.ledger_path, 360.0);
                 done |= window::path_field(ui, "Retractions:", &mut self.retract_path, 260.0);
