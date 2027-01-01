@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v688 (2027-01-01) - V804: que cada feature compile sola se mira cada domingo (0.2.771)
+
+`check_features_alone.py` tarda 25 minutos y solo se pasaba a mano. Un fallo ahi no lo veia nadie.
+
+### Que cambia
+
+- Un trabajo semanal en cuatro partes, que tambien se puede lanzar a mano.
+- Si una falla, abre un aviso en el repositorio; si ya hay uno abierto, comenta en el.
+
+### Lo que NO es
+
+Ningun push espera por el.
+
+**Verificacion:** El lote V801-V805 se midio junto: 10.031 pruebas con las features de CI, 8.089 con `full`, 8.591 con la red, 166 ejemplos de la guia que se ejecutan, 709 del arnes, las nueve llamadas de clippy y la matriz de 38 features. Las puertas que fallaron la primera vez (cifras del README y de la web, un ejemplo que cambio de numero y dos mutaciones que apuntaban al modulo retirado) se han vuelto a pasar en verde.
+
 ## [Unreleased] - v687 (2027-01-01) - V803: al modelo se le pide una respuesta corta o larga, no se le corta (0.2.770)
 
 El pensamiento adaptativo calculaba un limite de tokens que nadie aplicaba. Aplicarlo habria cortado respuestas a medias.

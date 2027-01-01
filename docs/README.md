@@ -173,21 +173,22 @@ Documentation drifts silently, so some of it is enforced:
   which is the half that stops the next one: V247 already did this sweep once and closed
   over 58 of ~290 types.
 
-All nineteen run in CI **here**, with one caveat stated rather than left to be inferred:
+All twenty run in CI **here**, with one caveat stated rather than left to be inferred:
 `check_website_numbers.py` runs here only as `--self-test`, because the comparison it performs
 needs the website checked out beside this tree; that comparison still runs in the website
 repository's CI. "A job here runs it" and "the website is checked from here" are two different
-claims and only the first is true. Three more live in `scripts/` and no job in this repository
-runs them:
+claims and only the first is true. Three more live in `scripts/` and no push waits for them:
 
 - `scripts/check_release_ready.py` — a pre-release step that needs a human to read it.
+- `scripts/check_website_examples.py` — runs in the website repository's CI.
 - `scripts/check_features_alone.py` — *does every feature build on its own?*
   `cargo check --no-default-features --features <one> --lib`, for each of them. CI does not ask
   this: its feature matrix builds each feature **on top of** the documented minimum of eight,
   which is what the project supports, and that minimum hides every missing edge towards one of
   its eight. The first run (V574) found 28 of 98 failing, from ten causes, and one of them was
-  not a missing edge at all: `aws-bedrock` did not build under *any* feature set. It is manual
-  because it is 98 separate builds — 25 minutes warm on the development machine. Run it after
+  not a missing edge at all: `aws-bedrock` did not build under *any* feature set. It is
+  apart because it is 98 separate builds — 25 minutes warm on the development machine:
+  `features-alone-weekly.yml` runs it every Sunday and opens an issue if one fails. Run it after
   touching a `[features]` line or a `#[cfg(feature)]`.
 
 And one tool that is deliberately **not** a `check_*` script, so it is not counted among the

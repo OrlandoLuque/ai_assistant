@@ -1,0 +1,109 @@
+name: Features alone (Weekly)
+
+# Every feature of the manifest, built on its own. `ci.yml` builds each one on
+# top of the documented minimum of eight, which hides every missing edge towards
+# one of them: the first time this was asked, 28 of 98 did not build (V574).
+#
+# It opens an issue when it fails, because a red `schedule` run interrupts
+# nobody: it arrives as one more «Run failed» mail. The issue is updated while
+# it goes on failing and closed by the first run that passes.
+#
+# It runs in four parts so that none reaches the limit of time of a job. The
+# features that need a C++ toolchain or `protoc` are tried and do not fail it:
+# see NEEDS_THE_MACHINE in the script.
+
+on:
+  schedule:
+    # Sundays, 05:00 UTC.
+    - cron: '0 5 * * 0'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  alone:
+    name: Part ${{ matrix.part }} of 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: features-alone-${{ matrix.part }}
+      # `alsa` for `audio-io`; the other two are what NEEDS_THE_MACHINE asks for.
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev protobuf-compiler cmake
+      - name: Self-test
+        run: python3 scripts/check_features_alone.py --self-test
+      - name: Build each feature on its own
+        run: |
+          set -o pipefail
+          python3 scripts/check_features_alone.py --part ${{ matrix.part }}/4 | tee part-${{ matrix.part }}.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: part-${{ matrix.part }}
+          path: part-${{ matrix.part }}.txt
+          if-no-files-found: ignore
+
+  tell:
+    name: Open, update or close the issue
+    needs: alone
+    if: always() && needs.alone.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          path: parts
+          merge-multiple: true
+        continue-on-error: true
+      - uses: actions/github-script@v8
+        env:
+          RESULT: ${{ needs.alone.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const title = 'A feature does not build on its own';
+            const { owner, repo } = context.repo;
+            const run = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const open = await github.rest.issues.listForRepo({
+              owner, repo, state: 'open', creator: 'github-actions[bot]', per_page: 100,
+            });
+            const issue = open.data.find(i => i.title === title && !i.pull_request);
+            if (process.env.RESULT === 'success') {
+              if (issue) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number, body: `All of them build again: ${run}`,
+                });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: issue.number, state: 'closed',
+                });
+              }
+              return;
+            }
+            // What failed and its errors; the lines of the ones that build are not news.
+            const files = fs.existsSync('parts') ? fs.readdirSync('parts').sort() : [];
+            const lines = files.flatMap(f => fs.readFileSync(`parts/${f}`, 'utf8').split('\n'))
+              .filter(l => /^  FAIL  |^ {10}\S|^FAIL - /.test(l));
+            const what = lines.length
+              ? '```text\n' + lines.join('\n').slice(0, 50000) + '\n```'
+              : 'No part wrote a failure: a job stopped before finishing. Look at the run.';
+            const body = `${what}\n\nRun: ${run}\n\n`
+              + 'To see it here: `python scripts/check_features_alone.py <feature>`.';
+            if (issue) {
+              await github.rest.issues.update({ owner, repo, issue_number: issue.number, body });
+            } else {
+              await github.rest.issues.create({ owner, repo, title, body, labels: ['bug'] });
+            }

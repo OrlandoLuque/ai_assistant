@@ -16,9 +16,10 @@ CI does not ask this question. Its feature matrix builds each feature ON TOP OF
 the documented minimum of eight (`FEATURES_MIN`), which is what the project
 supports, and that minimum hides every missing edge towards one of its eight.
 
-Why this is not a CI job: it is 98 separate builds. Warm, on the development
-machine, 25 minutes; cold on a runner, each one compiles its own dependency
-tree. Run it by hand after touching a `[features]` line or a `#[cfg(feature)]`.
+It is 98 separate builds: warm, on the development machine, 25 minutes. So no
+push waits for it: `features-alone-weekly.yml` runs it once a week in four parts
+and opens an issue if one fails. Run it by hand after touching a `[features]`
+line or a `#[cfg(feature)]`.
 
 The three features in NEEDS_THE_MACHINE build native code from their
 dependencies' build scripts. Whether they build says something about the
@@ -28,6 +29,7 @@ tried and reported apart and do not fail the run.
 Usage:
     python scripts/check_features_alone.py            # all; exit 1 if any fails
     python scripts/check_features_alone.py rag eval   # only these
+    python scripts/check_features_alone.py --part 2/4 # the second quarter of all
     python scripts/check_features_alone.py --self-test
 """
 
@@ -59,6 +61,15 @@ def features() -> list[str]:
         import tomli as tomllib
     manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     return sorted(manifest["features"])
+
+
+def part(names: list[str], asked: str) -> list[str]:
+    """`2/4`: one of every four, starting at the second. Dealt out and not cut in
+    blocks, so that the heavy families (`vector-*`, `tabular-*`) are shared."""
+    which, _, of = asked.partition("/")
+    if not (which.isdigit() and of.isdigit() and 1 <= int(which) <= int(of)):
+        raise ValueError(f"--part wants N/M with 1 <= N <= M, not {asked!r}")
+    return names[int(which) - 1 :: int(of)]
 
 
 def first_errors(stderr: str, limit: int = 3) -> list[str]:
@@ -121,6 +132,15 @@ def self_test() -> int:
     case("the features come from the manifest", "full" in names and "rag" in names and len(names) > 50)
     case("every machine-dependent feature is a real feature",
          all(f in names for f in NEEDS_THE_MACHINE))
+    parts = [part(names, f"{n}/4") for n in range(1, 5)]
+    case("the parts are all of them, once each", sorted(sum(parts, [])) == names and all(parts))
+    refused = 0
+    for wrong in ("0/4", "5/4", "2", "a/b", ""):
+        try:
+            part(names, wrong)
+        except ValueError:
+            refused += 1
+    case("a part that is not one is refused", refused == 5)
     case("`default` is not checked as a combination", "default" in names and "default" in NOT_A_COMBINATION)
     print(f"\n{'OK' if not failures else 'FAILED'}: {len(failures)} failure(s)")
     return 1 if failures else 0
@@ -132,6 +152,12 @@ def main() -> int:
         return self_test()
     known = features()
     wanted = args or [f for f in known if f not in NOT_A_COMBINATION]
+    if args[:1] == ["--part"]:
+        try:
+            wanted = part([f for f in known if f not in NOT_A_COMBINATION], " ".join(args[1:]))
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
     unknown = [f for f in wanted if f not in known]
     if unknown:
         print(f"not a feature of this crate: {', '.join(unknown)}", file=sys.stderr)

@@ -29,13 +29,6 @@ WORKFLOWS = ".github/workflows"
 # them as manual, and the count of CI-wired ones must exclude them.
 MANUAL = {
     "check_release_ready.py": "pre-release manual step, needs a human to read the output",
-    # V574. 98 separate `cargo check` runs, one per feature and each alone:
-    # 25 minutes warm on the development machine, and on a cold runner each
-    # one compiles its own dependency tree. Run by hand after touching a
-    # `[features]` line or a `#[cfg(feature)]`.
-    "check_features_alone.py": (
-        "98 separate builds (25 min warm); run by hand after touching features"
-    ),
     # Both are run by the WEBSITE repository's CI (.github/workflows/
     # consistency.yml there), which checks out both repositories. They are
     # "manual" from here because no job in THIS repository runs them -- and
