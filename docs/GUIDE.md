@@ -3826,6 +3826,7 @@ assert!(result.tools_called.is_empty());
 The model is told its tools at the start of a run, in the same system message as the system prompt: name, description and JSON Schema of the arguments of each one that is enabled and that the policy does not forbid by name, `ask_user` if there is somebody to ask, and how to call them. Turn it off with `.describe_tools(false)` if your prompt says it already, or if your generator passes the tools to the model natively. In chat mode there are no tools and none are listed.
 
 The loop supports multi-format tool call parsing:
+- **The calls alone**, without an array: `{"name":"tool","arguments":{"key":"val"}}`, one or several, if the answer ends with them from the start of a line, or inside `<tool_call>` tags. Of five local models tried on 2027-01-01, two wrote one call like this every time, and until then it was taken for the final answer. `parameters` is read as `arguments`
 - **JSON array**: `[{"name":"tool","arguments":{"key":"val"}}]`
 - **OpenAI-style**: `{"tool_calls":[{"function":{"name":"x","arguments":"{...}"}}]}`
 - **XML tool_use**: `<tool_use><name>x</name><arguments>{"key":"val"}</arguments></tool_use>`
@@ -7784,7 +7785,7 @@ println!("This call cost: ${:.4}", cost);
 
 **Who speaks, and what says it (V544)**: the pattern decides who speaks, in what order and on what; a **responder** produces what each agent says. `with_llm(model, max_tokens)` asks any `LlmEnhancer`, with a prompt made of the agent's system prompt, its role, the subject, the last eight messages and what the turn is for (`pattern_prompt`); what other agents said goes in as data. `with_responder` takes any `Fn(&PatternTurn) -> Result<String, String>`. **Without a responder `run` returns `OrchestrationError::NoResponder`**, and a turn that cannot be answered ends the run with `ResponderFailed`, keeping what was said until then. Until V544 no pattern called a model: every "response" was a fixed sentence echoing its input, and the agents' system prompts were never read. That placeholder text still exists for tests and for seeing a pattern's shape, as `SimulatedResponder`, and has to be asked for by name.
 
-What each agent is given: in a **debate** the judge does not argue, and decides on the whole transcript; in a **pipeline** each stage gets the output of the one before; in a **nested chat** the sub-agents get what the master delegated and the master gets their answers; in a **broadcast** no agent sees another's answer. `TerminationCondition::Consensus` still compares the last answers for exact equality, which models rarely produce: with a model, bound the run with `max_rounds`.
+What each agent is given: in a **debate** the judge does not argue, and decides on the whole transcript; in a **pipeline** each stage gets the output of the one before; in a **nested chat** the sub-agents get what the master delegated and the master gets their answers; in a **broadcast** no agent sees another's answer. How `TerminationCondition::Consensus` decides is in "Stopping a run", below.
 
 ```rust
 use ai_assistant::multi_agent::{
@@ -7903,7 +7904,14 @@ All six ran to the end. Two things were wrong, and both were the library's and n
 - **The lead of a NestedChat was not told who it leads.** It delegated to a "backend architect" that did not exist, and the performance specialist, handed a text about security, answered about security. The delegating turn now lists the sub-agents by name and role (`PatternTurn::team`), and a sub-agent is told to do its own part. Measured again, the lead addressed both specialists and the performance one answered about pagination.
 - **A model may hand its answer back inside the fence the prompt puts around data** (`` ```user_content ``). The translating stage did, and the next stage received a fence inside a fence. `LlmPatternResponder` now removes that fence from an answer that starts with it (`llm_enhance::strip_echoed_wrap`). It did not happen in the second run, so this fix rests on the first run and on its test, not on a before-and-after.
 
-What this is not: a benchmark. It is one model, one run per pattern and prompts of one line, read by eye. It says the patterns are wired to a model and that a turn receives what its role needs; it says nothing about how good a debate or a plan is. `TerminationCondition::Consensus` and `Custom` were not exercised against the model (their tests use doubles). And the `max_tokens` given to `with_llm` only binds if the `LlmEnhancer` honours it: `SelfChatEnhancer`, the one used here, ignores it, so the length of an answer was bounded by the prompt alone.
+What this is not: a benchmark. It is one model, one run per pattern and prompts of one line, read by eye. It says the patterns are wired to a model and that a turn receives what its role needs; it says nothing about how good a debate or a plan is. And the `max_tokens` given to `with_llm` only binds if the `LlmEnhancer` honours it: `SelfChatEnhancer`, the one used here, ignores it, so the length of an answer was bounded by the prompt alone.
+
+What was left out was run on 2027-01-01 with Ollama, `qwen2.5:14b-instruct` and `llama3.1:8b`, once each and read by eye:
+
+- **`Consensus`**. Two agents asked to choose between Git and Subversion both said Git in the first round. By words that was never a consensus and the run went on to `max_rounds`; with `ModelConsensus` it stopped in the first. `llama3.1:8b` was refused as the judge, with three false agreements in nine.
+- **`Custom`**. A writer and a critic that says APPROVED stopped when it did, in two rounds and in three.
+- **Handoff with `Summary`**. Of seven facts of a complaint, one model lost the order number and the other the amount. The prompt now asks for names, identifiers, amounts and dates to be kept, and both kept the seven.
+- **The critic of `self-correction`**. An agent had to start a server on a port that only a log tells. The critic suggested tools that did not exist, so the loop now tells it which ones there are. Whether it helps is not clear: of twelve tries without it and with it, `qwen2.5:14b-instruct` went from 1 to 6 solved, `qwen2.5-coder:14b` from 6 to 3 and `llama3.1:8b` from 2 to none.
 
 **Key types**: `ConversationPattern`, `PatternRunner`, `PatternConfig`, `PatternAgent`, `PatternResult`, `PatternResponder`, `PatternTurn`, `TurnKind`, `LlmPatternResponder`, `SimulatedResponder`, `TerminationCondition`, `HandoffManager`, `HandoffRequest`, `HandoffResult`, `ContextTransferPolicy`
 

@@ -10,8 +10,8 @@ id = "M1"
 file = "src/autonomous_loop.rs"
 filter = "autonomous_loop"
 invariant = "las prohibidas no salen"
-before = '''            .filter(|def| denied.get(&def.name) != Some(&false))'''
-after = '''            .filter(|def| denied.get(&def.name) != Some(&true))'''
+before = '''            .filter(|def| allowed.get(&def.name) != Some(&false))'''
+after = '''            .filter(|def| allowed.get(&def.name) != Some(&true))'''
 occurrences = 1
 
 [[mutation]]

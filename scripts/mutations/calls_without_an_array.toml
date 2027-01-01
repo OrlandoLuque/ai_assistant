@@ -1,0 +1,67 @@
+# A model that writes one call without its array has called a tool.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/calls_without_an_array.toml
+features = "full"
+filter = "autonomous_loop"
+
+[[mutation]]
+id = "only-arrays"
+file = "src/autonomous_loop.rs"
+invariant = "a call alone is run, and is not the final answer"
+before = '''    let calls = parse_bare_calls(trimmed);
+    if !calls.is_empty() {'''
+after = '''    let calls = parse_bare_calls(trimmed);
+    if calls.len() > 9 {'''
+occurrences = 1
+
+[[mutation]]
+id = "an-example-is-a-call"
+file = "src/autonomous_loop.rs"
+invariant = "a call among other words is an example and is not run"
+before = '''            _ if tagged => break,
+            _ => return Vec::new(),'''
+after = '''            _ => break,'''
+occurrences = 1
+
+[[mutation]]
+id = "anything-with-a-name"
+file = "src/autonomous_loop.rs"
+invariant = "an object is a call only if it has arguments"
+before = '''named_arguments(&value).filter(|a| a.is_object())?'''
+after = '''named_arguments(&value).unwrap_or(&value)'''
+occurrences = 1
+
+[[mutation]]
+id = "llama-calls-them-parameters"
+file = "src/autonomous_loop.rs"
+invariant = "parameters are the arguments"
+before = '''    call.get("arguments").or_else(|| call.get("parameters"))'''
+after = '''    call.get("arguments")'''
+occurrences = 1
+
+[[mutation]]
+id = "a-critic-without-tools"
+file = "src/autonomous_loop.rs"
+invariant = "the critic is told which tools there are"
+before = '''            refiner.refine(&signals, &history, &intent)'''
+after = '''            let _ = intent;
+            refiner.refine(&signals, &history, &self.user_intent)'''
+occurrences = 1
+
+[[mutation]]
+id = "a-critic-that-says-nothing"
+file = "src/stuck_detector.rs"
+filter = "stuck_detector"
+invariant = "an empty directive is none"
+before = '''(!directive.is_empty()).then_some(directive)'''
+after = '''Some(directive)'''
+occurrences = 1
+
+[[mutation]]
+id = "a-summary-that-forgets"
+file = "src/summarization.rs"
+filter = "summarization"
+invariant = "a summary is asked to keep names, amounts and dates"
+before = '''Keep every name, identifier, amount and date in it'''
+after = '''Be brief'''
+occurrences = 1

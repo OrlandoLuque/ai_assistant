@@ -415,6 +415,8 @@ fn jaccard_similarity(a: &str, b: &str) -> f64 {
 /// the caller should fall back to whatever escalation it has (abort,
 /// hand off to a human, escalate to a stronger model, …).
 pub trait CritiqueRefiner {
+    /// `user_intent` is what was asked for. The autonomous agent adds the names of
+    /// the tools it has, so that no other is suggested.
     fn refine(
         &self,
         signals: &[StuckSignal],
@@ -513,7 +515,8 @@ where
             return None;
         }
         let prompt = self.build_prompt(signals, history, user_intent);
-        (self.f)(&prompt).map(|s| s.trim().to_string())
+        let directive = (self.f)(&prompt)?.trim().to_string();
+        (!directive.is_empty()).then_some(directive)
     }
 }
 
@@ -722,6 +725,9 @@ mod tests {
 
     #[test]
     fn callback_critic_returns_none_on_no_signals() {
+        let silent = CallbackCritic::new(|_p: &str| Some("  \n".to_string()));
+        let signal = StuckSignal::NoProgress { steps: 3 };
+        assert_eq!(silent.refine(&[signal], &[], "x"), None, "nothing said");
         let critic = CallbackCritic::new(|_p: &str| panic!("should not call llm"));
         let history = vec![obs_ok(1, "a", "ok", true)];
         assert!(critic.refine(&[], &history, "intent").is_none());

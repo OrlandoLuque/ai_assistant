@@ -1277,7 +1277,13 @@ impl AutonomousAgent {
                 .into_iter()
                 .cloned()
                 .collect();
-            refiner.refine(&signals, &history, &self.user_intent)
+            // Without the tools the critic makes them up
+            let intent = format!(
+                "{}\n\nThe agent has no other tools than these: {}.",
+                self.user_intent,
+                self.usable_tools().join(", ")
+            );
+            refiner.refine(&signals, &history, &intent)
         } else {
             None
         };
@@ -1377,15 +1383,12 @@ impl AutonomousAgent {
         if self.mode == OperationMode::Chat {
             return String::new();
         }
-        let denied = match self.sandbox.read() {
-            Ok(sandbox) => sandbox.policy().tool_permissions.clone(),
-            Err(e) => e.into_inner().policy().tool_permissions.clone(),
-        };
+        let usable = self.usable_tools();
         let mut tools: Vec<(String, serde_json::Value)> = self
             .tool_registry
             .list_enabled()
             .into_iter()
-            .filter(|def| denied.get(&def.name) != Some(&false))
+            .filter(|def| usable.contains(&def.name))
             .map(|def| (def.name.clone(), def.to_json_schema()))
             .collect();
         if self.interaction.is_some() && !tools.iter().any(|(name, _)| name == "ask_user") {
@@ -1407,6 +1410,21 @@ impl AutonomousAgent {
              line, with the JSON Schema of their arguments:\n{}",
             listed.join("\n")
         )
+    }
+
+    /// The names of the tools that are enabled and that the policy does not deny.
+    fn usable_tools(&self) -> Vec<String> {
+        let allowed = match self.sandbox.read() {
+            Ok(sandbox) => sandbox.policy().tool_permissions.clone(),
+            Err(e) => e.into_inner().policy().tool_permissions.clone(),
+        };
+        let enabled = self.tool_registry.list_enabled().into_iter();
+        let mut names: Vec<String> = enabled
+            .filter(|def| allowed.get(&def.name) != Some(&false))
+            .map(|def| def.name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// What a tool call is, for the sandbox (V569).
@@ -1875,10 +1893,15 @@ pub fn diagnose_unclosed_tool_call(response: &str) -> Option<UnclosedToolCall> {
 
 /// Parse tool calls from the LLM response text.
 ///
-/// Supports three formats (tried in order):
-/// 1. JSON array: `[{"name": "tool", "arguments": {"k": "v"}}]`
-/// 2. OpenAI-style: response contains `"tool_calls": [{"function": {"name": "x", "arguments": "..."}}]`
-/// 3. XML tool_use: `<tool_use><name>x</name><arguments>{"k":"v"}</arguments></tool_use>`
+/// Supports four formats (tried in order):
+/// 1. The calls alone, without an array: `{"name": "tool", "arguments": {"k": "v"}}`,
+///    one or several, if the response ends with them from the start of a line (a
+///    code fence apart), or inside `<tool_call>` tags. Asked for an array of one, many models write this.
+/// 2. JSON array: `[{"name": "tool", "arguments": {"k": "v"}}]`
+/// 3. OpenAI-style: response contains `"tool_calls": [{"function": {"name": "x", "arguments": "..."}}]`
+/// 4. XML tool_use: `<tool_use><name>x</name><arguments>{"k":"v"}</arguments></tool_use>`
+///
+/// In the first two `parameters` is taken for `arguments`, which is what Llama 3 calls them.
 ///
 /// The text is repaired first — see `repair_model_json` — so a well-formed
 /// call is not lost to a syntax slip in the model's escaping.
@@ -1887,6 +1910,12 @@ pub fn parse_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Vec::new();
+    }
+
+    // Before the array: an argument can be an array of things with a name
+    let calls = parse_bare_calls(trimmed);
+    if !calls.is_empty() {
+        return calls;
     }
 
     // Try JSON array format
@@ -1913,6 +1942,67 @@ pub fn parse_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     Vec::new()
 }
 
+/// The calls that a text ends with, from the start of a line, or those of its
+/// `<tool_call>` tags.
+///
+/// An object among other words is not one: it may be an answer that shows what
+/// a call looks like.
+fn parse_bare_calls(text: &str) -> Vec<ParsedToolCall> {
+    if let Some(tag) = text.find("<tool_call>") {
+        return calls_from(&text[tag..], true);
+    }
+    let lines = text.split_inclusive('\n').scan(0, |at, line| {
+        let start = *at;
+        *at += line.len();
+        Some((start, line))
+    });
+    lines
+        .filter(|(_, line)| line.trim_start().starts_with(['{', '`']))
+        .map(|(start, _)| calls_from(&text[start..], false))
+        .find(|calls| !calls.is_empty())
+        .unwrap_or_default()
+}
+
+/// The calls that `text` is made of: none if there is anything else, unless it is
+/// `tagged`, when what comes after them is only words.
+fn calls_from(text: &str, tagged: bool) -> Vec<ParsedToolCall> {
+    const AROUND: [&str; 5] = ["<tool_call>", "</tool_call>", "```json", "```", ","];
+    let mut rest = text.trim_start();
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after) = AROUND.iter().find_map(|mark| rest.strip_prefix(mark)) {
+            rest = after.trim_start();
+            continue;
+        }
+        let object = rest
+            .starts_with('{')
+            .then(|| matching_close(rest, 0, '{', '}'))
+            .flatten();
+        let call = object.and_then(|end| {
+            let value: serde_json::Value = serde_json::from_str(&rest[..end]).ok()?;
+            let arguments = named_arguments(&value).filter(|a| a.is_object())?;
+            Some(ParsedToolCall {
+                name: value.get("name")?.as_str()?.to_string(),
+                arguments: extract_arguments(Some(arguments)),
+            })
+        });
+        match (call, object) {
+            (Some(call), Some(end)) => {
+                calls.push(call);
+                rest = rest[end..].trim_start();
+            }
+            _ if tagged => break,
+            _ => return Vec::new(),
+        }
+    }
+    calls
+}
+
+/// The arguments of a call, which Llama 3 writes as `parameters`.
+fn named_arguments(call: &serde_json::Value) -> Option<&serde_json::Value> {
+    call.get("arguments").or_else(|| call.get("parameters"))
+}
+
 fn try_parse_json_array(text: &str) -> Option<Vec<ParsedToolCall>> {
     // Every `[`-opened span that balances, tried left to right: the first `[`
     // in the text is not necessarily the array's, so one candidate is not
@@ -1927,7 +2017,7 @@ fn try_parse_json_array(text: &str) -> Option<Vec<ParsedToolCall>> {
         let mut calls = Vec::new();
         for item in &arr {
             if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
-                let arguments = extract_arguments(item.get("arguments"));
+                let arguments = extract_arguments(named_arguments(item));
                 calls.push(ParsedToolCall {
                     name: name.to_string(),
                     arguments,
@@ -2759,6 +2849,66 @@ mod tests {
             repair_model_json(clean),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn a_call_without_its_array_is_a_call() {
+        let port = |text: &str| -> Vec<String> {
+            let calls = parse_tool_calls(text);
+            assert!(calls.iter().all(|c| c.name == "start"), "{text}");
+            calls.iter().map(|c| c.arguments["port"].clone()).collect()
+        };
+        let one = r#"{"name": "start", "arguments": {"port": "80"}}"#;
+        let two = r#"{"name": "start", "parameters": {"port": 81}}"#;
+        assert_eq!(port(one), ["80"]);
+        assert_eq!(port(two), ["81"]);
+        assert_eq!(port(&format!("[{two}]")), ["81"]);
+        assert_eq!(port(&format!("{one}\n{two}")), ["80", "81"]);
+        assert_eq!(port(&format!("```json\n{one}\n```")), ["80"]);
+        let tagged = format!(
+            "I start it.\n<tool_call>\n{one}\n</tool_call>\n<tool_call>{two}</tool_call> Done."
+        );
+        assert_eq!(port(&tagged), ["80", "81"]);
+        let after_words = format!("It did not start.\nLet's try another:\n```json\n{one}\n```");
+        assert_eq!(port(&after_words), ["80"]);
+        assert_eq!(port(&format!("It did not start.\n{one}")), ["80"]);
+        // The things in an argument are not calls
+        let inner = r#"{"name": "start", "arguments": {"port": [{"name": "http"}]}}"#;
+        assert_eq!(port(inner), [r#"[{"name":"http"}]"#]);
+
+        for not_a_call in [
+            format!("You would write {one} to start it."),
+            format!("{one} starts it."),
+            r#"{"name": "Ana", "age": 30}"#.to_string(),
+            r#"{"name": "Ana", "arguments": "none"}"#.to_string(),
+        ] {
+            assert!(parse_tool_calls(&not_a_call).is_empty(), "{not_a_call}");
+        }
+    }
+
+    #[test]
+    fn an_agent_runs_the_call_that_came_without_its_array() {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let gen: crate::autonomous_loop::AgentGenerator =
+            Arc::new(move |_, _| match asked.fetch_add(1, Ordering::SeqCst) {
+                0 => r#"{"name": "noop", "arguments": {}}"#.to_string(),
+                _ => "Done.".to_string(),
+            });
+        let mut registry = ToolRegistry::new();
+        registry.register(
+            ToolBuilder::new("noop", "Do nothing").build(),
+            Arc::new(|_| Ok(crate::unified_tools::ToolOutput::text("ok"))),
+        );
+        let policy = AgentPolicy::autonomous();
+        let sandbox = SandboxValidator::with_approval(policy.clone(), Arc::new(AutoApproveAll));
+        let mut agent = AutonomousAgent::builder("a", gen)
+            .policy(policy)
+            .sandbox(Arc::new(RwLock::new(sandbox)))
+            .tool_registry(registry)
+            .build();
+        let result = agent.run("do it").unwrap();
+        assert_eq!(result.output, "Done.");
+        assert_eq!(result.tools_called, ["noop"]);
     }
 
     // -----------------------------------------------------------------------
@@ -3820,8 +3970,13 @@ Let me process the results."#;
         )));
 
         // Critic that returns a fixed directive any time it's called.
-        let critic =
-            CallbackCritic::new(|_prompt: &str| Some("try a totally different angle".to_string()));
+        let critic = CallbackCritic::new(|prompt: &str| {
+            assert!(
+                prompt.contains("no other tools than these: noop."),
+                "{prompt}"
+            );
+            Some("try a totally different angle".to_string())
+        });
         let refiner: Arc<dyn CritiqueRefiner + Send + Sync> = Arc::new(critic);
 
         let detector = StuckDetector::new(StuckDetectorConfig::aggressive());

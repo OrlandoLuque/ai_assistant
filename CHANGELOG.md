@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v678 (2027-01-01) - V794: un agente daba por respuesta final la llamada que tenia que hacer (0.2.761)
+
+La biblioteca pide las llamadas en una lista, y qwen2.5:14b y llama3.2:3b escriben el objeto suelto. Se tomaba como respuesta: cero herramientas ejecutadas. Salio al probar con modelos de verdad lo que solo tenia pruebas con respuestas escritas a mano.
+
+### Que cambia
+
+- Uno o varios objetos `{"name", "arguments"}` con los que acaba la respuesta, o entre `<tool_call>`, son llamadas. `parameters` vale por `arguments`.
+- El critico sabe que herramientas tiene el agente, y antes podia mandarle usar otras. Si no propone nada, no cuenta como consejo.
+- La guia lleva lo medido con Consensus, Custom, el traspaso entre agentes y el critico.
+
+### Lo que NO es
+
+No esta demostrado que el critico ayude. En doce intentos sin el y con el: qwen2.5:14b de 1 a 6, qwen2.5-coder:14b de 6 a 3 y llama3.1:8b de 2 a 0.
+
+**Verificacion:** `calls_without_an_array` 7 de 7 y `tools_in_prompt` 2 de 2. El lote V794-V797 se midio junto: 10.023 pruebas con FEATURES_STD, 8.081 con full y 8.583 con la red; 101 pruebas de documentacion, arnes 694 de 694 y las 44 puertas.
+
 ## [Unreleased] - v677 (2027-01-01) - V793: un correo al final de una frase se le escapaba a la guarda (0.2.760)
 
 `OutputPiiGuard` buscaba a mano, letra a letra: con un punto detras, ni un correo ni una direccion IP lo eran. Salio al preparar `cargo-mutants` sobre `guardrail_pipeline.rs`, leyendo donde caian los mutantes.
