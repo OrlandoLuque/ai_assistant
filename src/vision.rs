@@ -325,6 +325,15 @@ impl ImageInput {
         }
     }
 
+    /// Its width and height, from the header. `None` for a URL, which is not
+    /// opened, and for a format that is not known.
+    pub fn dimensions(&self) -> Option<(u32, u32)> {
+        match &self.data {
+            ImageData::Base64(b64) => parse_image_dimensions(&base64_decode(b64).ok()?),
+            ImageData::Url(_) => None,
+        }
+    }
+
     /// Create from base64 string
     pub fn from_base64(base64: &str, media_type: &str) -> Self {
         Self {

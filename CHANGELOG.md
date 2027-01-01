@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v675 (2027-01-01) - V791: un limite de gasto no contaba las imagenes ni lo que la biblioteca pregunta por su cuenta (0.2.758)
+
+Una imagen no sumaba nada, y al compactar una conversacion o extraer hechos la biblioteca llama a un modelo que nadie ve en una respuesta. Las dos cosas se pagan.
+
+### Que cambia
+
+- Una imagen cuenta por el precio de su modelo, o por su tamano donde se paga asi. Con un limite, la que no tiene precio conocido se rechaza, como ya pasaba con un modelo.
+- Lo que la biblioteca pregunta para si se apunta como `RequestType::OwnWork`. Si no cabe en el limite, hace ese trabajo sin el modelo.
+- `check_request_with_images`, `record_with_images`, `ImageInput::dimensions` y `LlmEnhancer::provider_name`, que son nuevos.
+- `BudgetManager::per_image_limit` se comprueba antes de enviar.
+
+### Lo que NO es
+
+De una imagen dada por su URL no se sabe el tamano, porque no se abre. Un modelo que se pasa a mano a una funcion, como el juez de un procedimiento, sigue sin contarse.
+
+**Verificacion:** 3 mutaciones (`what_a_picture_costs`): todas se notan. El lote V791-V793 se midio junto: 10.009 pruebas con el conjunto de CI, 8.078 con `full`, 8.580 con red y 5.778 con el minimo; clippy limpio, 44 puertas en verde, 101 ejemplos de la documentacion y el arnes 694 de 694.
+
 ## [Unreleased] - v674 (2027-01-01) - V790: habia un tipo para reparar replicas y nada que reparara (0.2.757)
 
 `ReadRepairEntry` estaba declarado y no lo usaba nadie.

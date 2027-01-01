@@ -28,8 +28,8 @@ id = "M3"
 file = "src/cost_integration.rs"
 filter = "cost_integration"
 invariant = "un limite en dolares rechaza lo que no tiene precio"
-before = '''        if limited && !estimate.is_priced() {'''
-after = '''        if limited && estimate.cost < 0.0 {'''
+before = '''        if let Some(missing) = missing.filter(|_| limited) {'''
+after = '''        if let Some(missing) = missing.filter(|_| limited && estimate.cost < 0.0) {'''
 occurrences = 1
 
 [[mutation]]

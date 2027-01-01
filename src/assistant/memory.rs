@@ -25,8 +25,13 @@ impl AiAssistant {
         if self.memory_manager.is_none() {
             self.enable_memory(MemoryConfig::default());
         }
+        self.fact_extractor = Some((
+            llm.provider_name().to_string(),
+            llm.model_name().to_string(),
+        ));
+        let counted = crate::cost_integration::Counted::new(llm, self.own_calls.clone());
         if let Some(mm) = self.memory_manager.as_mut() {
-            mm.set_fact_extractor(llm);
+            mm.set_fact_extractor(Box::new(counted));
         }
     }
 

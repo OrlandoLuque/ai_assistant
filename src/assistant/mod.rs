@@ -489,6 +489,10 @@ pub struct AiAssistant {
     /// When set, modules like intent classification, entity extraction,
     /// and response quality scoring can use LLM calls for better results.
     llm_enhancer: Option<Box<dyn crate::llm_enhance::LlmEnhancer>>,
+    /// What the library asks a model for its own work, to be paid as the rest.
+    own_calls: std::sync::Arc<crate::cost_integration::OwnCalls>,
+    /// Provider and model of the one that takes the facts out of a message.
+    fact_extractor: Option<(String, String)>,
 
     /// Context budget allocation configuration.
     /// Controls per-source scoring, overflow strategy, dynamic scoring mode,
@@ -732,6 +736,8 @@ impl AiAssistant {
             #[cfg(feature = "audio")]
             xtts_voices: std::sync::OnceLock::new(),
             llm_enhancer: None,
+            own_calls: Default::default(),
+            fact_extractor: None,
 
             context_budget_config: crate::context_budget::ContextBudgetConfig::default(),
             strategy_bandit: None,
@@ -770,8 +776,10 @@ impl AiAssistant {
     /// one. With a limit set, a cloud model with no known price is refused: give
     /// it one with
     /// [`CostDashboard::add_pricing`](crate::cost_integration::CostDashboard::add_pricing).
-    /// Images are not in the estimate, nor are the calls the library makes to a
-    /// model for its own work (compacting, extracting facts).
+    /// Images count by their price, or by their size where that is how they are
+    /// paid; if it is not known, they are refused too. What the library asks a
+    /// model for its own work (compacting, extracting facts) is recorded, and it
+    /// goes on without the model when the budget does not let it.
     pub fn with_cost_config(mut self, config: crate::cost_integration::CostAwareConfig) -> Self {
         if config.enabled {
             let mut bm = crate::cost::BudgetManager::new();
@@ -4422,5 +4430,77 @@ ws ::= " "*"#;
         let thinking = ai.last_thinking_result.unwrap();
         assert_eq!(thinking.thinking.as_deref(), Some("it is a sum"));
         assert_eq!(thinking.thinking_block_count, 1);
+    }
+
+    struct Extractor(std::sync::Arc<std::sync::atomic::AtomicUsize>, &'static str);
+
+    impl crate::llm_enhance::LlmEnhancer for Extractor {
+        fn generate(&self, _: &str, _: usize) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("color: blue".to_string())
+        }
+        fn model_name(&self) -> &str {
+            "gpt-4"
+        }
+        fn provider_name(&self) -> &str {
+            self.1
+        }
+    }
+
+    #[test]
+    fn what_the_library_asks_for_its_own_work_is_paid_too() {
+        let own = |ai: &AiAssistant| {
+            let paid = ai.cost_dashboard().unwrap().cost_by_type();
+            paid.get("OwnWork").copied()
+        };
+        let turn = |limit: f64, provider: &'static str| {
+            let config =
+                crate::cost_integration::CostAwareConfig::default().with_daily_budget(Some(limit));
+            let mut ai = with_limits(config);
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            ai.set_fact_extractor(Box::new(Extractor(asked.clone(), provider)));
+            ai.config.provider = AiProvider::Ollama;
+            ai.send_message("I like the sea".to_string(), "");
+            let answer = answer_of(&mut ai);
+            assert!(matches!(answer, AiResponse::Complete(_)), "{answer:?}");
+            (asked.load(std::sync::atomic::Ordering::SeqCst), own(&ai))
+        };
+        let (asked, paid) = turn(1.0, "OpenAI");
+        assert_eq!(asked, 1);
+        assert!(paid.unwrap() > 0.0);
+        assert_eq!(turn(0.0000001, "OpenAI"), (0, None), "it did not fit");
+        assert_eq!(turn(0.0000001, "Ollama"), (1, Some(0.0)), "it is free");
+    }
+
+    #[test]
+    fn compacting_with_the_model_is_paid_and_without_budget_it_does_not_ask() {
+        for (limit, asked) in [(100.0, true), (0.0000001, false)] {
+            let server = crate::http_client::MockHttpServer::start();
+            for _ in 0..5 {
+                server.enqueue_text(
+                    200,
+                    r#"{"choices":[{"message":{"content":"They talked of the sea."}}]}"#,
+                );
+            }
+            let config =
+                crate::cost_integration::CostAwareConfig::default().with_daily_budget(Some(limit));
+            let mut ai = AiAssistant::new().with_cost_config(config);
+            ai.config.provider = AiProvider::OpenAICompatible {
+                base_url: server.url(),
+            };
+            ai.config.selected_model = "gpt-4".to_string();
+            ai.compaction_config.llm_enhanced = true;
+            for i in 0..200 {
+                ai.conversation
+                    .push(ChatMessage::user(&format!("message {i} about the sea")));
+            }
+            ai.compact_conversation();
+            let paid = ai.cost_dashboard().unwrap().cost_by_type();
+            assert_eq!(
+                paid.contains_key("OwnWork"),
+                asked,
+                "limit {limit}: {paid:?}"
+            );
+        }
     }
 }

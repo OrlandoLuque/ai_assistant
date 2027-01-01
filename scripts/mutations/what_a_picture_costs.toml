@@ -1,0 +1,30 @@
+# What a picture costs, and what the library spends without anybody seeing it.
+features = "full"
+
+[[mutation]]
+id = "a-picture-of-no-price-is-free"
+file = "src/cost_integration.rs"
+filter = "cost_integration::"
+invariant = "with a limit, an image whose cost is not known does not fit"
+before = '''self.estimator.missing_for_images(model, provider, images)'''
+after = '''None'''
+occurrences = 1
+
+[[mutation]]
+id = "own-work-is-free"
+file = "src/cost_integration.rs"
+filter = "what_the_library_asks"
+invariant = "what the library asks a model for itself is recorded"
+before = '''        for call in calls.take() {'''
+after = '''        for call in calls.take().into_iter().skip(1) {'''
+occurrences = 1
+
+[[mutation]]
+id = "own-work-never-stops"
+file = "src/cost_integration.rs"
+filter = "without_budget_it_does_not_ask"
+invariant = "over the budget the library does its own work without the model"
+before = '''        !refused && self.llm.is_available()'''
+after = '''        let _ = refused;
+        self.llm.is_available()'''
+occurrences = 1

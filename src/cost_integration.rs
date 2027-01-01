@@ -45,6 +45,9 @@ pub enum RequestType {
     Verification,
     /// Academic search API calls (arXiv, Semantic Scholar, PubMed).
     AcademicSearch,
+    /// What the library asks a model for its own work: to compact a
+    /// conversation, to take the facts out of a message.
+    OwnWork,
 }
 
 impl RequestType {
@@ -58,6 +61,7 @@ impl RequestType {
             RequestType::ImageGeneration => "ImageGeneration",
             RequestType::Verification => "Verification",
             RequestType::AcademicSearch => "AcademicSearch",
+            RequestType::OwnWork => "OwnWork",
         }
     }
 }
@@ -87,8 +91,9 @@ pub struct RequestCostEntry {
     pub cost_usd: f64,
     /// Type of the request.
     pub request_type: RequestType,
-    /// Whether the model had a price. If not, `cost_usd` is 0 because nothing
-    /// is known, and the totals say how many are like this.
+    /// Whether all of it had a price. If the model had none, `cost_usd` is 0
+    /// because nothing is known; if only the images had none, it is the cost of
+    /// the text. The totals say how many are like this.
     #[serde(default = "yes")]
     pub priced: bool,
 }
@@ -96,6 +101,83 @@ pub struct RequestCostEntry {
 /// Entries written before `priced` existed all carried a price.
 fn yes() -> bool {
     true
+}
+
+// ---------------------------------------------------------------------------
+// The library's own calls
+// ---------------------------------------------------------------------------
+
+/// The calls that the library makes to a model for its own work. Nobody sees
+/// them in an answer, so they are kept here until the dashboard records them.
+#[derive(Debug, Default)]
+pub(crate) struct OwnCalls {
+    refused: std::sync::atomic::AtomicBool,
+    made: std::sync::Mutex<Vec<OwnCall>>,
+}
+
+impl OwnCalls {
+    fn take(&self) -> Vec<OwnCall> {
+        std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Nobody keeps the accounts.
+    pub(crate) fn forget(&self) {
+        self.take();
+    }
+}
+
+#[derive(Debug)]
+struct OwnCall {
+    provider: String,
+    model: String,
+    input_tokens: usize,
+    output_tokens: usize,
+}
+
+/// A model that the library asks for its own work, with its calls counted. It
+/// is not available when the budget does not let the next one through.
+pub(crate) struct Counted {
+    llm: Box<dyn crate::llm_enhance::LlmEnhancer>,
+    calls: std::sync::Arc<OwnCalls>,
+}
+
+impl Counted {
+    pub(crate) fn new(
+        llm: Box<dyn crate::llm_enhance::LlmEnhancer>,
+        calls: std::sync::Arc<OwnCalls>,
+    ) -> Self {
+        Self { llm, calls }
+    }
+}
+
+impl crate::llm_enhance::LlmEnhancer for Counted {
+    fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        let answer = self.llm.generate(prompt, max_tokens)?;
+        let mut made = self.calls.made.lock().unwrap_or_else(|e| e.into_inner());
+        made.push(OwnCall {
+            provider: self.llm.provider_name().to_string(),
+            model: self.llm.model_name().to_string(),
+            input_tokens: crate::estimate_tokens(prompt),
+            output_tokens: crate::estimate_tokens(&answer),
+        });
+        Ok(answer)
+    }
+
+    fn model_name(&self) -> &str {
+        self.llm.model_name()
+    }
+
+    fn provider_name(&self) -> &str {
+        self.llm.provider_name()
+    }
+
+    fn is_available(&self) -> bool {
+        let refused = self
+            .calls
+            .refused
+            .load(std::sync::atomic::Ordering::Relaxed);
+        !refused && self.llm.is_available()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,9 +261,30 @@ impl CostDashboard {
         output_tokens: usize,
         request_type: RequestType,
     ) {
-        let estimate = self
-            .estimator
-            .estimate(model, provider, input_tokens, output_tokens);
+        self.record_with_images(
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            &[],
+            request_type,
+        );
+    }
+
+    /// [`record_for`](Self::record_for) a request that took images. Each one is
+    /// its size in pixels, `None` when nobody knows it.
+    pub fn record_with_images(
+        &mut self,
+        provider: &str,
+        model: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        images: &[Option<(u32, u32)>],
+        request_type: RequestType,
+    ) {
+        let (estimate, missing) =
+            self.estimate(provider, model, input_tokens, output_tokens, images);
+        let input_tokens = estimate.input_tokens;
         let cost = validate_cost(estimate.cost);
 
         let entry = RequestCostEntry {
@@ -191,7 +294,7 @@ impl CostDashboard {
             output_tokens,
             cost_usd: cost,
             request_type,
-            priced: estimate.is_priced(),
+            priced: missing.is_none(),
         };
 
         self.entries.push(entry);
@@ -220,22 +323,49 @@ impl CostDashboard {
         input_tokens: usize,
         output_tokens: usize,
     ) -> CostDecision {
+        self.check_request_with_images(provider, model, input_tokens, output_tokens, &[])
+    }
+
+    /// [`check_request`](Self::check_request) for one that takes images. Each
+    /// one is its size in pixels, `None` when nobody knows it. With a limit, an
+    /// image whose cost cannot be known does not fit either: give the model a
+    /// price for images, zero if they are free.
+    pub fn check_request_with_images(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        images: &[Option<(u32, u32)>],
+    ) -> CostDecision {
         let Some(budget) = self.budget_on(&Self::today()) else {
             return CostDecision::Allow;
         };
         let limited = budget.per_request_limit.is_some()
             || budget.daily_limit.is_some()
-            || budget.monthly_limit.is_some();
-        let estimate = self
-            .estimator
-            .estimate(model, provider, input_tokens, output_tokens);
-        if limited && !estimate.is_priced() {
+            || budget.monthly_limit.is_some()
+            || (budget.per_image_limit.is_some() && !images.is_empty());
+        let (estimate, missing) =
+            self.estimate(provider, model, input_tokens, output_tokens, images);
+        if let Some(missing) = missing.filter(|_| limited) {
             return CostDecision::Block(format!(
-                "there is a budget and no known price for model '{model}': \
+                "there is a budget and {missing} for model '{model}': \
                  give it one (zero if it is free)"
             ));
         }
-        match budget.check(estimate.cost) {
+        let dearest = images
+            .iter()
+            .map(|image| {
+                self.estimate(provider, model, 0, 0, &[*image])
+                    .0
+                    .vision_cost
+            })
+            .fold(0.0, f64::max);
+        let status = match budget.check_image(dearest) {
+            BudgetStatus::Ok => budget.check(estimate.cost),
+            too_much => too_much,
+        };
+        match status {
             BudgetStatus::Exceeded {
                 limit_type,
                 limit,
@@ -255,6 +385,31 @@ impl CostDashboard {
         }
     }
 
+    /// The cost of a request, and what is missing to know it, if anything is.
+    fn estimate(
+        &self,
+        provider: &str,
+        model: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        images: &[Option<(u32, u32)>],
+    ) -> (crate::cost::CostEstimate, Option<&'static str>) {
+        let sizes: Vec<(u32, u32)> = images.iter().map(|s| s.unwrap_or((0, 0))).collect();
+        let estimate = self.estimator.estimate_with_vision(
+            model,
+            provider,
+            input_tokens,
+            output_tokens,
+            &sizes,
+        );
+        let missing = if estimate.is_priced() {
+            self.estimator.missing_for_images(model, provider, images)
+        } else {
+            Some("no known price")
+        };
+        (estimate, missing)
+    }
+
     /// The budget as it stands on `today`: a new day starts at zero, and so
     /// does a new month. Days are UTC.
     fn budget_on(&self, today: &str) -> Option<BudgetManager> {
@@ -271,6 +426,41 @@ impl CostDashboard {
     /// Today in UTC, `YYYY-MM-DD`.
     fn today() -> String {
         Self::now_iso8601().chars().take(10).collect()
+    }
+
+    /// Whether the library may ask a model for its own work with what is left
+    /// of the budget. A provider that does not say its name is only refused when
+    /// nothing is left, because nobody knows whether it costs anything.
+    pub(crate) fn let_own_calls(&self, calls: &OwnCalls, who: (&str, &str), tokens: usize) {
+        let (provider, model) = who;
+        let decision = if provider.is_empty() {
+            match self.budget_status() {
+                Some(BudgetStatus::Exceeded { .. }) => CostDecision::Block(String::new()),
+                _ => CostDecision::Allow,
+            }
+        } else {
+            self.check_request(provider, model, tokens, tokens)
+        };
+        let refused = matches!(decision, CostDecision::Block(_));
+        if refused {
+            log::warn!("the budget does not let the library ask '{model}' for its own work");
+        }
+        calls
+            .refused
+            .store(refused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record the calls that the library has made for its own work.
+    pub(crate) fn record_own_calls(&mut self, calls: &OwnCalls) {
+        for call in calls.take() {
+            self.record_for(
+                &call.provider,
+                &call.model,
+                call.input_tokens,
+                call.output_tokens,
+                RequestType::OwnWork,
+            );
+        }
     }
 
     // -- Queries ------------------------------------------------------------
@@ -316,8 +506,9 @@ impl CostDashboard {
         sorted
     }
 
-    /// Number of recorded requests whose model had no known price. They are
-    /// not in [`total_cost`](Self::total_cost).
+    /// Number of recorded requests with something that had no known price: the
+    /// model, or the images they took. That part is not in
+    /// [`total_cost`](Self::total_cost).
     pub fn unpriced_requests(&self) -> usize {
         self.entries.iter().filter(|e| !e.priced).count()
     }
@@ -329,7 +520,8 @@ impl CostDashboard {
         if priced == 0 {
             0.0
         } else {
-            self.total_cost() / priced as f64
+            let known = self.entries.iter().filter(|e| e.priced);
+            known.map(|e| e.cost_usd).sum::<f64>() / priced as f64
         }
     }
 
@@ -373,7 +565,7 @@ impl CostDashboard {
         let unpriced = self.unpriced_requests();
         if unpriced > 0 {
             lines.push(format!(
-                "No known price: {unpriced} requests, not in the total"
+                "No known price: {unpriced} requests, not (or not all) in the total"
             ));
         }
         lines.push(format!(
@@ -1522,5 +1714,45 @@ mod tests {
             assert!(dashboard.total_cost() > 0.0);
             assert_eq!(dashboard.cost_by_model().len(), usize::from(by_model));
         }
+    }
+
+    #[test]
+    fn an_image_is_paid_and_one_without_a_price_does_not_fit() {
+        let small = Some((750, 1000));
+        let mut paid = CostDashboard::with_budget(BudgetManager::new().with_daily_limit(1.0));
+        paid.add_pricing(ModelPricing::new("by-size", 1.0, 1.0).with_provider("anthropic"));
+        paid.add_pricing(ModelPricing::new("each-one", 1.0, 1.0).with_image_cost(0.3));
+        paid.add_pricing(ModelPricing::new("nobody-knows", 1.0, 1.0));
+        let fits = |model: &str, images: &[Option<(u32, u32)>]| {
+            let decision = paid.check_request_with_images("api", model, 10, 10, images);
+            !matches!(decision, CostDecision::Block(_))
+        };
+        assert!(fits("by-size", &[small]));
+        assert!(!fits("by-size", &[None]), "nobody knows its size");
+        assert!(fits("each-one", &[None, None]));
+        assert!(!fits("each-one", &[small; 4]), "1.2 dollars of images");
+        assert!(fits("nobody-knows", &[]));
+        assert!(!fits("nobody-knows", &[small]));
+
+        paid.record_with_images("api", "by-size", 10, 0, &[small], RequestType::Chat);
+        assert_eq!(paid.entries()[0].input_tokens, 1010);
+        paid.record_with_images("api", "each-one", 0, 0, &[small], RequestType::Chat);
+        assert!((paid.entries()[1].cost_usd - 0.3).abs() < 1e-9);
+        assert_eq!(paid.unpriced_requests(), 0);
+        paid.record_with_images("api", "nobody-knows", 10, 0, &[small], RequestType::Chat);
+        assert_eq!(paid.unpriced_requests(), 1);
+    }
+
+    #[test]
+    fn the_limit_for_an_image_is_for_the_dearest_one() {
+        let budget = BudgetManager::new().with_per_image_limit(0.001);
+        let mut dashboard = CostDashboard::with_budget(budget);
+        dashboard.add_pricing(ModelPricing::new("by-size", 1.0, 1.0).with_provider("anthropic"));
+        let check = |images: &[Option<(u32, u32)>]| {
+            dashboard.check_request_with_images("api", "by-size", 10, 10, images)
+        };
+        let (small, big) = (Some((75, 100)), Some((3000, 1000)));
+        assert!(matches!(check(&[small; 50]), CostDecision::Allow));
+        assert!(matches!(check(&[small, big]), CostDecision::Block(_)));
     }
 }

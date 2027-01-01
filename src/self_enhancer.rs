@@ -45,6 +45,10 @@ impl LlmEnhancer for SelfChatEnhancer {
         &self.config.selected_model
     }
 
+    fn provider_name(&self) -> &str {
+        self.config.provider.display_name()
+    }
+
     fn is_available(&self) -> bool {
         // The configured provider is assumed reachable; a failed call surfaces
         // as an Err from `generate` and the caller falls back to heuristics.

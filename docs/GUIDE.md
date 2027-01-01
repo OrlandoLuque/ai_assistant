@@ -13949,7 +13949,7 @@ Wire a `CostDashboard` into `AiAssistant` via the builder. Once enabled, every a
 - A cloud model with **no known price** is refused while there is a limit. Give it one with `cost_dashboard_mut()` and `CostDashboard::add_pricing`. Local providers (Ollama, LM Studio, llama.cpp...) are free.
 - Days and months are UTC, and each starts at zero.
 
-The check is an estimate: the answer is taken to be as long as what is sent. Images are not in it, nor are the calls the library makes for its own work, such as compacting a conversation.
+The check is an estimate: the answer is taken to be as long as what is sent. An image counts by the price of its model (`ModelPricing::with_image_cost`), or by its size where that is how it is paid. With a limit set, an image whose price or size is not known is refused, as a model without a price is. What the library asks a model for its own work (compacting a conversation, extracting facts) is recorded as `RequestType::OwnWork`, and when the budget does not let it, the library does that work without the model.
 
 ```rust
 use ai_assistant::{AiAssistant, CostAwareConfig};

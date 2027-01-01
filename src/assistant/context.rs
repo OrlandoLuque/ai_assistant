@@ -475,16 +475,25 @@ impl AiAssistant {
             .collect();
 
         // The model of this conversation, only if the configuration asks for it.
-        let model = self
-            .compaction_config
-            .llm_enhanced
-            .then(|| crate::self_enhancer::SelfChatEnhancer::new(self.config.clone()));
+        let model = self.compaction_config.llm_enhanced.then(|| {
+            if let Some(dashboard) = &self.cost_dashboard {
+                let tokens = self.conversation.iter();
+                let tokens = tokens.map(|m| estimate_tokens(&m.content)).sum();
+                let provider = self.config.provider.display_name();
+                let who = (provider, self.config.selected_model.as_str());
+                dashboard.let_own_calls(&self.own_calls, who, tokens);
+            }
+            let model = crate::self_enhancer::SelfChatEnhancer::new(self.config.clone());
+            crate::cost_integration::Counted::new(Box::new(model), self.own_calls.clone())
+        });
         let result = compactor.compact_with_llm(
             compactable,
             model
                 .as_ref()
                 .map(|m| m as &dyn crate::llm_enhance::LlmEnhancer),
         );
+
+        self.settle_own_calls();
 
         // Replace conversation with compacted messages
         self.conversation = result

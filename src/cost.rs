@@ -121,6 +121,12 @@ pub(crate) fn price_for<'a, T>(
         .max_by_key(|p| pattern(p).len())
 }
 
+/// Whether the images are paid as tokens of the message, by their size.
+fn is_anthropic(pricing: &ModelPricing, provider: &str) -> bool {
+    pricing.provider.eq_ignore_ascii_case("anthropic")
+        || provider.to_lowercase().contains("anthropic")
+}
+
 /// Estimate Anthropic vision input tokens for an image of given pixel
 /// dimensions. Anthropic's published heuristic: tokens ≈ (width × height) / 750.
 /// Source: <https://docs.anthropic.com/claude/docs/vision>.
@@ -528,6 +534,33 @@ impl CostEstimator {
         estimate
     }
 
+    /// What is missing to know what `images` cost in `model_name`, if anything
+    /// is. Each one is its size, `None` when nobody knows it.
+    pub(crate) fn missing_for_images(
+        &self,
+        model_name: &str,
+        provider: &str,
+        images: &[Option<(u32, u32)>],
+    ) -> Option<&'static str> {
+        if images.is_empty()
+            || (self.local_models_free && self.is_local_model(model_name, provider))
+        {
+            return None;
+        }
+        let pricing = self.get_pricing(model_name);
+        let by_size = is_anthropic(pricing, provider) || pricing.image_cost_per_megapixel.is_some();
+        if by_size {
+            images
+                .contains(&None)
+                .then_some("no known size for an image")
+        } else {
+            pricing
+                .image_cost
+                .is_none()
+                .then_some("no known price for an image")
+        }
+    }
+
     /// Estimate cost for a vision request with per-image dimensions.
     ///
     /// Pricing model resolution priority per image:
@@ -564,8 +597,7 @@ impl CostEstimator {
         }
 
         let pricing = self.get_pricing(model_name);
-        let is_anthropic = pricing.provider.eq_ignore_ascii_case("anthropic")
-            || provider.to_lowercase().contains("anthropic");
+        let is_anthropic = is_anthropic(pricing, provider);
 
         let mut effective_input_tokens = input_tokens;
         let mut anthropic_image_token_count: usize = 0;

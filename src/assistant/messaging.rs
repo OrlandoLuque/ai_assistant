@@ -6,6 +6,19 @@ pub(crate) struct PendingCost {
     /// Provider and model of each one that may answer, the primary first.
     candidates: Vec<(String, String)>,
     input_tokens: usize,
+    /// The size of each image, `None` when nobody knows it.
+    images: Vec<Option<(u32, u32)>>,
+}
+
+#[cfg(feature = "vision")]
+fn sizes_of_images(conversation: &[ChatMessage]) -> Vec<Option<(u32, u32)>> {
+    let images = conversation.iter().flat_map(|m| &m.images);
+    images.map(|image| image.dimensions()).collect()
+}
+
+#[cfg(not(feature = "vision"))]
+fn sizes_of_images(_: &[ChatMessage]) -> Vec<Option<(u32, u32)>> {
+    Vec::new()
 }
 
 impl AiAssistant {
@@ -134,10 +147,17 @@ impl AiAssistant {
                     .map(|(p, model)| (p.display_name().to_string(), model.clone())),
             );
         }
+        let images = sizes_of_images(conversation);
         let mut warning = None;
         for (provider, model) in &candidates {
             use crate::cost_integration::CostDecision;
-            match dashboard.check_request(provider, model, input_tokens, input_tokens) {
+            match dashboard.check_request_with_images(
+                provider,
+                model,
+                input_tokens,
+                input_tokens,
+                &images,
+            ) {
                 CostDecision::Block(reason) => {
                     return Err(crate::error::ResourceLimitError::BudgetRefused { reason }.into())
                 }
@@ -152,6 +172,7 @@ impl AiAssistant {
         self.pending_cost = Some(PendingCost {
             candidates,
             input_tokens,
+            images,
         });
         Ok(())
     }
@@ -171,13 +192,22 @@ impl AiAssistant {
             .find(|(provider, _)| Some(provider) == winner.as_ref())
             .or(pending.candidates.first());
         if let Some((provider, model)) = answered {
-            dashboard.record_for(
+            dashboard.record_with_images(
                 provider,
                 model,
                 pending.input_tokens,
                 estimate_tokens(answer),
+                &pending.images,
                 crate::cost_integration::RequestType::Chat,
             );
+        }
+    }
+
+    /// Record what the library has asked a model for its own work.
+    pub(super) fn settle_own_calls(&mut self) {
+        match self.cost_dashboard.as_mut() {
+            Some(dashboard) => dashboard.record_own_calls(&self.own_calls),
+            None => self.own_calls.forget(),
         }
     }
 
@@ -1062,6 +1092,14 @@ impl AiAssistant {
                             }
 
                             // Process messages into memory if enabled
+                            if let (Some(dashboard), Some((provider, model))) =
+                                (&self.cost_dashboard, &self.fact_extractor)
+                            {
+                                let asked = self.conversation.iter().rev().nth(1);
+                                let tokens = asked.map_or(0, |m| estimate_tokens(&m.content));
+                                let who = (provider.as_str(), model.as_str());
+                                dashboard.let_own_calls(&self.own_calls, who, tokens);
+                            }
                             if let Some(ref mut mm) = self.memory_manager {
                                 if self.conversation.len() >= 2 {
                                     let user_msg =
@@ -1070,6 +1108,7 @@ impl AiAssistant {
                                 }
                                 mm.process_message(&msg);
                             }
+                            self.settle_own_calls();
 
                             // No outcome is recorded for the procedures in the
                             // prompt here (V541). Until V541 this called an answer

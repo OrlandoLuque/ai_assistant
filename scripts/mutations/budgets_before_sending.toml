@@ -51,9 +51,11 @@ invariant = "lo que se envia se apunta"
 before = '''        self.pending_cost = Some(PendingCost {
             candidates,
             input_tokens,
+            images,
         });'''
 after = '''        let _ = PendingCost {
             candidates,
             input_tokens,
+            images,
         };'''
 occurrences = 1

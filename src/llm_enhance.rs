@@ -31,6 +31,12 @@ pub trait LlmEnhancer: Send + Sync {
     /// Get the model name for diagnostics/logging.
     fn model_name(&self) -> &str;
 
+    /// The name of the provider, by which a budget knows whether a call costs
+    /// money. Empty when it does not say.
+    fn provider_name(&self) -> &str {
+        ""
+    }
+
     /// Whether this enhancer is currently available (e.g., API key set, server reachable).
     fn is_available(&self) -> bool {
         true
