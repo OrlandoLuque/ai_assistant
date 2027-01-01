@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v691 (2027-01-01) - V807: un trabajo programado puede tener varios pasos (0.2.774)
+
+`ai_jobs` decia que no sabia ejecutar un `workflow`. Ahora si.
+
+### Que cambia
+
+- Un fichero con pasos de prompt, de comando y de herramienta, y de quien depende cada uno. Un paso usa lo que dio otro, y se puede decir que solo vaya si otro fallo. Ejemplo: `examples/nightly.workflow.json`.
+- En Windows, un comando lee lo que dio otro paso con `!STEP_X!`. Con `%STEP_X%` se rechaza, porque `cmd` ejecutaria lo que hubiera escrito el modelo.
+- `dag_executor`: las dependencias escritas en un nodo no se miraban, y una flecha a un nodo que no existe se daba por buena. Ahora ordenan y es un error.
+
+### Lo que NO es
+
+Una herramienta que pide permiso falla ahi: no hay nadie para darlo. Probado de principio a fin con `llama3.2:3b`.
+
+**Verificacion:** Siete mutaciones, las siete vistas. El lote V806-V808 se midio junto: bateria completa en local, con 9.977 pruebas del conjunto de CI, 383 de integracion y 704 del arnes.
+
 ## [Unreleased] - v690 (2027-01-01) - V806: habia dos agentes de mas y ninguno hablaba con un modelo (0.2.773)
 
 `ReactAgent` y `PlanningAgent` llevaban la cuenta de los pasos y el modelo lo tenia que poner quien los usara. `AutonomousAgent` y `TaskPlan` ya hacen ese trabajo de verdad.

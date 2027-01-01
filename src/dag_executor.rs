@@ -88,6 +88,7 @@ pub struct DagNode {
     pub status: DagNodeStatus,
     pub dependencies: Vec<DagNodeId>,
     pub result: Option<Value>,
+    /// For who runs the node to mind: the executor does not stop a handler.
     pub timeout_ms: Option<u64>,
     pub retry_count: u32,
     pub max_retries: u32,
@@ -108,6 +109,8 @@ impl DagNode {
         }
     }
 
+    /// It starts when the other has ended, however it did: the same as
+    /// [`DagDefinition::add_dependency`].
     pub fn with_dependency(mut self, dep: DagNodeId) -> Self {
         self.dependencies.push(dep);
         self
@@ -223,6 +226,7 @@ impl std::error::Error for DagError {}
 
 /// A declarative description of a DAG workflow (nodes + edges) that can be
 /// validated and handed off to a [`DagExecutor`] for execution.
+#[derive(Debug, Clone)]
 pub struct DagDefinition {
     pub nodes: Vec<DagNode>,
     pub edges: Vec<DagEdge>,
@@ -237,6 +241,10 @@ impl DagDefinition {
     }
 
     pub fn add_node(&mut self, node: DagNode) -> &mut Self {
+        for before in &node.dependencies {
+            self.edges
+                .push(DagEdge::new(before.as_str(), node.id.as_str()));
+        }
         self.nodes.push(node);
         self
     }
@@ -252,8 +260,9 @@ impl DagDefinition {
         self
     }
 
-    /// Validate the DAG contains no cycles using iterative DFS with three-color
-    /// marking (white = unvisited, gray = in current path, black = fully explored).
+    /// Validate the DAG: every edge joins two nodes that are there, and there are no
+    /// cycles, using iterative DFS with three-color marking (white = unvisited, gray =
+    /// in current path, black = fully explored).
     pub fn validate(&self) -> Result<(), DagError> {
         // Build adjacency list.
         let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -263,6 +272,11 @@ impl DagDefinition {
             adj.entry(node.id.as_str()).or_default();
         }
         for edge in &self.edges {
+            for end in [&edge.from, &edge.to] {
+                if !all_nodes.contains(end.as_str()) {
+                    return Err(DagError::NodeNotFound(end.to_string()));
+                }
+            }
             adj.entry(edge.from.as_str())
                 .or_default()
                 .push(edge.to.as_str());
@@ -1054,5 +1068,21 @@ mod tests {
             exec.node_status(&DagNodeId::new("A")),
             Some(&DagNodeStatus::Failed)
         );
+    }
+
+    #[test]
+    fn a_node_waits_for_its_dependency_and_the_other_has_to_exist() {
+        let first = DagNode::new("first", "First", "x");
+        let second = DagNode::new("second", "Second", "x");
+        let mut dag = DagDefinition::new();
+        dag.add_node(second.with_dependency(DagNodeId::new("first")));
+        let missing = DagError::NodeNotFound("first".to_string());
+        assert_eq!(dag.validate(), Err(missing));
+        dag.add_node(first);
+        let executor = DagExecutor::new(dag.clone()).unwrap();
+        assert_eq!(executor.ready_nodes(), [DagNodeId::new("first")]);
+
+        dag.add_dependency("nobody", "first");
+        assert!(dag.validate().is_err());
     }
 }

@@ -1,0 +1,27 @@
+{
+  "steps": [
+    { "id": "changes", "type": "shell", "command": "git log --since=yesterday --oneline" },
+    {
+      "id": "summary",
+      "type": "agent",
+      "task": "Summarise these commits in three lines:\n{{changes}}",
+      "after": ["changes"],
+      "retries": 1,
+      "timeout_secs": 300
+    },
+    {
+      "id": "spanish",
+      "type": "agent",
+      "task": "Translate into Spanish, and write nothing else:\n{{summary}}",
+      "after": ["summary"],
+      "timeout_secs": 300
+    },
+    {
+      "id": "warn",
+      "type": "shell",
+      "command": "echo The summary failed",
+      "after": ["summary"],
+      "when": "failure"
+    }
+  ]
+}

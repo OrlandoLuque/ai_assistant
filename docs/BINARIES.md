@@ -304,7 +304,8 @@ Two runtime modes per job:
 - `embedded` — runs an in-process `AiAssistant` that keeps the session between
   jobs. It has no RAG, tools or memory. Gated behind `--features full`.
 
-Manifest is **JSON** (see [`examples/jobs.json`](../examples/jobs.json)).
+Manifest is **JSON** (see [`examples/jobs.json`](../examples/jobs.json)). A job can also be a
+[workflow](binaries/ai_jobs.md#workflows): a file of steps, each after the ones it needs.
 
 Security:
 
@@ -312,7 +313,8 @@ Security:
   no longer waited for
 - `MAX_JOBS = 1000` hard cap
 - `std::panic::catch_unwind` protects the daemon from job panics
-- A provider that does not exist, or a job of type `workflow` (there are none to run by name), is an error of `validate`, and `run` does not start with that provider
+- A provider that does not exist, or a workflow that cannot run, is an error of `validate`. `run` does not start with that provider, and skips that job
+- In a workflow, a shell step gets the output of another in a variable and never in the command itself, where it would be run
 - A job of type `tool` runs one of the tools of `ai_cli tool list` in the folder where `ai_jobs` started, without a model or network
 - API key env vars are referenced by **name** — never logged
 

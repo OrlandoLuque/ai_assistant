@@ -71,10 +71,10 @@ features = "full,scheduler"
 [[mutation]]
 id = "M7"
 file = "src/bin/ai_jobs.rs"
-invariant = "no hay flujos"
-before = '''                Err(no_workflows(id))'''
-after = '''                Ok(no_workflows(id))'''
-occurrences = 2
-filter = "a_tool_job"
+invariant = "un flujo sin pasos no es un exito"
+before = '''if steps.is_empty() || steps.len() > MAX_STEPS {'''
+after = '''if steps.len() > MAX_STEPS {'''
+occurrences = 1
+filter = "a_workflow_that_cannot"
 bin = "ai_jobs"
 features = "full,scheduler"

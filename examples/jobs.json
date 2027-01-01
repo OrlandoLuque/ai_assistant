@@ -38,6 +38,13 @@
       "session_id": "daily_brief",
       "type": "agent",
       "task": "Write three questions to open today's team meeting"
+    },
+    {
+      "id": "morning_report",
+      "name": "Morning report",
+      "cron": "0 8 * * *",
+      "type": "workflow",
+      "file": "nightly.workflow.json"
     }
   ]
 }

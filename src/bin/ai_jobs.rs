@@ -12,6 +12,9 @@
 //!   session between jobs, without RAG, tools or memory. Gated behind
 //!   `--features full`.
 //!
+//! A job of type `workflow` runs the steps of a file, each after the ones it needs,
+//! with what those gave: see `examples/nightly.workflow.json`.
+//!
 //! A job of type `tool` runs one of the tools of `ai_cli tool list` in the folder
 //! where `ai_jobs` started, without a model.
 //!
@@ -45,6 +48,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use ai_assistant::dag_executor::{
+    DagDefinition, DagEdge, DagExecutor, DagNode, DagNodeId, DagNodeStatus, EdgeCondition,
+};
 use ai_assistant::scheduler::{CronSchedule, ScheduledAction, ScheduledJob, Scheduler};
 
 // =============================================================================
@@ -141,7 +147,8 @@ enum ActionConfig {
         args: serde_json::Value,
     },
     Workflow {
-        id: String,
+        /// From the folder of the manifest.
+        file: String,
     },
 }
 
@@ -161,7 +168,7 @@ impl ActionConfig {
             ActionConfig::Shell { command } => truncate(command, 60),
             ActionConfig::Agent { task } => truncate(task, 60),
             ActionConfig::Tool { tool, .. } => format!("tool:{}", tool),
-            ActionConfig::Workflow { id } => format!("workflow:{}", id),
+            ActionConfig::Workflow { file } => format!("workflow:{}", file),
         }
     }
 }
@@ -211,8 +218,8 @@ impl JobConfig {
                     params,
                 }
             }
-            ActionConfig::Workflow { id } => ScheduledAction::RunWorkflow {
-                profile: id.clone(),
+            ActionConfig::Workflow { file } => ScheduledAction::RunWorkflow {
+                profile: file.clone(),
                 variables: HashMap::new(),
             },
         };
@@ -306,90 +313,71 @@ fn broken_down_time_utc(t: SystemTime) -> (u32, u32, u32, u32, u32) {
 // Delegated execution (always available)
 // =============================================================================
 
-fn run_shell(command: &str, timeout_secs: u64) -> Result<String, String> {
-    let timeout = Duration::from_secs(timeout_secs);
-    #[cfg(windows)]
-    let mut child = Command::new("cmd")
-        .args(["/C", command])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn shell: {}", e))?;
+fn run_shell(
+    command: &str,
+    variables: &[(String, String)],
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let (shell, flags): (&str, &[&str]) = match (cfg!(windows), variables.is_empty()) {
+        (true, true) => ("cmd", &["/C"]),
+        // `!NAME!` is changed once the command is read, and `%NAME%` before: what
+        // came in it would be run
+        (true, false) => ("cmd", &["/V:ON", "/C"]),
+        (false, _) => ("sh", &["-c"]),
+    };
+    let mut child = Command::new(shell);
+    child
+        .args(flags)
+        .arg(command)
+        .envs(variables.iter().cloned());
+    run_to_end(child, "shell command", timeout_secs)
+}
 
-    #[cfg(not(windows))]
-    let mut child = Command::new("sh")
-        .args(["-c", command])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn shell: {}", e))?;
-
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|e| format!("wait_with_output: {}", e))?;
-                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-                if status.success() {
-                    return Ok(stdout);
-                } else {
-                    return Err(format!(
-                        "shell exited with {:?}: {}",
-                        status.code(),
-                        stderr.trim()
-                    ));
-                }
-            }
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    return Err(format!("shell command timed out after {}s", timeout_secs));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(format!("try_wait: {}", e)),
-        }
+/// Runs a program and gives what it printed, or why not. The two outputs are read
+/// while it runs: one that writes more than fits in a pipe would wait forever.
+fn run_to_end(mut command: Command, what: &str, timeout_secs: u64) -> Result<String, String> {
+    fn read(from: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let (mut from, mut bytes) = (from, Vec::new());
+            let _ = from.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
     }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what}: could not start: {e}"))?;
+    let stdout = child.stdout.take().map(read);
+    let stderr = child.stderr.take().map(read);
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() > Duration::from_secs(timeout_secs) => {
+                // Its outputs are left behind: a child of its own may hold them open.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{what} timed out after {timeout_secs}s"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("{what}: {e}")),
+        }
+    };
+    let text = |reader: Option<std::thread::JoinHandle<String>>| {
+        reader.and_then(|r| r.join().ok()).unwrap_or_default()
+    };
+    if status.success() {
+        return Ok(text(stdout));
+    }
+    let why = text(stderr);
+    let code = status.code();
+    Err(format!("{what} exited with {code:?}: {}", why.trim()))
 }
 
 fn run_delegated_agent(task: &str, timeout_secs: u64) -> Result<String, String> {
-    let exe = ai_cli_path();
-    let out = Command::new(&exe)
-        .args(["query", task])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut c| {
-            let start = Instant::now();
-            let timeout = Duration::from_secs(timeout_secs);
-            loop {
-                match c.try_wait()? {
-                    Some(_) => return c.wait_with_output(),
-                    None => {
-                        if start.elapsed() > timeout {
-                            let _ = c.kill();
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "ai_cli query timed out",
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
-            }
-        })
-        .map_err(|e| format!("failed to run ai_cli ({}): {}", exe.display(), e))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!(
-            "ai_cli query failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+    run_delegated_ai_cli(&["query".to_string(), task.to_string()], timeout_secs)
 }
 
 fn ai_cli_path() -> PathBuf {
@@ -424,48 +412,249 @@ fn run_delegated_tool(
     )
 }
 
-/// What a job of type `workflow` gets. Until V694 a model was asked to «run
-/// workflow X», and the job was a success with whatever it wrote.
-fn no_workflows(id: &str) -> String {
-    format!("no workflow '{id}': ai_jobs has none to run by name; use a job of type shell")
-}
-
 fn run_delegated_ai_cli(subcmd_args: &[String], timeout_secs: u64) -> Result<String, String> {
     let exe = ai_cli_path();
-    let out = Command::new(&exe)
-        .args(subcmd_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut c| {
-            let start = Instant::now();
-            let timeout = Duration::from_secs(timeout_secs);
-            loop {
-                match c.try_wait()? {
-                    Some(_) => return c.wait_with_output(),
-                    None => {
-                        if start.elapsed() > timeout {
-                            let _ = c.kill();
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "ai_cli subcommand timed out",
-                            ));
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+    let mut command = Command::new(&exe);
+    command.args(subcmd_args);
+    let what = format!("{} {}", exe.display(), subcmd_args[0]);
+    run_to_end(command, &what, timeout_secs)
+}
+
+// =============================================================================
+// Workflows
+// =============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowFile {
+    steps: Vec<StepConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StepConfig {
+    id: String,
+    #[serde(flatten)]
+    action: ActionConfig,
+    /// The steps that go before this one.
+    #[serde(default)]
+    after: Vec<String>,
+    /// How they have to end for this one to run.
+    #[serde(default)]
+    when: When,
+    /// How many times it is tried again if it fails.
+    #[serde(default)]
+    retries: u32,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum When {
+    #[default]
+    Success,
+    Failure,
+    Always,
+}
+
+/// Hard cap on the steps of a workflow, as [`MAX_JOBS`] for the manifest.
+const MAX_STEPS: usize = 200;
+
+/// The most of another step's output that a shell step takes: Windows does not
+/// let all the variables of a program go over 32K characters.
+const MAX_VARIABLE_CHARS: usize = 16_000;
+
+/// The steps of a file, checked: whatever makes it impossible to run is said here.
+fn load_workflow(manifest: &str, file: &str) -> Result<Vec<StepConfig>, String> {
+    let folder = Path::new(manifest).parent().unwrap_or(Path::new(""));
+    let path = folder.join(file);
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("workflow {}: {e}", path.display()))?;
+    let WorkflowFile { steps } =
+        serde_json::from_str(&text).map_err(|e| format!("workflow {}: {e}", path.display()))?;
+    check_steps(&steps).map_err(|e| format!("workflow {}: {e}", path.display()))?;
+    Ok(steps)
+}
+
+fn check_steps(steps: &[StepConfig]) -> Result<(), String> {
+    if steps.is_empty() || steps.len() > MAX_STEPS {
+        return Err(format!("it has {} steps: 1 to {MAX_STEPS}", steps.len()));
+    }
+    let mut seen = HashMap::new();
+    for step in steps {
+        let id = &step.id;
+        // It becomes the name of a variable
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if id.is_empty() || !id.chars().all(plain) {
+            return Err(format!("step '{id}': letters, digits and _ only"));
+        }
+        if seen.insert(variable_of(id), id).is_some() {
+            return Err(format!("two steps are called '{id}'"));
+        }
+        if matches!(step.action, ActionConfig::Workflow { .. }) {
+            return Err(format!("step '{id}': a workflow inside another is not run"));
+        }
+        if let ActionConfig::Shell { command } = &step.action {
+            if cfg!(windows) && command.to_uppercase().contains("%STEP_") {
+                return Err(format!(
+                    "step '{id}': on Windows write !STEP_X! and not %STEP_X%, which runs what the \
+                     output says"
+                ));
+            }
+        }
+        for text in texts_of(&step.action) {
+            let mut unknown = None;
+            fill(text, |name| {
+                if !step.after.iter().any(|one| one == name) {
+                    unknown = Some(name.to_string());
+                }
+                String::new()
+            });
+            if let Some(name) = unknown {
+                return Err(format!(
+                    "step '{id}' uses {{{{{name}}}}} and it is not in `after`"
+                ));
+            }
+        }
+    }
+    definition_of(steps).validate().map_err(|e| e.to_string())
+}
+
+fn variable_of(id: &str) -> String {
+    format!("STEP_{}", id.to_uppercase())
+}
+
+/// Where a step can name the output of another.
+fn texts_of(action: &ActionConfig) -> Vec<&str> {
+    match action {
+        ActionConfig::Agent { task } => vec![task],
+        ActionConfig::Tool { args, .. } => {
+            let values = args.as_object().into_iter().flat_map(|map| map.values());
+            values.filter_map(|value| value.as_str()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// `text` with each `{{name}}` changed for what `value` says. Once: a value that
+/// has one inside stays as it is.
+fn fill(text: &str, mut value: impl FnMut(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let Some((name, next)) = after.split_once("}}") else {
+            break;
+        };
+        out.push_str(before);
+        out.push_str(&value(name.trim()));
+        rest = next;
+    }
+    out + rest
+}
+
+fn definition_of(steps: &[StepConfig]) -> DagDefinition {
+    let mut definition = DagDefinition::new();
+    for step in steps {
+        let node = DagNode::new(&step.id, &step.id, step.action.kind());
+        definition.add_node(node.with_max_retries(step.retries));
+        for before in &step.after {
+            definition.add_edge(
+                DagEdge::new(before, &step.id).with_condition(match step.when {
+                    When::Success => EdgeCondition::OnSuccess,
+                    When::Failure => EdgeCondition::OnFailure,
+                    When::Always => EdgeCondition::Always,
+                }),
+            );
+        }
+    }
+    definition
+}
+
+/// Runs the steps one after another. It is an error if any of them failed, even if
+/// another step was there for that.
+fn run_workflow(
+    steps: &[StepConfig],
+    mut run: impl FnMut(&StepConfig, &ActionConfig, &[(String, String)]) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut dag = DagExecutor::new(definition_of(steps)).map_err(|e| e.to_string())?;
+    dag = dag.with_max_parallel(1);
+    let output = |dag: &DagExecutor, id: &str| -> String {
+        let result = dag
+            .node_result(&DagNodeId::new(id))
+            .cloned()
+            .unwrap_or_default();
+        let text = result.get("error").unwrap_or(&result);
+        text.as_str().unwrap_or_default().trim().to_string()
+    };
+    while let Some(id) = dag.step().into_iter().next() {
+        let Some(step) = steps.iter().find(|step| step.id == id.as_str()) else {
+            break;
+        };
+        let result = prepare(step, |name| output(&dag, name))
+            .and_then(|(action, variables)| run(step, &action, &variables));
+        let noted = match &result {
+            Ok(text) => dag.complete_node(&id, serde_json::Value::from(text.as_str())),
+            Err(error) => dag.fail_node(&id, error),
+        };
+        noted.map_err(|e| e.to_string())?;
+    }
+
+    let mut failed = false;
+    let lines = steps.iter().map(|step| {
+        let text = output(&dag, &step.id);
+        match dag.node_status(&DagNodeId::new(&step.id)) {
+            Some(DagNodeStatus::Completed) => format!("{}: ok: {text}", step.id),
+            Some(DagNodeStatus::Failed) => {
+                failed = true;
+                format!("{}: failed: {text}", step.id)
+            }
+            _ => format!("{}: not run", step.id),
+        }
+    });
+    let report = lines.collect::<Vec<_>>().join("\n");
+    if failed {
+        Err(report)
+    } else {
+        Ok(report)
+    }
+}
+
+/// The action of a step with the outputs in its texts, and for a shell in
+/// variables: in the command itself, what a model wrote would be run.
+fn prepare(
+    step: &StepConfig,
+    output: impl Fn(&str) -> String,
+) -> Result<(ActionConfig, Vec<(String, String)>), String> {
+    let mut variables = Vec::new();
+    let mut action = step.action.clone();
+    match &mut action {
+        ActionConfig::Agent { task } => *task = fill(task, &output),
+        ActionConfig::Tool { args, .. } => {
+            for value in args
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|map| map.values_mut())
+            {
+                if let serde_json::Value::String(text) = value {
+                    *text = fill(text, &output);
                 }
             }
-        })
-        .map_err(|e| format!("failed to run ai_cli ({}): {}", exe.display(), e))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(format!(
-            "ai_cli {} failed: {}",
-            subcmd_args.first().map(String::as_str).unwrap_or("?"),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        }
+        ActionConfig::Shell { command } => {
+            for id in &step.after {
+                let (name, text) = (variable_of(id), output(id));
+                if !command.contains(&name) {
+                    continue;
+                }
+                if text.chars().count() > MAX_VARIABLE_CHARS || text.contains('\0') {
+                    return Err(format!("the output of '{id}' does not fit in {name}"));
+                }
+                variables.push((name, text));
+            }
+        }
+        ActionConfig::Workflow { .. } => {}
     }
+    Ok((action, variables))
 }
 
 // =============================================================================
@@ -611,9 +800,11 @@ fn cmd_validate(path: &str) -> Result<(), String> {
                 errors += 1;
             }
         }
-        if let ActionConfig::Workflow { id } = &jc.action {
-            eprintln!("[error] job #{} '{}': {}", idx, jc.id, no_workflows(id));
-            errors += 1;
+        if let ActionConfig::Workflow { file } = &jc.action {
+            if let Err(e) = load_workflow(path, file) {
+                eprintln!("[error] job #{} '{}': {}", idx, jc.id, e);
+                errors += 1;
+            }
         }
         if jc.runtime == JobRuntime::Embedded && !full_feature_compiled() {
             eprintln!(
@@ -752,7 +943,18 @@ fn cmd_run(path: &str) -> Result<(), String> {
     let mut job_meta: HashMap<String, JobMeta> = HashMap::new();
     let mut scheduler = Scheduler::new();
     for jc in file.jobs {
+        let steps = match &jc.action {
+            ActionConfig::Workflow { file } => match load_workflow(path, file) {
+                Ok(steps) => steps,
+                Err(e) => {
+                    eprintln!("[skip] '{}': {}", jc.id, e);
+                    continue;
+                }
+            },
+            _ => Vec::new(),
+        };
         let meta = JobMeta {
+            steps: Arc::new(steps),
             runtime: jc.runtime,
             #[cfg(feature = "full")]
             session_id: jc.session_id.clone(),
@@ -860,6 +1062,8 @@ fn cmd_run(_path: &str) -> Result<(), String> {
 
 #[derive(Clone)]
 struct JobMeta {
+    /// Of a job of type `workflow`.
+    steps: Arc<Vec<StepConfig>>,
     runtime: JobRuntime,
     #[cfg(feature = "full")]
     session_id: Option<String>,
@@ -869,27 +1073,43 @@ struct JobMeta {
 
 fn execute_job(
     meta: &JobMeta,
+    mut embedded_rt: Option<&mut embedded::EmbeddedRuntime>,
+) -> Result<String, String> {
+    if !matches!(meta.action, ActionConfig::Workflow { .. }) {
+        return execute_action(meta, &meta.action, &[], meta.timeout_secs, embedded_rt);
+    }
+    run_workflow(&meta.steps, |step, action, variables| {
+        let timeout = step.timeout_secs.unwrap_or(meta.timeout_secs);
+        execute_action(meta, action, variables, timeout, embedded_rt.as_deref_mut())
+    })
+}
+
+fn execute_action(
+    meta: &JobMeta,
+    action: &ActionConfig,
+    variables: &[(String, String)],
+    timeout_secs: u64,
     embedded_rt: Option<&mut embedded::EmbeddedRuntime>,
 ) -> Result<String, String> {
     let panic_guard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        match (meta.runtime, &meta.action) {
+        match (meta.runtime, action) {
             // Shell — always delegated, runtime field ignored.
-            (_, ActionConfig::Shell { command }) => run_shell(command, meta.timeout_secs),
+            (_, ActionConfig::Shell { command }) => run_shell(command, variables, timeout_secs),
 
             // Delegated paths.
             (JobRuntime::Delegated, ActionConfig::Agent { task }) => {
-                run_delegated_agent(task, meta.timeout_secs)
+                run_delegated_agent(task, timeout_secs)
             }
             (JobRuntime::Delegated, ActionConfig::Tool { tool, args }) => {
-                run_delegated_tool(tool, args, meta.timeout_secs)
+                run_delegated_tool(tool, args, timeout_secs)
             }
-            (JobRuntime::Delegated, ActionConfig::Workflow { id }) => Err(no_workflows(id)),
+            (_, ActionConfig::Workflow { file }) => Err(format!("{file}: not a single action")),
 
             // Embedded paths.
             #[cfg(feature = "full")]
             (JobRuntime::Embedded, ActionConfig::Agent { task }) => {
                 if let Some(rt) = embedded_rt {
-                    rt.run_agent_task(meta.session_id.as_deref(), task, meta.timeout_secs)
+                    rt.run_agent_task(meta.session_id.as_deref(), task, timeout_secs)
                 } else {
                     Err("embedded runtime not initialised (missing [assistant] section?)".into())
                 }
@@ -899,8 +1119,6 @@ fn execute_job(
                 let dir = std::env::current_dir().map_err(|e| e.to_string())?;
                 ai_assistant::os_tools::run_tool_in_dir(&dir, tool, args)
             }
-            #[cfg(feature = "full")]
-            (JobRuntime::Embedded, ActionConfig::Workflow { id }) => Err(no_workflows(id)),
             #[cfg(not(feature = "full"))]
             (JobRuntime::Embedded, _) => {
                 let _ = embedded_rt;
@@ -960,6 +1178,13 @@ MANIFEST FORMAT (JSON):
           \"cron\": \"0 3 * * *\",
           \"type\": \"shell\",
           \"command\": \"tar czf /backups/snap.tgz /data\"
+        },
+        {
+          \"id\": \"report\",
+          \"name\": \"Morning report\",
+          \"cron\": \"0 8 * * *\",
+          \"type\": \"workflow\",
+          \"file\": \"nightly.workflow.json\"
         }
       ]
     }
@@ -967,7 +1192,7 @@ MANIFEST FORMAT (JSON):
 SEE ALSO:
     docs/BINARIES.md
     docs/USE_CASES.md
-    examples/jobs.json
+    examples/jobs.json, examples/nightly.workflow.json
 ";
 
 fn print_usage() {
@@ -1263,7 +1488,17 @@ mod tests {
         let shell = r#""type": "shell", "command": "echo""#;
         assert!(validate("ollama", shell).is_ok());
         assert!(validate("olama", shell).is_err());
-        assert!(validate("ollama", r#""type": "workflow", "id": "w""#).is_err());
+        let workflow = r#""type": "workflow", "file": "w.json""#;
+        assert!(
+            validate("ollama", workflow).is_err(),
+            "there is no such file"
+        );
+        let steps = |text: &str| std::fs::write(dir.join("w.json"), text).unwrap();
+        steps(r#"{"steps": [{"id": "a", "type": "shell", "command": "echo"}]}"#);
+        assert!(validate("ollama", workflow).is_ok());
+        steps(r#"{"steps": []}"#);
+        assert!(validate("ollama", workflow).is_err());
+        let _ = std::fs::remove_file(dir.join("w.json"));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir(&dir);
     }
@@ -1273,6 +1508,7 @@ mod tests {
     fn a_tool_job_runs_the_tool() {
         let run_in = |runtime: JobRuntime, action: ActionConfig| {
             let meta = JobMeta {
+                steps: Arc::new(Vec::new()),
                 runtime,
                 session_id: None,
                 timeout_secs: 5,
@@ -1287,9 +1523,105 @@ mod tests {
         };
         assert!(run(tool("string_length")).unwrap().contains('4'));
         assert!(run(tool("nope")).is_err());
-        for runtime in [JobRuntime::Embedded, JobRuntime::Delegated] {
-            assert!(run_in(runtime, ActionConfig::Workflow { id: "w".into() }).is_err());
+    }
+
+    fn steps_of(text: &str) -> Vec<StepConfig> {
+        let file: WorkflowFile = serde_json::from_str(text).unwrap();
+        file.steps
+    }
+
+    #[test]
+    fn the_steps_of_a_workflow_get_what_the_ones_before_gave() {
+        let steps = steps_of(
+            r#"{"steps": [
+                {"id": "tell", "type": "agent", "task": "Say {{count}}", "after": ["count"]},
+                {"id": "count", "type": "shell", "command": "x", "retries": 1},
+                {"id": "sorry", "type": "shell", "command": "echo $STEP_COUNT",
+                 "after": ["count"], "when": "failure"}]}"#,
+        );
+        check_steps(&steps).unwrap();
+        let run_with = |works_at: usize| {
+            let mut done = Vec::new();
+            let mut tries = 0;
+            let result = run_workflow(&steps, |step, action, variables| {
+                done.push((step.id.clone(), action.summary(), variables.to_vec()));
+                if step.id != "count" {
+                    return Ok("fine".to_string());
+                }
+                tries += 1;
+                match tries >= works_at {
+                    true => Ok("four {{count}}\n".to_string()),
+                    false => Err("no".to_string()),
+                }
+            });
+            (result, done)
+        };
+        // The second time it works; what came out is not read again for names
+        let (result, done) = run_with(2);
+        assert!(result.unwrap().contains("sorry: not run"));
+        let ids: Vec<&str> = done.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert_eq!(ids, ["count", "count", "tell"]);
+        assert_eq!(done[2].1, "Say four {{count}}");
+
+        let (result, done) = run_with(9);
+        let why = result.unwrap_err();
+        assert!(
+            why.contains("count: failed: no") && why.contains("tell: not run"),
+            "{why}"
+        );
+        let given = ("STEP_COUNT".to_string(), "no".to_string());
+        assert_eq!(done.last().unwrap().2, [given]);
+    }
+
+    #[test]
+    fn a_workflow_that_cannot_run_is_refused() {
+        let refused = |steps: &str| {
+            let text = format!(r#"{{"steps": [{steps}]}}"#);
+            check_steps(&steps_of(&text)).unwrap_err()
+        };
+        let shell = r#""type": "shell", "command": "x""#;
+        let step = |id: &str, more: &str| format!(r#"{{"id": "{id}", {shell}{more}}}"#);
+        // With nothing to do it would be a success every night
+        assert!(refused("").contains("0 steps"));
+        assert!(refused(&step("a b", "")).contains("letters"));
+        assert!(refused(&format!("{}, {}", step("a", ""), step("A", ""))).contains("two"));
+        assert!(!refused(&step("a", r#", "after": ["b"]"#)).is_empty());
+        assert!(!refused(&step("a", r#", "after": ["a"]"#)).is_empty());
+        let agent = r#"{"id": "a", "type": "agent", "task": "see {{ b }}"}"#;
+        assert!(refused(agent).contains("after"));
+        if cfg!(windows) {
+            let shell = r#"{"id": "a", "type": "shell", "command": "echo %Step_B%"}"#;
+            assert!(refused(shell).contains("!STEP_X!"));
         }
+        let inside = r#"{"id": "a", "type": "workflow", "file": "x"}"#;
+        assert!(refused(inside).contains("inside"));
+    }
+
+    #[test]
+    fn a_program_that_writes_a_lot_or_takes_too_long() {
+        // More than what fits in a pipe
+        let many = if cfg!(windows) {
+            "for /L %i in (1,1,4000) do @echo 0123456789012345678901234567890123456789"
+        } else {
+            "i=0; while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"
+        };
+        assert!(run_shell(many, &[], 60).unwrap().len() > 150_000);
+        let given = [("STEP_A".to_string(), "a & b".to_string())];
+        let show = if cfg!(windows) {
+            "echo STEP_A=!STEP_A!"
+        } else {
+            "echo STEP_A=$STEP_A"
+        };
+        assert_eq!(run_shell(show, &given, 30).unwrap().trim(), "STEP_A=a & b");
+        let slow = if cfg!(windows) {
+            "ping -n 20 127.0.0.1"
+        } else {
+            "sleep 20"
+        };
+        let start = Instant::now();
+        assert!(run_shell(slow, &[], 1).unwrap_err().contains("timed out"));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(run_shell("exit 3", &[], 30).unwrap_err().contains('3'));
     }
 
     #[cfg(feature = "scheduler")]

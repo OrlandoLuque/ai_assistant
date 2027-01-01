@@ -30,7 +30,7 @@ fn test_validate_example_jobs_json() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("ok"));
-    assert!(stdout.contains("4 job(s)"));
+    assert!(stdout.contains("5 job(s)"));
 }
 
 #[test]

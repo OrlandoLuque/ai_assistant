@@ -1,0 +1,63 @@
+# The workflows of ai_jobs: each step after the ones it needs, with what they gave.
+features = "full,scheduler"
+filter = ""
+bin = "ai_jobs"
+
+[[mutation]]
+id = "M1"
+file = "src/bin/ai_jobs.rs"
+invariant = "a step for when another fails does not run when it works"
+before = '''When::Failure => EdgeCondition::OnFailure,'''
+after = '''When::Failure => EdgeCondition::Always,'''
+occurrences = 1
+
+[[mutation]]
+id = "M2"
+file = "src/bin/ai_jobs.rs"
+invariant = "what an output brings is not read again for names"
+before = '''        out.push_str(&value(name.trim()));'''
+after = '''        let said = value(name.trim());
+        out.push_str(&if said.contains(&name) { String::new() } else { said });'''
+occurrences = 1
+
+[[mutation]]
+id = "M3"
+file = "src/bin/ai_jobs.rs"
+invariant = "a workflow with a failed step is a failed job"
+before = '''                failed = true;'''
+after = '''                failed = false;'''
+occurrences = 1
+
+[[mutation]]
+id = "M4"
+file = "src/bin/ai_jobs.rs"
+invariant = "a step that names another has to go after it"
+before = '''if !step.after.iter().any(|one| one == name) {'''
+after = '''if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "M5"
+file = "src/bin/ai_jobs.rs"
+invariant = "the outputs are read while the program runs"
+before = '''    let stdout = child.stdout.take().map(read);'''
+after = '''    let stdout = None;'''
+occurrences = 1
+
+[[mutation]]
+id = "M6"
+file = "src/bin/ai_jobs.rs"
+invariant = "a step that fails is tried again"
+before = '''node.with_max_retries(step.retries)'''
+after = '''node.with_max_retries(0 * step.retries)'''
+occurrences = 1
+
+[[mutation]]
+id = "M7"
+file = "src/dag_executor.rs"
+invariant = "what a node depends on is an edge"
+before = '''for before in &node.dependencies {'''
+after = '''for before in node.dependencies.iter().take(0) {'''
+occurrences = 1
+bin = ""
+filter = "a_node_waits_for"
