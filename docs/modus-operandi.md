@@ -512,3 +512,15 @@ cargo check --features "full,autonomous,scheduler,butler,browser,distributed-age
 | `ai_assistant` (this) | Rust crate source code + dev docs (full project, PolyForm Noncommercial) |
 | `ai_assistant_core` | **Separate crate** — lightweight LLM client (MIT/Apache-2.0). Path: `_varios/_dev/ai_assistant_core` |
 | `ai_assistant-website` | Landing page + interactive HTML docs (GitHub Pages) |
+
+## Disk space
+
+Cargo never deletes what it built for another version or another set of features. `python scripts/build_space.py` cleans what it built of this crate when that passes 60 GB or the disk has less than 50 GB free, and fails if there is still no room, so it can go before a build. To have it run by itself, add this to `.git/hooks/post-commit`:
+
+```sh
+if [ -f scripts/build_space.py ] && [ -d target ]; then
+    (python scripts/build_space.py >> target/build_space.log 2>&1 &)
+fi
+```
+
+For a run that compiles many combinations once, such as the whole battery, `CARGO_INCREMENTAL=0` keeps most of it from being written. For everyday changes leave the cache on: with it the tests compile in 22 s after a small change, and in 70 s without it (measured 2027-01-01).

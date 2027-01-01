@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v697 (2027-01-01) - V813: `target/` llego a 631 GiB y lleno el disco (0.2.780)
+
+Cargo guarda lo compilado de cada version y de cada juego de opciones, y no borra lo anterior. Con 42 programas y varias versiones al dia, el disco se quedo sin sitio a mitad de una compilacion.
+
+### Que cambia
+
+- `python scripts/build_space.py` limpia lo compilado de este proyecto cuando pasa de 60 GB o quedan menos de 50 GB libres. Las dependencias y las versiones `release` se quedan. Si algo esta compilando no toca nada, y si sigue sin haber sitio da error.
+- Se puede enganchar a git para que lo haga solo despues de cada commit: esta en `docs/modus-operandi.md`.
+
+### Lo que NO es
+
+La cache incremental sigue puesta. Quitarla parecia la solucion, pero tras un cambio pequeno las pruebas tardan 22 s en compilar con ella y 70 s sin ella.
+
+**Verificacion:** En esta maquina paso de 0 a 636 GB libres. Autoprueba de cuatro casos.
+
 ## [Unreleased] - v696 (2027-01-01) - V812: los agentes de una sesion en paralelo iban uno detras de otro (0.2.779)
 
 `OrchestrationStrategy::Parallel` repartia varias tareas a la vez, pero `run_tasks` las ejecutaba de una en una. Lo mismo hacia `DagExecutor` con `max_parallel`. Ahora van a la vez, y lo que piden a los modelos pasa por el reparto de motores de V809. Es la cuarta y ultima parte.
