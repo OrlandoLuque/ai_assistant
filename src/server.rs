@@ -1057,7 +1057,9 @@ impl OutputStreamGuards {
         }
 
         let looked = pipeline.process_chunk(token);
-        if !looked.was_evaluated {
+        // One that objects is enough, even if another still waits for more words.
+        let objected = matches!(looked.action, StreamGuardAction::Block(_));
+        if !looked.was_evaluated && !objected {
             // Bounded by the pipeline, which looks after so many bytes.
             return StreamTokenVerdict::Hold;
         }
@@ -9069,6 +9071,27 @@ mod output_stream_guard_tests {
             at <= 16,
             "stopped at {at}: the pattern arrived at 11 and the evaluation cadence is every 5 chunks, so anything later means it was missed"
         );
+    }
+
+    #[test]
+    fn what_one_guard_refuses_stops_even_if_another_waits() {
+        use crate::guardrail_pipeline::{StreamGuardAction, StreamingGuard};
+        struct Waits;
+        impl StreamingGuard for Waits {
+            fn name(&self) -> &str {
+                "waits"
+            }
+            fn check_chunk(&self, _: &str, _: &str) -> StreamGuardAction {
+                StreamGuardAction::Pass
+            }
+            fn min_buffer_tokens(&self) -> usize {
+                1000
+            }
+        }
+        let mut g = OutputStreamGuards::new(&enrichment(true, vec!["hunter2".to_string()]));
+        g.inner = g.inner.take().map(|p| p.add_guard(Box::new(Waits)));
+        let verdicts: Vec<_> = (0..10).map(|_| g.check("hunter2 ")).collect();
+        assert!(verdicts.contains(&StreamTokenVerdict::Stop), "{verdicts:?}");
     }
 
     #[test]

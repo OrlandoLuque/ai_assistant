@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v677 (2027-01-01) - V793: un correo al final de una frase se le escapaba a la guarda (0.2.760)
+
+`OutputPiiGuard` buscaba a mano, letra a letra: con un punto detras, ni un correo ni una direccion IP lo eran. Salio al preparar `cargo-mutants` sobre `guardrail_pipeline.rs`, leyendo donde caian los mutantes.
+
+### Que cambia
+
+- Las formas de los datos personales estan en un solo sitio, `pii_patterns`, y las usan la guarda de salida, la del texto que va llegando y el filtro de `prompt_breeder`.
+- Se conocen tambien los correos con letras de otros alfabetos, los telefonos con espacios, parentesis o prefijo de pais, y las tarjetas de quince cifras.
+- Tapar los datos se hace siempre que se pide: con un umbral por encima de 0,9 salian sin tapar.
+- `check_with_scope` aplica tambien las politicas para toda respuesta.
+- Una peticion rechazada por `RateLimitGuard` no ocupa sitio: quien insistia no volvia a entrar.
+- `StreamingGuard::min_buffer_tokens` se aplica; no lo leia nadie, y ahora por defecto es 0.
+- `unconfirmed` ya no da confianza por llevar `confirmed` dentro.
+- El tiempo que gastan las guardas al ir llegando el texto se suma entero: cada mirada se redondeaba a cero milisegundos.
+- El servidor corta una respuesta que una guarda rechaza aunque otra siga esperando palabras.
+
+### Lo que NO es
+
+Se mira la forma y nada mas: diez cifras seguidas son un telefono aunque sean otra cosa.
+
+**Verificacion:** 12 mutaciones (`what_is_personal`): todas se notan. `cargo-mutants` 27.1.0 sobre `guardrail_pipeline.rs` y `pii_patterns.rs`, 316 mutantes: 59 sobrevivian. Con pruebas nuevas quedan dos, que no cambian nada, y los textos de depuracion, que no se prueban. El lote V791-V793 se midio junto: 10.009 pruebas con el conjunto de CI, 8.078 con `full`, 8.580 con red y 5.778 con el minimo; clippy limpio, 44 puertas en verde, 101 ejemplos de la documentacion y el arnes 694 de 694.
+
 ## [Unreleased] - v676 (2027-01-01) - V792: dos configuraciones que no lee nadie no lo decian (0.2.759)
 
 `RollbackStrategy::Git` prometia volver atras con git, y `DistributedRagConfig` repartir el conocimiento entre nodos. Nada en la biblioteca los lee.

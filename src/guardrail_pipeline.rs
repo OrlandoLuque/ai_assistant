@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::advanced_guardrails::{AttackDetector, ToxicityDetector};
 use crate::pii_detection::PiiDetector;
+use crate::pii_patterns::Shape;
 
 // ---------------------------------------------------------------------------
 // Core types
@@ -328,7 +329,7 @@ impl Guard for ContentLengthGuard {
                     "Content length {} exceeds limit {}",
                     len, self.max_chars
                 )),
-                score: 0.5 + ratio * 0.5, // 0.5 – 1.0 depending on how far over
+                score: 0.5 + ratio * 0.5, // 0.75 – 1.0 depending on how far over
                 details: format!("len={}, max={}", len, self.max_chars),
             }
         } else {
@@ -353,7 +354,8 @@ pub struct RateLimitGuard {
 impl RateLimitGuard {
     /// Create a new rate limit guard.
     ///
-    /// * `max_requests` — maximum number of requests allowed in the window.
+    /// * `max_requests` — maximum number of requests allowed in the window. One that
+    ///   is refused does not count: whoever insists gets in when there is room again.
     /// * `window_secs` — size of the sliding window in seconds.
     pub fn new(max_requests: usize, window_secs: u64) -> Self {
         Self {
@@ -378,7 +380,7 @@ impl Guard for RateLimitGuard {
     }
 
     fn check(&self, _text: &str) -> GuardCheckResult {
-        let mut ts = self.timestamps.lock().expect("lock poisoned");
+        let mut ts = self.timestamps.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let window = std::time::Duration::from_secs(self.window_secs);
 
@@ -391,10 +393,10 @@ impl Guard for RateLimitGuard {
             }
         }
 
-        // Record current request.
-        ts.push_back(now);
-
-        let count = ts.len();
+        let count = ts.len() + 1;
+        if count <= self.max_requests {
+            ts.push_back(now);
+        }
         if count > self.max_requests {
             GuardCheckResult {
                 guard_name: self.name().to_string(),
@@ -686,9 +688,12 @@ pub trait StreamingGuard: Send + Sync {
     fn name(&self) -> &str;
     /// Evaluate the current `chunk` against the full `accumulated` text so far.
     fn check_chunk(&self, chunk: &str, accumulated: &str) -> StreamGuardAction;
-    /// Minimum number of whitespace-delimited tokens to accumulate before evaluating.
+    /// Minimum number of whitespace-delimited tokens that this guard needs, if it is
+    /// more than the [`min_buffer_size`](StreamingGuardrailConfig::min_buffer_size)
+    /// of the pipeline. With less it is only run at the end of the stream, or when
+    /// some of the text is about to be dropped.
     fn min_buffer_tokens(&self) -> usize {
-        10
+        0
     }
 }
 
@@ -745,7 +750,8 @@ pub struct StreamChunkResult {
     pub action: StreamGuardAction,
     /// Per-guard results for this chunk (only populated when evaluation ran).
     pub guard_results: Vec<(String, StreamGuardAction)>,
-    /// Whether a full evaluation pass actually ran for this chunk.
+    /// Whether a full evaluation pass actually ran for this chunk: not when some
+    /// guard was left waiting for more words.
     pub was_evaluated: bool,
 }
 
@@ -756,6 +762,9 @@ pub struct StreamingGuardrailPipeline {
     accumulated: String,
     tokens_since_eval: usize,
     bytes_since_eval: usize,
+    eval_time: std::time::Duration,
+    /// A guard had not enough in the last evaluation.
+    one_waits: bool,
     metrics: StreamingGuardrailMetrics,
 }
 
@@ -768,6 +777,8 @@ impl StreamingGuardrailPipeline {
             accumulated: String::new(),
             tokens_since_eval: 0,
             bytes_since_eval: 0,
+            eval_time: std::time::Duration::ZERO,
+            one_waits: false,
             metrics: StreamingGuardrailMetrics::default(),
         }
     }
@@ -780,6 +791,8 @@ impl StreamingGuardrailPipeline {
             accumulated: String::new(),
             tokens_since_eval: 0,
             bytes_since_eval: 0,
+            eval_time: std::time::Duration::ZERO,
+            one_waits: false,
             metrics: StreamingGuardrailMetrics::default(),
         }
     }
@@ -807,6 +820,8 @@ impl StreamingGuardrailPipeline {
         let token_count = self.accumulated.split_whitespace().count();
 
         // Decide whether to evaluate.
+        let too_much = self.bytes_since_eval > self.config.max_buffer_size / 2
+            || self.accumulated.len() > self.config.max_buffer_size;
         let should_eval = (token_count >= self.config.min_buffer_size
             && self.tokens_since_eval >= self.config.eval_interval)
             || self.bytes_since_eval > self.config.max_buffer_size / 2;
@@ -819,7 +834,7 @@ impl StreamingGuardrailPipeline {
             };
         }
 
-        self.evaluate(chunk)
+        self.evaluate(chunk, if too_much { usize::MAX } else { token_count })
     }
 
     /// Look at what has arrived since the last evaluation, however little it is.
@@ -827,18 +842,18 @@ impl StreamingGuardrailPipeline {
     /// For the end of a stream: an answer shorter than the minimum, or its last
     /// chunks, would otherwise never be looked at.
     pub fn finish(&mut self) -> StreamChunkResult {
-        if self.tokens_since_eval == 0 {
+        if self.tokens_since_eval == 0 && !self.one_waits {
             return StreamChunkResult {
                 action: StreamGuardAction::Pass,
                 guard_results: Vec::new(),
                 was_evaluated: false,
             };
         }
-        self.evaluate("")
+        self.evaluate("", usize::MAX)
     }
 
-    /// Run all guards and collect results.
-    fn evaluate(&mut self, chunk: &str) -> StreamChunkResult {
+    /// Run the guards that have enough with `tokens` and collect results.
+    fn evaluate(&mut self, chunk: &str, tokens: usize) -> StreamChunkResult {
         self.tokens_since_eval = 0;
         self.bytes_since_eval = 0;
         self.metrics.chunks_evaluated += 1;
@@ -847,14 +862,17 @@ impl StreamingGuardrailPipeline {
         let mut guard_results: Vec<(String, StreamGuardAction)> = Vec::new();
         let mut worst = StreamGuardAction::Pass;
 
-        for guard in &self.guards {
+        let ready = self.guards.iter();
+        for guard in ready.filter(|guard| guard.min_buffer_tokens() <= tokens) {
             let action = guard.check_chunk(chunk, &self.accumulated);
             worst = Self::worse_action(&worst, &action);
             guard_results.push((guard.name().to_string(), action));
         }
+        self.one_waits = guard_results.len() < self.guards.len();
 
-        let elapsed_ms = start_time.elapsed().as_millis() as u64;
-        self.metrics.total_eval_time_ms += elapsed_ms;
+        // Added up whole: most evaluations take less than a millisecond.
+        self.eval_time += start_time.elapsed();
+        self.metrics.total_eval_time_ms = self.eval_time.as_millis() as u64;
 
         // Keep the tail, from a char boundary: a multibyte one could straddle it.
         let too_much = self
@@ -878,7 +896,7 @@ impl StreamingGuardrailPipeline {
         StreamChunkResult {
             action: worst,
             guard_results,
-            was_evaluated: true,
+            was_evaluated: !self.one_waits,
         }
     }
 
@@ -887,6 +905,8 @@ impl StreamingGuardrailPipeline {
         self.accumulated.clear();
         self.tokens_since_eval = 0;
         self.bytes_since_eval = 0;
+        self.one_waits = false;
+        self.eval_time = std::time::Duration::ZERO;
         self.metrics = StreamingGuardrailMetrics::default();
     }
 
@@ -953,8 +973,8 @@ impl Default for StreamingGuardrailPipeline {
 // Built-in streaming guards
 // ---------------------------------------------------------------------------
 
-/// Streaming PII guard — detects email addresses, phone numbers, and SSN-like
-/// patterns in the accumulated text using lightweight heuristics.
+/// Streaming PII guard — flags email addresses, phone and card numbers in the
+/// accumulated text by their shape, and blocks what looks like an SSN.
 #[derive(Debug)]
 pub struct StreamingPiiGuard;
 
@@ -964,44 +984,16 @@ impl StreamingGuard for StreamingPiiGuard {
     }
 
     fn check_chunk(&self, _chunk: &str, accumulated: &str) -> StreamGuardAction {
-        // Email heuristic: word@word.word
-        if accumulated.split_whitespace().any(|token| {
-            let parts: Vec<&str> = token.split('@').collect();
-            parts.len() == 2 && !parts[0].is_empty() && parts[1].contains('.') && parts[1].len() > 2
-        }) {
-            return StreamGuardAction::Flag("Possible email address detected".to_string());
+        if Shape::Ssn.is_in(accumulated) {
+            return StreamGuardAction::Block("Possible SSN pattern detected".to_string());
         }
-
-        // Phone heuristic: sequences of 10+ digits (ignoring separators).
-        let digits: String = accumulated.chars().filter(|c| c.is_ascii_digit()).collect();
-        // Look for runs of 9+ consecutive digits in the digit-only string.
-        if digits.len() >= 9 {
-            // SSN pattern: exactly NNN-NN-NNNN
-            if accumulated.contains(|c: char| c == '-') {
-                for word in accumulated.split_whitespace() {
-                    let trimmed = word.trim_matches(|c: char| !c.is_ascii_digit() && c != '-');
-                    if trimmed.len() == 11 {
-                        let parts: Vec<&str> = trimmed.split('-').collect();
-                        if parts.len() == 3
-                            && parts[0].len() == 3
-                            && parts[1].len() == 2
-                            && parts[2].len() == 4
-                            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()))
-                        {
-                            return StreamGuardAction::Block(
-                                "Possible SSN pattern detected".to_string(),
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Generic phone heuristic: token with 10+ digits.
-            for word in accumulated.split_whitespace() {
-                let word_digits: usize = word.chars().filter(|c| c.is_ascii_digit()).count();
-                if word_digits >= 10 {
-                    return StreamGuardAction::Flag("Possible phone number detected".to_string());
-                }
+        for (shape, what) in [
+            (Shape::Email, "email address"),
+            (Shape::Phone, "phone number"),
+            (Shape::Card, "card number"),
+        ] {
+            if shape.is_in(accumulated) {
+                return StreamGuardAction::Flag(format!("Possible {what} detected"));
             }
         }
 
@@ -1448,10 +1440,18 @@ impl SemanticChecker {
     ///
     /// Matching is case-insensitive.
     pub fn check(&self, text: &str) -> Vec<PolicyViolation> {
+        self.check_where(text, |_| true)
+    }
+
+    fn check_where(
+        &self,
+        text: &str,
+        applies: impl Fn(&PolicyStatement) -> bool,
+    ) -> Vec<PolicyViolation> {
         let text_lower = text.to_lowercase();
         let mut violations = Vec::new();
 
-        for (policy, keywords) in &self.compiled_policies {
+        for (policy, keywords) in self.compiled_policies.iter().filter(|(p, _)| applies(p)) {
             for keyword in keywords {
                 if contains_words(&text_lower, &keyword.to_lowercase()) {
                     violations.push(PolicyViolation {
@@ -1561,33 +1561,12 @@ impl NaturalLanguageGuard {
         self.checker.check(text)
     }
 
-    /// Check `text` only against policies that match the given `scope`.
+    /// Check `text`, which is of the given `scope`: against the policies for it
+    /// and the ones for [`PolicyScope::AllOutputs`].
     pub fn check_with_scope(&self, text: &str, scope: &PolicyScope) -> Vec<PolicyViolation> {
-        let text_lower = text.to_lowercase();
-        let mut violations = Vec::new();
-
-        for (policy, keywords) in &self.checker.compiled_policies {
-            if &policy.scope != scope {
-                continue;
-            }
-            for keyword in keywords {
-                if contains_words(&text_lower, &keyword.to_lowercase()) {
-                    violations.push(PolicyViolation {
-                        statement_id: policy.id.clone(),
-                        statement_text: policy.text.clone(),
-                        severity: policy.priority.clone(),
-                        evidence: keyword.clone(),
-                        suggested_fix: Some(format!(
-                            "Remove or redact content matching '{}'",
-                            keyword
-                        )),
-                    });
-                    break;
-                }
-            }
-        }
-
-        violations
+        self.checker.check_where(text, |policy| {
+            policy.scope == PolicyScope::AllOutputs || policy.scope == *scope
+        })
     }
 
     /// Return `true` if the text does not violate any registered policy.
@@ -1752,8 +1731,8 @@ impl Default for OutputPiiConfig {
 
 /// Guard that scans LLM output for PII leakage.
 ///
-/// Unlike [`PiiGuard`] (which wraps the full [`PiiDetector`] with regex), this
-/// guard uses lightweight heuristic matching and is specifically designed for
+/// Unlike [`PiiGuard`] (which wraps the full [`PiiDetector`]), this guard only
+/// looks at the shape of what is written, and is specifically designed for
 /// post-receive output scanning. It supports configurable per-type checks and
 /// can either block or redact detected PII.
 #[derive(Debug)]
@@ -1767,385 +1746,29 @@ impl OutputPiiGuard {
         Self { config }
     }
 
-    /// Replace detected PII in `text` with a repeated redaction character.
-    ///
-    /// Each matched span is replaced by the redaction character repeated to the
-    /// same length as the original match.
+    /// Replace detected PII in `text` with the redaction character, one for each
+    /// letter of what was there.
     pub fn redact(&self, text: &str) -> String {
         let redact_char = match &self.config.action {
             PiiAction::Redact(c) => *c,
             PiiAction::Block => '*',
         };
-
-        let mut result = text.to_string();
-
-        // Collect all spans (start, end) to redact, sorted descending so
-        // later replacements don't shift earlier positions.
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-
-        if self.config.check_emails {
-            spans.extend(Self::find_emails(&result));
-        }
-        if self.config.check_ssns {
-            spans.extend(Self::find_ssns(&result));
-        }
-        if self.config.check_credit_cards {
-            spans.extend(Self::find_credit_cards(&result));
-        }
-        if self.config.check_phones {
-            spans.extend(Self::find_phones(&result));
-        }
-        if self.config.check_ip_addresses {
-            spans.extend(Self::find_ip_addresses(&result));
-        }
-
-        // Sort descending by start position so we can replace from end to start.
-        spans.sort_by_key(|e| std::cmp::Reverse(e.0));
-
-        // Deduplicate overlapping spans.
-        spans.dedup_by(|a, b| a.0 >= b.0 && a.1 <= b.1);
-
-        for (start, end) in &spans {
-            let len = end - start;
-            let replacement: String = std::iter::repeat_n(redact_char, len).collect();
-            result.replace_range(*start..*end, &replacement);
-        }
-
-        result
+        let shapes: Vec<Shape> = self.looked_for().map(|(shape, _)| shape).collect();
+        crate::pii_patterns::cover(text, &shapes, redact_char)
     }
 
-    // -- Heuristic matchers (no regex) --
-
-    /// Detect email-like patterns: word@word.word
-    fn find_emails(text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-
-        // Scan for '@' and expand outward.
-        for (i, &b) in bytes.iter().enumerate() {
-            if b != b'@' {
-                continue;
-            }
-
-            // Expand left: [a-zA-Z0-9._%+-]
-            let mut left = i;
-            while left > 0 {
-                let c = bytes[left - 1];
-                if c.is_ascii_alphanumeric()
-                    || c == b'.'
-                    || c == b'_'
-                    || c == b'%'
-                    || c == b'+'
-                    || c == b'-'
-                {
-                    left -= 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Expand right: [a-zA-Z0-9.-]+\.[a-zA-Z]{2,}
-            let mut right = i + 1;
-            let mut has_dot = false;
-            while right < len {
-                let c = bytes[right];
-                if c.is_ascii_alphanumeric() || c == b'.' || c == b'-' {
-                    if c == b'.' {
-                        has_dot = true;
-                    }
-                    right += 1;
-                } else {
-                    break;
-                }
-            }
-
-            // Validate: non-empty local, non-empty domain with dot, TLD >= 2 chars.
-            if left < i && (i + 1) < right && has_dot {
-                let domain = &text[i + 1..right];
-                if let Some(dot_pos) = domain.rfind('.') {
-                    let tld = &domain[dot_pos + 1..];
-                    if tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) {
-                        spans.push((left, right));
-                    }
-                }
-            }
-        }
-
-        spans
-    }
-
-    /// Detect SSN patterns: NNN-NN-NNNN
-    fn find_ssns(text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-
-        // Scan for NNN-NN-NNNN (exactly 11 chars).
-        let bytes = text.as_bytes();
-        if bytes.len() < 11 {
-            return spans;
-        }
-
-        for i in 0..=bytes.len() - 11 {
-            // Check boundary: must not be preceded or followed by a digit.
-            if i > 0 && bytes[i - 1].is_ascii_digit() {
-                continue;
-            }
-            if i + 11 < bytes.len() && bytes[i + 11].is_ascii_digit() {
-                continue;
-            }
-
-            // Pattern: DDD-DD-DDDD
-            if bytes[i].is_ascii_digit()
-                && bytes[i + 1].is_ascii_digit()
-                && bytes[i + 2].is_ascii_digit()
-                && bytes[i + 3] == b'-'
-                && bytes[i + 4].is_ascii_digit()
-                && bytes[i + 5].is_ascii_digit()
-                && bytes[i + 6] == b'-'
-                && bytes[i + 7].is_ascii_digit()
-                && bytes[i + 8].is_ascii_digit()
-                && bytes[i + 9].is_ascii_digit()
-                && bytes[i + 10].is_ascii_digit()
-            {
-                spans.push((i, i + 11));
-            }
-        }
-
-        spans
-    }
-
-    /// Detect credit card patterns: DDDD-DDDD-DDDD-DDDD or DDDD DDDD DDDD DDDD
-    /// or DDDDDDDDDDDDDDDD (16 consecutive digits).
-    fn find_credit_cards(text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        let bytes = text.as_bytes();
-
-        if bytes.len() < 16 {
-            return spans;
-        }
-
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-
-            // Check boundary: must not be preceded by a digit.
-            if i > 0 && bytes[i - 1].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-
-            // Try to match 4 groups of 4 digits separated by optional [-\s].
-            let mut pos = i;
-            let mut groups = 0;
-            let mut digits_in_group = 0;
-
-            let start = pos;
-            while pos < bytes.len() && groups < 4 {
-                if bytes[pos].is_ascii_digit() {
-                    digits_in_group += 1;
-                    pos += 1;
-                    if digits_in_group == 4 {
-                        groups += 1;
-                        digits_in_group = 0;
-                        // Check for separator between groups (not after last).
-                        if groups < 4
-                            && pos < bytes.len()
-                            && (bytes[pos] == b'-' || bytes[pos] == b' ')
-                        {
-                            pos += 1;
-                        }
-                    }
-                } else {
-                    break;
-                }
-            }
-
-            if groups == 4 {
-                // Check boundary: must not be followed by a digit.
-                if pos >= bytes.len() || !bytes[pos].is_ascii_digit() {
-                    spans.push((start, pos));
-                    i = pos;
-                    continue;
-                }
-            }
-
-            i += 1;
-        }
-
-        spans
-    }
-
-    /// Detect phone patterns: DDD-DDD-DDDD or DDD.DDD.DDDD or DDDDDDDDDD
-    fn find_phones(text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        let bytes = text.as_bytes();
-
-        if bytes.len() < 10 {
-            return spans;
-        }
-
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-
-            // Check boundary: must not be preceded by a digit.
-            if i > 0 && bytes[i - 1].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-
-            // Try to match DDD[-.]?DDD[-.]?DDDD (10 digits, 0-2 separators).
-            let start = i;
-            let mut pos = i;
-            let mut digit_count = 0;
-            let mut group_sizes: Vec<usize> = Vec::new();
-            let mut current_group = 0;
-
-            while pos < bytes.len() {
-                if bytes[pos].is_ascii_digit() {
-                    digit_count += 1;
-                    current_group += 1;
-                    pos += 1;
-                } else if (bytes[pos] == b'-' || bytes[pos] == b'.')
-                    && digit_count < 10
-                    && current_group > 0
-                {
-                    group_sizes.push(current_group);
-                    current_group = 0;
-                    pos += 1;
-                } else {
-                    break;
-                }
-
-                if digit_count == 10 {
-                    break;
-                }
-            }
-
-            if digit_count == 10 {
-                // Check boundary: must not be followed by a digit.
-                if pos >= bytes.len() || !bytes[pos].is_ascii_digit() {
-                    // Avoid matching SSNs (already handled) — SSNs are DDD-DD-DDDD.
-                    // Phones are DDD-DDD-DDDD or DDD.DDD.DDDD or 10 consecutive digits.
-                    group_sizes.push(current_group);
-                    let is_ssn_pattern = group_sizes == vec![3, 2, 4];
-                    if !is_ssn_pattern {
-                        spans.push((start, pos));
-                    }
-                }
-            }
-
-            i += 1;
-        }
-
-        spans
-    }
-
-    /// Detect IPv4 addresses: D{1,3}.D{1,3}.D{1,3}.D{1,3}
-    fn find_ip_addresses(text: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        let bytes = text.as_bytes();
-
-        if bytes.len() < 7 {
-            // Minimum: "0.0.0.0"
-            return spans;
-        }
-
-        let mut i = 0;
-        while i < bytes.len() {
-            if !bytes[i].is_ascii_digit() {
-                i += 1;
-                continue;
-            }
-
-            // Check boundary: must not be preceded by a digit or dot.
-            if i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.') {
-                i += 1;
-                continue;
-            }
-
-            // Try to match D{1,3}.D{1,3}.D{1,3}.D{1,3}
-            let start = i;
-            let mut pos = i;
-            let mut octets = 0;
-
-            for octet_idx in 0..4 {
-                let octet_start = pos;
-                let mut digit_count = 0;
-
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() && digit_count < 3 {
-                    digit_count += 1;
-                    pos += 1;
-                }
-
-                if digit_count == 0 {
-                    break;
-                }
-
-                // Validate octet value (0-255).
-                if let Ok(val) = text[octet_start..pos].parse::<u16>() {
-                    if val > 255 {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-
-                octets += 1;
-
-                // Expect a dot between octets (not after the last).
-                if octet_idx < 3 {
-                    if pos < bytes.len() && bytes[pos] == b'.' {
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            if octets == 4 {
-                // Check boundary: must not be followed by a digit or dot.
-                if pos >= bytes.len() || (!bytes[pos].is_ascii_digit() && bytes[pos] != b'.') {
-                    spans.push((start, pos));
-                    i = pos;
-                    continue;
-                }
-            }
-
-            i += 1;
-        }
-
-        spans
-    }
-
-    /// Check whether any PII is present in the text given the current config.
-    fn has_pii(&self, text: &str) -> (bool, Vec<String>) {
-        let mut found_types = Vec::new();
-
-        if self.config.check_emails && !Self::find_emails(text).is_empty() {
-            found_types.push("email".to_string());
-        }
-        if self.config.check_phones && !Self::find_phones(text).is_empty() {
-            found_types.push("phone".to_string());
-        }
-        if self.config.check_ssns && !Self::find_ssns(text).is_empty() {
-            found_types.push("ssn".to_string());
-        }
-        if self.config.check_credit_cards && !Self::find_credit_cards(text).is_empty() {
-            found_types.push("credit_card".to_string());
-        }
-        if self.config.check_ip_addresses && !Self::find_ip_addresses(text).is_empty() {
-            found_types.push("ip_address".to_string());
-        }
-
-        let has = !found_types.is_empty();
-        (has, found_types)
+    /// What the configuration looks for, with the name that goes in the result.
+    fn looked_for(&self) -> impl Iterator<Item = (Shape, &'static str)> {
+        [
+            (self.config.check_emails, Shape::Email, "email"),
+            (self.config.check_phones, Shape::Phone, "phone"),
+            (self.config.check_ssns, Shape::Ssn, "ssn"),
+            (self.config.check_credit_cards, Shape::Card, "credit_card"),
+            (self.config.check_ip_addresses, Shape::Ip, "ip_address"),
+        ]
+        .into_iter()
+        .filter(|(on, _, _)| *on)
+        .map(|(_, shape, name)| (shape, name))
     }
 }
 
@@ -2165,9 +1788,13 @@ impl Guard for OutputPiiGuard {
     }
 
     fn check(&self, text: &str) -> GuardCheckResult {
-        let (has_pii, found_types) = self.has_pii(text);
+        let found_types: Vec<&str> = self
+            .looked_for()
+            .filter(|(shape, _)| shape.is_in(text))
+            .map(|(_, name)| name)
+            .collect();
 
-        if !has_pii {
+        if found_types.is_empty() {
             return GuardCheckResult {
                 guard_name: self.name().to_string(),
                 action: GuardAction::Pass,
@@ -2386,13 +2013,14 @@ impl AbstentionGuard {
             "according to",
         ];
 
+        // Whole words: `unconfirmed` is not `confirmed`
         let uncertainty_count = uncertainty_markers
             .iter()
-            .filter(|m| lower.contains(*m))
+            .filter(|m| contains_words(&lower, m))
             .count() as f64;
         let certainty_count = certainty_markers
             .iter()
-            .filter(|m| lower.contains(*m))
+            .filter(|m| contains_words(&lower, m))
             .count() as f64;
 
         // Base confidence adjusted by markers
@@ -2609,8 +2237,9 @@ pub enum OutputVerdict {
 
 /// How [`enforce_output`] should treat a blocked response.
 pub struct OutputEnforcement<'a> {
-    /// Redact PII before deciding. When present, the text is re-checked after
-    /// redaction, because redaction genuinely resolves a PII objection.
+    /// Redact PII before deciding, whether or not a guard objects to it. When
+    /// there was some, the text is re-checked after redaction, because redaction
+    /// genuinely resolves a PII objection.
     pub redact_pii: Option<&'a OutputPiiGuard>,
     /// Replace a still-blocked response instead of serving it.
     pub block: bool,
@@ -2630,26 +2259,21 @@ pub fn enforce_output(
     text: String,
     opts: OutputEnforcement<'_>,
 ) -> OutputVerdict {
-    let first = pipeline.check_output(&text);
-    if first.passed {
+    let mut result = pipeline.check_output(&text);
+    let mut text = text;
+    // Covered even if nothing objected: a high threshold lets the guard's
+    // warning through, and whoever asked for this did not ask for a threshold.
+    if let Some(guard) = opts.redact_pii {
+        let redacted = guard.redact(&text);
+        if redacted != text {
+            result = pipeline.check_output(&redacted);
+            text = redacted;
+        }
+    }
+    if result.passed {
         return OutputVerdict::Serve(text);
     }
-
-    let (text, blocked_by) = match opts.redact_pii {
-        Some(guard) => {
-            let redacted = guard.redact(&text);
-            let second = pipeline.check_output(&redacted);
-            if second.passed {
-                return OutputVerdict::Serve(redacted);
-            }
-            let name = second.blocked_by.unwrap_or_else(|| "unknown".to_string());
-            (redacted, name)
-        }
-        None => {
-            let name = first.blocked_by.unwrap_or_else(|| "unknown".to_string());
-            (text, name)
-        }
-    };
+    let blocked_by = result.blocked_by.unwrap_or_else(|| "unknown".to_string());
 
     if opts.block {
         OutputVerdict::Filtered {
@@ -2792,6 +2416,36 @@ mod output_enforcement_tests {
             }
             other => panic!("expected Serve after redaction, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn what_is_personal_is_covered_even_when_no_guard_objects() {
+        let config = OutputPiiConfig::default().with_action(PiiAction::Redact('#'));
+        let mut pipeline = GuardrailPipeline::new().with_threshold(1.1);
+        pipeline.add_guard(Box::new(OutputPiiGuard::new(config.clone())));
+        let guard = OutputPiiGuard::new(config);
+        let opts = OutputEnforcement {
+            redact_pii: Some(&guard),
+            block: true,
+            replacement: "withheld",
+        };
+        let verdict = enforce_output(&mut pipeline, "Ask ana@example.com.".into(), opts);
+        assert_eq!(
+            verdict,
+            OutputVerdict::Serve(format!("Ask {}.", "#".repeat(15)))
+        );
+    }
+
+    #[test]
+    fn a_word_that_denies_certainty_does_not_give_it() {
+        let confidence = AbstentionGuard::estimate_confidence;
+        let sure = confidence("That story is confirmed by the police today");
+        let plain = confidence("That story is told by the police today");
+        let not = confidence("That story is unconfirmed by the police today");
+        let unsure = confidence("Maybe that story is told by the police");
+        assert!(sure > plain && plain > unsure, "{sure} {plain} {unsure}");
+        assert_eq!(not, plain);
+        assert!(confidence("Yes it is") < plain, "too short");
     }
 
     #[test]
@@ -3111,6 +2765,299 @@ mod tests {
         let result = guard.check("request 3");
         assert!(matches!(result.action, GuardAction::Block(_)));
         assert_eq!(result.score, 1.0);
+    }
+
+    #[test]
+    fn a_refused_request_does_not_keep_the_next_ones_out() {
+        let guard = RateLimitGuard::new(1, 1);
+        let passes = || matches!(guard.check("").action, GuardAction::Pass);
+        assert!(passes());
+        let start = Instant::now();
+        while !passes() {
+            assert!(start.elapsed().as_secs() < 10, "it never got in again");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(start.elapsed().as_millis() > 900, "before its time");
+        assert_eq!(guard.timestamps.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_what_blocks_is_logged_and_only_when_asked() {
+        for logging in [true, false] {
+            let mut pipeline = GuardrailPipeline::new().with_logging(logging);
+            pipeline.add_guard(Box::new(ContentLengthGuard::new(5)));
+            pipeline.add_guard(Box::new(PatternGuard::new(vec!["zzz".to_string()])));
+            assert_eq!(pipeline.guard_count(), 2);
+            assert!(pipeline.check_input("short").passed);
+            assert!(pipeline.violations().is_empty());
+            let refused = pipeline.check_input("not so short");
+            assert_eq!(refused.blocked_by.as_deref(), Some("content_length"));
+            let logged = pipeline.violations().iter().map(|v| v.guard_name.as_str());
+            let expected: &[&str] = if logging { &["content_length"] } else { &[] };
+            assert_eq!(logged.collect::<Vec<_>>(), expected);
+        }
+    }
+
+    /// Refuses whatever it is given, when it has enough.
+    struct NeedsWords(usize);
+
+    impl StreamingGuard for NeedsWords {
+        fn name(&self) -> &str {
+            "needs_words"
+        }
+        fn check_chunk(&self, _: &str, _: &str) -> StreamGuardAction {
+            StreamGuardAction::Block("seen".to_string())
+        }
+        fn min_buffer_tokens(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_streaming_guard_waits_for_the_words_it_needs_and_no_text_escapes_it() {
+        let blocked = |r: &StreamChunkResult| matches!(r.action, StreamGuardAction::Block(_));
+        let pipeline = |max: usize| {
+            StreamingGuardrailPipeline::with_config(
+                StreamingGuardrailConfig::default()
+                    .with_min_buffer_size(1)
+                    .with_eval_interval(1)
+                    .with_max_buffer_size(max),
+            )
+            .add_guard(Box::new(NeedsWords(4)))
+        };
+        let mut words = pipeline(500);
+        let seen: Vec<bool> = (0..5)
+            .map(|_| blocked(&words.process_chunk("word ")))
+            .collect();
+        assert_eq!(seen, [false, false, false, true, true]);
+
+        let mut short = pipeline(500);
+        let first = short.process_chunk("word ");
+        assert!(
+            !blocked(&first) && !first.was_evaluated,
+            "one has not looked"
+        );
+        assert!(blocked(&short.finish()));
+        assert!(!short.finish().was_evaluated, "it was seen already");
+
+        // Two long words: they are seen before a part of them is dropped
+        let mut long = pipeline(20);
+        assert!(!blocked(&long.process_chunk("aaaaaaaa ")));
+        assert!(!blocked(&long.process_chunk("bbbbbbb ")));
+        assert!(blocked(&long.process_chunk("ccccccc ")));
+    }
+
+    /// Does always the same, and takes its time.
+    struct Always(StreamGuardAction, std::time::Duration);
+
+    impl StreamingGuard for Always {
+        fn name(&self) -> &str {
+            "always"
+        }
+        fn check_chunk(&self, _: &str, _: &str) -> StreamGuardAction {
+            std::thread::sleep(self.1);
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_waiting_guard_is_run_only_when_text_is_about_to_be_dropped() {
+        let ran = |r: StreamChunkResult| !r.guard_results.is_empty();
+        let pipeline = |interval: usize, words: usize| {
+            StreamingGuardrailPipeline::with_config(
+                StreamingGuardrailConfig::default()
+                    .with_min_buffer_size(1)
+                    .with_eval_interval(interval)
+                    .with_max_buffer_size(20),
+            )
+            .add_guard(Box::new(NeedsWords(words)))
+        };
+        let ten = "a".repeat(10);
+        // Half the buffer, and then all of it: nothing is dropped yet
+        let mut waits = pipeline(1, 9);
+        assert!(!ran(waits.process_chunk(&ten)));
+        assert!(!ran(waits.process_chunk(&ten)));
+        assert!(ran(waits.process_chunk("a")));
+        assert!(ran(pipeline(1, 9).process_chunk(&"a".repeat(11))));
+        // The same half without a look forces one
+        let mut seldom = pipeline(50, 0);
+        assert!(!ran(seldom.process_chunk(&ten)));
+        assert!(ran(seldom.process_chunk("a")));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_stream_starts_at_a_whole_letter() {
+        let mut pipeline = StreamingGuardrailPipeline::with_config(
+            StreamingGuardrailConfig::default().with_max_buffer_size(3),
+        );
+        pipeline.process_chunk("ñññn");
+        assert_eq!(pipeline.get_accumulated(), "ñn");
+        pipeline.process_chunk("ñññ");
+        assert_eq!(pipeline.get_accumulated(), "ñ");
+    }
+
+    #[test]
+    fn what_the_guards_did_and_took_is_added_up() {
+        let run = |action: StreamGuardAction, wait: u64| {
+            let guard = Always(action, std::time::Duration::from_micros(wait));
+            let mut pipeline = StreamingGuardrailPipeline::with_config(
+                StreamingGuardrailConfig::default()
+                    .with_min_buffer_size(1)
+                    .with_eval_interval(1),
+            )
+            .add_guard(Box::new(guard));
+            for _ in 0..4 {
+                pipeline.process_chunk("word ");
+            }
+            let m = pipeline.get_metrics().clone();
+            pipeline.reset();
+            assert_eq!(pipeline.get_metrics().total_eval_time_ms, 0);
+            m
+        };
+        let counts = |m: &StreamingGuardrailMetrics| (m.flags, m.pauses, m.blocks);
+        let flagged = run(StreamGuardAction::Flag("f".into()), 600);
+        assert_eq!(counts(&flagged), (4, 0, 0));
+        assert!(flagged.total_eval_time_ms >= 2, "{flagged:?}");
+        assert_eq!(counts(&run(StreamGuardAction::Pause, 0)), (0, 4, 0));
+        let blocked = run(StreamGuardAction::Block("b".into()), 0);
+        assert_eq!(counts(&blocked), (0, 0, 4));
+    }
+
+    #[test]
+    fn of_two_objections_as_bad_the_first_is_told() {
+        let flag = |why: &str| StreamGuardAction::Flag(why.to_string());
+        let worst = StreamingGuardrailPipeline::worse_action_pub(&flag("one"), &flag("two"));
+        assert!(matches!(worst, StreamGuardAction::Flag(why) if why == "one"));
+    }
+
+    #[test]
+    fn the_further_over_the_limit_the_higher_the_score() {
+        let guard = ContentLengthGuard::new(10);
+        let score = |n: usize| guard.check(&"a".repeat(n)).score;
+        assert_eq!(score(10), 0.0);
+        assert!((score(11) - 0.775).abs() < 1e-9, "{}", score(11));
+        assert!((score(15) - 0.875).abs() < 1e-9, "{}", score(15));
+        assert_eq!(score(50), 1.0);
+    }
+
+    #[test]
+    fn a_detector_of_ones_own_is_the_one_used() {
+        let blocks = |r: GuardCheckResult| matches!(r.action, GuardAction::Block(_));
+
+        let mut words = ToxicityDetector::default();
+        words.block("banana");
+        let guard = ToxicityGuard::with_detector(words);
+        assert!(blocks(guard.check("a banana")));
+        assert!(!blocks(ToxicityGuard::new().check("a banana")));
+
+        let none = crate::pii_detection::PiiConfig {
+            detect_types: Vec::new(),
+            ..crate::pii_detection::PiiConfig::default()
+        };
+        let guard = PiiGuard::with_detector(PiiDetector::new(none));
+        assert!(!blocks(guard.check("ana@example.com")));
+        assert!(blocks(PiiGuard::new().check("ana@example.com")));
+
+        let mut attacks = AttackDetector::new();
+        attacks.add_injection_pattern("open sesame");
+        let score = |guard: AttackGuard| guard.check("open sesame").score;
+        assert!(score(AttackGuard::with_detector(attacks)) > 0.0);
+        assert_eq!(score(AttackGuard::new()), 0.0);
+    }
+
+    #[test]
+    fn a_guard_scores_what_it_found_and_a_clean_text_nothing() {
+        let guard = ToxicityGuard::new();
+        assert!(matches!(guard.check("Good day").action, GuardAction::Pass));
+        let mild = guard.check("What a stupid rule").action;
+        assert!(matches!(mild, GuardAction::Warn(_)), "{mild:?}");
+
+        let guard = PiiGuard::new();
+        let one = guard.check("ana@example.com").score;
+        let two = guard.check("ana@example.com and eva@example.com").score;
+        assert!(
+            one > 0.0 && one < 1.0 && (one - two).abs() < 1e-9,
+            "{one} {two}"
+        );
+    }
+
+    #[test]
+    fn each_word_of_doubt_or_of_certainty_weighs_the_same() {
+        for (text, expected) in [
+            ("That story is told today", 0.5),
+            ("Yes it is so", 0.4),
+            ("Maybe that story is told today", 0.35),
+            ("Maybe, perhaps, that story is told today", 0.2),
+            ("That story is definitely told today", 0.6),
+            ("That story is definitely and clearly told today", 0.7),
+        ] {
+            let confidence = AbstentionGuard::estimate_confidence(text);
+            assert!((confidence - expected).abs() < 1e-9, "{text}: {confidence}");
+        }
+        let guard = AbstentionGuard::with_message(0.5, "Ask somebody else");
+        let just = guard.check("That story is told today").action;
+        assert!(matches!(just, GuardAction::Pass), "the threshold is enough");
+        let GuardAction::Block(said) = guard.check("Maybe that story is told today").action else {
+            panic!("less than the threshold is not enough");
+        };
+        assert_eq!(said, "Ask somebody else");
+    }
+
+    #[test]
+    fn each_claim_without_a_source_adds_to_the_score() {
+        let score = |severity: f64, text: &str| {
+            AttributionGuard::with_config("[?]", severity)
+                .check(text)
+                .score
+        };
+        let two = "Studies show it, and experts say it";
+        assert!((score(0.5, "Studies show it") - 0.1).abs() < 1e-9);
+        assert!((score(0.5, two) - 0.2).abs() < 1e-9);
+        assert!((score(1.0, two) - 0.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_mild_answer_is_only_warned_about() {
+        let guard = OutputToxicityGuard::default();
+        let action = |text: &str| guard.check(text).action;
+        assert!(matches!(action("What a stupid rule"), GuardAction::Warn(_)));
+        assert!(matches!(action("Good day"), GuardAction::Pass));
+    }
+
+    #[test]
+    fn each_guard_says_its_own_name() {
+        let guards: [(&dyn Guard, &str); 4] = [
+            (&ContentLengthGuard::new(1), "content_length"),
+            (&ToxicityGuard::new(), "toxicity"),
+            (&PiiGuard::new(), "pii"),
+            (&AttackGuard::new(), "attack"),
+        ];
+        for (guard, name) in guards {
+            assert_eq!(guard.name(), name);
+            assert_eq!(guard.check("text").guard_name, name);
+        }
+        let toxicity = StreamingToxicityGuard::new(Vec::new());
+        assert_eq!(toxicity.name(), "streaming_toxicity");
+        let pattern = StreamingPatternGuard::new(Vec::new());
+        assert_eq!(pattern.name(), "streaming_pattern");
+    }
+
+    #[test]
+    fn a_policy_gives_each_word_once_and_none_too_short() {
+        let text = "Never mention dogs. Never mention dogs. Never say hi.";
+        let statement = PolicyStatement {
+            id: "p".to_string(),
+            text: text.to_string(),
+            priority: PolicyPriority::High,
+            scope: PolicyScope::AllOutputs,
+        };
+        let words = PolicyCompiler::new().compile(&statement);
+        let times = |word: &str| words.iter().filter(|w| *w == word).count();
+        assert_eq!(
+            (times("dogs"), times("dog"), times("hi")),
+            (1, 0, 0),
+            "{words:?}"
+        );
     }
 
     #[test]
@@ -3527,7 +3474,7 @@ mod tests {
     #[test]
     fn test_streaming_guard_min_buffer_tokens_default() {
         let guard = StreamingPiiGuard;
-        assert_eq!(guard.min_buffer_tokens(), 10);
+        assert_eq!(guard.min_buffer_tokens(), 0);
     }
 
     #[test]
@@ -3847,13 +3794,18 @@ mod tests {
         let v_all = guard.check_with_scope(text, &PolicyScope::AllOutputs);
         assert!(v_all.iter().all(|v| v.statement_id == "scope-all"));
 
-        // Checking with ToolCallOutputs should only match the ToolCallOutputs policy.
-        let v_tool = guard.check_with_scope(text, &PolicyScope::ToolCallOutputs);
-        assert!(v_tool.iter().all(|v| v.statement_id == "scope-tool"));
-
-        // Checking with UserFacingOnly should match neither.
-        let v_user = guard.check_with_scope(text, &PolicyScope::UserFacingOnly);
-        assert!(v_user.is_empty());
+        // What a tool gives has to respect the policy of tools and the one for all.
+        let text = "The secret is in the credentials";
+        let ids = |scope: &PolicyScope| {
+            let found = guard.check_with_scope(text, scope).into_iter();
+            found.map(|v| v.statement_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&PolicyScope::AllOutputs), ["scope-all"]);
+        assert_eq!(
+            ids(&PolicyScope::ToolCallOutputs),
+            ["scope-all", "scope-tool"]
+        );
+        assert_eq!(ids(&PolicyScope::UserFacingOnly), ["scope-all"]);
     }
 
     #[test]

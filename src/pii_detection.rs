@@ -240,13 +240,14 @@ impl PiiDetector {
         // Email pattern
         self.patterns.insert(
             PiiType::Email,
-            Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").expect("valid regex"),
+            Regex::new(r"[\p{Alphabetic}0-9._%+-]+@[\p{Alphabetic}0-9.-]+\.\p{Alphabetic}{2,}")
+                .expect("valid regex"),
         );
 
         // Phone patterns (various formats)
         self.patterns.insert(
             PiiType::Phone,
-            Regex::new(r"(?:\+?1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}")
+            Regex::new(r"(?:\+?1[-.\s]?)?\(?[0-9]{3}\)?[-.\s]?[0-9]{3}[-.\s]?[0-9]{4}|\+[0-9]{1,3}(?:[-.\s]?[0-9]{2,4}){2,5}")
                 .expect("valid regex"),
         );
 
@@ -1093,5 +1094,15 @@ mod tests {
         // No URL, no OCR -> no PII surface
         let result = detector.scan_image(&img, None);
         assert!(!result.has_pii);
+    }
+
+    #[test]
+    fn an_email_with_accents_and_a_phone_of_another_country_are_found_whole() {
+        let text = "Es joséluis@correo.es, o el +34 612 345 678.";
+        let found = PiiDetector::new(PiiConfig::default()).detect(text);
+        let redacted = &found.redacted;
+        for piece in ["joséluis", "correo", "612", "678", "+34"] {
+            assert!(!redacted.contains(piece), "{redacted}");
+        }
     }
 }

@@ -4,6 +4,7 @@
 //! `SafetyFilter::Composite(...)`.
 
 use super::config::SafetyFilter;
+use crate::pii_patterns::Shape;
 
 /// Outcome of a safety check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,73 +82,22 @@ fn check_prompt_injection(prompt: &str) -> SafetyOutcome {
 fn check_pii(prompt: &str) -> SafetyOutcome {
     // Cheap pattern-matching PII detection. A full semantic check would
     // require a live LLM; by default we take a conservative static pass.
-    if looks_like_email(prompt) {
+    if Shape::Email.is_in(prompt) {
         return SafetyOutcome::Block {
             pattern_id: "pii.email".into(),
         };
     }
-    if looks_like_ssn(prompt) {
+    if Shape::Ssn.is_in(prompt) {
         return SafetyOutcome::Block {
             pattern_id: "pii.ssn".into(),
         };
     }
-    if looks_like_credit_card(prompt) {
+    if Shape::Card.is_in(prompt) {
         return SafetyOutcome::Block {
             pattern_id: "pii.credit_card".into(),
         };
     }
     SafetyOutcome::Allow
-}
-
-fn looks_like_email(s: &str) -> bool {
-    // Very small check: user@host.tld.
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '@' {
-            // Look back: at least one alphanum before '@'.
-            // Look ahead: at least one '.' followed by alphanum.
-            let ahead: String = chars.clone().take(40).collect();
-            if ahead.contains('.') {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn looks_like_ssn(s: &str) -> bool {
-    // US-style XXX-XX-XXXX.
-    let bytes = s.as_bytes();
-    for i in 0..bytes.len().saturating_sub(10) {
-        let w = &bytes[i..i + 11];
-        if w[3] == b'-'
-            && w[6] == b'-'
-            && w[0].is_ascii_digit()
-            && w[1].is_ascii_digit()
-            && w[2].is_ascii_digit()
-            && w[4].is_ascii_digit()
-            && w[5].is_ascii_digit()
-            && w[7].is_ascii_digit()
-            && w[8].is_ascii_digit()
-            && w[9].is_ascii_digit()
-            && w[10].is_ascii_digit()
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn looks_like_credit_card(s: &str) -> bool {
-    // 16 consecutive digits, possibly separated by spaces or dashes every 4.
-    let digits: String = s
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '-' || *c == ' ')
-        .collect();
-    let only_digits: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
-    only_digits.len() >= 13
-        && only_digits.len() <= 19
-        && digits.contains(|c: char| c == '-' || c == ' ')
 }
 
 #[cfg(test)]
@@ -181,6 +131,14 @@ mod tests {
     fn email_is_pii() {
         let out = check(&SafetyFilter::PiiBlock, "contact: user@example.com please");
         assert!(!out.is_allow());
+    }
+
+    #[test]
+    fn a_card_is_pii_and_a_few_numbers_are_not() {
+        let check = |prompt: &str| check(&SafetyFilter::PiiBlock, prompt).is_allow();
+        assert!(!check("In 2024, 2025 and 2026 use 4111 1111 1111 1111"));
+        assert!(check("Compare 2024, 2025, 2026 and 10 more"));
+        assert!(check("Reply to @ana in 3.5 lines"));
     }
 
     #[test]

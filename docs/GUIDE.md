@@ -6001,7 +6001,7 @@ assert_eq!(summary.total_evaluations, 2);
 | Guard | Stage | What it checks |
 |-------|-------|----------------|
 | `ContentLengthGuard` | Both | Maximum character count |
-| `RateLimitGuard` | PreSend | Sliding-window request rate |
+| `RateLimitGuard` | PreSend | Sliding-window request rate; a refused request does not count |
 | `PatternGuard` | Both | Substring blocklist matching |
 | `ToxicityGuard` | Output (PostReceive) | Toxicity via `ToxicityDetector` |
 | `PiiGuard` | Both | PII via `PiiDetector` |
@@ -8230,7 +8230,7 @@ let history = store.history("proc-1"); // outcomes, archives, restores
 
 ## 112. Streaming Guardrails
 
-**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` accumulates the stream and runs its `StreamingGuard` implementations over it -- not on every chunk: the first evaluation waits for `min_buffer_size` words (10 by default) and after that the guards run every `eval_interval` chunks (5 by default). Half of `max_buffer_size` arriving without a look forces one, and `finish()` looks at what is left when the stream ends: call it, or a short stream is never evaluated. `was_evaluated` in the result says whether the guards have looked: a program that must not show anything unseen keeps the chunk until they have, as the servers of this crate do. Set both to 1 to check every chunk. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). Built-in guards include `StreamingPiiGuard` (detects email addresses, phone numbers, SSNs), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (blocked substrings, matched without regard to case; it is not a regex). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
+**What**: Real-time content filtering for streaming LLM responses. The `StreamingGuardrailPipeline` accumulates the stream and runs its `StreamingGuard` implementations over it -- not on every chunk: the first evaluation waits for `min_buffer_size` words (10 by default) and after that the guards run every `eval_interval` chunks (5 by default). Half of `max_buffer_size` arriving without a look forces one, and `finish()` looks at what is left when the stream ends: call it, or a short stream is never evaluated. `was_evaluated` in the result says whether the guards have looked: a program that must not show anything unseen keeps the chunk until they have, as the servers of this crate do. Set both to 1 to check every chunk. Four actions are possible: `Pass`, `Flag` (log but continue), `Pause` (temporarily halt), or `Block` (stop the stream). A guard of yours that needs more words than that says so with `min_buffer_tokens()`; until it has looked, `was_evaluated` is `false`. Built-in guards include `StreamingPiiGuard` (flags email addresses, phone and card numbers, and blocks what looks like an SSN), `StreamingToxicityGuard` (keyword blocklist), and `StreamingPatternGuard` (blocked substrings, matched without regard to case; it is not a regex). The pipeline tracks metrics (total chunks, flags, pauses, blocks) and supports configurable window sizes for accumulated context.
 
 **Why**: Traditional guardrails run on complete responses, but streaming responses are delivered token-by-token. By the time you see the complete response, the user has already seen potentially harmful content. Streaming guardrails catch issues in real time, allowing immediate intervention.
 

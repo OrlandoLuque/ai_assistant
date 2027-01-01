@@ -1224,6 +1224,8 @@ pub mod guardrail_pipeline;
 pub mod injection_detection;
 #[cfg(feature = "security")]
 pub mod pii_detection;
+#[cfg(any(feature = "security", feature = "prompt-breeder"))]
+pub(crate) mod pii_patterns;
 #[cfg(feature = "security")]
 pub mod security;
 

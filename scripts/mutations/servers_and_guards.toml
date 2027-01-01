@@ -27,8 +27,8 @@ filter = "test_server_handle_shutdown"
 id = "M3"
 file = "src/server.rs"
 invariant = "lo que no se ha mirado no sale"
-before = '''        if !looked.was_evaluated {'''
-after = '''        if false && !looked.was_evaluated {'''
+before = '''        if !looked.was_evaluated && !objected {'''
+after = '''        if false && !looked.was_evaluated && !objected {'''
 occurrences = 1
 filter = "output_stream_guard_tests"
 

@@ -1,0 +1,110 @@
+# What the guards take for personal data, and what they do with it.
+features = "full"
+filter = "guardrail_pipeline::"
+
+[[mutation]]
+id = "a-dot-hides-the-address"
+file = "src/pii_patterns.rs"
+filter = "pii_patterns::"
+invariant = "an address that ends a sentence is an address"
+before = '''!(next == Some('.') && digit(after.next()))'''
+after = '''next != Some('.')'''
+occurrences = 1
+
+[[mutation]]
+id = "after-a-piece-it-stops"
+file = "src/pii_patterns.rs"
+filter = "pii_patterns::"
+invariant = "a piece of a longer number does not hide the next one"
+before = '''                at = m.start() + 1;'''
+after = '''                break;'''
+occurrences = 1
+
+[[mutation]]
+id = "covered-twice"
+file = "src/pii_patterns.rs"
+filter = "pii_patterns::"
+invariant = "what overlaps is covered once"
+before = '''        let start = start.max(at);'''
+after = '''        at = at.min(start);'''
+occurrences = 1
+
+[[mutation]]
+id = "covered-only-if-it-blocks"
+file = "src/guardrail_pipeline.rs"
+invariant = "whoever asks to cover personal data gets it covered whatever the threshold"
+before = '''        if redacted != text {'''
+after = '''        if redacted != text && !result.passed {'''
+occurrences = 1
+
+[[mutation]]
+id = "for-all-is-for-nobody"
+file = "src/guardrail_pipeline.rs"
+invariant = "a policy for all the outputs is for each of them"
+before = '''policy.scope == PolicyScope::AllOutputs || policy.scope == *scope'''
+after = '''policy.scope == *scope'''
+occurrences = 1
+
+[[mutation]]
+id = "refused-counts"
+file = "src/guardrail_pipeline.rs"
+invariant = "a refused request does not take the place of another"
+before = '''        if count <= self.max_requests {'''
+after = '''        if count <= self.max_requests + 50 {'''
+occurrences = 1
+
+[[mutation]]
+id = "seen-by-all-but-one"
+file = "src/guardrail_pipeline.rs"
+invariant = "text that a guard has not seen is not said to be looked at"
+before = '''            was_evaluated: !self.one_waits,'''
+after = '''            was_evaluated: true,'''
+occurrences = 1
+
+[[mutation]]
+id = "logged-without-asking"
+file = "src/guardrail_pipeline.rs"
+invariant = "only what blocks is logged, and only when asked"
+before = '''            if self.log_violations && blocks {'''
+after = '''            if self.log_violations || blocks {'''
+occurrences = 1
+
+[[mutation]]
+id = "time-that-is-always-zero"
+file = "src/guardrail_pipeline.rs"
+invariant = "what the guards take is added up, also when each look takes less than a millisecond"
+before = '''self.eval_time += start_time.elapsed();'''
+after = '''self.eval_time = start_time.elapsed();'''
+occurrences = 1
+
+[[mutation]]
+id = "a-detector-nobody-uses"
+file = "src/guardrail_pipeline.rs"
+invariant = "a detector that is handed over is the one used"
+before = '''    pub fn with_detector(detector: PiiDetector) -> Self {
+        Self { detector }'''
+after = '''    pub fn with_detector(_detector: PiiDetector) -> Self {
+        Self::new()'''
+occurrences = 1
+
+[[mutation]]
+id = "objected-and-held"
+file = "src/server.rs"
+filter = "output_stream_guard_tests"
+features = "full,server-axum"
+invariant = "an answer that a guard refuses stops, even if another guard waits"
+before = '''        if !looked.was_evaluated && !objected {'''
+after = '''        if !looked.was_evaluated {'''
+occurrences = 1
+
+[[mutation]]
+id = "half-a-letter"
+file = "src/guardrail_pipeline.rs"
+invariant = "what is kept of a stream is no longer than asked"
+before = '''            start += 1;
+        }
+        self.accumulated.drain(..start);'''
+after = '''            start -= 1;
+        }
+        self.accumulated.drain(..start);'''
+occurrences = 1
