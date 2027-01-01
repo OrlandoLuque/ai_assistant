@@ -1178,9 +1178,9 @@ let notes_manager = NotesManager::with_config(config);
 - `AiProvider::Anthropic` - Anthropic cloud provider variant
 
 ### Queue Types
-- `RequestQueue` - Thread-safe priority queue
-- `QueuedRequest` - A queued request with priority
-- `RequestPriority` - Low, Normal, High
+- `PriorityQueue` - Thread-safe queue with priorities
+- `PriorityRequest` - A request and its `Priority`
+- `Engines`, `EnginePool` - Who answers, when several can
 
 ### Unified Tool Types (with `tools` feature)
 - `ToolDef` - Tool definition with parameter schemas
@@ -1849,29 +1849,21 @@ assert_eq!(collector.len(), 1);
 
 ### Request Queue
 
-Thread-safe priority queue for multi-threaded usage:
+A queue with priorities, for several threads:
 
 ```rust
-use ai_assistant::request_queue::{RequestQueue, QueuedRequest, RequestPriority};
+use ai_assistant::{Priority, PriorityQueue, PriorityRequest};
 
-let queue = RequestQueue::new(100);
+let queue = PriorityQueue::new(100);
+queue.enqueue(PriorityRequest::new("Hello", Priority::Normal).with_user("ana"))?;
 
-// Enqueue with priority
-queue.enqueue(
-    QueuedRequest::new("Hello")
-        .with_priority(RequestPriority::Normal)
-        .with_session("session_1")
-);
-
-// Dequeue highest priority first
-if let Some(request) = queue.try_dequeue() {
-    println!("Processing: {}", request.message);
+// The highest priority first
+if let Some(request) = queue.dequeue() {
+    println!("Processing: {}", request.content);
 }
-
-// Stats
-let stats = queue.stats();
-println!("Pending: {}, Processed: {}", stats.pending, stats.total_processed);
 ```
+
+To ask several models at once, see [Several Engines](docs/GUIDE.md#several-engines).
 
 ### Unified Tool System
 

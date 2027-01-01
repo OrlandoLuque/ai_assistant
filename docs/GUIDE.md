@@ -1289,6 +1289,31 @@ Periodically pings providers to check availability.
 ### Fallback Chain
 If primary provider fails, automatically tries the next one.
 
+### Several Engines <a id="several-engines"></a>
+
+An engine is whatever runs models and can do so many at once: the Ollama of this machine, another on the one next door, an account in the cloud. With several, each request goes to the freest one that has its model, and waits in a queue if they are all busy.
+
+```rust
+use ai_assistant::{AiAssistant, AiProvider, EngineConfig, EnginePoolConfig, Engines};
+
+let mut assistant = AiAssistant::new();
+let engines = vec![
+    EngineConfig::new("desk").with_max_at_once(Some(2)),
+    EngineConfig::new("next door")
+        .with_provider(Some(AiProvider::Ollama))
+        .with_url(Some("http://192.168.1.20:11434".to_string()))
+        .with_models(vec!["llama3.2:3b".to_string()]),
+];
+let engines = Engines::new(engines, EnginePoolConfig::default(), &assistant.config)?;
+assistant.set_engines(engines);
+```
+
+- **Limits**: each engine does `max_at_once` (1 if it is yours and 8 in the cloud, unless you say it). Up to `max_waiting` wait, for up to `max_wait`. One more is an error.
+- **By kind of task**: an engine with `tasks` is kept for them, and `set_engine_want(Want::any().with_task(...))` says what this is. Only with `overflow_tasks` does a task go to an engine that is not for it.
+- **One that does not answer**: the request goes to another with the same model, and after `max_failures` in a row it is left alone for `recovery`. If part of the answer went out, it is an error and not two answers mixed.
+- **A job in parts**: `EnginePool::split` asks for as many parts at once as there are places, tries again the ones that fail and says which are missing.
+- **The same to several**: `EnginePool::ask_all`. It costs as many times as engines, so nothing does it unless you ask.
+
 ### Batch Processing
 Sends multiple requests in parallel for bulk operations.
 
@@ -4793,39 +4818,38 @@ assert_eq!(verifier.verify(&signed), Err(SignatureError::ReplayedNonce));
 
 ## 67. Request Queue
 
-**What**: A thread-safe priority queue for managing concurrent AI generation requests. Requests are dequeued in `High > Normal > Low` order with FIFO within the same level.
+**What**: A queue with priorities for what your own program does in order: jobs to send, documents to read. `Critical > High > Normal > Low > Background`, in turns between users, and from the first to the last. What waits long goes up. To ask models several at once, [engines](#several-engines) have a queue of their own.
 
-### Basic Enqueue and Dequeue
+### Put in and take out
 
 ```rust
-use ai_assistant::request_queue::{RequestQueue, QueuedRequest, RequestPriority};
+use ai_assistant::{Priority, PriorityQueue, PriorityRequest};
 
-let queue = RequestQueue::new(100);
+let queue = PriorityQueue::new(100);
 
-queue.enqueue(QueuedRequest::new("Summarize this").with_priority(RequestPriority::Low));
-queue.enqueue(QueuedRequest::new("Cancel operation").with_priority(RequestPriority::High));
+queue.enqueue(PriorityRequest::new("Summarize this", Priority::Low))?;
+queue.enqueue(PriorityRequest::new("Cancel operation", Priority::High))?;
 
-let first = queue.try_dequeue().unwrap();
-assert_eq!(first.priority, RequestPriority::High);
+let first = queue.dequeue().unwrap();
+assert_eq!(first.content, "Cancel operation");
 ```
 
-### Monitoring Queue Health
+`dequeue_blocking` waits until there is something, and gives `None` when somebody calls `close` and nothing is left.
+
+### How it goes
 
 ```rust
-use ai_assistant::request_queue::{QueuedRequest, RequestQueue};
+use ai_assistant::{Priority, PriorityQueue, PriorityRequest};
 
-let queue = RequestQueue::new(100);
-queue.enqueue(QueuedRequest::new("Summarize this"));
-queue.enqueue(QueuedRequest::new("Translate that"));
-let _next = queue.try_dequeue();
+let queue = PriorityQueue::new(2);
+for text in ["one", "two", "three"] {
+    // The third does not fit, and it is an error
+    let _ = queue.enqueue(PriorityRequest::new(text, Priority::Normal));
+}
+queue.dequeue();
 
 let stats = queue.stats();
-println!("Pending: {}, Processed: {}, Dropped: {}",
-    stats.pending, stats.total_processed, stats.total_dropped);
-
-// "Processed" counts the requests taken out of the queue, "dropped" the ones
-// refused because it was full
-assert_eq!((stats.pending, stats.total_processed, stats.total_dropped), (1, 1, 0));
+assert_eq!((stats.current_size, stats.total_dequeued, stats.total_refused), (1, 1, 1));
 ```
 
 ---
@@ -11751,7 +11775,7 @@ Under overload, accepting everything degrades service for all users. Shedding pr
 ### How
 ```rust
 use ai_assistant::load_shedding::{LoadShedder, LoadSheddingConfig, LoadContext, SheddingDecision};
-use ai_assistant::request_queue::RequestPriority;
+use ai_assistant::priority_queue::Priority;
 use std::time::Duration;
 
 let shedder = LoadShedder::new(LoadSheddingConfig::conservative());
@@ -11760,7 +11784,7 @@ let context = LoadContext {
     cpu_load: 0.92,
     memory_load: 0.85,
     queue_depth: 600,
-    priority: RequestPriority::Normal,
+    priority: Priority::Normal,
     request_age: Duration::from_millis(500),
     p95_latency: Some(Duration::from_secs(35)),
 };

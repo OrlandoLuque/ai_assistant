@@ -595,14 +595,16 @@ impl LlmProvider for FallbackLlmProvider {
     ) -> Result<()> {
         let mut first_err = None;
         for (label, p) in &self.providers {
-            match p.generate_streaming(conversation, system_prompt, tx) {
-                Ok(()) => {
+            let ask = |tx: &Sender<_>| p.generate_streaming(conversation, system_prompt, tx);
+            match listened(tx, ask) {
+                (Ok(()), _) => {
                     self.record(Some(label));
                     return Ok(());
                 }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                (Err(e), went_out) => {
+                    first_err.get_or_insert(e);
+                    if went_out {
+                        break;
                     }
                 }
             }
@@ -625,14 +627,18 @@ impl LlmProvider for FallbackLlmProvider {
             if i > 0 && cancel_token.is_cancelled() {
                 return Ok(());
             }
-            match p.generate_streaming_cancellable(conversation, system_prompt, tx, cancel_token) {
-                Ok(()) => {
+            let ask = |tx: &Sender<_>| {
+                p.generate_streaming_cancellable(conversation, system_prompt, tx, cancel_token)
+            };
+            match listened(tx, ask) {
+                (Ok(()), _) => {
                     self.record(Some(label));
                     return Ok(());
                 }
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+                (Err(e), went_out) => {
+                    first_err.get_or_insert(e);
+                    if went_out {
+                        break;
                     }
                 }
             }
@@ -644,6 +650,25 @@ impl LlmProvider for FallbackLlmProvider {
     fn backend_name(&self) -> &'static str {
         "fallback"
     }
+}
+
+/// Does a streaming request and says whether any of the answer went out: after that,
+/// asking somebody else would mix two answers.
+pub(crate) fn listened(
+    tx: &Sender<AiResponse>,
+    ask: impl FnOnce(&Sender<AiResponse>) -> Result<()> + Send,
+) -> (Result<()>, bool) {
+    let (ours, heard) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let asked = scope.spawn(move || ask(&ours));
+        let mut went_out = false;
+        for said in heard {
+            went_out |= matches!(said, AiResponse::Chunk(_));
+            let _ = tx.send(said);
+        }
+        let lost = |_| Err(anyhow::anyhow!("the request ended in a panic"));
+        (asked.join().unwrap_or_else(lost), went_out)
+    })
 }
 
 /// Decorator that applies the cloud **PII masking** boundary around any inner

@@ -410,6 +410,13 @@ pub struct AiAssistant {
     /// default config-dispatch `FallbackLlmProvider` chain. `None` = default.
     llm_provider: Option<std::sync::Arc<dyn crate::llm_provider::LlmProvider>>,
 
+    /// Who answers, if there are several or there is a limit.
+    engines: Option<crate::Engines>,
+    /// What to ask them for, apart from the model.
+    engine_want: crate::Want,
+    /// Whether the answer being waited for has no engine yet.
+    waits_for_engine: std::sync::Arc<std::sync::atomic::AtomicBool>,
+
     /// The MCP servers that have answered, with their tools.
     #[cfg(feature = "tools")]
     mcp_servers: Vec<integrations::ConnectedMcpServer>,
@@ -690,6 +697,9 @@ impl AiAssistant {
             context_mode: ContextMode::default(),
             memory_manager: None,
             llm_provider: None,
+            engines: None,
+            engine_want: Default::default(),
+            waits_for_engine: Default::default(),
             #[cfg(feature = "tools")]
             mcp_servers: Vec::new(),
             api_key_manager: None,

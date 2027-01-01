@@ -1,0 +1,186 @@
+# Several engines, and who waits for them.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/several_engines.toml
+
+features = "full"
+filter = ""
+
+[[mutation]]
+id = "M1"
+file = "src/engines.rs"
+invariant = "the one that answers is the freest"
+before = '''
+(a.in_use * b.places()).cmp(&(b.in_use * a.places()))'''
+after = '''
+(b.in_use * a.places()).cmp(&(a.in_use * b.places()))'''
+filter = "engines::"
+
+[[mutation]]
+id = "M2"
+file = "src/engines.rs"
+invariant = "who goes pays for the others, or the same one always goes"
+before = '''
+        slots[next].credit -= all;
+'''
+after = '''
+'''
+filter = "engines::"
+
+[[mutation]]
+id = "M3"
+file = "src/engines.rs"
+invariant = "a task does not go to an engine of another unless it is allowed"
+before = '''
+        if !self.shared.config.overflow_tasks {
+            others.clear();'''
+after = '''
+        if false {
+            others.clear();'''
+filter = "engines::"
+
+[[mutation]]
+id = "M4"
+file = "src/engines.rs"
+invariant = "a full engine takes no more"
+before = '''
+group.retain(|index| state.slots[*index].in_use < state.slots[*index].places());'''
+after = '''
+group.retain(|_| true);'''
+filter = "engines::"
+
+[[mutation]]
+id = "M5"
+file = "src/engines.rs"
+invariant = "a place that is given back goes to who waits"
+before = '''
+        drop(state);
+        self.pool.serve();'''
+after = '''
+        drop(state);'''
+filter = "engines::"
+
+[[mutation]]
+id = "M6"
+file = "src/engines.rs"
+invariant = "the queue has an end"
+before = '''
+state.waiting.len() > config.max_waiting
+'''
+after = '''
+false
+'''
+filter = "engines::"
+
+[[mutation]]
+id = "M7"
+file = "src/engines.rs"
+invariant = "the users take turns"
+before = '''
+(level, turn, waiter.id)'''
+after = '''
+(level, turn * 0, waiter.id)'''
+filter = "engines::"
+
+[[mutation]]
+id = "M8"
+file = "src/engines.rs"
+invariant = "who waits long goes up"
+before = '''
+- waited as i128'''
+after = '''
+- 0 * waited as i128'''
+filter = "engines::"
+
+[[mutation]]
+id = "M9"
+file = "src/engines.rs"
+invariant = "an engine that fails is left alone"
+before = '''
+            slot.away_until = Some(Instant::now() + config.recovery);'''
+after = '''
+            slot.away_until = None;'''
+filter = "engines::"
+
+[[mutation]]
+id = "M10"
+file = "src/engines.rs"
+invariant = "what has failed is asked to another"
+before = '''
+let again = want.clone().with_avoid(engine);'''
+after = '''
+let again = want.clone();
+        let _ = engine;'''
+filter = "engines::"
+
+[[mutation]]
+id = "M11"
+file = "src/engines.rs"
+invariant = "who leaves the queue takes no place"
+before = '''
+let gone = at.map(|at| state.waiting.remove(at));'''
+after = '''
+let gone = at.map(|_| ());'''
+filter = "engines::"
+
+[[mutation]]
+id = "M12"
+file = "src/engine_provider.rs"
+invariant = "a wrong request is not a fault of the engine"
+before = '''
+matches!(status, Some(400 | 404 | 413 | 422))'''
+after = '''
+status.is_none() && false'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M13"
+file = "src/engine_provider.rs"
+invariant = "another is asked when one fails"
+before = '''
+        for last in [false, true] {'''
+after = '''
+        for last in [true] {'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M14"
+file = "src/retry.rs"
+invariant = "who gets the error can ask what it is"
+before = '''
+            last = Some(why);
+            told'''
+after = '''
+            last = Some(anyhow!("{why:#}"));
+            told'''
+filter = "engine_provider"
+
+[[mutation]]
+id = "M15"
+file = "src/priority_queue.rs"
+invariant = "a closed queue takes no more"
+before = '''
+        if self.is_closed() {'''
+after = '''
+        if false {'''
+filter = "priority_queue"
+
+[[mutation]]
+id = "M16"
+file = "src/priority_queue.rs"
+invariant = "who waits is told that it was closed"
+before = '''
+        self.came.notify_all();
+'''
+after = '''
+'''
+filter = "priority_queue"
+
+[[mutation]]
+id = "M17"
+file = "src/priority_queue.rs"
+invariant = "the shedder is asked before the door"
+before = '''
+        if let Some(why) = self.shed(&request) {'''
+after = '''
+        if let Some(why) = self.shed(&request).filter(|_| false) {'''
+filter = "priority_queue"

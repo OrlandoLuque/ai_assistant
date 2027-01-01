@@ -376,17 +376,37 @@ impl HttpResponse {
         }
         let body = String::from_utf8_lossy(&self.body);
         let shown: String = body.chars().take(500).collect();
-        anyhow::bail!(
-            "HTTP {}{}",
-            self.status,
-            if shown.trim().is_empty() {
-                String::new()
-            } else {
-                format!(": {}", shown)
-            }
-        )
+        let body = match shown.trim().is_empty() {
+            true => String::new(),
+            false => shown,
+        };
+        let status = self.status;
+        Err(HttpStatusError { status, body }.into())
     }
 }
+
+/// The server answered, and it was not a 2xx. Inside the error that
+/// [`HttpResponse::error_for_status`] and [`HttpStream::error_for_status`] give, for
+/// who has to know which one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HttpStatusError {
+    pub status: u16,
+    /// The beginning of what it said.
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.status)?;
+        match self.body.as_str() {
+            "" => Ok(()),
+            body => write!(f, ": {body}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
 
 /// Si el estado es el servidor diciendo «vas demasiado rapido»: 429 o 503.
 ///
@@ -502,15 +522,8 @@ impl HttpStream {
         let _ = std::io::Read::read_to_end(&mut (&mut self.body).take(4096), &mut buf);
         let shown = String::from_utf8_lossy(&buf);
         let shown = shown.trim();
-        anyhow::bail!(
-            "HTTP {}{}",
-            self.status,
-            if shown.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", shown)
-            }
-        )
+        let (status, body) = (self.status, shown.to_string());
+        Err(HttpStatusError { status, body }.into())
     }
 }
 

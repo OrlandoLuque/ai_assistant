@@ -2522,20 +2522,17 @@ assert_eq!(verifier.verify(&signed), Err(SignatureError::ReplayedNonce));
 #[test]
 #[rustfmt::skip]
 fn the_guides_67_request_queue_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::request_queue::{QueuedRequest, RequestQueue};
+use ai_assistant::{Priority, PriorityQueue, PriorityRequest};
 
-let queue = RequestQueue::new(100);
-queue.enqueue(QueuedRequest::new("Summarize this"));
-queue.enqueue(QueuedRequest::new("Translate that"));
-let _next = queue.try_dequeue();
+let queue = PriorityQueue::new(2);
+for text in ["one", "two", "three"] {
+    // The third does not fit, and it is an error
+    let _ = queue.enqueue(PriorityRequest::new(text, Priority::Normal));
+}
+queue.dequeue();
 
 let stats = queue.stats();
-println!("Pending: {}, Processed: {}, Dropped: {}",
-    stats.pending, stats.total_processed, stats.total_dropped);
-
-// "Processed" counts the requests taken out of the queue, "dropped" the ones
-// refused because it was full
-assert_eq!((stats.pending, stats.total_processed, stats.total_dropped), (1, 1, 0));
+assert_eq!((stats.current_size, stats.total_dequeued, stats.total_refused), (1, 1, 1));
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -5226,7 +5223,7 @@ safe_diag_trace!("[provider] system_prompt: {}", prompt); // PII-redacted
 #[rustfmt::skip]
 fn the_guides_154_load_shedding_1_example_runs() -> Result<(), Box<dyn std::error::Error>> {
 use ai_assistant::load_shedding::{LoadShedder, LoadSheddingConfig, LoadContext, SheddingDecision};
-use ai_assistant::request_queue::RequestPriority;
+use ai_assistant::priority_queue::Priority;
 use std::time::Duration;
 
 let shedder = LoadShedder::new(LoadSheddingConfig::conservative());
@@ -5235,7 +5232,7 @@ let context = LoadContext {
     cpu_load: 0.92,
     memory_load: 0.85,
     queue_depth: 600,
-    priority: RequestPriority::Normal,
+    priority: Priority::Normal,
     request_age: Duration::from_millis(500),
     p95_latency: Some(Duration::from_secs(35)),
 };

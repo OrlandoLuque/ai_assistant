@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v693 (2027-01-01) - V809: una peticion podia ir solo a un motor, aunque hubiera tres libres (0.2.776)
+
+Con modelos en varias maquinas, o en la propia y en la nube, el asistente preguntaba siempre al mismo sitio. `EnginePool` lleva la cuenta de los sitios de cada motor y da cada peticion al que mas libre esta.
+
+### Que cambia
+
+- `AiAssistant::set_engines`: cada motor con cuantas hace a la vez, que modelos tiene y que clase de tarea. Lo que no cabe espera, con un tope de cuantos y de cuanto tiempo; pasado el tope es un error.
+- Si un motor no contesta, la peticion va a otro con el mismo modelo, y tras varios fallos seguidos se le deja un rato. Un 400, un 404, un 413 o un 422 no cuentan como averia: la que estaba mal era la peticion. Si ya habia salido parte de la respuesta es un error, no dos respuestas mezcladas.
+- Una tarea con motores propios no va a otro salvo que se permita con `overflow_tasks`.
+- `EnginePool::split` reparte un trabajo en trozos, repite una vez los que fallan y dice cuales faltan. `ask_all` pregunta lo mismo a todos, y solo si se pide.
+- `retry_with_config` devolvia el ultimo error convertido en texto. Ahora devuelve el error, y quien lo recibe puede saber que estado HTTP era (`HttpStatusError`).
+- API: `RequestQueue` es `PriorityQueue`, que gana `dequeue_blocking`, `close`, `cancel_user` y `with_load_shedder`; `RequestPriority` es `Priority`; `enqueue` da un error con el motivo en vez de `false`. `FallbackChain` es `EnginePool` con `EngineOrder::First`, y `FallbackProvider` es `Engine`. Se va el aviso `on_fallback`: lo que fallo esta en `status()`.
+
+### Lo que NO es
+
+No hace mas rapido a un motor. Con uno solo que hace una cosa a la vez, las demas esperan, igual que antes dentro de ese motor.
+
+**Verificacion:** 8.025 pruebas con `full`, las 167 de la guia y clippy con el conjunto de CI. Diecisiete mutaciones, las diecisiete vistas; dos de ellas sobrevivieron primero y las pruebas se afinaron. La bateria completa se paso con V812, el ultimo del lote.
+
 ## [Unreleased] - v692 (2027-01-01) - V808: el almacen de conexiones no lo usaba ninguna peticion (0.2.775)
 
 `ConnectionPool` prestaba clientes y contaba prestamos, pero las peticiones a los modelos salian por otro lado, con los valores de fabrica de la biblioteca de red.

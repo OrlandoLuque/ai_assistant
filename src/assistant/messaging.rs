@@ -75,10 +75,51 @@ impl AiAssistant {
         &self,
         base: &crate::config::AiConfig,
     ) -> std::sync::Arc<dyn crate::llm_provider::LlmProvider> {
+        if let Some(engines) = &self.engines {
+            return std::sync::Arc::new(crate::engine_provider::EngineLlmProvider {
+                engines: engines.clone(),
+                base: base.clone(),
+                want: self.want_for(base),
+                waits: self.waits_for_engine.clone(),
+                injected: self.llm_provider.clone(),
+                fallback: (self.llm_provider.is_none() && self.fallback.is_active())
+                    .then(|| self.the_fallback_chain(base)),
+                winner: self.fallback.sink(),
+            });
+        }
         if let Some(p) = &self.llm_provider {
             return p.clone();
         }
         std::sync::Arc::new(self.build_default_provider_for(base))
+    }
+
+    /// Answer with several engines: one is taken before each answer, and when they
+    /// are all busy it waits in their queue. Without them, which is how it starts,
+    /// everything goes to the provider of the configuration, with no limit.
+    ///
+    /// Describing an image, embeddings and what the library asks for its own work
+    /// do not go through them yet.
+    pub fn set_engines(&mut self, engines: crate::Engines) {
+        self.engines = Some(engines);
+    }
+
+    pub fn engines(&self) -> Option<&crate::Engines> {
+        self.engines.as_ref()
+    }
+
+    pub fn clear_engines(&mut self) {
+        self.engines = None;
+    }
+
+    /// The kind of task, the priority or the user to ask the engines with. The model
+    /// is the one of the configuration.
+    pub fn set_engine_want(&mut self, want: crate::Want) {
+        self.engine_want = want;
+    }
+
+    fn want_for(&self, base: &crate::config::AiConfig) -> crate::Want {
+        let model = Some(base.selected_model.clone()).filter(|model| !model.is_empty());
+        self.engine_want.clone().with_model(model)
     }
 
     /// Build the default generation chain from an explicit `base` config +
@@ -98,11 +139,29 @@ impl AiAssistant {
         use crate::llm_provider::{ConfigLlmProvider, FallbackLlmProvider, LlmProvider};
         use std::sync::Arc;
 
+        let label = base.provider.display_name().to_string();
+        let primary: Arc<dyn LlmProvider> = Arc::new(ConfigLlmProvider::new(base.clone()));
+        let mut chain = vec![(label, primary)];
+        chain.extend(self.fallback_links(base));
+        FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
+    }
+
+    /// The chain without the primary.
+    fn the_fallback_chain(
+        &self,
+        base: &crate::config::AiConfig,
+    ) -> crate::llm_provider::FallbackLlmProvider {
+        let chain = self.fallback_links(base);
+        crate::llm_provider::FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
+    }
+
+    fn fallback_links(
+        &self,
+        base: &crate::config::AiConfig,
+    ) -> Vec<(String, std::sync::Arc<dyn crate::llm_provider::LlmProvider>)> {
+        use crate::llm_provider::{ConfigLlmProvider, LlmProvider};
+        use std::sync::Arc;
         let mut chain: Vec<(String, Arc<dyn LlmProvider>)> = Vec::new();
-        chain.push((
-            base.provider.display_name().to_string(),
-            Arc::new(ConfigLlmProvider::new(base.clone())),
-        ));
         for (provider, model) in self.fallback.active_providers() {
             let mut fb = base.clone();
             fb.provider = provider.clone();
@@ -112,7 +171,7 @@ impl AiAssistant {
                 Arc::new(ConfigLlmProvider::new(fb)),
             ));
         }
-        FallbackLlmProvider::new(chain).with_winner_sink(self.fallback.sink())
+        chain
     }
 
     // === Budget ===
@@ -139,6 +198,17 @@ impl AiAssistant {
             config.provider.display_name().to_string(),
             config.selected_model.clone(),
         )];
+        if let Some(engines) = &self.engines {
+            let could = engines.who_could(config, &self.want_for(config));
+            let model = &config.selected_model;
+            let could = could
+                .iter()
+                .map(|p| (p.display_name().into(), model.clone()));
+            let could: Vec<_> = could.collect();
+            if !could.is_empty() {
+                candidates = could;
+            }
+        }
         if self.llm_provider.is_none() {
             candidates.extend(
                 self.fallback

@@ -432,53 +432,33 @@ pub(crate) fn tests_fallback() -> CategoryResult {
     println!("\n{}", bold(&cyan("▶ Fallback Chain")));
     let mut results = Vec::new();
 
-    results.push(run_test("FallbackProvider creation", || {
-        let provider = ai_assistant::FallbackProvider::new("ollama", "http://localhost:11434")
-            .with_priority(1)
-            .with_max_failures(3);
-        assert_eq_test!(provider.name, "ollama");
-        Ok(())
-    }));
+    results.push(run_test(
+        "the other engine answers when one is down",
+        || {
+            use ai_assistant::{Engine, EnginePool, Want};
+            let engines = ["main", "backup"].map(Engine::new);
+            let pool = EnginePool::new(engines.to_vec());
+            let down = |engine: &str, part: &i32| match engine {
+                "main" => Err("connection refused".to_string()),
+                _ => Ok(part * 2),
+            };
+            let parts = pool.split(&Want::any(), &[1, 2, 3, 4], down);
+            let whole = parts.whole()?;
+            assert_eq_test!(whole, vec![2, 4, 6, 8]);
+            Ok(())
+        },
+    ));
 
-    results.push(run_test("FallbackChain add providers", || {
-        let chain = ai_assistant::FallbackChain::new()
-            .add_provider(
-                ai_assistant::FallbackProvider::new("primary", "http://localhost:11434")
-                    .with_priority(1),
-            )
-            .add_provider(
-                ai_assistant::FallbackProvider::new("secondary", "http://localhost:1234")
-                    .with_priority(2),
-            );
-        let providers = chain.providers();
-        assert_eq_test!(providers.len(), 2);
-        Ok(())
-    }));
-
-    results.push(run_test("FallbackChain primary provider", || {
-        let chain = ai_assistant::FallbackChain::new()
-            .add_provider(
-                ai_assistant::FallbackProvider::new("main", "http://localhost:11434")
-                    .with_priority(1),
-            )
-            .add_provider(
-                ai_assistant::FallbackProvider::new("backup", "http://localhost:1234")
-                    .with_priority(10),
-            );
-        let primary = chain.primary();
-        assert_test!(primary.is_some(), "should have primary");
-        Ok(())
-    }));
-
-    results.push(run_test("FallbackChain try_with failure", || {
-        let chain = ai_assistant::FallbackChain::new().add_provider(
-            ai_assistant::FallbackProvider::new("test", "http://localhost:99999"),
-        );
-        let result: Result<ai_assistant::FallbackResult<String>, ai_assistant::FallbackError> =
-            chain.try_with(|_provider| -> Result<String, String> {
-                Err("connection refused".to_string())
-            });
-        assert_test!(result.is_err(), "all providers should fail");
+    results.push(run_test("with no engine up it is an error", || {
+        use ai_assistant::{Engine, EngineError, EnginePool, Want};
+        let pool = EnginePool::new(vec![Engine::new("only")]);
+        for _ in 0..3 {
+            pool.acquire(&Want::any())
+                .map_err(|e| e.to_string())?
+                .failed();
+        }
+        let none = pool.acquire(&Want::any());
+        assert_test!(matches!(none, Err(EngineError::Down(_))), "it is down");
         Ok(())
     }));
 

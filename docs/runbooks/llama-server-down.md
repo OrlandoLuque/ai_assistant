@@ -48,7 +48,7 @@ cannot be read is said there and nowhere else.
 * **Port**: free it, or start on another one and change `llamacpp_url`.
 * **Architecture not known**: a newer llama.cpp.
 * Meanwhile, another provider: change `provider` in the configuration. **It does
-  not happen by itself** unless your program uses a `FallbackChain` or the requests
+  not happen by itself** unless the assistant has a fallback (`enable_fallback`) or several engines, or the requests
   go through `ai_proxy` with more than one backend.
 
 ## 5. Resolve

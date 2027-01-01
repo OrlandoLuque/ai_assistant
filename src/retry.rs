@@ -959,37 +959,27 @@ pub fn retry<T, F>(operation: F) -> Result<T>
 where
     F: FnMut() -> Result<T>,
 {
-    let executor = RetryExecutor::new(RetryConfig::default());
-    let result = executor.execute(operation);
-    if result.success {
-        Ok(result.value.expect("value must be present on success"))
-    } else {
-        let last_error = result
-            .error_history
-            .last()
-            .and_then(|a| a.error.clone())
-            .unwrap_or_else(|| "Unknown error".to_string());
-        Err(anyhow!("{}", last_error))
-    }
+    retry_with_config(RetryConfig::default(), operation)
 }
 
 /// Convenience function to retry with custom config
-pub fn retry_with_config<T, F>(config: RetryConfig, operation: F) -> Result<T>
+///
+/// The error that comes back is the last one as it was: who gets it can ask what it is,
+/// and not only read it.
+pub fn retry_with_config<T, F>(config: RetryConfig, mut operation: F) -> Result<T>
 where
     F: FnMut() -> Result<T>,
 {
-    let executor = RetryExecutor::new(config);
-    let result = executor.execute(operation);
-    if result.success {
-        Ok(result.value.expect("value must be present on success"))
-    } else {
-        let last_error = result
-            .error_history
-            .last()
-            .and_then(|a| a.error.clone())
-            .unwrap_or_else(|| "Unknown error".to_string());
-        Err(anyhow!("{}", last_error))
-    }
+    let mut last = None;
+    let result = RetryExecutor::new(config).execute(|| {
+        operation().map_err(|why| {
+            let told = anyhow!("{why:#}");
+            last = Some(why);
+            told
+        })
+    });
+    let why = || last.unwrap_or_else(|| anyhow!("Unknown error"));
+    result.value.ok_or_else(why)
 }
 
 #[cfg(test)]

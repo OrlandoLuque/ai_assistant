@@ -9,6 +9,10 @@
 //! - **Fair scheduling**: Prevents starvation of low-priority requests
 //! - **Deadline support**: Time-sensitive requests get promoted
 //! - **Cancellation**: Cancel pending requests
+//! - **Load shedding**: Refuse some before it is full, with a [`LoadShedder`]
+//!
+//! It is for what your own program does in order. To ask models, an
+//! [`EnginePool`](crate::engines::EnginePool) has its own queue.
 //!
 //! # Example
 //!
@@ -26,9 +30,10 @@
 //! assert_eq!(next.unwrap().priority, Priority::Critical);
 //! ```
 
+use crate::load_shedding::{LoadContext, LoadShedder, SheddingDecision};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Priority levels for requests
@@ -295,6 +300,10 @@ pub struct PriorityQueue {
     /// The turn of the last request that each user got.
     turns: Mutex<HashMap<String, u64>>,
     stats: Mutex<QueueStats>,
+    /// Whether it takes no more, and who waits for a request to come.
+    closed: Mutex<bool>,
+    came: Condvar,
+    load_shedder: Option<Arc<LoadShedder>>,
 }
 
 impl PriorityQueue {
@@ -316,17 +325,60 @@ impl PriorityQueue {
             user_counts: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             stats: Mutex::new(QueueStats::default()),
+            closed: Mutex::new(false),
+            came: Condvar::new(),
+            load_shedder: None,
+        }
+    }
+
+    /// Ask a load shedder before taking a request. The only signal it gets is how
+    /// long the queue is, and with one signal [`SheddingStrategy::Adaptive`] slows
+    /// down who asks and refuses nobody: use another strategy to refuse.
+    ///
+    /// [`SheddingStrategy::Adaptive`]: crate::load_shedding::SheddingStrategy::Adaptive
+    pub fn with_load_shedder(mut self, shedder: Arc<LoadShedder>) -> Self {
+        self.load_shedder = Some(shedder);
+        self
+    }
+
+    /// Say no, and count it.
+    fn refuse<T>(&self, why: QueueError) -> Result<T, QueueError> {
+        let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
+        stats.total_refused += 1;
+        Err(why)
+    }
+
+    fn shed(&self, request: &PriorityRequest) -> Option<QueueError> {
+        let shedder = self.load_shedder.as_ref()?;
+        let decision = shedder.evaluate(&LoadContext {
+            cpu_load: 0.0,
+            memory_load: 0.0,
+            queue_depth: self.len(),
+            priority: request.priority,
+            request_age: request.age(),
+            p95_latency: None,
+        });
+        shedder.record_decision(&decision);
+        match decision {
+            SheddingDecision::Shed { reason } => Some(QueueError::Shed(reason.to_string())),
+            SheddingDecision::Throttle { delay } => {
+                std::thread::sleep(delay);
+                None
+            }
+            SheddingDecision::Accept => None,
         }
     }
 
     /// Enqueue a request
     pub fn enqueue(&self, request: PriorityRequest) -> Result<String, QueueError> {
-        // Check capacity
-        {
-            let heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
-            if heap.len() >= self.config.max_size {
-                return Err(QueueError::QueueFull);
-            }
+        if self.is_closed() {
+            return self.refuse(QueueError::Closed);
+        }
+        if let Some(why) = self.shed(&request) {
+            return self.refuse(why);
+        }
+        if self.len() >= self.config.max_size {
+            return self.refuse(QueueError::QueueFull);
         }
 
         // Check per-user limit
@@ -335,7 +387,7 @@ impl PriorityQueue {
                 let mut user_counts = self.user_counts.lock().unwrap_or_else(|e| e.into_inner());
                 let count = user_counts.entry(user_id.clone()).or_insert(0);
                 if *count >= max {
-                    return Err(QueueError::UserLimitExceeded);
+                    return self.refuse(QueueError::UserLimitExceeded);
                 }
                 *count += 1;
             }
@@ -374,6 +426,9 @@ impl PriorityQueue {
             let mut stats = self.stats.lock().unwrap_or_else(|e| e.into_inner());
             stats.total_enqueued += 1;
         }
+        // With the lock that who waits has while it looks: it cannot miss it
+        let _closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        self.came.notify_one();
 
         Ok(request_id)
     }
@@ -447,14 +502,43 @@ impl PriorityQueue {
 
     /// Dequeue with timeout
     pub fn dequeue_timeout(&self, timeout: Duration) -> Option<PriorityRequest> {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
+        self.dequeue_until(Instant::now().checked_add(timeout))
+    }
+
+    /// Wait for a request as long as it takes. `None` is that the queue was closed
+    /// and there are none left.
+    pub fn dequeue_blocking(&self) -> Option<PriorityRequest> {
+        self.dequeue_until(None)
+    }
+
+    fn dequeue_until(&self, until: Option<Instant>) -> Option<PriorityRequest> {
+        loop {
             if let Some(request) = self.dequeue() {
                 return Some(request);
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.is_empty() {
+                continue;
+            }
+            if *closed {
+                return None;
+            }
+            match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                Some(left) if left.is_zero() => return None,
+                Some(left) => drop(self.came.wait_timeout(closed, left)),
+                None => drop(self.came.wait(closed)),
+            }
         }
-        None
+    }
+
+    /// Take no more requests. The ones inside can still be taken out.
+    pub fn close(&self) {
+        *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.came.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Peek at the highest priority request without removing
@@ -533,6 +617,13 @@ impl PriorityQueue {
             .collect()
     }
 
+    /// Cancel everything that a user has waiting. Says how many there were.
+    pub fn cancel_user(&self, user_id: &str) -> usize {
+        let theirs = self.get_user_requests(user_id);
+        let cancelled = theirs.iter().filter(|r| self.cancel(&r.id).is_ok());
+        cancelled.count()
+    }
+
     /// Clear all requests
     pub fn clear(&self) {
         let mut heap = self.heap.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,6 +686,7 @@ impl PriorityQueue {
             total_enqueued: stats.total_enqueued,
             total_dequeued: stats.total_dequeued,
             total_cancelled: stats.total_cancelled,
+            total_refused: stats.total_refused,
             total_expired: stats.total_expired,
             total_wait_time: stats.total_wait_time,
             avg_wait_time: if stats.total_dequeued > 0 {
@@ -623,6 +715,8 @@ pub struct QueueStats {
     pub total_dequeued: u64,
     /// Total requests cancelled
     pub total_cancelled: u64,
+    /// Requests that it did not take
+    pub total_refused: u64,
     /// Total requests expired
     pub total_expired: u64,
     /// Total wait time across all requests
@@ -643,6 +737,10 @@ pub enum QueueError {
     NotFound,
     /// Request cannot be cancelled
     NotCancellable,
+    /// It takes no more
+    Closed,
+    /// The load shedder did not want it, and why
+    Shed(String),
 }
 
 impl std::fmt::Display for QueueError {
@@ -652,6 +750,8 @@ impl std::fmt::Display for QueueError {
             Self::UserLimitExceeded => write!(f, "User limit exceeded"),
             Self::NotFound => write!(f, "Request not found"),
             Self::NotCancellable => write!(f, "Request cannot be cancelled"),
+            Self::Closed => write!(f, "Queue is closed"),
+            Self::Shed(why) => write!(f, "Too much load: {why}"),
         }
     }
 }
@@ -949,5 +1049,51 @@ mod tests {
                 .unwrap();
             assert_eq!(queue.dequeue().unwrap().content, first);
         }
+    }
+
+    #[test]
+    fn who_waits_gets_what_comes_and_then_that_it_was_closed() {
+        let queue = create_shared_queue(10);
+        let waits = queue.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = std::iter::from_fn(|| waits.dequeue_blocking());
+            tx.send(got.map(|request| request.content).collect::<Vec<_>>())
+        });
+        for text in ["a", "b"] {
+            std::thread::sleep(Duration::from_millis(10));
+            queue
+                .enqueue(PriorityRequest::new(text, Priority::Normal))
+                .unwrap();
+        }
+        // It is waiting again by now
+        std::thread::sleep(Duration::from_millis(50));
+        queue.close();
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, ["a", "b"]);
+        let late = queue.enqueue(PriorityRequest::new("c", Priority::Normal));
+        assert_eq!(late, Err(QueueError::Closed));
+        assert_eq!(queue.stats().total_refused, 1);
+        let since = Instant::now();
+        assert!(PriorityQueue::new(1)
+            .dequeue_timeout(Duration::from_millis(30))
+            .is_none());
+        assert!(since.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn with_too_much_load_only_what_is_urgent_gets_in() {
+        let mut config = crate::load_shedding::LoadSheddingConfig::aggressive();
+        config.strategy = crate::load_shedding::SheddingStrategy::PriorityBased;
+        config.queue_depth_threshold = 1;
+        config.priority_protection = true;
+        let queue = PriorityQueue::new(10).with_load_shedder(Arc::new(LoadShedder::new(config)));
+        let ask = |priority| queue.enqueue(PriorityRequest::new("x", priority).with_user("u"));
+        ask(Priority::High).unwrap();
+        ask(Priority::High).unwrap();
+        ask(Priority::Critical).unwrap();
+        assert!(matches!(ask(Priority::Low), Err(QueueError::Shed(_))));
+        assert_eq!((queue.len(), queue.cancel_user("u")), (3, 3));
+        assert!(queue.is_empty());
     }
 }

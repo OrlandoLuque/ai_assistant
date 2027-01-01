@@ -4027,7 +4027,7 @@ A fixed time limit is either too short for a slow answer that was coming or too 
 
 When there is more work than capacity, accepting it all is worse for everybody. **Load shedding** refuses some requests to answer the others well, by priority, at random, by age or mixing the signals. Those of high priority can be protected.
 
-**In this crate**: `RequestQueue` uses it, and the only signal it gives is how long the queue is. Processor, memory and latency count if your program passes them. The waiting period after shedding has to be asked for too.
+**In this crate**: `PriorityQueue` uses it, if you give it one, and the only signal it gives is how long the queue is. Processor, memory and latency count if your program passes them. The waiting period after shedding has to be asked for too.
 
 ---
 
@@ -4035,7 +4035,7 @@ When there is more work than capacity, accepting it all is worse for everybody. 
 
 Each protection covers a different failure: shedding load, lack of capacity; bulkheads, one part drowning the rest; the circuit breaker, a provider that is down; retries, a passing error; and the dead letter queue, what could not be saved.
 
-**In this crate**: they are not chained by themselves. `ResilientExecutor` joins the circuit breaker, the retries, the measure of latency and the dead letter queue. `ResilientProviderRegistry` joins the circuit breaker, the injected faults and the bulkhead. Shedding load is in `RequestQueue`. Your program decides which ones go together.
+**In this crate**: they are not chained by themselves. `ResilientExecutor` joins the circuit breaker, the retries, the measure of latency and the dead letter queue. `ResilientProviderRegistry` joins the circuit breaker, the injected faults and the bulkhead. Shedding load is in `PriorityQueue`. Your program decides which ones go together.
 
 ---
 

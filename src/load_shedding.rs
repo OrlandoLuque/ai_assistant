@@ -5,9 +5,9 @@
 //!
 //! Provides intelligent request rejection based on system load signals
 //! (CPU, memory, queue depth, latency) combined with request priority.
-//! Integrates with [`RequestPriority`](crate::request_queue::RequestPriority).
+//! Integrates with [`PriorityQueue`](crate::priority_queue::PriorityQueue).
 
-use crate::request_queue::RequestPriority;
+use crate::priority_queue::Priority;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -127,7 +127,7 @@ pub struct LoadContext {
     /// Current request queue depth.
     pub queue_depth: usize,
     /// Priority of the request being evaluated.
-    pub priority: RequestPriority,
+    pub priority: Priority,
     /// How long the request has been waiting.
     pub request_age: Duration,
     /// Current P95 latency, if known.
@@ -222,7 +222,7 @@ impl LoadShedder {
     /// Evaluate whether a request should be accepted, shed, or throttled.
     pub fn evaluate(&self, context: &LoadContext) -> SheddingDecision {
         // Priority protection: High-priority requests never shed
-        if self.config.priority_protection && context.priority == RequestPriority::High {
+        if self.config.priority_protection && context.priority >= Priority::High {
             return SheddingDecision::Accept;
         }
 
@@ -329,11 +329,11 @@ impl LoadShedder {
 
     fn evaluate_priority_based(&self, context: &LoadContext, reason: String) -> SheddingDecision {
         match context.priority {
-            RequestPriority::Low => SheddingDecision::Shed { reason },
-            RequestPriority::Normal => SheddingDecision::Throttle {
+            Priority::Low | Priority::Background => SheddingDecision::Shed { reason },
+            Priority::Normal => SheddingDecision::Throttle {
                 delay: Duration::from_millis(500),
             },
-            RequestPriority::High => SheddingDecision::Accept,
+            Priority::Critical | Priority::High => SheddingDecision::Accept,
         }
     }
 
@@ -401,9 +401,9 @@ impl LoadShedder {
 
         // Severity score: combine overload count with priority
         let priority_factor = match context.priority {
-            RequestPriority::High => 0.0, // protected
-            RequestPriority::Normal => 0.5,
-            RequestPriority::Low => 1.0,
+            Priority::Critical | Priority::High => 0.0, // protected
+            Priority::Normal => 0.5,
+            Priority::Low | Priority::Background => 1.0,
         };
 
         let severity = exceeded_count as f64 * priority_factor;
@@ -464,7 +464,7 @@ mod tests {
             cpu_load: 0.50,
             memory_load: 0.50,
             queue_depth: 10,
-            priority: RequestPriority::Normal,
+            priority: Priority::Normal,
             request_age: Duration::from_millis(100),
             p95_latency: Some(Duration::from_secs(1)),
         }
@@ -475,7 +475,7 @@ mod tests {
             cpu_load: 0.95,
             memory_load: 0.92,
             queue_depth: 600,
-            priority: RequestPriority::Normal,
+            priority: Priority::Normal,
             request_age: Duration::from_millis(100),
             p95_latency: Some(Duration::from_secs(35)),
         }
@@ -492,7 +492,7 @@ mod tests {
     fn test_high_priority_never_shed() {
         let shedder = LoadShedder::new(LoadSheddingConfig::aggressive());
         let mut ctx = overloaded_context();
-        ctx.priority = RequestPriority::High;
+        ctx.priority = Priority::High;
         let decision = shedder.evaluate(&ctx);
         assert!(decision.is_accepted());
     }
@@ -510,7 +510,7 @@ mod tests {
         });
 
         let mut ctx = overloaded_context();
-        ctx.priority = RequestPriority::Low;
+        ctx.priority = Priority::Low;
         let decision = shedder.evaluate(&ctx);
         assert!(decision.is_shed());
     }
@@ -528,7 +528,7 @@ mod tests {
         });
 
         let mut ctx = overloaded_context();
-        ctx.priority = RequestPriority::Normal;
+        ctx.priority = Priority::Normal;
         let decision = shedder.evaluate(&ctx);
         assert!(decision.is_throttled());
     }
@@ -573,7 +573,7 @@ mod tests {
     fn test_adaptive_low_priority_overloaded_shed() {
         let shedder = LoadShedder::new(LoadSheddingConfig::aggressive());
         let mut ctx = overloaded_context();
-        ctx.priority = RequestPriority::Low;
+        ctx.priority = Priority::Low;
         let decision = shedder.evaluate(&ctx);
         // severity = 4 * 1.0 = 4.0 >= 2.0 → Shed
         assert!(decision.is_shed());
@@ -596,7 +596,7 @@ mod tests {
             cpu_load: 0.85,
             memory_load: 0.50,
             queue_depth: 10,
-            priority: RequestPriority::Normal,
+            priority: Priority::Normal,
             request_age: Duration::from_millis(100),
             p95_latency: Some(Duration::from_secs(1)),
         };
@@ -713,7 +713,7 @@ mod tests {
             cpu_load: 0.50,
             memory_load: 0.50,
             queue_depth: 10,
-            priority: RequestPriority::Normal,
+            priority: Priority::Normal,
             request_age: Duration::from_millis(100),
             p95_latency: None,
         };

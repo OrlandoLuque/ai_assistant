@@ -262,6 +262,8 @@ pub mod diff;
 #[cfg(feature = "distributed")]
 pub mod distributed_rag;
 pub mod drive_manifest;
+pub mod engine_provider;
+pub mod engines;
 pub mod error;
 pub mod error_taxonomy;
 pub mod event_source;
@@ -270,7 +272,6 @@ pub mod events;
 /// tracking into a single-fact lookup for weak/quantized models (re-injected by
 /// the memory manager). Heuristic patterns always on; LLM extraction opt-in.
 pub mod fact_extraction;
-pub mod fallback;
 #[cfg(any(test, feature = "chaos-testing"))]
 pub mod fault_injection;
 #[cfg(feature = "feedback-loop")]
@@ -382,7 +383,6 @@ pub mod prompt_synthesis;
 pub mod recipes;
 #[cfg(feature = "redis-backend")]
 pub mod redis_backend;
-pub mod request_queue;
 pub mod retry;
 pub mod search;
 pub mod secure_credentials;
@@ -818,10 +818,6 @@ pub use providers::{
     generate_ollama_response_with_images, generate_openai_compat_response_with_images,
 };
 
-pub use request_queue::{
-    QueueStats as RequestQueueStats, QueuedRequest, RequestPriority, RequestQueue,
-};
-
 pub use plugins::{
     IpAllowlistPlugin, LoggingPlugin, MessageProcessorPlugin, MetricsCollectorPlugin, Plugin,
     PluginCapability, PluginContext, PluginInfo, PluginManager, RequestLoggingPlugin,
@@ -829,11 +825,6 @@ pub use plugins::{
 
 pub use batch::{
     BatchBuilder, BatchConfig, BatchProcessor, BatchRequest, BatchResult, BatchResults, BatchStats,
-};
-
-pub use fallback::{
-    FallbackChain, FallbackError, FallbackProvider, FallbackResult,
-    ProviderState as FallbackProviderState, ProviderStatus,
 };
 
 pub use debug::{
@@ -2311,6 +2302,11 @@ pub use quantization::{
     QuantRecommendation, QuantizationDetector,
 };
 
+pub use engine_provider::{EngineConfig, Engines};
+pub use engines::{
+    Engine, EngineError, EngineOrder, EnginePool, EnginePoolConfig, EngineStatus, Lease, Parts,
+    Waiting, Want,
+};
 pub use priority_queue::{
     Priority, PriorityQueue, PriorityRequest, QueueConfig, QueueError, QueueStats,
     SharedPriorityQueue, WorkerQueue,
