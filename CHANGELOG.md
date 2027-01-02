@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v705 (2027-01-01) - V821: nada buscaba en la red local, y un solo nodo podia fabricar un consenso (0.2.788)
+
+`discover_services` devolvia siempre una lista vacia o un error, y `P2PConfig.enable_mdns` no hacia nada. Hay un cliente mDNS (RFC 6762 y 6763) en `mdns.rs`, y los dos lo usan.
+
+### Que cambia
+
+- `discover_services` pregunta de verdad y la herramienta `home_discover` funciona. **Equivalencia**: devuelve `Result`.
+- Un nodo P2P se anuncia en la red local y saluda a los que encuentra. P2P sigue apagado por defecto, y solo se anuncia con clave de red.
+- `P2PConfig.store_peer_data_locally`: lo que confirman los demas se guarda en el grafo, con su origen `peer:<id>`, y nunca cambia lo que vino de otra fuente.
+- **El consenso cuenta nodos distintos**. Antes, uno que repetia lo mismo contaba como varios.
+- `socket2` es ahora dependencia directa de `p2p`. Ya estaba en el lock.
+
+**Verificacion:** Pruebas de los dos modulos y mutaciones de `the_local_network_answers.toml` y `what_a_peer_says_is_kept.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v704 (2027-01-01) - V820: el retroceso con git de un agente se configuraba y no existia (0.2.787)
 
 `GitRollbackConfig` prometia puntos de retorno, ramas temporales y limpieza. Ahora `AutonomousAgentBuilder::git_rollback` los hace con `GitCheckpoints`.

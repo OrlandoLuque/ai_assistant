@@ -1,0 +1,30 @@
+# Lo que se guarda de los demas y de quien.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/what_a_peer_says_is_kept.toml
+
+features = "full,p2p"
+filter = "p2p"
+
+[[mutation]]
+id = "P1"
+file = "src/p2p.rs"
+invariant = "el mismo dos veces es uno"
+before = '''peers.insert(from_peer.to_string());'''
+after = '''peers.insert(format!("{from_peer}{}", peers.len()));'''
+occurrences = 1
+
+[[mutation]]
+id = "P2"
+file = "src/p2p.rs"
+invariant = "no sustituye a lo de internet"
+before = '''        if !from_elsewhere {'''
+after = '''        if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "P3"
+file = "src/p2p.rs"
+invariant = "guardarlo y no guardarlo es un error"
+before = '''if matches!(trust, PeerDataTrust::Ignore | PeerDataTrust::VolatileOnly) {'''
+after = '''if false {'''
+occurrences = 1

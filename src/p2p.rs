@@ -11,9 +11,10 @@
 //! This module is optional and gated behind the "p2p" feature flag.
 //! It does NOT affect local functionality when disabled.
 
+use crate::multi_layer_graph::MultiLayerGraph;
 use crate::request_signing::{RequestSigner, RequestVerifier, SignatureAlgorithm, SignedRequest};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,7 +72,9 @@ pub struct P2PConfig {
     /// How to handle data from peers
     pub peer_data_trust: PeerDataTrust,
 
-    /// Store peer data in local graphs?
+    /// Keep what is accepted from the peers in the graph of
+    /// [`P2PManager::with_graph`], with the peer as its source. It is an error at start
+    /// without a graph, or with a `peer_data_trust` that says not to keep it.
     pub store_peer_data_locally: bool,
 
     // --- NAT Traversal ---
@@ -109,7 +112,9 @@ pub struct P2PConfig {
     /// Bootstrap nodes for initial peer discovery
     pub bootstrap_nodes: Vec<String>,
 
-    /// Enable mDNS for LAN discovery
+    /// Look for peers in the local network at start, and answer there that we are one.
+    /// What is found is greeted as a bootstrap node is: one of another network does not
+    /// know the key.
     pub enable_mdns: bool,
 }
 
@@ -1106,6 +1111,10 @@ pub struct P2PManager {
     network_key: Option<Arc<NetworkKey>>,
     /// When the minute of each peer began, and its messages since.
     message_counts: HashMap<String, (Instant, usize)>,
+    /// Which peers have said each thing, with `ConsensusRequired`.
+    said_by: HashMap<(String, String, String), HashSet<String>>,
+    /// Where what is accepted stays, with `store_peer_data_locally`.
+    graph: Option<Arc<Mutex<MultiLayerGraph>>>,
 }
 
 /// The secret every peer of a network shares.
@@ -1190,6 +1199,8 @@ impl P2PManager {
             consensus_votes: HashMap::new(),
             network_key: None,
             message_counts: HashMap::new(),
+            said_by: HashMap::new(),
+            graph: None,
             config,
         }
     }
@@ -1206,6 +1217,52 @@ impl P2PManager {
             verifier: RequestVerifier::new(key, algorithm, MAX_MESSAGE_AGE_SECS),
         }));
         self
+    }
+
+    /// Where what is accepted from the peers is kept, if `store_peer_data_locally`: in
+    /// its layer of the internet, which is the one that is not taken as verified.
+    pub fn with_graph(mut self, graph: Arc<Mutex<MultiLayerGraph>>) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    /// An error if what the peers say has to be kept and it will not be.
+    fn check_storage(&self) -> Result<(), String> {
+        if !self.config.store_peer_data_locally {
+            return Ok(());
+        }
+        let trust = self.config.peer_data_trust;
+        if matches!(trust, PeerDataTrust::Ignore | PeerDataTrust::VolatileOnly) {
+            return Err(format!(
+                "store_peer_data_locally is on and peer_data_trust is {trust:?}, which says \
+                 not to keep it: use MarkAndStore or ConsensusRequired"
+            ));
+        }
+        if self.graph.is_none() {
+            return Err(
+                "store_peer_data_locally is on and there is no graph: set one with \
+                 `with_graph`"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Keeps what was accepted. It does not take the place of what came from the
+    /// internet: a peer is not a better source.
+    fn keep(&self, from_peer: &str, data: &KnowledgeShare) {
+        let Some(graph) = &self.graph else {
+            return;
+        };
+        let mut graph = graph.lock().unwrap_or_else(|e| e.into_inner());
+        let known = graph.internet_graph.get_entries(&data.entity);
+        let from_elsewhere = known
+            .iter()
+            .any(|e| e.attribute == data.attribute && !e.source_url.starts_with("peer:"));
+        if !from_elsewhere {
+            let source = format!("peer:{from_peer}");
+            graph.add_internet_data(&data.entity, &data.attribute, &data.value, &source, None);
+        }
     }
 
     /// An error if the peers have to authenticate and there is nothing to do it
@@ -1249,6 +1306,7 @@ impl P2PManager {
         if !self.config.enabled {
             return Err("P2P is disabled".to_string());
         }
+        self.check_storage()?;
         if !self.config.bootstrap_nodes.is_empty() {
             self.check_auth()?;
         }
@@ -1277,41 +1335,70 @@ impl P2PManager {
                 Err(_) => continue,
             };
 
-            let ping = WireEnvelope {
-                sender_id: self.local_peer_id.clone(),
-                message: PeerMessage::Ping {
-                    timestamp: SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                },
-            };
-            let answer =
-                P2PTransport::send_envelope_with_response(&ping, addr, self.network_key.as_deref());
-            match answer {
-                Ok(Some(WireEnvelope {
-                    message: PeerMessage::Pong { peer_id, .. },
-                    ..
-                })) => {
-                    let conn = PeerConnection {
-                        peer_id: peer_id.clone(),
-                        address: addr,
-                        connected_at: Instant::now(),
-                        last_message: Instant::now(),
-                        ice_agent: None,
-                        messages_sent: 1,
-                        messages_received: 1,
-                    };
-                    self.connections.insert(peer_id.clone(), conn);
-                    self.reputation.get_or_create(&peer_id).record_success();
-                }
-                Ok(_) => log::warn!("[P2P] bootstrap node {addr} did not answer the greeting"),
-                Err(e) => log::warn!("[P2P] bootstrap node {addr}: {e}"),
+            self.greet(addr);
+        }
+
+        if self.config.enable_mdns {
+            match self.check_auth() {
+                Ok(()) => self.greet_the_local_network(),
+                Err(e) => log::warn!("[P2P] the local network is not looked at: {e}"),
             }
         }
 
         self.running = true;
         Ok(())
+    }
+
+    /// Greets who may be a peer: it is one if it answers.
+    fn greet(&mut self, addr: SocketAddr) {
+        let ping = WireEnvelope {
+            sender_id: self.local_peer_id.clone(),
+            message: PeerMessage::Ping {
+                timestamp: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            },
+        };
+        let answer =
+            P2PTransport::send_envelope_with_response(&ping, addr, self.network_key.as_deref());
+        match answer {
+            Ok(Some(WireEnvelope {
+                message: PeerMessage::Pong { peer_id, .. },
+                ..
+            })) => {
+                let conn = PeerConnection {
+                    peer_id: peer_id.clone(),
+                    address: addr,
+                    connected_at: Instant::now(),
+                    last_message: Instant::now(),
+                    ice_agent: None,
+                    messages_sent: 1,
+                    messages_received: 1,
+                };
+                self.connections.insert(peer_id.clone(), conn);
+                self.reputation.get_or_create(&peer_id).record_success();
+            }
+            Ok(_) => log::warn!("[P2P] bootstrap node {addr} did not answer the greeting"),
+            Err(e) => log::warn!("[P2P] bootstrap node {addr}: {e}"),
+        }
+    }
+
+    /// Greets the ones that say that they are in the local network.
+    fn greet_the_local_network(&mut self) {
+        let found = match crate::mdns::browse(MDNS_SERVICE, Duration::from_millis(1500)) {
+            Ok(found) => found,
+            Err(e) => return log::warn!("[P2P] the local network cannot be looked at: {e}"),
+        };
+        for peer in found {
+            let ours = peer.txt.get("id") == Some(&self.local_peer_id);
+            if ours || self.connections.len() >= self.config.max_peers {
+                continue;
+            }
+            if let Some(ip) = peer.addresses.first() {
+                self.greet(SocketAddr::new(*ip, peer.port));
+            }
+        }
     }
 
     /// Stop the P2P manager
@@ -1528,17 +1615,15 @@ impl P2PManager {
             }
 
             PeerDataTrust::ConsensusRequired(n) => {
-                // Count how many peers have sent the same entity+attribute+value
-                let matching_count = self
-                    .volatile_data
-                    .get(&data.entity)
-                    .map(|entries| {
-                        entries
-                            .iter()
-                            .filter(|ks| ks.attribute == data.attribute && ks.value == data.value)
-                            .count()
-                    })
-                    .unwrap_or(0);
+                // How many peers say it: the same one again is not another
+                let what = (
+                    data.entity.clone(),
+                    data.attribute.clone(),
+                    data.value.clone(),
+                );
+                let peers = self.said_by.entry(what).or_default();
+                peers.insert(from_peer.to_string());
+                let agree = peers.len() >= n;
 
                 // Store in volatile regardless (for counting)
                 self.volatile_data
@@ -1546,13 +1631,15 @@ impl P2PManager {
                     .or_default()
                     .push(data.clone());
 
-                // Accept if we have enough confirmations (including this one)
-                matching_count + 1 >= n
+                agree
             }
         };
 
         if accepted {
             self.reputation.get_or_create(from_peer).contributions += 1;
+            if self.config.store_peer_data_locally {
+                self.keep(from_peer, &data);
+            }
         }
 
         Some(PeerMessage::AckKnowledge {
@@ -1613,6 +1700,7 @@ impl P2PManager {
     /// Clear all volatile data
     pub fn clear_volatile_data(&mut self) {
         self.volatile_data.clear();
+        self.said_by.clear();
     }
 
     /// Get statistics
@@ -1653,6 +1741,9 @@ pub struct WireEnvelope {
     pub message: PeerMessage,
 }
 
+/// What the peers are called in the local network.
+const MDNS_SERVICE: &str = "_ai-assistant-p2p._tcp.local.";
+
 /// Maximum wire message payload size (64 KB).
 const MAX_WIRE_PAYLOAD: usize = 65536;
 
@@ -1674,6 +1765,8 @@ pub struct P2PTransport {
     manager: Arc<Mutex<P2PManager>>,
     listen_addr: SocketAddr,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Answers in the local network that we are here.
+    announcer: Mutex<Option<crate::mdns::Announcer>>,
 }
 
 impl P2PTransport {
@@ -1683,6 +1776,7 @@ impl P2PTransport {
             manager,
             listen_addr,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            announcer: Mutex::new(None),
         }
     }
 
@@ -1692,12 +1786,30 @@ impl P2PTransport {
     /// An error, and nothing started, if the address cannot be listened on or
     /// `require_auth` is on without a network key.
     pub fn start(&self) -> Result<(), String> {
-        self.manager
-            .lock()
-            .map_err(|_| "the P2P manager is poisoned".to_string())?
-            .check_auth()?;
+        let (announced, peer_id) = {
+            let manager = self
+                .manager
+                .lock()
+                .map_err(|_| "the P2P manager is poisoned".to_string())?;
+            manager.check_auth()?;
+            manager.check_storage()?;
+            (manager.config.enable_mdns, manager.local_peer_id.clone())
+        };
         let listener = std::net::TcpListener::bind(self.listen_addr)
             .map_err(|e| format!("cannot listen on {}: {e}", self.listen_addr))?;
+        // Who only listens to its own machine has nobody to tell
+        if announced && !self.listen_addr.ip().is_loopback() {
+            let port = listener
+                .local_addr()
+                .map_or(self.listen_addr.port(), |at| at.port());
+            let txt = HashMap::from([("id".to_string(), peer_id.clone())]);
+            match crate::mdns::Announcer::start(MDNS_SERVICE, &peer_id, port, txt) {
+                Ok(announcer) => {
+                    *self.announcer.lock().unwrap_or_else(|e| e.into_inner()) = Some(announcer);
+                }
+                Err(e) => log::warn!("[P2P] the local network will not find us: {e}"),
+            }
+        }
         self.start_listener(listener);
         self.start_delivery_loop();
         self.start_heartbeat_loop();
@@ -1708,6 +1820,10 @@ impl P2PTransport {
     pub fn shutdown(&self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.announcer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 
     /// Whether shutdown has been requested.
@@ -3327,5 +3443,82 @@ mod tests {
         let result = P2PTransport::send_envelope(&huge_msg, addr, None);
         // Either "payload too large" or "connect" error is acceptable
         assert!(result.is_err());
+    }
+
+    fn share(value: &str) -> PeerMessage {
+        PeerMessage::ShareKnowledge {
+            data: KnowledgeShare {
+                id: "1".to_string(),
+                entity: "Rust".to_string(),
+                attribute: "year".to_string(),
+                value: value.to_string(),
+                source: "I say so".to_string(),
+                timestamp: 0,
+                signature: None,
+            },
+        }
+    }
+
+    fn keeping(trust: PeerDataTrust) -> P2PConfig {
+        P2PConfig {
+            enabled: true,
+            store_peer_data_locally: true,
+            peer_data_trust: trust,
+            ..P2PConfig::default()
+        }
+    }
+
+    #[test]
+    fn what_is_accepted_stays_in_the_graph_with_who_said_it() {
+        let graph = Arc::new(Mutex::new(MultiLayerGraph::new()));
+        let config = keeping(PeerDataTrust::ConsensusRequired(2));
+        let mut manager = P2PManager::new(config).with_graph(graph.clone());
+        let kept = || -> Vec<(String, String)> {
+            let graph = graph.lock().unwrap();
+            let all = graph.internet_graph.get_entries("Rust");
+            all.iter()
+                .map(|e| (e.value.clone(), e.source_url.clone()))
+                .collect()
+        };
+        manager.register_peer("a");
+        manager.register_peer("b");
+        // The same one, twice, is one
+        manager.handle_message("a", share("2015"));
+        manager.handle_message("a", share("2015"));
+        assert!(kept().is_empty());
+        manager.handle_message("b", share("2015"));
+        assert_eq!(kept(), [("2015".to_string(), "peer:b".to_string())]);
+
+        // What comes from the internet is not replaced by what a peer says
+        let site = "https://example.com";
+        let add = |value| {
+            let mut graph = graph.lock().unwrap();
+            graph.add_internet_data("Rust", "year", value, site, None);
+        };
+        add("2012");
+        manager.handle_message("a", share("1999"));
+        manager.handle_message("b", share("1999"));
+        assert_eq!(kept(), [("2012".to_string(), site.to_string())]);
+    }
+
+    #[test]
+    fn to_keep_it_and_not_to_keep_it_is_an_error() {
+        let check = |trust, graph: bool| {
+            let mut manager = P2PManager::new(keeping(trust));
+            if graph {
+                manager = manager.with_graph(Arc::new(Mutex::new(MultiLayerGraph::new())));
+            }
+            manager.check_storage()
+        };
+        assert!(check(PeerDataTrust::MarkAndStore, true).is_ok());
+        let no_graph = check(PeerDataTrust::MarkAndStore, false).unwrap_err();
+        assert!(no_graph.contains("with_graph"), "{no_graph}");
+        for trust in [PeerDataTrust::Ignore, PeerDataTrust::VolatileOnly] {
+            let error = check(trust, true).unwrap_err();
+            assert!(error.contains("peer_data_trust"), "{error}");
+        }
+        // And nothing starts
+        let mut manager = P2PManager::new(keeping(PeerDataTrust::Ignore));
+        assert!(manager.start().is_err());
     }
 }

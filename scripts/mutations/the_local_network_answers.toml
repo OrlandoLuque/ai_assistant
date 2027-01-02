@@ -1,0 +1,40 @@
+# Lo que se pregunta a la red local y lo que se cree de ella.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_local_network_answers.toml
+
+features = "full,p2p"
+filter = "mdns"
+
+[[mutation]]
+id = "N1"
+file = "src/mdns.rs"
+invariant = "un nombre no se sigue hacia delante"
+before = '''if to >= here {
+                        return None;'''
+after = '''if to >= here {
+                        return Some(Self(labels));'''
+occurrences = 1
+
+[[mutation]]
+id = "N2"
+file = "src/mdns.rs"
+invariant = "solo lo que se pregunto"
+before = '''Data::Pointer(instance) if record.name == *service'''
+after = '''Data::Pointer(instance) if record.name != *service || true'''
+occurrences = 1
+
+[[mutation]]
+id = "N3"
+file = "src/mdns.rs"
+invariant = "las mayusculas no cuentan"
+before = '''a.eq_ignore_ascii_case(b)'''
+after = '''a == b'''
+occurrences = 1
+
+[[mutation]]
+id = "N4"
+file = "src/mdns.rs"
+invariant = "quien pregunta a solas recibe un tiempo corto"
+before = '''if simple { seconds.min(10) } else { seconds }'''
+after = '''seconds'''
+occurrences = 1

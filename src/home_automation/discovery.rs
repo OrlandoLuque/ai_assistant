@@ -60,10 +60,32 @@ pub const MDNS_SERVICES: &[(&str, DiscoveredServiceType)] = &[
 /// no connections are made. The user must validate and explicitly
 /// connect to any discovered service (#23: mDNS spoofing defense).
 ///
-/// **This build cannot scan**: it carries no mDNS client, and the list is always
-/// empty. The MCP tool `home_discover` answers with an error for that reason.
-pub fn discover_services(_timeout_secs: u64) -> Vec<DiscoveredService> {
-    Vec::new()
+/// An empty list is that nobody has answered. That the network could not be asked is an
+/// error.
+pub fn discover_services(timeout_secs: u64) -> Result<Vec<DiscoveredService>, String> {
+    let wait = std::time::Duration::from_secs(timeout_secs.clamp(1, 60));
+    let scans: Vec<_> = std::thread::scope(|scope| {
+        let scans: Vec<_> = MDNS_SERVICES
+            .iter()
+            .map(|(service, _)| scope.spawn(move || crate::mdns::browse(service, wait)))
+            .collect();
+        let failed = |_| Err("the scan panicked".to_string());
+        scans
+            .into_iter()
+            .map(|scan| scan.join().unwrap_or_else(failed))
+            .collect()
+    });
+    let mut services = Vec::new();
+    for (found, (_, service_type)) in scans.into_iter().zip(MDNS_SERVICES) {
+        services.extend(found?.into_iter().map(|one| DiscoveredService {
+            service_type: *service_type,
+            hostname: one.host,
+            port: one.port,
+            ip_addresses: one.addresses.iter().map(|ip| ip.to_string()).collect(),
+            txt_records: one.txt,
+        }));
+    }
+    Ok(services)
 }
 
 // ============================================================================
@@ -90,9 +112,11 @@ mod tests {
     }
 
     #[test]
-    fn test_discover_services_returns_empty() {
-        // Without real mDNS daemon, returns empty
-        let results = discover_services(3);
-        assert!(results.is_empty());
+    fn what_it_finds_is_of_the_three_it_looks_for() {
+        // What there is depends on the network of whoever runs this, or there is none
+        for found in discover_services(1).unwrap_or_default() {
+            assert_ne!(found.service_type, DiscoveredServiceType::Unknown);
+            assert!(!found.ip_addresses.is_empty());
+        }
     }
 }

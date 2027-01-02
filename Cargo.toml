@@ -3,7 +3,7 @@
 
 [package]
 name = "ai_assistant"
-version = "0.2.787"
+version = "0.2.788"
 edition = "2021"
 authors = ["Orlando Jose Luque Moraira (Lander)"]
 description = "Reusable AI assistant library for local LLM integration (Ollama, LM Studio, etc.)"
@@ -121,7 +121,7 @@ distributed = ["rayon"]
 
 # Peer-to-peer networking: DHT discovery, NAT traversal, knowledge sharing
 # Requires distributed for DHT support
-p2p = ["distributed"]
+p2p = ["distributed", "dep:socket2"]
 
 # Real distributed networking: QUIC transport, consistent hashing, failure detection,
 # Merkle sync, node security (mutual TLS), replication, LAN discovery.
@@ -722,6 +722,9 @@ reqwest = { version = "0.12", features = ["json", "blocking", "stream"], optiona
 rayon = { version = "1", optional = true }
 # Optional QUIC transport for distributed networking
 quinn = { version = "0.11", optional = true }
+# Optional sockets with options: port 5353 is shared with the mDNS of the system.
+# `all` is what gives `set_reuse_port`. tokio and quinn bring it already
+socket2 = { version = "0.6", features = ["all"], optional = true }
 # Optional TLS for distributed networking (required by quinn) and server-tls
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
 # Optional PEM certificate/key loading for server-tls

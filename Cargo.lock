@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "ai_assistant"
-version = "0.2.787"
+version = "0.2.788"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -167,6 +167,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "socket2",
  "sysinfo 0.32.1",
  "tempfile",
  "thiserror 2.0.18",

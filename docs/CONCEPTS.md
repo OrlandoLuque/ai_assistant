@@ -4383,7 +4383,7 @@ A device that no integration knows can be described: where its state comes from,
 
 Scans local network for home automation services via mDNS/Zeroconf: `_home-assistant._tcp.local` (Home Assistant), `_openhab-server._tcp.local` (OpenHAB), `_mqtt._tcp.local` (MQTT brokers). Returns `DiscoveredService` with hostname, port, IPs, TXT records. Security: discovery-only, never auto-connects (mDNS spoofing defense #23), user must validate and explicitly connect. MCP tool: `home_discover` with configurable timeout.
 
-**In this crate**: not implemented. `discover_services` returns an empty list whatever is on the network.
+**In this crate**: `discover_services` asks during the seconds you give it and returns who answers; that the network could not be asked is an error. The same client looks for the peers of the `p2p` feature in the local network, which are greeted and have to know the key of the network.
 
 ## 233. Home Automation Security (51 Attack Vectors)
 

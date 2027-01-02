@@ -2161,6 +2161,8 @@ pub mod i18n;
 pub mod incremental_sync;
 pub mod intent;
 pub mod keepalive;
+#[cfg(any(feature = "home-automation", feature = "p2p"))]
+pub mod mdns;
 pub mod memory;
 pub mod memory_pinning;
 pub mod message_queue;

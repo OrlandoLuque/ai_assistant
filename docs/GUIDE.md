@@ -13469,10 +13469,8 @@ The signature of a scan for home automation services. **Not implemented**: it re
 ```rust
 use ai_assistant::discover_services;
 
-// Not implemented yet: no mDNS client is linked, and the call returns an empty
-// list at once whatever is on the network. The signature is the one a real scan will keep
-let services = discover_services(3); // seconds to scan; ignored for now
-assert!(services.is_empty());
+// It gathers the answers of three seconds
+let services = discover_services(3)?;
 for svc in &services {
     println!("Found: {} at {}:{}", svc.service_type, svc.hostname, svc.port);
 }

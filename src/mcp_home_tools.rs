@@ -493,9 +493,10 @@ pub fn register_home_management_tools(
                 idempotent_hint: Some(true),
                 open_world_hint: Some(true),
             }),
-            move |_args| {
-                // An empty list would say that there is nothing in the network
-                Err("This build cannot scan the network: it has no mDNS client. Give the address of the service in the configuration.".to_string())
+            move |args| {
+                let secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(3);
+                let services = crate::home_automation::discover_services(secs)?;
+                Ok(serde_json::json!({ "count": services.len(), "services": services }))
             },
         );
     }
