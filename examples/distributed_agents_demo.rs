@@ -34,7 +34,7 @@ fn main() {
 
     mgr.register_node(AgentNodeInfo {
         node_id: worker_a,
-        agent_profile: "researcher".to_string(),
+        profiles: vec!["researcher".to_string()],
         status: "idle".to_string(),
         current_task: None,
         load: 0.1,
@@ -42,7 +42,7 @@ fn main() {
     });
     mgr.register_node(AgentNodeInfo {
         node_id: worker_b,
-        agent_profile: "coder".to_string(),
+        profiles: vec!["coder".to_string()],
         status: "idle".to_string(),
         current_task: None,
         load: 0.3,

@@ -88,6 +88,18 @@ impl NodeId {
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{:02x}", b)).collect()
     }
+
+    /// The one that [`to_hex`](Self::to_hex) gave, or `None` if the text is not one.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let mut id = [0u8; 20];
+        if text.len() != 2 * id.len() || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        for (i, byte) in id.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+        }
+        Some(Self(id))
+    }
 }
 
 impl std::fmt::Display for NodeId {
@@ -2225,6 +2237,55 @@ pub enum NodeMessage {
         version: u64,
         ttl_secs: u64,
     },
+
+    // --- Agents ---
+    // An agent takes longer than a reply may: its task is taken at once and asked for
+    // later.
+    /// Which agents may I ask you for?
+    AgentProfilesAsk,
+    /// The names of the agents that whoever asked may ask for.
+    AgentProfiles { profiles: Vec<String> },
+    /// Run the agent that is called `profile` there with this text.
+    AgentTask {
+        task_id: String,
+        profile: String,
+        prompt: String,
+    },
+    /// How is the task that I sent?
+    AgentTaskAsk { task_id: String },
+    /// The task that I sent is no longer needed.
+    AgentTaskCancel { task_id: String },
+    /// The answer to the three above.
+    AgentTaskAnswer {
+        task_id: String,
+        state: AgentTaskState,
+    },
+
+    // --- Shared knowledge ---
+    /// What do you keep, of what the cluster shares, about this?
+    RagSearch { query: String, limit: usize },
+    /// The best there, as they are kept: the encrypted ones go encrypted.
+    RagFound { chunks: Vec<Vec<u8>> },
+}
+
+/// How a task of an agent is in the node that runs it.
+#[cfg(feature = "distributed-network")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum AgentTaskState {
+    /// It has as many as it can: another moment, or another node.
+    Busy,
+    /// It will not run it, and asking again will not change that.
+    Refused(String),
+    /// It is running.
+    Running,
+    /// It ended, and this is what the agent said. A model of another machine wrote it: it
+    /// is something to read, not something to obey.
+    Done(String),
+    /// It ended without a result.
+    Failed(String),
+    /// There is no such task of yours there: it was never sent, or it was forgotten.
+    Unknown,
 }
 
 // =============================================================================

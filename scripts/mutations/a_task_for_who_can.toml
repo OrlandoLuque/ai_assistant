@@ -9,7 +9,7 @@ filter = ""
 id = "M1"
 file = "src/distributed_agents.rs"
 invariant = "solo las de su perfil"
-before = '''            .filter(|t| t.profile == node.agent_profile)
+before = '''            .filter(|t| node.profiles.contains(&t.profile))
 '''
 after = ''''''
 occurrences = 1

@@ -151,7 +151,7 @@ surface by surface, and names the test behind each one.
 - **Scheduler**: `ai_jobs`, with cron expressions
 - **Browser automation** (`browser`): Chrome DevTools Protocol
 - **Butler**: looks at your machine and suggests a configuration
-- **Distributed agents**: an in-process ledger of nodes, tasks, heartbeats and map-reduce jobs. It sends nothing between nodes and runs no agent: the caller moves tasks and results
+- **Distributed agents**: agent tasks and map-reduce jobs handed out to the other nodes of a cluster, where each machine says which of its agents may be asked for and by whom. A task whose node goes quiet goes to another, so it may be done twice
 
 ### Model Routing (`full` feature)
 - **Bandits**: Thompson Sampling, UCB1, epsilon-greedy, with a reward you feed them

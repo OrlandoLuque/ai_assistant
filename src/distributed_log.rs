@@ -419,7 +419,7 @@ impl LogCollector {
     }
 
     /// The answer to a [`LogRequest`](crate::distributed::NodeMessage::LogRequest)
-    /// of a peer, for `NetworkNode::set_answers`. `None` if it asks for something
+    /// of a peer, for `NetworkNode::add_answers`. `None` if it asks for something
     /// else, or if `share_logs` is off.
     pub fn answer(
         &self,

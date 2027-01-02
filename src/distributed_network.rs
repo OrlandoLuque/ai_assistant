@@ -339,7 +339,7 @@ type SharedWorkers = Arc<RwLock<Arc<MapWorkerRegistry>>>;
 
 /// What the program answers for its node: it is told who asks, and what.
 type Answers = dyn Fn(&NodeId, &NodeMessage) -> Option<NodeMessage> + Send + Sync;
-type SharedAnswers = Arc<RwLock<Option<Arc<Answers>>>>;
+type SharedAnswers = Arc<RwLock<Vec<Arc<Answers>>>>;
 
 /// Internal commands sent to the async event loop.
 enum NetworkCommand {
@@ -456,7 +456,7 @@ pub struct NetworkNode {
     join_tokens: Arc<RwLock<Vec<JoinToken>>>,
     /// The jobs this node maps and reduces for its peers.
     map_workers: SharedWorkers,
-    /// What it answers about vectors and logs.
+    /// What it answers about vectors, logs and agents.
     answers: SharedAnswers,
     /// When the node was started.
     started_at: Instant,
@@ -829,20 +829,22 @@ impl NetworkNode {
         *self.map_workers.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(workers);
     }
 
-    /// What this node answers to a [`NodeMessage::VectorSearch`] or a
-    /// [`NodeMessage::LogRequest`] of a peer: the vectors and the logs are of
-    /// your program, not of the node. `DistributedVectorDb::answer` and
-    /// `LogCollector::answer` make the reply.
+    /// Something more that this node answers to its peers, about what is of your program
+    /// and not of the node: vectors ([`NodeMessage::VectorSearch`]), logs
+    /// ([`NodeMessage::LogRequest`]) and agents. `DistributedVectorDb::answer` and
+    /// `LogCollector::answer` make the reply, and `AgentHost::serve` does all of it.
     ///
-    /// Until it is called, and to what `answer` gives `None`, the reply is
+    /// Each one is asked in the order they were added, until one gives an answer. If none
+    /// does, or there are none, the reply is
     /// [`NodeMessage::NotServed`]. If what it holds has this node inside, as a
     /// `DistributedVectorDb` does, give it a [`Weak`]: with an `Arc` neither would
     /// ever be dropped.
-    pub fn set_answers<F>(&self, answer: F)
+    pub fn add_answers<F>(&self, answer: F)
     where
         F: Fn(&NodeId, &NodeMessage) -> Option<NodeMessage> + Send + Sync + 'static,
     {
-        *self.answers.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(answer));
+        let mut answers = self.answers.write().unwrap_or_else(|e| e.into_inner());
+        answers.push(Arc::new(answer));
     }
 
     /// Run a job on this node and the peers it is connected to.
@@ -1085,6 +1087,19 @@ impl NetworkNode {
         storage.put(key.to_string(), StoredValue::new(value, ttl));
     }
 
+    /// The keys that this node keeps and that start with `prefix`, without the expired.
+    pub fn local_keys(&self, prefix: &str) -> Vec<String> {
+        let storage = self.storage.read().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let alive = storage
+            .iter()
+            .filter(|(key, value)| {
+                key.starts_with(prefix) && value.expires_at.is_none_or(|at| at > now)
+            })
+            .map(|(key, _)| key.clone());
+        alive.collect()
+    }
+
     /// Check the health status of a peer.
     pub fn check_peer(&self, peer: &NodeId) -> NodeStatus {
         self.heartbeat_mgr
@@ -1237,10 +1252,29 @@ fn run_task(workers: &MapWorkerRegistry, task: &NodeMessage) -> NodeMessage {
     })
 }
 
+/// Whether the answer is of the program and not of the node.
+fn is_for_the_program(msg: &NodeMessage) -> bool {
+    matches!(
+        msg,
+        NodeMessage::VectorSearch { .. }
+            | NodeMessage::LogRequest { .. }
+            | NodeMessage::AgentProfilesAsk
+            | NodeMessage::AgentTask { .. }
+            | NodeMessage::AgentTaskAsk { .. }
+            | NodeMessage::AgentTaskCancel { .. }
+            | NodeMessage::RagSearch { .. }
+    )
+}
+
 fn not_served(question: &NodeMessage, reason: &str) -> NodeMessage {
     let what = match question {
         NodeMessage::VectorSearch { .. } => "vector search",
         NodeMessage::LogRequest { .. } => "logs",
+        NodeMessage::AgentProfilesAsk
+        | NodeMessage::AgentTask { .. }
+        | NodeMessage::AgentTaskAsk { .. }
+        | NodeMessage::AgentTaskCancel { .. } => "agents",
+        NodeMessage::RagSearch { .. } => "shared knowledge",
         _ => "this message",
     };
     NodeMessage::NotServed {
@@ -1567,7 +1601,7 @@ impl EventLoop {
     /// - Sync messages trigger anti-entropy data exchange
     /// - Peer exchange returns the known peer list
     /// - Join requests validate tokens
-    /// - Vectors and logs are for `Link::listen`, with what the program answers
+    /// - Vectors, logs and agents are for `Link::listen`, with what the program answers
     fn process_message(
         msg: &NodeMessage,
         self_node_id: NodeId,
@@ -1838,10 +1872,8 @@ impl EventLoop {
             }
             NodeMessage::CancelAck { .. } => None, // Informational only
 
-            // --- Vector DB ---
-            NodeMessage::VectorSearch { .. } | NodeMessage::LogRequest { .. } => {
-                Some(not_served(msg, "nobody answers it here"))
-            }
+            // --- What the program answers ---
+            _ if is_for_the_program(msg) => Some(not_served(msg, "nobody answers it here")),
             NodeMessage::NotServed { .. } => None,
             NodeMessage::VectorSearchResponse { .. } => None,
 
@@ -1858,6 +1890,17 @@ impl EventLoop {
             NodeMessage::InvalidateAck { .. } => None,
 
             NodeMessage::LogResponse { .. } => None,
+            NodeMessage::AgentProfiles { .. }
+            | NodeMessage::AgentTaskAnswer { .. }
+            | NodeMessage::RagFound { .. } => None,
+            // `is_for_the_program` has them
+            NodeMessage::VectorSearch { .. }
+            | NodeMessage::LogRequest { .. }
+            | NodeMessage::AgentProfilesAsk
+            | NodeMessage::AgentTask { .. }
+            | NodeMessage::AgentTaskAsk { .. }
+            | NodeMessage::AgentTaskCancel { .. }
+            | NodeMessage::RagSearch { .. } => None,
         }
     }
 
@@ -2787,7 +2830,7 @@ impl Link {
                 }
             }
 
-            if let NodeMessage::VectorSearch { .. } | NodeMessage::LogRequest { .. } = &msg {
+            if is_for_the_program(&msg) {
                 let answers = self
                     .answers
                     .read()
@@ -2796,7 +2839,9 @@ impl Link {
                 let question = msg.clone();
                 tokio::spawn(async move {
                     let said = tokio::task::spawn_blocking(move || {
-                        let answer = answers.and_then(|answer| answer(&peer_id, &question));
+                        let answer = answers
+                            .iter()
+                            .find_map(|answer| answer(&peer_id, &question));
                         answer.unwrap_or_else(|| not_served(&question, "nobody answers it here"))
                     });
                     let reply = said.await.unwrap_or_else(|_| NodeMessage::NotServed {
@@ -3281,7 +3326,7 @@ impl Default for QuorumConfig {
 // =============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_config(identity_dir: &std::path::Path) -> NetworkConfig {
@@ -3516,7 +3561,7 @@ mod tests {
     }
 
     /// Nodes of one cluster (the same CA), each set up by its closure.
-    fn a_cluster<const N: usize>(
+    pub(crate) fn a_cluster<const N: usize>(
         set_up: [fn(NetworkConfig) -> NetworkConfig; N],
     ) -> ([NetworkNode; N], Vec<tempfile::TempDir>) {
         let (ca_cert, ca_key) = CertificateManager::generate_ca().unwrap();
@@ -3534,7 +3579,7 @@ mod tests {
     }
 
     /// Wait for `what` to be true, for as long as ten seconds.
-    fn eventually(what: &str, mut is_it: impl FnMut() -> bool) {
+    pub(crate) fn eventually(what: &str, mut is_it: impl FnMut() -> bool) {
         for _ in 0..200 {
             if is_it() {
                 return;
@@ -3769,7 +3814,7 @@ mod tests {
         ] {
             let mut logs = LogCollector::new(&node.node_id().to_string(), config);
             logs.log("t", LogLevel::Info, "there", "done there");
-            node.set_answers(move |_, question| logs.answer(question));
+            node.add_answers(move |_, question| logs.answer(question));
             a.connect(node.local_addr()).unwrap();
         }
         let mut logs = LogCollector::new("a", LogCollectorConfig::default());
@@ -3805,7 +3850,7 @@ mod tests {
         let there = db(&b, &[("both", [1.0, 0.0]), ("theirs", [1.0, 0.1])]);
         let there = Arc::new(there);
         let theirs = Arc::downgrade(&there);
-        b.set_answers(move |_, question| theirs.upgrade()?.answer(question));
+        b.add_answers(move |_, question| theirs.upgrade()?.answer(question));
         a.connect(b.local_addr()).unwrap();
         a.connect(none.local_addr()).unwrap();
 

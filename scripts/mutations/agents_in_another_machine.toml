@@ -1,0 +1,82 @@
+# Quien puede pedir un agente a esta maquina, y que pasa con la tarea.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/agents_in_another_machine.toml
+
+features = "full,distributed-agents"
+filter = "agent"
+
+[[mutation]]
+id = "H1"
+file = "src/agent_host.rs"
+invariant = "solo quien puede"
+before = '''        if !may {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "H2"
+file = "src/agent_host.rs"
+invariant = "la tarea es de quien la mando"
+before = '''    format!("{}/{task_id}", who.to_hex())'''
+after = '''    let _ = who;
+    task_id.to_string()'''
+occurrences = 1
+
+[[mutation]]
+id = "H3"
+file = "src/agent_host.rs"
+invariant = "el texto tiene limite"
+before = '''        if prompt.len() > most {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "H4"
+file = "src/agent_host.rs"
+invariant = "el resultado tiene limite"
+before = '''Ok(result) if result.output.len() > most =>'''
+after = '''Ok(result) if false && result.output.len() > most =>'''
+occurrences = 1
+
+[[mutation]]
+id = "H5"
+file = "src/agent_host.rs"
+invariant = "lo cancelado no tiene resultado"
+before = '''task.state == AgentTaskState::Running;
+            let Some(task)'''
+after = '''true || task.state == AgentTaskState::Running;
+            let Some(task)'''
+occurrences = 1
+
+[[mutation]]
+id = "H6"
+file = "src/distributed_agents.rs"
+invariant = "un nodo callado pierde su tarea"
+before = '''Err(e) if offer || away.heard.elapsed() > round.plan.silence =>'''
+after = '''Err(e) if false && (offer || away.heard.elapsed() > round.plan.silence) =>'''
+occurrences = 1
+
+[[mutation]]
+id = "H7"
+file = "src/distributed_agents.rs"
+invariant = "los intentos tienen tope"
+before = '''        if tries >= round.plan.max_tries {'''
+after = '''        if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "H8"
+file = "src/distributed_agents.rs"
+invariant = "lo que nadie hace ha fallado"
+before = '''            if queued && !run.contains(&task.profile) {'''
+after = '''            if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "H9"
+file = "src/agent_wiring.rs"
+invariant = "parado no es hecho"
+before = '''                    AgentState::Failed(why) => Err(why.clone()),
+'''
+after = ''''''
+occurrences = 1

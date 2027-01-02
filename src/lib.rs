@@ -942,7 +942,7 @@ pub use distributed::{
 };
 
 #[cfg(feature = "distributed-network")]
-pub use distributed::NodeMessage;
+pub use distributed::{AgentTaskState, NodeMessage};
 
 // =============================================================================
 // DISTRIBUTED NETWORKING (optional — QUIC transport, replication, failure detection)
@@ -1038,6 +1038,8 @@ pub use butler::{
     LlamaCppDetector, ModelRuntimeHint, OptimizationCategory, RecommendationPriority, RuntimeKind,
     RuntimeRecommendation, VLlmDetector, WorkloadHint,
 };
+#[cfg(feature = "distributed-agents")]
+pub mod agent_host;
 #[cfg(any(feature = "autonomous", feature = "containers"))]
 pub mod container_backend;
 #[cfg(feature = "autonomous")]
@@ -1076,9 +1078,11 @@ pub use browser_tools::{
 };
 
 #[cfg(feature = "distributed-agents")]
+pub use agent_host::{AgentHost, AgentHostLimits};
+#[cfg(feature = "distributed-agents")]
 pub use distributed_agents::{
     AgentNodeInfo, DistributedAgentManager, DistributedTask, MapReduceAgentJob, MapReduceStatus,
-    TaskDistributionStatus,
+    SharePlan, TaskDistributionStatus,
 };
 
 // AutoApproveAll stays re-exported (deprecated) so downstream test code keeps

@@ -3683,7 +3683,7 @@ for event in node.poll_events() {
 
 ### Distributed Vector Search
 
-`distributed_search` asks every peer and merges the answers. The vectors belong to your program, not to the node, so each node says with `set_answers` what it answers. One that has not said it is left out of the search, with a line in the log; `distributed_search_reporting` tells you which.
+`distributed_search` asks every peer and merges the answers. The vectors belong to your program, not to the node, so each node says with `add_answers` what it answers. One that has not said it is left out of the search, with a line in the log; `distributed_search_reporting` tells you which.
 
 ```rust
 use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
@@ -3709,7 +3709,7 @@ assert_eq!(results[0].id, "doc1");
 // And this is how it answers when a peer is the one that searches
 let distributed_db = Arc::new(distributed_db);
 let db = Arc::downgrade(&distributed_db); // it has the node inside: an `Arc` would keep both for ever
-network_node.set_answers(move |_peer, question| db.upgrade()?.answer(question));
+network_node.add_answers(move |_peer, question| db.upgrade()?.answer(question));
 ```
 
 ---
@@ -4032,7 +4032,57 @@ The session is built directly: `AiAssistant` has no method that creates one (thi
 
 ### Distributed Agents
 
-A ledger of which node has which task (requires `distributed-agents` feature). It keeps the bookkeeping **in this process**: nothing is sent to another node and no agent is run. A task stays queued until a registered node of its profile claims it and somebody reports a result, and carrying tasks between machines is the caller's job. `requeue_stale(timeout_ms)` frees the tasks of the nodes that went quiet:
+Agents that work in other machines of the cluster (requires `distributed-agents` feature).
+
+The machine that **runs** them says which agents it has and who may ask for each. Until it does, it refuses everything. Through the network come only the name of an agent and a text: the model, the tools, the folder and the limits are the ones written here:
+
+```rust
+use ai_assistant::agent_definition::AgentDefinitionLoader;
+use ai_assistant::distributed::NodeId;
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+use ai_assistant::unified_tools::ToolRegistry;
+use ai_assistant::{AgentHost, AgentHostLimits, AgentPool, AiAssistant};
+
+let identity_dir = std::env::temp_dir().join(format!("guide_host_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = NetworkNode::new(config)?;
+
+let assistant = AiAssistant::new(); // the model that the agents use
+let mut pool = AgentPool::new(2, assistant.agent_generators(), ToolRegistry::new()); // two at once
+pool.register_definition(AgentDefinitionLoader::from_json(
+    r#"{"agent": {"name": "reader", "role": "Analyst"}}"#,
+)?);
+let host = AgentHost::new(pool, AgentHostLimits::default())
+    .allow(NodeId::random(), ["reader"])? // the identity of who may ask
+    .serve(&network_node); // until `host` is dropped
+```
+
+`AgentHost::from_file` reads the same from a JSON file, and `ai_cluster_node --agents` uses it.
+
+The machine that **hands out** submits tasks and waits for them. Each peer gets one at a time of the agents it lets us use, and the parts of a map-reduce job go the same way:
+
+```rust
+use ai_assistant::distributed_agents::{DistributedAgentManager, SharePlan};
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+
+let identity_dir = std::env::temp_dir().join(format!("guide_hands_out_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = NetworkNode::new(config)?;
+// (the others are joined with `network_node.connect`, or find each other)
+
+let mut manager = DistributedAgentManager::new(network_node.node_id());
+let task_id = manager.submit_task("Summarize chapter 3", "reader", 5);
+if let Err(why) = manager.run_over(&network_node, &SharePlan::default()) {
+    println!("{why}"); // here, that there are no other nodes: the task is still pending
+}
+println!("{:?}", manager.get_task(&task_id).map(|task| &task.status));
+```
+
+A task whose node goes quiet goes to another, so it may be done twice; after three nodes it has failed. The result is written by a model of another machine: take it as something to read, not to obey.
+
+Without `run_over` the manager is a ledger **in this process**, and carrying the tasks is up to you. `requeue_stale(timeout_ms)` frees the ones of the nodes that went quiet:
 
 ```rust
 use ai_assistant::distributed::NodeId;
@@ -4045,7 +4095,7 @@ let task_id = manager.submit_task("Process dataset", "data-worker", 5);
 
 ### Browser & Distributed Agents on AiAssistant
 
-`AiAssistant` can hold a browser session and a distributed-agents ledger for you. For the ledger that is all it does: it creates it and hands it back, and nothing in the assistant submits or claims a task:
+`AiAssistant` can hold a browser session and a distributed-agents ledger for you. For the ledger that is all it does: it creates it and hands it back, and nothing in the assistant submits a task or hands it out:
 
 ```rust
 use ai_assistant::AiAssistant;
@@ -12176,7 +12226,7 @@ Each log entry contains:
 The `LogCollector` buffers log entries from all nodes and provides:
 - `add_entry()` — add a local log entry
 - `ask_peers(&network, trace_id)` — ask every connected node for its part of a trace and merge it; gives the ones that did not answer
-- `answer()` — what a node replies when it is asked; put it in `NetworkNode::set_answers`
+- `answer()` — what a node replies when it is asked; put it in `NetworkNode::add_answers`
 - `merge_remote_logs()` — incorporate logs that came some other way
 - `get_unified_log()` — returns all entries for a trace, sorted by timestamp
 - `export_trace(trace_id, ExportFormat::Json | Text | Csv)` — export in multiple formats
@@ -13390,7 +13440,7 @@ let observation = backend.observe("sensor.factory_temp", |change| {
 
 ## 175. Custom IoT Devices (V64)
 
-Describe a device that speaks MQTT, REST, or webhook, check the description, and evaluate its alert conditions against a reading. The library keeps no registry of these definitions and does not poll the devices:
+Describe a device that speaks MQTT, REST, or webhook, check the description, and evaluate its alert conditions against a reading. `HomeEventListenerManager::register_device` reads the ones with a REST URL every so often; the others are for your program:
 
 ```rust
 use ai_assistant::{
@@ -13464,7 +13514,7 @@ assert!(listener.active_listeners().is_empty());
 
 ## 177. mDNS Auto-Discovery (V64)
 
-The signature of a scan for home automation services. **Not implemented**: it returns an empty list whatever is on the network:
+Who offers Home Assistant, OpenHAB or an MQTT broker in the local network. That nobody answers is an empty list; that the network could not be asked, an error:
 
 ```rust
 use ai_assistant::discover_services;

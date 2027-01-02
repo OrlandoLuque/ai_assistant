@@ -9,8 +9,8 @@ filter = "distributed_network"
 id = "M1"
 file = "src/distributed_network.rs"
 invariant = "se pregunta al programa"
-before = '''let answer = answers.and_then(|answer| answer(&peer_id, &question));'''
-after = '''let answer: Option<NodeMessage> = answers.and(None);'''
+before = '''.find_map(|answer| answer(&peer_id, &question));'''
+after = '''.find_map(|_| None);'''
 occurrences = 1
 
 [[mutation]]

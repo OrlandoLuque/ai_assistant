@@ -52,6 +52,7 @@ struct CliArgs {
     port: Option<u16>,
     config_path: Option<String>,
     assistant_config: Option<String>,
+    agents: Option<String>,
     api_key: Option<String>,
     tls_cert: Option<String>,
     tls_key: Option<String>,
@@ -211,6 +212,31 @@ fn main() -> ExitCode {
     };
 
     // ========================================================================
+    // The agents it runs for other nodes
+    // ========================================================================
+
+    #[cfg(feature = "distributed-agents")]
+    let _agents = match &cli.agents {
+        None => None,
+        Some(path) => {
+            match ai_assistant::AgentHost::from_file(Path::new(path), assistant.agent_generators())
+            {
+                Ok(host) => Some(host.serve(cluster.network_node())),
+                Err(e) => {
+                    eprintln!("Error: the agents for other nodes: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+
+    #[cfg(not(feature = "distributed-agents"))]
+    if cli.agents.is_some() {
+        eprintln!("Error: --agents requires the 'distributed-agents' feature");
+        return ExitCode::FAILURE;
+    }
+
+    // ========================================================================
     // Initialize P2P transport (if enabled)
     // ========================================================================
 
@@ -291,6 +317,8 @@ fn main() -> ExitCode {
 
     eprintln!("AI Assistant Cluster Node v{}", env!("CARGO_PKG_VERSION"));
     eprintln!("Node ID: {}", node_id);
+    // What the others have to write to let it ask for their agents
+    eprintln!("Identity: {}", cluster.network_node().node_id().to_hex());
     eprintln!("HTTP server: http://{}", addr);
     eprintln!("QUIC mesh: {}", quic_addr);
     if bootstrap_peers.is_empty() {
@@ -430,6 +458,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         port: None,
         config_path: None,
         assistant_config: None,
+        agents: None,
         api_key: None,
         tls_cert: None,
         tls_key: None,
@@ -468,6 +497,10 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             "--assistant-config" => {
                 i += 1;
                 cli.assistant_config = Some(next_val(args, i, "--assistant-config")?);
+            }
+            "--agents" => {
+                i += 1;
+                cli.agents = Some(next_val(args, i, "--agents")?);
             }
             "--api-key" => {
                 i += 1;
@@ -555,6 +588,10 @@ fn print_usage() {
     eprintln!("  --node-id <ID>              Node identifier (REQUIRED)");
     eprintln!("  --bootstrap-peers <ADDRS>   Comma-separated peer addresses (host:port)");
     eprintln!("  --join-token <TOKEN>        Cluster admission token");
+    eprintln!(
+        "  --agents <PATH>             JSON file with the agents it runs for other nodes and"
+    );
+    eprintln!("                              who may ask for them (--features distributed-agents)");
     eprintln!("  --quic-port <PORT>          QUIC mesh port (default: 9001)");
     eprintln!("  --data-dir <PATH>           Its state and its certificate (default: ./data)");
     eprintln!("  --ca-dir <PATH>             The CA of the cluster, the same in every node");
@@ -685,6 +722,7 @@ mod tests {
             port: None,
             config_path: None,
             assistant_config: None,
+            agents: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,
@@ -711,6 +749,7 @@ mod tests {
             port: Some(8091),
             config_path: None,
             assistant_config: None,
+            agents: None,
             api_key: None,
             tls_cert: None,
             tls_key: None,

@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Starts one node of a cluster. The nodes join over QUIC through a list of peers and a join token, find each other and check who is alive. The shared counters are not merged between nodes yet, and there is no distributed search or agent pool in this binary.
+Starts one node of a cluster. The nodes join over QUIC through a list of peers and a join token, find each other and check who is alive. The shared counters are not merged between nodes yet, and there is no distributed search in this binary. With `--agents` it runs agents for the other nodes.
 
 ## Build
 

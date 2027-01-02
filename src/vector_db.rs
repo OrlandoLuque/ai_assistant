@@ -1449,7 +1449,7 @@ impl<V: VectorDb> DistributedVectorDb<V> {
 
     /// Like [`Self::distributed_search`], and also the peers whose vectors are
     /// not in the result. A peer answers if its program has called
-    /// `NetworkNode::set_answers` with [`Self::answer`].
+    /// `NetworkNode::add_answers` with [`Self::answer`].
     ///
     /// What several nodes have comes once, with its best score.
     pub fn distributed_search_reporting(
@@ -1505,7 +1505,7 @@ impl<V: VectorDb> DistributedVectorDb<V> {
     }
 
     /// The answer to a [`VectorSearch`](crate::distributed::NodeMessage::VectorSearch)
-    /// of a peer, from the vectors of this node, for `NetworkNode::set_answers`.
+    /// of a peer, from the vectors of this node, for `NetworkNode::add_answers`.
     /// `None` if it asks for something else or the search fails.
     ///
     /// The metadata travels as text: `{"page": 7}` arrives as `{"page": "7"}`.

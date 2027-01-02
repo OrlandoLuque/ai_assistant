@@ -1,29 +1,25 @@
-//! Distributed agents — a ledger of which node has which task
+//! Distributed agents --- which machine does which task, and handing them out
 //!
-//! [`DistributedAgentManager`] keeps, **in this process**, the nodes that
-//! were registered, the tasks submitted, who claimed each and what result was
-//! reported, plus map-reduce jobs as a list of map tasks and their results.
+//! [`DistributedAgentManager`] keeps, **in this process**, the nodes there are, the tasks
+//! submitted, who has each and what came of it, plus map-reduce jobs: a list of map tasks
+//! and a reduce over their results.
 //!
-//! It is bookkeeping, and the names promise more than that:
+//! [`run_over`](DistributedAgentManager::run_over) hands the queued ones out to the peers
+//! of a [`NetworkNode`] that have an [`AgentHost`](crate::AgentHost), and ends when none is
+//! left. Each machine runs its own agents and says who may ask for them. Without it this is
+//! a ledger: whoever uses it carries the tasks and their results.
 //!
-//! - **Nothing is sent to another node.** There is no transport, DHT or CRDT
-//!   here: the only thing this module takes from `distributed` is the
-//!   `NodeId` type. Whoever uses it carries tasks and results between nodes.
-//! - **Nothing is executed.** No agent is run for a task; a task stays
-//!   `Queued` until some caller claims it and reports a result.
-//! - **Map-reduce is not run either.** The caller records each map result and
-//!   the reduce result; the manager checks that they belong to the job and
-//!   arrive in order.
-//! - **Nobody watches the heartbeats.** The caller asks for
-//!   [`requeue_stale`](DistributedAgentManager::requeue_stale) when it wants the
-//!   tasks of the nodes that went quiet to be free again.
-//!
-//! This header said "Runs autonomous agents across distributed nodes using
-//! the existing DHT, CRDT, and coordinator infrastructure" until V552.
+//! - **A task may be done twice.** One whose node goes quiet goes to another, and the first
+//!   may have done it. A result that arrives for a task that went back to the queue does
+//!   not count.
+//! - **The ledger is not shared** nor saved: if this process ends, it is lost.
 
-use crate::distributed::NodeId;
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::distributed::{AgentTaskState, NodeId, NodeMessage};
+use crate::distributed_network::NetworkNode;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // =============================================================================
 // Types
@@ -33,7 +29,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Debug)]
 pub struct AgentNodeInfo {
     pub node_id: NodeId,
-    pub agent_profile: String,
+    /// The agents it runs, by name.
+    pub profiles: Vec<String>,
     pub status: String,
     pub current_task: Option<String>,
     pub load: f64,
@@ -53,10 +50,7 @@ pub struct DistributedTask {
     pub started_at: Option<u64>,
     pub completed_at: Option<u64>,
     pub result: Option<String>,
-    /// Optional vision inputs carried by the task. Stored as content-addressed
-    /// [`crate::vision::ImageRef`]s — never raw bytes — so the cluster doesn't
-    /// move multi-megabyte payloads through the task queue. Workers resolve
-    /// refs through their local `ImageStore` (CAS-backed across the cluster).
+    /// Always empty: no way to submit a task takes images, and they are not sent.
     #[cfg(feature = "vision")]
     pub image_inputs: Vec<crate::vision::ImageRef>,
 }
@@ -85,10 +79,17 @@ pub struct MapReduceAgentJob {
     pub status: MapReduceStatus,
     pub map_results: HashMap<String, String>,
     pub reduce_result: Option<String>,
-    /// Vision inputs broadcast to every map task (e.g. a chart that all
-    /// mappers must analyse). Refs only — bytes live in an `ImageStore`.
+    /// Always empty, like [`DistributedTask::image_inputs`].
     #[cfg(feature = "vision")]
     pub image_inputs: Vec<crate::vision::ImageRef>,
+}
+
+impl MapReduceAgentJob {
+    /// Two tasks with the same text are one, with one result.
+    fn is_mapped(&self) -> bool {
+        let mut tasks = self.map_tasks.iter();
+        tasks.all(|task| self.map_results.contains_key(task))
+    }
 }
 
 /// Status of a map-reduce agent job.
@@ -130,6 +131,9 @@ pub struct DistributedAgentManager {
     tasks: HashMap<String, DistributedTask>,
     nodes: HashMap<String, AgentNodeInfo>,
     mr_jobs: HashMap<String, MapReduceAgentJob>,
+    /// The tasks that are part of a job: which job, and which of its map tasks. The
+    /// reduce has none.
+    parts: HashMap<String, (String, Option<String>)>,
     next_task_id: u64,
     next_mr_id: u64,
 }
@@ -142,6 +146,7 @@ impl DistributedAgentManager {
             tasks: HashMap::new(),
             nodes: HashMap::new(),
             mr_jobs: HashMap::new(),
+            parts: HashMap::new(),
             next_task_id: 0,
             next_mr_id: 0,
         }
@@ -221,7 +226,7 @@ impl DistributedAgentManager {
     // Task claiming (worker nodes)
     // -------------------------------------------------------------------------
 
-    /// Claim for the given node the queued task of its profile with the highest
+    /// Claim for the given node the queued task of its profiles with the highest
     /// priority and, among equals, the one submitted first. `None` if there is
     /// none, or if the node is not [registered](Self::register_node).
     ///
@@ -235,7 +240,7 @@ impl DistributedAgentManager {
             .tasks
             .values_mut()
             .filter(|t| matches!(t.status, TaskDistributionStatus::Queued))
-            .filter(|t| t.profile == node.agent_profile)
+            .filter(|t| node.profiles.contains(&t.profile))
             .max_by_key(|t| (t.priority, std::cmp::Reverse(submitted(t))))?;
         task.status = TaskDistributionStatus::Assigned;
         task.assigned_node = Some(*node_id);
@@ -415,7 +420,7 @@ impl DistributedAgentManager {
                 .insert(task_desc.to_string(), result.to_string());
 
             // Transition to Reducing once every map task has a result.
-            if job.map_results.len() == job.map_tasks.len() {
+            if job.is_mapped() {
                 job.status = MapReduceStatus::Reducing;
             }
             true
@@ -427,7 +432,7 @@ impl DistributedAgentManager {
     /// Check whether all map tasks in a job have produced results.
     pub fn is_map_phase_complete(&self, job_id: &str) -> bool {
         if let Some(job) = self.mr_jobs.get(job_id) {
-            job.map_results.len() == job.map_tasks.len()
+            job.is_mapped()
         } else {
             false
         }
@@ -490,6 +495,421 @@ impl DistributedAgentManager {
 }
 
 // =============================================================================
+// Handing the tasks out
+// =============================================================================
+
+/// How [`DistributedAgentManager::run_over`] hands the tasks out.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SharePlan {
+    /// How long all of it may take.
+    pub time_limit: Duration,
+    /// How often the nodes are asked how their tasks are.
+    pub ask_every: Duration,
+    /// How long a node may be quiet before its task goes to another.
+    pub silence: Duration,
+    /// How many nodes may go quiet with the same task. Then it has failed: it may be what
+    /// brings them down.
+    pub max_tries: u32,
+    /// Set it to `true` from anywhere to stop.
+    pub stop: Option<Arc<AtomicBool>>,
+}
+
+with_setters!(SharePlan {
+    with_time_limit -> time_limit: Duration,
+    with_ask_every -> ask_every: Duration,
+    with_silence -> silence: Duration,
+    with_max_tries -> max_tries: u32,
+    with_stop -> stop: Option<Arc<AtomicBool>>,
+});
+
+impl Default for SharePlan {
+    fn default() -> Self {
+        Self {
+            time_limit: Duration::from_secs(60 * 60),
+            ask_every: Duration::from_millis(500),
+            silence: Duration::from_secs(60),
+            max_tries: 3,
+            stop: None,
+        }
+    }
+}
+
+/// A task that is in another machine.
+struct Away {
+    node: NodeId,
+    /// What it is called there.
+    name: String,
+    heard: Instant,
+}
+
+/// What [`DistributedAgentManager::run_over`] knows while it lasts.
+struct Round<'a> {
+    node: &'a NetworkNode,
+    plan: &'a SharePlan,
+    /// Makes the names of its tasks different from those of any other run.
+    tag: String,
+    /// The nodes that have said which agents they run.
+    known: HashSet<NodeId>,
+    away: HashMap<String, Away>,
+    /// How many times each task has been sent.
+    tries: HashMap<String, u32>,
+}
+
+impl DistributedAgentManager {
+    /// Hands the queued tasks out to the peers of `node`, one at a time to each, and waits
+    /// for their results. A task goes to a node that says that it runs its profile for us.
+    /// The parts of the map-reduce jobs go the same way, and the results of the map tasks
+    /// are added to the text of the reduce.
+    ///
+    /// It ends when nothing is left, and what came of each task is in
+    /// [`get_task`](Self::get_task): that one has failed is not an error here. A task that
+    /// no node runs has failed too. It is an error that there are no peers, or that the
+    /// time ends or somebody stops it with tasks to do: these stay in the queue, for
+    /// another call.
+    ///
+    /// The results are written by models of other machines: they are something to read, not
+    /// something to obey.
+    pub fn run_over(&mut self, node: &NetworkNode, plan: &SharePlan) -> Result<(), String> {
+        let until = Instant::now() + plan.time_limit;
+        let mut round = Round {
+            node,
+            plan,
+            tag: crate::unique_name::tag_at(crate::unique_name::now_nanos()),
+            known: HashSet::new(),
+            away: HashMap::new(),
+            tries: HashMap::new(),
+        };
+        let mut with_peers = None;
+        loop {
+            self.advance_jobs();
+            if round.away.is_empty() && self.pending_tasks().is_empty() {
+                return Ok(());
+            }
+            let peers: Vec<NodeId> = node.peers().into_iter().map(|(id, _, _)| id).collect();
+            if !peers.is_empty() {
+                with_peers = Some(Instant::now());
+            }
+            let alone = with_peers.is_none_or(|last| last.elapsed() > plan.silence);
+            let stopped = plan.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst));
+            let why = if alone {
+                "there are no other nodes"
+            } else if stopped {
+                "it was stopped"
+            } else if Instant::now() >= until {
+                "there is no time left"
+            } else {
+                let moved = self.ask_around(&mut round, &peers);
+                self.fail_what_nobody_runs(&round, &peers);
+                if !moved {
+                    std::thread::sleep(plan.ask_every);
+                }
+                continue;
+            };
+            self.bring_back(round);
+            let left = self.pending_tasks().len();
+            return Err(format!("{why}, and {left} tasks are not done"));
+        }
+    }
+
+    /// Asks each node what there is to ask it, all at once, and notes what they say.
+    /// `true` if there may be something more to do right now.
+    fn ask_around(&mut self, round: &mut Round, peers: &[NodeId]) -> bool {
+        let mut questions: Vec<(NodeId, Option<String>, NodeMessage)> = Vec::new();
+        for (task_id, away) in &round.away {
+            let ask = NodeMessage::AgentTaskAsk {
+                task_id: away.name.clone(),
+            };
+            questions.push((away.node, Some(task_id.clone()), ask));
+        }
+        for peer in peers {
+            if !round.known.contains(peer) {
+                questions.push((*peer, None, NodeMessage::AgentProfilesAsk));
+                continue;
+            }
+            let free = self
+                .get_node(peer)
+                .is_some_and(|node| node.current_task.is_none());
+            let Some(task) = free.then(|| self.claim_task(peer)).flatten() else {
+                continue;
+            };
+            let tries = round.tries.entry(task.id.clone()).or_default();
+            *tries += 1;
+            let name = format!("{}-{}-{tries}", round.tag, task.id);
+            let offer = NodeMessage::AgentTask {
+                task_id: name.clone(),
+                profile: task.profile.clone(),
+                prompt: task.description.clone(),
+            };
+            questions.push((*peer, Some(task.id.clone()), offer));
+            let away = Away {
+                node: *peer,
+                name,
+                heard: Instant::now(),
+            };
+            round.away.insert(task.id.clone(), away);
+        }
+        let node = round.node;
+        let answers: Vec<_> = std::thread::scope(|scope| {
+            let asked: Vec<_> = questions
+                .into_iter()
+                .map(|(peer, task, question)| {
+                    let offer = matches!(question, NodeMessage::AgentTask { .. });
+                    let answer = scope.spawn(move || node.request(&peer, question));
+                    (peer, task, offer, answer)
+                })
+                .collect();
+            let failed = |_| Err("the question panicked".to_string());
+            asked
+                .into_iter()
+                .map(|(peer, task, offer, answer)| {
+                    (peer, task, offer, answer.join().unwrap_or_else(failed))
+                })
+                .collect()
+        });
+        let mut moved = false;
+        for (peer, task, offer, answer) in answers {
+            moved |= match task {
+                None => self.meet(round, peer, answer),
+                Some(task) => self.note(round, &task, offer, answer),
+            };
+        }
+        moved
+    }
+
+    /// What a node says that it runs for us.
+    fn meet(
+        &mut self,
+        round: &mut Round,
+        peer: NodeId,
+        answer: Result<NodeMessage, String>,
+    ) -> bool {
+        let profiles = match answer {
+            Ok(NodeMessage::AgentProfiles { profiles }) => profiles,
+            // It does not run agents for anybody
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                log::debug!("node {peer} does not say which agents it runs: {e}");
+                return false;
+            }
+        };
+        round.known.insert(peer);
+        self.register_node(AgentNodeInfo {
+            node_id: peer,
+            profiles,
+            status: "idle".to_string(),
+            current_task: None,
+            load: 0.0,
+            last_heartbeat: now_ms(),
+        });
+        true
+    }
+
+    /// How a task is, as its node says. `offer` is that it has just been sent.
+    fn note(
+        &mut self,
+        round: &mut Round,
+        task_id: &str,
+        offer: bool,
+        answer: Result<NodeMessage, String>,
+    ) -> bool {
+        let Some(away) = round.away.get_mut(task_id) else {
+            return false;
+        };
+        let peer = away.node;
+        let state = match answer {
+            Ok(NodeMessage::AgentTaskAnswer { state, .. }) => state,
+            Ok(_) => AgentTaskState::Refused("it does not run agents".to_string()),
+            // An offer without an answer may have been taken: that node is not asked to do
+            // anything more until it speaks
+            Err(e) if offer || away.heard.elapsed() > round.plan.silence => {
+                log::warn!("node {peer} has gone quiet with the task {task_id}: {e}");
+                round.known.remove(&peer);
+                self.try_again(round, task_id, &format!("the node {peer} went quiet"));
+                return false;
+            }
+            Err(_) => return false,
+        };
+        away.heard = Instant::now();
+        self.update_heartbeat(&peer);
+        match state {
+            AgentTaskState::Running => {
+                if let Some(task) = self.tasks.get_mut(task_id) {
+                    task.status = TaskDistributionStatus::Running;
+                }
+                return false;
+            }
+            AgentTaskState::Done(result) => self.complete_task(task_id, &result),
+            AgentTaskState::Failed(why) => self.fail_task(task_id, &why),
+            AgentTaskState::Refused(why) => {
+                self.fail_task(task_id, &format!("the node {peer} refuses it: {why}"))
+            }
+            AgentTaskState::Busy => {
+                // It was not even started there
+                if let Some(tries) = round.tries.get_mut(task_id) {
+                    *tries = tries.saturating_sub(1);
+                }
+                self.put_back(task_id);
+                round.away.remove(task_id);
+                return false;
+            }
+            AgentTaskState::Unknown => {
+                let why = format!("the node {peer} no longer knows of it");
+                return self.try_again(round, task_id, &why);
+            }
+        };
+        round.away.remove(task_id);
+        true
+    }
+
+    /// The task goes back to the queue, or has failed if it has done so too many times.
+    fn try_again(&mut self, round: &mut Round, task_id: &str, why: &str) -> bool {
+        round.away.remove(task_id);
+        let tries = round.tries.get(task_id).copied().unwrap_or(0);
+        if tries >= round.plan.max_tries {
+            return self.fail_task(
+                task_id,
+                &format!("{why}, and it has been sent {tries} times"),
+            );
+        }
+        self.put_back(task_id);
+        true
+    }
+
+    fn put_back(&mut self, task_id: &str) {
+        self.release(task_id);
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            task.status = TaskDistributionStatus::Queued;
+            task.assigned_node = None;
+            task.started_at = None;
+        }
+    }
+
+    /// When all the nodes have spoken, what none of them runs will not be done.
+    fn fail_what_nobody_runs(&mut self, round: &Round, peers: &[NodeId]) {
+        if !peers.iter().all(|peer| round.known.contains(peer)) {
+            return;
+        }
+        let run: HashSet<&String> = peers
+            .iter()
+            .filter_map(|peer| self.nodes.get(&node_hex(peer)))
+            .flat_map(|node| &node.profiles)
+            .collect();
+        for task in self.tasks.values_mut() {
+            let queued = matches!(task.status, TaskDistributionStatus::Queued);
+            if queued && !run.contains(&task.profile) {
+                let why = format!("no node runs the agent '{}' for this one", task.profile);
+                task.status = TaskDistributionStatus::Failed(why);
+                task.completed_at = Some(now_ms());
+            }
+        }
+    }
+
+    /// It is over: nobody has to go on with what is out.
+    fn bring_back(&mut self, round: Round) {
+        let node = round.node;
+        std::thread::scope(|scope| {
+            for away in round.away.values() {
+                let cancel = NodeMessage::AgentTaskCancel {
+                    task_id: away.name.clone(),
+                };
+                scope.spawn(move || node.request(&away.node, cancel));
+            }
+        });
+        for task_id in round.away.keys() {
+            self.put_back(task_id);
+        }
+    }
+
+    /// Makes the tasks that the map-reduce jobs need now, and gives each job the results of
+    /// its own.
+    fn advance_jobs(&mut self) {
+        let ended: Vec<(String, Result<String, String>)> = self
+            .parts
+            .keys()
+            .filter_map(|id| {
+                let task = self.tasks.get(id)?;
+                let result = match &task.status {
+                    TaskDistributionStatus::Completed => Ok(task.result.clone()?),
+                    TaskDistributionStatus::Failed(why) => Err(why.clone()),
+                    TaskDistributionStatus::Cancelled => Err("it was cancelled".to_string()),
+                    _ => return None,
+                };
+                Some((id.clone(), result))
+            })
+            .collect();
+        for (id, result) in ended {
+            let Some((job, part)) = self.parts.remove(&id) else {
+                continue;
+            };
+            match (result, part) {
+                (Ok(result), Some(part)) => {
+                    self.record_map_result(&job, &part, &result);
+                }
+                (Ok(result), None) => {
+                    self.complete_reduce(&job, &result);
+                }
+                (Err(why), _) => self.fail_job(&job, format!("its task {id} failed: {why}")),
+            }
+        }
+        let mut to_do = Vec::new();
+        for job in self.mr_jobs.values_mut() {
+            match job.status {
+                MapReduceStatus::Pending | MapReduceStatus::Mapping if job.map_tasks.is_empty() => {
+                    job.status = MapReduceStatus::Failed("it has no map tasks".to_string());
+                }
+                MapReduceStatus::Pending | MapReduceStatus::Mapping => {
+                    for text in &job.map_tasks {
+                        let part = (job.id.clone(), Some(text.clone()));
+                        if !job.map_results.contains_key(text) {
+                            to_do.push((part, text.clone(), job.map_profile.clone()));
+                        }
+                    }
+                }
+                MapReduceStatus::Reducing => {
+                    let mut text = job.reduce_prompt.clone();
+                    let mut seen = HashSet::new();
+                    for task in job.map_tasks.iter().filter(|task| seen.insert(*task)) {
+                        let result = job.map_results.get(task).map_or("", String::as_str);
+                        text.push_str(&format!("\n\n## {task}\n{result}"));
+                    }
+                    to_do.push(((job.id.clone(), None), text, job.reduce_profile.clone()));
+                }
+                MapReduceStatus::Completed | MapReduceStatus::Failed(_) => {}
+            }
+        }
+        for (part, text, profile) in to_do {
+            if !self.parts.values().any(|known| *known == part) {
+                let id = self.submit_task(&text, &profile, 0);
+                self.parts.insert(id, part);
+            }
+        }
+    }
+
+    /// The job has failed, and what was left of it is not needed.
+    fn fail_job(&mut self, job_id: &str, why: String) {
+        if let Some(job) = self.mr_jobs.get_mut(job_id) {
+            job.status = MapReduceStatus::Failed(why);
+        }
+        let left: Vec<String> = self
+            .parts
+            .iter()
+            .filter(|(_, (job, _))| job == job_id)
+            .map(|(task, _)| task.clone())
+            .collect();
+        for task in left {
+            self.parts.remove(&task);
+            if self
+                .get_task(&task)
+                .is_some_and(|t| matches!(t.status, TaskDistributionStatus::Queued))
+            {
+                self.cancel_task(&task);
+            }
+        }
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -506,7 +926,7 @@ mod tests {
         let node_id = NodeId::from_string(name);
         mgr.register_node(AgentNodeInfo {
             node_id,
-            agent_profile: profile.to_string(),
+            profiles: vec![profile.to_string()],
             status: "idle".to_string(),
             current_task: None,
             load: 0.0,
@@ -634,7 +1054,7 @@ mod tests {
         let nid = NodeId::from_string("node-alpha");
         mgr.register_node(AgentNodeInfo {
             node_id: nid,
-            agent_profile: "researcher".to_string(),
+            profiles: vec!["researcher".to_string()],
             status: "idle".to_string(),
             current_task: None,
             load: 0.0,
@@ -642,7 +1062,7 @@ mod tests {
         });
 
         let node = mgr.get_node(&nid).unwrap();
-        assert_eq!(node.agent_profile, "researcher");
+        assert_eq!(node.profiles, ["researcher"]);
         assert_eq!(node.status, "idle");
     }
 
@@ -654,7 +1074,7 @@ mod tests {
         // Heartbeat far in the past.
         mgr.register_node(AgentNodeInfo {
             node_id: nid,
-            agent_profile: "worker".to_string(),
+            profiles: vec!["worker".to_string()],
             status: "idle".to_string(),
             current_task: None,
             load: 0.1,
@@ -760,7 +1180,7 @@ mod tests {
         // Register a node for node_count check.
         mgr.register_node(AgentNodeInfo {
             node_id: worker,
-            agent_profile: "p".to_string(),
+            profiles: vec!["p".to_string()],
             status: "busy".to_string(),
             current_task: None,
             load: 0.5,
@@ -840,7 +1260,7 @@ mod tests {
         // Register with an old heartbeat
         mgr.register_node(AgentNodeInfo {
             node_id: nid,
-            agent_profile: "worker".to_string(),
+            profiles: vec!["worker".to_string()],
             status: "idle".to_string(),
             current_task: None,
             load: 0.0,
@@ -866,7 +1286,7 @@ mod tests {
 
         mgr.register_node(AgentNodeInfo {
             node_id: NodeId::from_string("online-1"),
-            agent_profile: "worker".to_string(),
+            profiles: vec!["worker".to_string()],
             status: "idle".to_string(),
             current_task: None,
             load: 0.1,
@@ -874,7 +1294,7 @@ mod tests {
         });
         mgr.register_node(AgentNodeInfo {
             node_id: NodeId::from_string("online-2"),
-            agent_profile: "researcher".to_string(),
+            profiles: vec!["researcher".to_string()],
             status: "busy".to_string(),
             current_task: Some("task-1".into()),
             load: 0.8,
@@ -882,7 +1302,7 @@ mod tests {
         });
         mgr.register_node(AgentNodeInfo {
             node_id: NodeId::from_string("gone"),
-            agent_profile: "worker".to_string(),
+            profiles: vec!["worker".to_string()],
             status: "offline".to_string(),
             current_task: None,
             load: 0.0,
@@ -904,5 +1324,202 @@ mod tests {
         let nid = NodeId::from_string("my-node");
         let mgr = DistributedAgentManager::new(nid);
         assert_eq!(*mgr.local_node_id(), nid);
+    }
+
+    // ---- over the network ----
+
+    use crate::agent_definition::AgentDefinitionLoader;
+    use crate::agent_host::{AgentHost, AgentHostLimits};
+    use crate::agent_wiring::{
+        make_response_generator, make_response_generator_factory, AgentPool,
+    };
+    use crate::distributed_network::tests::a_cluster;
+
+    /// A host of the agents `names`, which answer with `says` and what they were asked.
+    fn hosts(
+        node: &NetworkNode,
+        from: &NetworkNode,
+        names: &[&str],
+        says: &'static str,
+        takes: Duration,
+    ) -> Arc<AgentHost> {
+        let factory = make_response_generator_factory(move |_| {
+            make_response_generator(move |messages, _| {
+                std::thread::sleep(takes);
+                let asked = messages.last().map(|m| m.content.clone());
+                format!("{says}: {}", asked.unwrap_or_default())
+            })
+        });
+        let mut pool = AgentPool::new(1, factory, crate::unified_tools::ToolRegistry::new());
+        for name in names {
+            let text = format!(r#"{{"agent": {{"name": "{name}", "role": "writer"}}}}"#);
+            pool.register_definition(AgentDefinitionLoader::from_json(&text).unwrap());
+        }
+        AgentHost::new(pool, AgentHostLimits::default())
+            .allow(from.node_id(), names.iter().copied())
+            .unwrap()
+            .serve(node)
+    }
+
+    fn quickly() -> SharePlan {
+        SharePlan::default()
+            .with_ask_every(Duration::from_millis(20))
+            .with_silence(Duration::from_millis(300))
+            .with_time_limit(Duration::from_secs(20))
+    }
+
+    fn why(mgr: &DistributedAgentManager, task: &str) -> String {
+        match &mgr.get_task(task).unwrap().status {
+            TaskDistributionStatus::Failed(why) => why.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_tasks_are_done_in_the_other_machines() {
+        let ([us, b, c], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        mgr.submit_task("nobody is there", "reader", 1);
+        let alone = mgr.run_over(&us, &quickly()).unwrap_err();
+        assert!(alone.contains("no other nodes"), "{alone}");
+        // It was not lost
+        assert_eq!(mgr.pending_tasks().len(), 1);
+
+        let work = Duration::from_millis(60);
+        let _hosts = [
+            hosts(&b, &us, &["reader"], "b", work),
+            hosts(&c, &us, &["reader", "writer"], "c", work),
+        ];
+        us.connect(b.local_addr()).unwrap();
+        us.connect(c.local_addr()).unwrap();
+        for n in 0..5 {
+            mgr.submit_task(&format!("read {n}"), "reader", 1);
+        }
+        let missing = mgr.submit_task("paint", "painter", 1);
+        mgr.run_over(&us, &quickly()).unwrap();
+        assert_eq!(mgr.completed_tasks().len(), 6);
+        let by = |who: &str| {
+            let done = mgr.completed_tasks();
+            let of = |t: &&DistributedTask| t.result.as_ref().is_some_and(|r| r.starts_with(who));
+            done.into_iter().filter(of).count()
+        };
+        assert!(by("b:") > 0 && by("c:") > 0, "{} {}", by("b:"), by("c:"));
+        assert!(why(&mgr, &missing).contains("painter"));
+    }
+
+    #[test]
+    fn a_machine_that_does_not_run_agents_for_us_gets_none() {
+        let ([us, closed, other], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        // Without a host; and with one, for somebody else
+        let _host = hosts(&other, &closed, &["reader"], "no", Duration::ZERO);
+        us.connect(closed.local_addr()).unwrap();
+        us.connect(other.local_addr()).unwrap();
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        let task = mgr.submit_task("read", "reader", 1);
+        mgr.run_over(&us, &quickly()).unwrap();
+        assert!(why(&mgr, &task).contains("no node runs"));
+    }
+
+    #[test]
+    fn the_task_of_a_machine_that_goes_quiet_goes_to_another() {
+        let ([us, lost, good], _dirs) = a_cluster([|c| c, |c| c, |c| c]);
+        let slow = hosts(&lost, &us, &["reader"], "lost", Duration::from_secs(60));
+        us.connect(lost.local_addr()).unwrap();
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        let task = mgr.submit_task("read", "reader", 1);
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| mgr.run_over(&us, &quickly()));
+            std::thread::sleep(Duration::from_millis(500));
+            let _host = hosts(&good, &us, &["reader"], "good", Duration::ZERO);
+            us.connect(good.local_addr()).unwrap();
+            lost.shutdown();
+            run.join().unwrap().unwrap();
+        });
+        drop(slow);
+        let result = mgr.get_task(&task).unwrap().result.clone().unwrap();
+        assert!(result.starts_with("good:"), "{result}");
+    }
+
+    #[test]
+    fn a_task_that_is_always_forgotten_has_failed() {
+        let ([us, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        // It takes them, and then it does not know of them
+        b.add_answers(move |_, asked| match asked {
+            NodeMessage::AgentProfilesAsk => Some(NodeMessage::AgentProfiles {
+                profiles: vec!["reader".to_string()],
+            }),
+            NodeMessage::AgentTask { task_id, .. } => {
+                seen.lock().unwrap().push(task_id.clone());
+                Some(NodeMessage::AgentTaskAnswer {
+                    task_id: task_id.clone(),
+                    state: AgentTaskState::Running,
+                })
+            }
+            NodeMessage::AgentTaskAsk { task_id } => Some(NodeMessage::AgentTaskAnswer {
+                task_id: task_id.clone(),
+                state: AgentTaskState::Unknown,
+            }),
+            _ => None,
+        });
+        us.connect(b.local_addr()).unwrap();
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        let task = mgr.submit_task("read", "reader", 1);
+        mgr.run_over(&us, &quickly()).unwrap();
+        assert!(why(&mgr, &task).contains("3 times"));
+        let sent: HashSet<String> = sent.lock().unwrap().iter().cloned().collect();
+        assert_eq!(sent.len(), 3, "each time with another name");
+    }
+
+    #[test]
+    fn what_is_stopped_goes_back_to_the_queue_and_is_cancelled_there() {
+        let ([us, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let _host = hosts(&b, &us, &["reader"], "b", Duration::from_millis(300));
+        us.connect(b.local_addr()).unwrap();
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        let task = mgr.submit_task("read", "reader", 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let plan = quickly().with_stop(Some(stop.clone()));
+        let error = std::thread::scope(|scope| {
+            let run = scope.spawn(|| mgr.run_over(&us, &plan));
+            std::thread::sleep(Duration::from_millis(150));
+            stop.store(true, Ordering::SeqCst);
+            run.join().unwrap().unwrap_err()
+        });
+        assert!(error.contains("stopped"), "{error}");
+        assert_eq!(mgr.pending_tasks().len(), 1);
+        // The machine is free in a moment, and then it is done
+        mgr.run_over(&us, &quickly()).unwrap();
+        assert!(mgr.get_task(&task).unwrap().result.is_some());
+
+        let plan = quickly().with_time_limit(Duration::ZERO);
+        mgr.submit_task("read", "reader", 1);
+        let error = mgr.run_over(&us, &plan).unwrap_err();
+        assert!(error.contains("no time left"), "{error}");
+    }
+
+    #[test]
+    fn a_map_reduce_goes_to_the_other_machines_too() {
+        let ([us, b], _dirs) = a_cluster([|c| c, |c| c]);
+        let _host = hosts(&b, &us, &["mapper", "reducer"], "b", Duration::ZERO);
+        us.connect(b.local_addr()).unwrap();
+        let mut mgr = DistributedAgentManager::new(us.node_id());
+        // One of them twice
+        let parts = ["one", "two", "one"].map(String::from).to_vec();
+        let good = mgr.submit_map_reduce(parts, "mapper", "join them", "reducer");
+        let bad = mgr.submit_map_reduce(vec!["x".into()], "nobody", "join", "reducer");
+        let empty = mgr.submit_map_reduce(vec![], "mapper", "join", "reducer");
+        mgr.run_over(&us, &quickly()).unwrap();
+        let job = mgr.get_mr_job(&good).unwrap();
+        assert_eq!(job.map_results.len(), 2);
+        let result = job.reduce_result.clone().unwrap();
+        for part in ["join them", "## one\nb: ", "## two\nb: "] {
+            assert_eq!(result.matches(part).count(), 1, "{part}: {result}");
+        }
+        for failed in [bad, empty] {
+            let job = mgr.get_mr_job(&failed).unwrap();
+            assert!(matches!(job.status, MapReduceStatus::Failed(_)), "{job:?}");
+        }
     }
 }

@@ -1059,6 +1059,8 @@ pub struct PoolTaskResult {
 pub struct AgentPool {
     /// Maximum concurrent agents.
     max_agents: usize,
+    /// How long each agent may take.
+    task_limit: Option<Duration>,
     /// Currently running agents and their status.
     active_agents: HashMap<String, PoolAgentStatus>,
     /// Task queue (priority-ordered).
@@ -1109,6 +1111,7 @@ impl AgentPool {
         let (tx, rx) = mpsc::channel();
         Self {
             max_agents,
+            task_limit: None,
             active_agents: HashMap::new(),
             queue: BinaryHeap::new(),
             response_generator_factory,
@@ -1135,6 +1138,18 @@ impl AgentPool {
     pub fn with_supervisor(mut self, config: SupervisorConfig) -> Self {
         self.supervisor_config = config;
         self
+    }
+
+    /// How long each agent of [`spawn_agent`](Self::spawn_agent) may take. One that has
+    /// taken longer is stopped after its iteration, and its result is an error.
+    pub fn with_task_limit(mut self, limit: Option<Duration>) -> Self {
+        self.task_limit = limit;
+        self
+    }
+
+    /// How many agents run at once, at most.
+    pub fn capacity(&self) -> usize {
+        self.max_agents
     }
 
     /// Register an agent definition.
@@ -1388,7 +1403,14 @@ impl AgentPool {
             .insert(agent_id.clone(), agent_name.to_string());
         let progress = Arc::clone(&self.progress);
         let watched = agent_id.clone();
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        let (stop, limit) = (Arc::clone(&cancel_token), self.task_limit);
+        let started = Instant::now();
+        let is_late = move || limit.is_some_and(|limit| started.elapsed() > limit);
         let hook: IterationHook = Arc::new(move |agent, outcome| {
+            if is_late() {
+                stop.store(true, Ordering::Relaxed);
+            }
             let now = Progress {
                 agent_id: watched.clone(),
                 iteration: agent.iteration(),
@@ -1399,8 +1421,6 @@ impl AgentPool {
             progress.lock().unwrap_or_else(|e| e.into_inner()).push(now);
         });
 
-        // Create cancellation token
-        let cancel_token = Arc::new(AtomicBool::new(false));
         self.cancellation_tokens
             .insert(agent_id.clone(), Arc::clone(&cancel_token));
 
@@ -1438,9 +1458,17 @@ impl AgentPool {
                     event_hook: None,
                     git_rollback: None,
                 };
-                match create_agent_from_definition_with_options(&def, gen, &tools, options) {
-                    Ok(mut agent) => agent.run(&prompt),
-                    Err(e) => Err(e.to_string()),
+                let mut agent =
+                    create_agent_from_definition_with_options(&def, gen, &tools, options)
+                        .map_err(|e| e.to_string())?;
+                let result = agent.run(&prompt)?;
+                match agent.state() {
+                    AgentState::Failed(_) if is_late() => {
+                        Err(format!("it took more than {:?}", limit.unwrap_or_default()))
+                    }
+                    // It was told to stop: what it had said is not a result
+                    AgentState::Failed(why) => Err(why.clone()),
+                    _ => Ok(result),
                 }
             }));
 
@@ -1482,6 +1510,13 @@ impl AgentPool {
         } else {
             false
         }
+    }
+
+    /// Cancel the agent that runs the task `task_id`. `false` if none does.
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        let mut agents = self.active_agents.values();
+        let agent = agents.find(|agent| agent.task_id == task_id);
+        agent.is_some_and(|agent| self.cancel_agent(&agent.agent_id))
     }
 
     /// Send a message to a running agent via its mailbox.
@@ -3308,6 +3343,30 @@ mod tests {
         );
         // The result should indicate cancellation (the agent completes normally
         // because simple tasks finish before the token is checked)
+    }
+
+    #[test]
+    fn what_was_stopped_is_not_a_result() {
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(wait));
+        let factory: ResponseGeneratorFactory = Arc::new(move |_| {
+            let wait = Arc::clone(&wait);
+            make_response_generator(move |_, _| {
+                let _ = wait.lock().unwrap().recv_timeout(DRAIN_TIMEOUT);
+                // It would go on
+                r#"<tool_call>{"name": "nothing", "arguments": {"a": "b"}}</tool_call>"#.to_string()
+            })
+        });
+        let mut pool = AgentPool::new(1, factory, ToolRegistry::new());
+        pool.register_definition(make_test_definition());
+        pool.spawn_agent("test-agent", PoolTask::new("t1", "long"))
+            .unwrap();
+        assert!(!pool.cancel_task("another"));
+        assert!(pool.cancel_task("t1"));
+        go.send(()).unwrap();
+        let results = drain_at_least(&mut pool, 1, DRAIN_TIMEOUT);
+        let why = results[0].result.as_ref().err().unwrap();
+        assert!(why.contains("Cancelled"), "{why}");
     }
 
     // ---- E10h: InterAgentMessage ----

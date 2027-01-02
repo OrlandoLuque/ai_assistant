@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v706 (2027-01-01) - V822: los agentes distribuidos eran una libreta y no salian de la maquina (0.2.789)
+
+`DistributedAgentManager` apuntaba que nodo tenia que tarea y no mandaba nada. `run_over` reparte ahora las tareas entre los nodos del cluster y recoge lo que contestan.
+
+### Que cambia
+
+- Cada maquina decide: `AgentHost` ejecuta solo sus propias definiciones, y solo para los nodos a los que se lo permite. Por defecto, para ninguno.
+- Por la red va el nombre del perfil y un texto. El modelo, las herramientas, las politicas y los limites son los de la maquina que ejecuta.
+- Si un nodo se calla, su tarea pasa a otro, con un maximo de intentos. Solo quien mando una tarea puede preguntar por ella o cancelarla.
+- `ai_cluster_node --agents FILE` lo arranca, y el nodo escribe su identidad al empezar.
+- **Equivalencia**: `AgentNodeInfo.agent_profile` pasa a `profiles`, una lista. `NetworkNode::set_answers` pasa a `add_answers`, y admite varias.
+- En `AgentPool`, un agente cancelado es un error. Antes contaba como resultado.
+
+### Lo que NO es
+
+Las tareas no llevan imagenes: `image_inputs` no lo rellena nadie, y ahora su documentacion lo dice.
+
+**Verificacion:** Medido con 12 tareas de 1 s: 12,0 s con una maquina, 6,0 con dos y 4,0 con tres. Pruebas de los modulos y mutaciones de `agents_in_another_machine.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v705 (2027-01-01) - V821: nada buscaba en la red local, y un solo nodo podia fabricar un consenso (0.2.788)
 
 `discover_services` devolvia siempre una lista vacia o un error, y `P2PConfig.enable_mdns` no hacia nada. Hay un cliente mDNS (RFC 6762 y 6763) en `mdns.rs`, y los dos lo usan.
