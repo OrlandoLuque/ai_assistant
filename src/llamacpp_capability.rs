@@ -78,7 +78,7 @@ pub fn probe_llamacpp_with(
     base_url: &str,
 ) -> Result<LlamaCppCapability, String> {
     let url = format!("{}/props", base_url.trim_end_matches('/'));
-    let body = retry_with_config(RetryConfig::fast(), || client.get_json(&url, 5))
+    let body = retry_with_config(RetryConfig::fast(), |_| client.get_json(&url, 5))
         .map_err(|e| format!("GET {url}: {e:#}"))?;
 
     Ok(parse_props(&body))

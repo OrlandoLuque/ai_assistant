@@ -610,9 +610,9 @@ pub use async_support::{
 };
 
 pub use retry::{
-    retry, retry_with_config, CircuitBreaker, CircuitState, RateLimitDecision, RateLimitInfo,
-    RateLimitStrategy, ResilientExecutor, RetryAttempt, RetryConfig, RetryExecutor, RetryResult,
-    RetryableError,
+    retry, retry_with_config, Attempt, CircuitBreaker, CircuitState, RateLimitDecision,
+    RateLimitInfo, RateLimitStrategy, ResilientExecutor, RetryAttempt, RetryConfig, RetryExecutor,
+    RetryResult, RetryableError,
 };
 
 pub use profiles::{ModelProfile, ProfileApplicator, ProfileBuilder, ProfileManager};
@@ -2771,14 +2771,15 @@ pub mod advanced_memory;
 #[cfg(feature = "advanced-memory")]
 pub use advanced_memory::{
     cosine_similarity as memory_cosine_similarity, new_episode, AdvancedMemoryManager, ArchiveNote,
-    AutoPersistenceConfig, ConsolidationPipelineResult, ConsolidationResult, ConsolidationSchedule,
-    EnhancedConsolidator, EntityQuery, EntityRecord, EntityRelation, EntityStore, Episode,
-    EpisodicStore, FactExtractor as MemoryFactExtractor, FactStore as MemoryFactStore,
-    FailureAnalysis, FeedbackOutcome, HistoryEntry, HistoryEvent, LlmFactExtractor,
-    MemoryConsolidator, ModelTally, OutcomeSource, PatternFactExtractor, ProceduralStore,
-    Procedure, ProcedureCategory, ProcedureExport, ProcedureFeedback, ProcedureImportOptions,
-    ProcedureImportResult, ProcedureStatistics, RecordEffect, SemanticFact, SharedProceduralStore,
-    Standing, TemporalEdge, TemporalEdgeType, TemporalGraph, TemporalQuery, TemporalQueryType,
+    AutoPersistenceConfig, AutoSaver, ConsolidationPipelineResult, ConsolidationResult,
+    ConsolidationSchedule, EnhancedConsolidator, EntityQuery, EntityRecord, EntityRelation,
+    EntityStore, Episode, EpisodicStore, FactExtractor as MemoryFactExtractor,
+    FactStore as MemoryFactStore, FailureAnalysis, FeedbackOutcome, HistoryEntry, HistoryEvent,
+    LlmFactExtractor, MemoryConsolidator, ModelTally, OutcomeSource, PatternFactExtractor,
+    ProceduralStore, Procedure, ProcedureCategory, ProcedureExport, ProcedureFeedback,
+    ProcedureImportOptions, ProcedureImportResult, ProcedureStatistics, RecordEffect, SemanticFact,
+    SharedProceduralStore, Standing, TemporalEdge, TemporalEdgeType, TemporalGraph, TemporalQuery,
+    TemporalQueryType,
 };
 
 #[cfg(all(feature = "advanced-memory", feature = "autonomous"))]

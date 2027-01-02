@@ -24,9 +24,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ai_assistant::config_optimizer::{
-    get_code_version, ConfigOptimizer, ConfigPoint, ConfigValue, OptimizationPhase, OptimizerConfig,
+    get_code_version, ConfigOptimizer, ConfigPoint, ConfigValue, OptimizationPhase,
+    OptimizerConfig, RoundBudget,
 };
-use ai_assistant::{AiConfig, AiProvider, ChatMessage};
+use ai_assistant::{AiConfig, AiProvider, ChatMessage, RetryConfig};
 use serde::{Deserialize, Serialize};
 
 fn main() -> ExitCode {
@@ -156,10 +157,15 @@ fn score(
     tasks: &[Task],
     ask: &dyn Fn(&AiConfig, &str) -> Result<String, String>,
     config: &AiConfig,
+    budget: &RoundBudget,
 ) -> Result<f64, String> {
+    let mut config = config.clone();
     let mut right = 0;
     for task in tasks {
-        let answer = ask(config, &task.prompt)?.to_lowercase();
+        if let Some(left) = budget.call()? {
+            config.retry_config = RetryConfig::no_retry().with_attempt_timeout(Some(left));
+        }
+        let answer = ask(&config, &task.prompt)?.to_lowercase();
         right += usize::from(answer.contains(&task.expect.trim().to_lowercase()));
     }
     Ok(right as f64 / tasks.len() as f64)
@@ -181,36 +187,22 @@ fn optimize(
     ask: &dyn Fn(&AiConfig, &str) -> Result<String, String>,
     mut each: impl FnMut(usize, &ai_assistant::config_optimizer::EvaluationResult),
 ) -> Result<(), String> {
-    let error = RefCell::new(None);
     // The ablation comes back to its starting point in every round
     let known = RefCell::new(BTreeMap::new());
-    let benchmark = |point: &ConfigPoint| -> f64 {
-        if error.borrow().is_some() {
-            return 0.0;
-        }
+    let benchmark = |point: &ConfigPoint, budget: &RoundBudget| {
         let key = format!("{:?}", point.iter().collect::<BTreeMap<_, _>>());
         if let Some(score) = known.borrow().get(&key) {
-            return *score;
+            return Ok(*score);
         }
-        match score(tasks, ask, &applied(config, point)) {
-            Ok(score) => {
-                known.borrow_mut().insert(key, score);
-                score
-            }
-            Err(e) => {
-                *error.borrow_mut() = Some(e);
-                0.0
-            }
-        }
+        let score = score(tasks, ask, &applied(config, point), budget)?;
+        known.borrow_mut().insert(key, score);
+        Ok(score)
     };
     for round in 1..=rounds {
         if optimizer.phase() == OptimizationPhase::Done {
             break;
         }
-        let result = optimizer.run_round(&benchmark);
-        if let Some(e) = error.borrow_mut().take() {
-            return Err(e);
-        }
+        let result = optimizer.run_round(&benchmark)?;
         each(round, &result);
     }
     Ok(())
@@ -225,6 +217,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     let mut config = AiConfig::default();
     let mut tasks_file = None;
     let mut url = None;
+    let (mut max_calls, mut timeout) = (0, 0);
 
     let mut rest = args.iter();
     while let Some(flag) = rest.next() {
@@ -235,6 +228,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
             "--rounds" | "-n" => match value.parse::<usize>() {
                 Ok(n) => rounds = n,
                 Err(_) => return failed("--rounds requires a number".to_string()),
+            },
+            "--max-calls" => match value.parse() {
+                Ok(n) => max_calls = n,
+                Err(_) => return failed("--max-calls requires a number".to_string()),
+            },
+            "--timeout" => match value.parse() {
+                Ok(secs) => timeout = secs,
+                Err(_) => return failed("--timeout requires a number of seconds".to_string()),
             },
             "--tasks" => tasks_file = Some(value),
             "--model" => config.selected_model = value.clone(),
@@ -295,6 +296,8 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     };
     let optimizer = &mut state.optimizer;
+    optimizer.config_mut().max_llm_calls_per_round = max_calls;
+    optimizer.config_mut().benchmark_timeout_secs = timeout;
     optimizer.check_version_change();
 
     println!("{}{}=== Configuration Optimizer ==={}\n", BOLD, CYAN, RESET);
@@ -322,7 +325,7 @@ fn cmd_run(args: &[String]) -> ExitCode {
     };
     if let Err(e) = optimize(optimizer, rounds, &tasks, &config, &ask_the_model, show) {
         return failed(format!(
-            "the model could not be asked, nothing is saved: {e}"
+            "a configuration could not be measured, nothing is saved: {e}"
         ));
     }
     if optimizer.phase() == OptimizationPhase::Done {
@@ -577,6 +580,9 @@ fn print_help() {
     println!("  --provider NAME  As the library names it: Ollama (default), LMStudio, LlamaCpp...");
     println!("  --url URL        Where it is, if not in its usual address");
     println!("  --rounds N       Rounds to run (default: 10)");
+    println!("  --max-calls N    The most questions to the model in a round (default: no limit).");
+    println!("                   A round asks every task once or twice");
+    println!("  --timeout SECS   How long asking every task once may take (default: no limit)");
     println!("\n{}EXAMPLES:{}", BOLD, RESET);
     println!("  ai_optimize run --tasks tasks.json --model llama3.2:3b --rounds 20");
     println!("  ai_optimize report --html optimizer_report.html");
@@ -600,7 +606,31 @@ mod tests {
         let half = |_: &AiConfig, prompt: &str| {
             Ok(if prompt == "2+2?" { "five" } else { "PARIS." }.to_string())
         };
-        assert_eq!(score(&tasks(), &half, &AiConfig::default()), Ok(0.5));
+        let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default());
+        optimize(
+            &mut optimizer,
+            1,
+            &tasks(),
+            &AiConfig::default(),
+            &half,
+            |_, result| assert_eq!(result.quality_score, 0.5),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_question_gets_the_time_there_is_for_it() {
+        for (secs, limited) in [(0, false), (60, true)] {
+            let ask = |config: &AiConfig, _: &str| {
+                let limit = config.retry_config.attempt_timeout;
+                assert_eq!(limit.is_some(), limited, "{secs}: {limit:?}");
+                Ok("4 Paris".to_string())
+            };
+            let config = OptimizerConfig::default().with_benchmark_timeout_secs(secs);
+            let mut optimizer = ConfigOptimizer::new(config);
+            let config = AiConfig::default();
+            optimize(&mut optimizer, 1, &tasks(), &config, &ask, |_, _| {}).unwrap();
+        }
     }
 
     #[test]

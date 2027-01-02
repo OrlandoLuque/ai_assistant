@@ -2145,7 +2145,7 @@ assert_eq!(result, 42); // the first attempt failed and the retry answered
 // To choose the policy, build the executor with it. `execute` returns a
 // RetryResult (attempts, error history), not a plain Result.
 let executor = RetryExecutor::new(RetryConfig::default().with_max_retries(5));
-let outcome = executor.execute(|| some_fallible_operation());
+let outcome = executor.execute(|_| some_fallible_operation());
 assert!(outcome.success);
 assert_eq!(outcome.value, Some(42));
 assert_eq!(outcome.attempts, 1); // the stand-in no longer fails
@@ -2164,8 +2164,16 @@ let mut executor = ResilientExecutor::new(
 let api_call = || -> anyhow::Result<&'static str> { Ok("response") };
 
 // This `execute` DOES return a Result, unlike RetryExecutor's.
-let result = executor.execute(|| api_call())?;
+let result = executor.execute(|_| api_call())?;
 assert_eq!(result, "response");
+
+// What the closure gets is its `Attempt`: which one it is and how long it may take.
+// Nothing can stop it from outside, so it puts that limit on its request.
+let hurried = RetryConfig::default().with_attempt_timeout(Some(Duration::from_secs(5)));
+let outcome = RetryExecutor::new(hurried).execute(|attempt| {
+    Ok(attempt.limit_or(Duration::from_secs(60)))
+});
+assert_eq!(outcome.value, Some(Duration::from_secs(5)));
 ```
 
 ---
@@ -2637,7 +2645,7 @@ if let Some(provider) = assistant.last_provider_used() {
 
 **What**: Automatic retry with exponential backoff for transient network errors.
 
-**How**: The generation calls to the local and OpenAI-compatible providers are wrapped with `config.retry_config` (3 retries by default). Listing models makes a single attempt, and so do the calls of `cloud_providers`. What is retried is a refused connection, a timeout, a 429 and a 500, 502 or 504.
+**How**: The generation calls to the local and OpenAI-compatible providers are wrapped with `config.retry_config` (3 retries by default). Listing models makes a single attempt, and so do the calls of `cloud_providers`. What is retried is a refused connection, a timeout, a 429 and a 500, 502 or 504. `attempt_timeout` is how long each attempt may take; without it each call has its usual limit. In a reply that is streamed it is the limit for connecting.
 
 ```rust
 use ai_assistant::{retry_with_config, AiConfig, RetryConfig};
@@ -2646,7 +2654,7 @@ use ai_assistant::{retry_with_config, AiConfig, RetryConfig};
 // its text: "connection refused", "timeout", "429", "500"... The closure stands in
 // for a server that answers at the third attempt.
 let mut attempts = 0;
-let result = retry_with_config(RetryConfig::default(), || {
+let result = retry_with_config(RetryConfig::default(), |_| {
     attempts += 1;
     if attempts < 3 {
         Err(anyhow::anyhow!("connection refused"))
@@ -13092,7 +13100,7 @@ let executor = RetryExecutor::new(config);
 // Stand-in for the provider: a 429 the first time, an answer the second
 let mut calls = 0;
 let result = executor.execute_with_rate_limit_handler(
-    || {
+    |_| {
         calls += 1;
         if calls == 1 {
             Err(anyhow::anyhow!("429 Too Many Requests from openai, retry after 1 second"))
@@ -13370,7 +13378,8 @@ use ai_assistant::{
 };
 
 // `new` takes the four fields that identify a device; the optional ones
-// (command target, attribute schema, alerts) have `with_*` setters
+// (command target, attribute schema, alerts) have `with_*` setters. A reading that is
+// not as the attribute schema says arrives with what is wrong in its `problems`
 let device = CustomDeviceDefinition::new(
     "Greenhouse Temp",
     "sensor.greenhouse_temp",
@@ -13833,7 +13842,7 @@ It tries `temperature`, `top_p` and the limit of the reply, which are what reach
 
 ### From a Program
 
-`ConfigOptimizer::run_round` takes any function that scores a configuration, and `with_features` says which parameters to try: with your own you can also measure RAG, prompts or guardrails. `compute_reward` combines quality, latency and cost as an `OptimizationGoal` says; the optimizer uses the score of your function as it is, so call it there if you want one.
+`ConfigOptimizer::run_round` takes any function that scores a configuration or says why it could not, and `with_features` says which parameters to try: with your own you can also measure RAG, prompts or guardrails. `compute_reward` combines quality, latency and cost as an `OptimizationGoal` says; the optimizer uses the score of your function as it is, so call it there if you want one.
 
 ### Code Changes
 

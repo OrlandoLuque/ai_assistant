@@ -9,7 +9,7 @@ use crate::conversation_control::CancellationToken;
 use crate::http_client::{HttpClient, HttpRequest, UreqClient};
 use crate::messages::{AiResponse, ChatMessage};
 use crate::models::ModelInfo;
-use crate::retry::retry_with_config;
+use crate::retry::{retry_with_config, Attempt};
 use crate::session::UserPreferences;
 
 /// Timeout for a single model-discovery probe. Discovery runs against every
@@ -60,6 +60,15 @@ fn generate_timeout(default: std::time::Duration) -> std::time::Duration {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|s| *s > 0)
         .map_or(default, std::time::Duration::from_secs)
+}
+
+/// `request` with the limits of a reply that is streamed: silence and the whole of it
+/// from the configuration, and the one of the attempt for connecting.
+fn to_stream(config: &AiConfig, attempt: Attempt, request: HttpRequest) -> HttpRequest {
+    let limits = &config.stream_timeouts;
+    let mut request = request.long_lived(limits.total(), limits.stall());
+    request.connect_timeout = attempt.time_limit.or(request.connect_timeout);
+    request
 }
 
 /// Fetch models from Ollama API. Single-attempt, short-timeout discovery probe.
@@ -741,15 +750,16 @@ pub fn generate_ollama_streaming_with(
     });
 
     // Retry only the connection; stream reading is not retried
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let mut resp = client.send_streaming(
             // `long_lived` y no `.timeout(300)`: lo que vigila un stream de
             // tokens es el SILENCIO, no la duracion. Con un total de 300 s una
             // generacion larga legitima moria, y un servidor muerto tardaba
             // cinco minutos en notarse. Configurable: `AiConfig::stream_timeouts`.
-            &HttpRequest::post_json(&url, &request_body)?.long_lived(
-                config.stream_timeouts.total(),
-                config.stream_timeouts.stall(),
+            &to_stream(
+                config,
+                attempt,
+                HttpRequest::post_json(&url, &request_body)?,
             ),
         )?;
         // Conserva lo que `send_json(..)?` garantizaba: un no-2xx es un error,
@@ -846,15 +856,16 @@ pub fn generate_openai_streaming_with(
     apply_openai_options(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let mut resp = client.send_streaming(
             // `long_lived` y no `.timeout(300)`: lo que vigila un stream de
             // tokens es el SILENCIO, no la duracion. Con un total de 300 s una
             // generacion larga legitima moria, y un servidor muerto tardaba
             // cinco minutos en notarse. Configurable: `AiConfig::stream_timeouts`.
-            &HttpRequest::post_json(&url, &request_body)?.long_lived(
-                config.stream_timeouts.total(),
-                config.stream_timeouts.stall(),
+            &to_stream(
+                config,
+                attempt,
+                HttpRequest::post_json(&url, &request_body)?,
             ),
         )?;
         // Conserva lo que `send_json(..)?` garantizaba: un no-2xx es un error,
@@ -904,10 +915,10 @@ pub fn generate_ollama_response_with(
         "options": ollama_chat_options(config, system_prompt, conversation),
     });
 
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let resp = client.send(
             &HttpRequest::post_json(&url, &request_body)?
-                .timeout(generate_timeout(GENERATE_TIMEOUT)),
+                .timeout(attempt.limit_or(generate_timeout(GENERATE_TIMEOUT))),
         )?;
         // Igual que arriba: el no-2xx sigue siendo un error para que el
         // reintento ocurra --- y ahora el mensaje LLEVA EL CUERPO, que es donde
@@ -1034,10 +1045,10 @@ fn openai_response(
         request_body[name] = value;
     }
 
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let resp = client.send(
             &HttpRequest::post_json(&url, &request_body)?
-                .timeout(generate_timeout(GENERATE_TIMEOUT)),
+                .timeout(attempt.limit_or(generate_timeout(GENERATE_TIMEOUT))),
         )?;
         // Igual que arriba: el no-2xx sigue siendo un error para que el
         // reintento ocurra --- y ahora el mensaje LLEVA EL CUERPO, que es donde
@@ -1119,10 +1130,10 @@ pub fn generate_ollama_response_with_images_with(
         "options": ollama_options_with_ctx(config, num_ctx),
     });
 
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let resp = client.send(
             &HttpRequest::post_json(&url, &request_body)?
-                .timeout(generate_timeout(GENERATE_WITH_IMAGES_TIMEOUT)),
+                .timeout(attempt.limit_or(generate_timeout(GENERATE_WITH_IMAGES_TIMEOUT))),
         )?;
         // Igual que arriba: el no-2xx sigue siendo un error para que el
         // reintento ocurra --- y ahora el mensaje LLEVA EL CUERPO, que es donde
@@ -1194,10 +1205,10 @@ pub fn generate_openai_compat_response_with_images_with(
     });
     apply_openai_options(&mut request_body, config);
 
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let resp = client.send(
             &HttpRequest::post_json(&url, &request_body)?
-                .timeout(generate_timeout(GENERATE_WITH_IMAGES_TIMEOUT)),
+                .timeout(attempt.limit_or(generate_timeout(GENERATE_WITH_IMAGES_TIMEOUT))),
         )?;
         // Igual que arriba: el no-2xx sigue siendo un error para que el
         // reintento ocurra --- y ahora el mensaje LLEVA EL CUERPO, que es donde
@@ -1343,10 +1354,10 @@ fn kobold_response(
         request_body[name] = value;
     }
 
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let resp = client.send(
             &HttpRequest::post_json(&url, &request_body)?
-                .timeout(generate_timeout(GENERATE_TIMEOUT)),
+                .timeout(attempt.limit_or(generate_timeout(GENERATE_TIMEOUT))),
         )?;
         // Igual que arriba: el no-2xx sigue siendo un error para que el
         // reintento ocurra --- y ahora el mensaje LLEVA EL CUERPO, que es donde
@@ -1666,15 +1677,16 @@ pub fn generate_ollama_streaming_cancellable_with(
     });
 
     // Retry only the connection; stream reading is not retried
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let mut resp = client.send_streaming(
             // `long_lived` y no `.timeout(300)`: lo que vigila un stream de
             // tokens es el SILENCIO, no la duracion. Con un total de 300 s una
             // generacion larga legitima moria, y un servidor muerto tardaba
             // cinco minutos en notarse. Configurable: `AiConfig::stream_timeouts`.
-            &HttpRequest::post_json(&url, &request_body)?.long_lived(
-                config.stream_timeouts.total(),
-                config.stream_timeouts.stall(),
+            &to_stream(
+                config,
+                attempt,
+                HttpRequest::post_json(&url, &request_body)?,
             ),
         )?;
         // Conserva lo que `send_json(..)?` garantizaba: un no-2xx es un error,
@@ -1754,15 +1766,16 @@ pub fn generate_openai_streaming_cancellable_with(
     apply_openai_options(&mut request_body, config);
 
     // Retry only the connection; stream reading is not retried
-    let response = retry_with_config(config.retry_config.clone(), || {
+    let response = retry_with_config(config.retry_config.clone(), |attempt| {
         let mut resp = client.send_streaming(
             // `long_lived` y no `.timeout(300)`: lo que vigila un stream de
             // tokens es el SILENCIO, no la duracion. Con un total de 300 s una
             // generacion larga legitima moria, y un servidor muerto tardaba
             // cinco minutos en notarse. Configurable: `AiConfig::stream_timeouts`.
-            &HttpRequest::post_json(&url, &request_body)?.long_lived(
-                config.stream_timeouts.total(),
-                config.stream_timeouts.stall(),
+            &to_stream(
+                config,
+                attempt,
+                HttpRequest::post_json(&url, &request_body)?,
             ),
         )?;
         // Conserva lo que `send_json(..)?` garantizaba: un no-2xx es un error,
@@ -4870,6 +4883,47 @@ mod images_on_the_wire_tests {
                 body: Box::new(std::io::Cursor::new(sse.as_bytes().to_vec())),
             })
         }
+    }
+
+    /// Keeps the limits of what is asked, and refuses it.
+    #[derive(Default)]
+    struct Limits(std::sync::Mutex<Vec<(std::time::Duration, Option<std::time::Duration>)>>);
+
+    impl HttpClient for Limits {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse> {
+            let limits = (request.timeout, request.connect_timeout);
+            self.0.lock().expect("lock").push(limits);
+            anyhow::bail!("no")
+        }
+        fn send_streaming(&self, request: &HttpRequest) -> Result<HttpStream> {
+            self.send(request)?;
+            anyhow::bail!("no")
+        }
+    }
+
+    #[test]
+    fn the_limit_of_an_attempt_is_the_one_of_its_request() {
+        let limit = std::time::Duration::from_secs(4);
+        let asked = |attempt_timeout| {
+            let mut config = AiConfig::default();
+            config.retry_config =
+                crate::retry::RetryConfig::no_retry().with_attempt_timeout(attempt_timeout);
+            let client = Limits::default();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let _ = generate_ollama_response_with(&client, &config, &[], "sys");
+            let _ = generate_ollama_streaming_with(&client, &config, &[], "sys", &tx);
+            let all = client.0.into_inner().expect("lock");
+            assert_eq!(all.len(), 2);
+            (all[0], all[1])
+        };
+        let (whole, streamed) = asked(Some(limit));
+        assert_eq!(whole.0, limit);
+        // Four seconds of text are not cut: it is the time to connect
+        assert_eq!(streamed.1, Some(limit));
+        assert!(streamed.0 > limit);
+        let (whole, streamed) = asked(None);
+        assert_eq!(whole.0, generate_timeout(GENERATE_TIMEOUT));
+        assert_ne!(streamed.1, Some(limit));
     }
 
     /// Serves one canned streamed body, whatever was asked.

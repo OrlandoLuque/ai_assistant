@@ -23,8 +23,12 @@ pub struct RetryConfig {
     pub add_jitter: bool,
     /// Maximum jitter as a fraction of delay (0.0 to 1.0)
     pub jitter_factor: f64,
-    /// How long you want each attempt to take. The executor cannot stop a function that
-    /// is running: read it in yours and give it to the request it makes.
+    /// How long each attempt may take. Each one gets it in its [`Attempt`] and puts it on
+    /// the request it makes, as the calls to the models do: nothing can stop a function
+    /// that is running from outside. A reply that is streamed has its own limits
+    /// (`AiConfig::stream_timeouts`), and there this one is for connecting.
+    ///
+    /// `None`, the default, is the usual limit of each operation.
     pub attempt_timeout: Option<Duration>,
     /// Errors that should trigger a retry
     pub retryable_errors: Vec<RetryableError>,
@@ -54,7 +58,7 @@ impl Default for RetryConfig {
             backoff_multiplier: 2.0,
             add_jitter: true,
             jitter_factor: 0.25,
-            attempt_timeout: Some(Duration::from_secs(30)),
+            attempt_timeout: None,
             retryable_errors: vec![
                 RetryableError::ConnectionRefused,
                 RetryableError::Timeout,
@@ -91,7 +95,7 @@ impl RetryConfig {
             backoff_multiplier: 1.5,
             add_jitter: true,
             jitter_factor: 0.3,
-            attempt_timeout: Some(Duration::from_secs(60)),
+            attempt_timeout: None,
             retryable_errors: vec![
                 RetryableError::ConnectionRefused,
                 RetryableError::Timeout,
@@ -124,7 +128,7 @@ impl RetryConfig {
             backoff_multiplier: 2.0,
             add_jitter: true,
             jitter_factor: 0.25,
-            attempt_timeout: Some(Duration::from_secs(30)),
+            attempt_timeout: None,
             retryable_errors: vec![
                 RetryableError::ConnectionRefused,
                 RetryableError::Timeout,
@@ -293,6 +297,23 @@ impl RetryableError {
     }
 }
 
+/// What a try knows about itself. [`RetryExecutor`] gives one to your function each time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Attempt {
+    /// Which one it is, from 0.
+    pub number: u32,
+    /// How long it may take, if somebody said so.
+    pub time_limit: Option<Duration>,
+}
+
+impl Attempt {
+    /// Its time limit, or `usual` if nobody said one.
+    pub fn limit_or(&self, usual: Duration) -> Duration {
+        self.time_limit.unwrap_or(usual)
+    }
+}
+
 /// Result of a retry operation
 #[derive(Debug, Clone)]
 pub struct RetryResult<T> {
@@ -332,7 +353,7 @@ impl RetryExecutor {
         Self { config }
     }
 
-    /// Execute an operation with retries.
+    /// Execute an operation with retries. It gets its [`Attempt`], with the time it has.
     ///
     /// Rate limit errors (429) are handled according to `RetryConfig::rate_limit_strategy`:
     /// - `Retry` — normal exponential backoff (default)
@@ -341,7 +362,7 @@ impl RetryExecutor {
     /// - `ImmediateFallback` — fail immediately so FallbackChain can try next provider
     pub fn execute<T, F>(&self, mut operation: F) -> RetryResult<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
     {
         self.execute_inner(
             &mut operation,
@@ -359,7 +380,7 @@ impl RetryExecutor {
         handler: H,
     ) -> RetryResult<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
         H: Fn(RateLimitInfo) -> RateLimitDecision,
     {
         self.execute_inner(&mut operation, Some(handler))
@@ -371,7 +392,7 @@ impl RetryExecutor {
         rate_limit_handler: Option<H>,
     ) -> RetryResult<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
         H: Fn(RateLimitInfo) -> RateLimitDecision,
     {
         let start_time = Instant::now();
@@ -381,7 +402,10 @@ impl RetryExecutor {
         loop {
             let attempt_start = Instant::now();
 
-            match operation() {
+            match operation(Attempt {
+                number: attempt,
+                time_limit: self.config.attempt_timeout,
+            }) {
                 Ok(value) => {
                     return RetryResult {
                         value: Some(value),
@@ -581,7 +605,7 @@ impl RetryExecutor {
     /// Rate limit strategy is still respected.
     pub fn execute_with_callback<T, F, C>(&self, operation: F, on_retry: C) -> RetryResult<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
         C: FnMut(u32, &str, Duration),
     {
         self.execute_with_callback_and_rate_limit(
@@ -599,7 +623,7 @@ impl RetryExecutor {
         rate_limit_handler: Option<H>,
     ) -> RetryResult<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
         C: FnMut(u32, &str, Duration),
         H: Fn(RateLimitInfo) -> RateLimitDecision,
     {
@@ -766,8 +790,8 @@ impl CircuitBreaker {
 pub struct ResilientExecutor {
     retry: RetryExecutor,
     circuit_breaker: CircuitBreaker,
-    /// Optional adaptive timeout: it learns how long the attempts take. Like
-    /// `attempt_timeout`, nothing here stops an attempt with it: ask it in yours.
+    /// Optional adaptive timeout: it learns how long the attempts take, and each one gets
+    /// its limit in its [`Attempt`] (or `attempt_timeout`, if that is shorter).
     pub adaptive_timeout: Option<std::sync::Arc<crate::adaptive_timeout::AdaptiveTimeout>>,
     /// Optional dead letter queue — when set, failed requests that exhaust all retries
     /// are automatically added to this queue with their error history.
@@ -817,7 +841,7 @@ impl ResilientExecutor {
     /// full error history.
     pub fn execute<T, F>(&mut self, mut operation: F) -> Result<T>
     where
-        F: FnMut() -> Result<T>,
+        F: FnMut(Attempt) -> Result<T>,
     {
         if !self.circuit_breaker.should_allow() {
             return Err(anyhow!(
@@ -825,14 +849,21 @@ impl ResilientExecutor {
             ));
         }
 
-        let result = self.retry.execute(&mut operation);
+        let learnt = self.adaptive_timeout.clone();
+        let result = self.retry.execute(|mut attempt| {
+            let learnt_limit = learnt.as_ref().map(|t| t.current_timeout());
+            attempt.time_limit = attempt.time_limit.into_iter().chain(learnt_limit).min();
+            let start = Instant::now();
+            let value = operation(attempt)?;
+            // What it took, without the waits between attempts
+            if let Some(learnt) = &learnt {
+                learnt.record(start.elapsed());
+            }
+            Ok(value)
+        });
 
         if result.success {
             self.circuit_breaker.record_success();
-            // Record latency for adaptive timeout
-            if let Some(ref at) = self.adaptive_timeout {
-                at.record(result.total_duration);
-            }
             Ok(result.value.expect("value must be present on success"))
         } else {
             self.circuit_breaker.record_failure();
@@ -955,11 +986,11 @@ fn rand_simple() -> f64 {
 }
 
 /// Convenience function to retry an operation with default config
-pub fn retry<T, F>(operation: F) -> Result<T>
+pub fn retry<T, F>(mut operation: F) -> Result<T>
 where
     F: FnMut() -> Result<T>,
 {
-    retry_with_config(RetryConfig::default(), operation)
+    retry_with_config(RetryConfig::default(), |_| operation())
 }
 
 /// Convenience function to retry with custom config
@@ -968,11 +999,11 @@ where
 /// and not only read it.
 pub fn retry_with_config<T, F>(config: RetryConfig, mut operation: F) -> Result<T>
 where
-    F: FnMut() -> Result<T>,
+    F: FnMut(Attempt) -> Result<T>,
 {
     let mut last = None;
-    let result = RetryExecutor::new(config).execute(|| {
-        operation().map_err(|why| {
+    let result = RetryExecutor::new(config).execute(|attempt| {
+        operation(attempt).map_err(|why| {
             let told = anyhow!("{why:#}");
             last = Some(why);
             told
@@ -989,9 +1020,60 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn each_attempt_knows_which_one_it_is_and_its_limit() {
+        let limit = Duration::from_secs(5);
+        let config = RetryConfig::default()
+            .with_initial_delay(Duration::from_millis(1))
+            .with_attempt_timeout(Some(limit));
+        let mut seen = Vec::new();
+        let _ = RetryExecutor::new(config).execute(|attempt| -> Result<()> {
+            seen.push((attempt.number, attempt.limit_or(Duration::MAX)));
+            Err(anyhow!("Connection refused"))
+        });
+        assert_eq!(seen, [(0, limit), (1, limit), (2, limit), (3, limit)]);
+        // Nobody said one: the usual
+        let _ = RetryExecutor::new(RetryConfig::no_retry()).execute(|attempt| {
+            assert_eq!(attempt.limit_or(limit), limit);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn the_learnt_limit_reaches_the_attempt_and_only_what_works_teaches() {
+        use crate::adaptive_timeout::{AdaptiveTimeout, AdaptiveTimeoutConfig};
+        let learnt = |secs| {
+            let config = AdaptiveTimeoutConfig::conservative()
+                .with_initial_timeout(Duration::from_secs(secs));
+            Arc::new(AdaptiveTimeout::new(config))
+        };
+        let limit_of = |said: Option<u64>, learnt: Arc<AdaptiveTimeout>| {
+            let config =
+                RetryConfig::no_retry().with_attempt_timeout(said.map(Duration::from_secs));
+            let mut executor = ResilientExecutor::new(config, 5, Duration::from_secs(1))
+                .with_adaptive_timeout(learnt);
+            executor.execute(|attempt| Ok(attempt.time_limit)).unwrap()
+        };
+        // The shortest of the two
+        assert_eq!(limit_of(None, learnt(7)), Some(Duration::from_secs(7)));
+        assert_eq!(limit_of(Some(3), learnt(7)), Some(Duration::from_secs(3)));
+        assert_eq!(limit_of(Some(9), learnt(7)), Some(Duration::from_secs(7)));
+
+        let times = learnt(7);
+        let config = RetryConfig::default().with_initial_delay(Duration::from_millis(1));
+        let mut executor = ResilientExecutor::new(config, 5, Duration::from_secs(1))
+            .with_adaptive_timeout(times.clone());
+        let done = executor.execute(|attempt| match attempt.number {
+            0 => Err(anyhow!("Connection refused")),
+            _ => Ok(()),
+        });
+        assert!(done.is_ok());
+        assert_eq!(times.sample_count(), 1);
+    }
+
+    #[test]
     fn test_retry_success_first_attempt() {
         let executor = RetryExecutor::new(RetryConfig::default());
-        let result = executor.execute(|| Ok(42));
+        let result = executor.execute(|_| Ok(42));
 
         assert!(result.success);
         assert_eq!(result.value, Some(42));
@@ -1009,7 +1091,7 @@ mod tests {
             ..RetryConfig::default()
         });
 
-        let result = executor.execute(|| {
+        let result = executor.execute(|_| {
             let count = counter_clone.fetch_add(1, Ordering::SeqCst);
             if count < 2 {
                 Err(anyhow!("Connection refused"))
@@ -1032,7 +1114,7 @@ mod tests {
             ..RetryConfig::default()
         });
 
-        let result: RetryResult<i32> = executor.execute(|| Err(anyhow!("Connection refused")));
+        let result: RetryResult<i32> = executor.execute(|_| Err(anyhow!("Connection refused")));
 
         assert!(!result.success);
         assert_eq!(result.value, None);
@@ -1049,7 +1131,7 @@ mod tests {
             initial_delay: Duration::from_millis(1),
             ..RetryConfig::default()
         });
-        let result: RetryResult<i32> = executor.execute(|| {
+        let result: RetryResult<i32> = executor.execute(|_| {
             Err(anyhow!("io: Connection refused")
                 .context("POST http://127.0.0.1:11434/api/chat (streaming)"))
         });
@@ -1061,7 +1143,7 @@ mod tests {
         assert!(stored.contains("Connection refused"), "{stored}");
 
         // And a cause that is NOT retryable stays unretried under a context.
-        let result: RetryResult<i32> = executor.execute(|| {
+        let result: RetryResult<i32> = executor.execute(|_| {
             Err(anyhow!("Invalid API key").context("POST http://example.invalid/v1/chat"))
         });
         assert_eq!(result.attempts, 1);
@@ -1071,7 +1153,7 @@ mod tests {
     fn test_non_retryable_error() {
         let executor = RetryExecutor::new(RetryConfig::default());
 
-        let result: RetryResult<i32> = executor.execute(|| Err(anyhow!("Invalid API key")));
+        let result: RetryResult<i32> = executor.execute(|_| Err(anyhow!("Invalid API key")));
 
         assert!(!result.success);
         assert_eq!(result.attempts, 1); // No retries for non-retryable errors
@@ -1195,7 +1277,7 @@ mod tests {
                 .with_adaptive_timeout(at.clone());
 
         // Execute a successful operation
-        let result = executor.execute(|| Ok(42));
+        let result = executor.execute(|_| Ok(42));
         assert!(result.is_ok());
 
         // Adaptive timeout should have recorded the latency
@@ -1219,7 +1301,7 @@ mod tests {
         .with_dead_letter_queue(dlq.clone());
 
         // Execute a failing operation (timeout error → retryable)
-        let result: Result<i32> = executor.execute(|| Err(anyhow!("Connection refused")));
+        let result: Result<i32> = executor.execute(|_| Err(anyhow!("Connection refused")));
         assert!(result.is_err());
 
         // The DLQ should have captured the failed operation
@@ -1234,7 +1316,7 @@ mod tests {
             ResilientExecutor::new(RetryConfig::no_retry(), 5, Duration::from_secs(30));
 
         // No DLQ attached — failure should not panic
-        let result: Result<i32> = executor.execute(|| Err(anyhow!("some error")));
+        let result: Result<i32> = executor.execute(|_| Err(anyhow!("some error")));
         assert!(result.is_err());
     }
 
@@ -1247,7 +1329,7 @@ mod tests {
             ..RetryConfig::default()
         });
 
-        let result: RetryResult<i32> = executor.execute(|| Err(anyhow!("429 Too Many Requests")));
+        let result: RetryResult<i32> = executor.execute(|_| Err(anyhow!("429 Too Many Requests")));
 
         assert!(!result.success);
         assert_eq!(result.attempts, 1); // No retries — immediate fallback
@@ -1265,7 +1347,7 @@ mod tests {
             ..RetryConfig::default()
         });
 
-        let result = executor.execute(|| {
+        let result = executor.execute(|_| {
             let count = counter_clone.fetch_add(1, Ordering::SeqCst);
             if count < 2 {
                 Err(anyhow!("429 rate limit exceeded"))
@@ -1288,7 +1370,7 @@ mod tests {
         });
 
         let result: RetryResult<i32> = executor.execute_with_rate_limit_handler(
-            || Err(anyhow!("429 Too Many Requests from openai")),
+            |_| Err(anyhow!("429 Too Many Requests from openai")),
             |info| {
                 assert_eq!(info.provider, "openai");
                 RateLimitDecision::Abort
@@ -1309,7 +1391,7 @@ mod tests {
         });
 
         let result: RetryResult<i32> = executor.execute_with_rate_limit_handler(
-            || Err(anyhow!("429 rate limited by anthropic")),
+            |_| Err(anyhow!("429 rate limited by anthropic")),
             |info| {
                 assert_eq!(info.provider, "anthropic");
                 RateLimitDecision::SwitchProvider
@@ -1333,7 +1415,7 @@ mod tests {
         });
 
         let result = executor.execute_with_rate_limit_handler(
-            || {
+            |_| {
                 let count = counter_clone.fetch_add(1, Ordering::SeqCst);
                 if count < 1 {
                     Err(anyhow!("429 rate limit"))
@@ -1407,7 +1489,7 @@ mod tests {
                 ..RetryConfig::default()
             });
             let calls = std::cell::Cell::new(0);
-            let failing = || -> Result<i32> {
+            let failing = |_: Attempt| -> Result<i32> {
                 calls.set(calls.get() + 1);
                 assert!(calls.get() < 10, "it does not stop");
                 Err(anyhow!("429 Too Many Requests"))

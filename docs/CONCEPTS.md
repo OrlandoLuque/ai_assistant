@@ -3200,7 +3200,7 @@ When a server closes, it should stop taking new requests and finish the ones it 
 
 What is in memory is lost when the program ends. The memory stores are saved as JSON in a temporary file that is renamed at the end, so a cut halfway does not spoil the one there was. `rotate_snapshots` keeps the last ones and deletes the rest.
 
-**In this crate**: your program calls the save. `AutoPersistenceConfig` has fields for saving every so often and on closing, and only your program can read them: nothing here saves by itself.
+**In this crate**: `AutoPersistenceConfig::keep_saving` saves every so often and at the end what your function gives it, in another thread, and only if it has changed. Or your program calls `save_compressed` when it wants.
 
 **Feature flag**: `full` (advanced-memory)
 
@@ -4375,7 +4375,7 @@ CoAP is like HTTP for tiny devices, over UDP. The client does GET, repeating it 
 
 A device that no integration knows can be described: where its state comes from, where its commands go and when to raise an alert.
 
-**In this crate**: the tool checks the description and answers that it was registered, and nothing keeps it. The alerts are not evaluated.
+**In this crate**: a device with a REST URL is registered and read every so often, and its changes appear with the others. One of MQTT or a webhook, with alerts or with a command target is an error, because nothing would act on it.
 
 ## 232. mDNS Auto-Discovery
 

@@ -90,7 +90,7 @@ pub fn huggingface_model_info_with(
     repo_id: &str,
 ) -> Result<HfModelInfo, String> {
     let url = format!("https://huggingface.co/api/models/{}", repo_id);
-    let body = retry_with_config(RetryConfig::fast(), || client.get_json(&url, 10))
+    let body = retry_with_config(RetryConfig::fast(), |_| client.get_json(&url, 10))
         .map_err(|e| format!("GET {url}: {e:#}"))?;
 
     Ok(parse_hf_response(repo_id, &body))

@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v702 (2027-01-01) - V818: nueve opciones de limites, objetivos y guardado no hacian nada (0.2.785)
+
+Cada una tenia su documentacion y ninguna la leia nadie.
+
+### Que cambia
+
+- `RetryConfig.attempt_timeout`: la funcion que se reintenta recibe su `Attempt`, con el tiempo que le queda, y las llamadas de los proveedores lo ponen en la peticion. **Equivalencia**: las funciones de `retry`, `retry_with_config`, `RetryExecutor` y `ResilientExecutor` pasan de `||` a `|attempt|` (o `|_|`).
+- `OptimizerConfig.max_llm_calls_per_round` y `benchmark_timeout_secs`: una ronda se para al llegar. **Equivalencia**: `run_round` devuelve `Result`, y su funcion recibe el `RoundBudget` y devuelve `Result`. `ai_optimize` tiene `--max-calls` y `--timeout`.
+- Los tres `slo_*` de `AcpServerConfig`: el informe dice el objetivo de cada medida y cuantas veces no se cumplio.
+- `attributes_schema` de un dispositivo propio: una lectura que no lo cumple llega con lo que esta mal en `problems`.
+- `AutoPersistenceConfig.save_interval_secs` y `save_on_drop`: `keep_saving` guarda cada tanto y al terminar.
+
+**Verificacion:** Pruebas de cada modulo y mutaciones de `an_attempt_has_its_limit.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v701 (2027-01-01) - V817: siete opciones del fichero de configuracion se leian y no las aplicaba nadie (0.2.784)
 
 Estaban en `sections_nobody_applies`, que solo avisaba. Ahora el asistente, `ai_assistant_server` y `ai_cluster_node` hacen lo que dice el fichero, y lo que no se puede aplicar es un error al arrancar.

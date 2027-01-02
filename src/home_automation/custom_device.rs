@@ -1,6 +1,7 @@
 //! Custom IoT device registration — user-defined devices with schemas and alerts.
 
 use crate::event_source::EventAction;
+use crate::structured::SchemaProperty;
 use serde::{Deserialize, Serialize};
 
 /// Maximum custom devices per user (#8).
@@ -20,8 +21,10 @@ pub struct CustomDeviceDefinition {
     pub state_source: StateSource,
     /// Where to send commands (None for read-only sensors).
     pub command_target: Option<CommandTarget>,
-    /// JSON Schema for expected attributes (informative, not enforced).
-    pub attributes_schema: Option<serde_json::Value>,
+    /// What its attributes look like. A reading that is not like that arrives with what
+    /// is wrong in [`DeviceStateChange::problems`](super::DeviceStateChange::problems).
+    /// [`SchemaProperty::from_json`] reads one written as JSON.
+    pub attributes_schema: Option<SchemaProperty>,
     /// Threshold-based alerts.
     pub alerts: Vec<ThresholdAlert>,
 }
@@ -56,7 +59,7 @@ with_setters!(CustomDeviceDefinition {
     with_device_type -> device_type: String,
     with_state_source -> state_source: StateSource,
     with_command_target -> command_target: Option<CommandTarget>,
-    with_attributes_schema -> attributes_schema: Option<serde_json::Value>,
+    with_attributes_schema -> attributes_schema: Option<SchemaProperty>,
     with_alerts -> alerts: Vec<ThresholdAlert>,
 });
 

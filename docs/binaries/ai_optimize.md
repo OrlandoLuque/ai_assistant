@@ -25,7 +25,7 @@ ai_optimize status
 ai_optimize report --json
 ```
 
-The score is the part of the answers that have the text of `expect`, so a round with ten tasks moves in steps of 0.1: with few tasks, differences between configurations are chance. Each round asks every task once or twice.
+The score is the part of the answers that have the text of `expect`, so a round with ten tasks moves in steps of 0.1: with few tasks, differences between configurations are chance. Each round asks every task once or twice: `--max-calls N` is the most questions in one, and `--timeout SECS` how long asking every task once may take. Without them there is no limit. A configuration that could not be measured stops the program, and nothing is saved.
 
 The state is kept in `.ai_optimizer_state.json`, in the directory it runs in, with the model and the tasks it was measured on. With others it asks for `ai_optimize reset`.
 

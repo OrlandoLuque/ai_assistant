@@ -63,6 +63,39 @@ pub struct SchemaProperty {
 }
 
 impl SchemaProperty {
+    /// Reads a JSON Schema written as JSON. A keyword that the checks here do not know
+    /// is an error: it would be taken as checked and it would not be.
+    pub fn from_json(schema: &Value) -> Result<Self, String> {
+        fn known(schema: &Value, path: &str) -> Result<(), String> {
+            let Value::Object(all) = schema else {
+                return Err(format!("{path}: a schema is an object"));
+            };
+            for (key, value) in all {
+                match key.as_str() {
+                    "type" | "description" | "enum" | "default" | "minimum" | "maximum"
+                    | "minLength" | "maxLength" | "pattern" | "required" | "title" | "$schema" => {}
+                    "items" => known(value, &format!("{path}[]"))?,
+                    "properties" => {
+                        for (name, property) in value.as_object().into_iter().flatten() {
+                            known(property, &format!("{path}.{name}"))?;
+                        }
+                    }
+                    _ => return Err(format!("{path}: '{key}' is not checked here")),
+                }
+            }
+            Ok(())
+        }
+        known(schema, "$")?;
+        serde_json::from_value(schema.clone()).map_err(|e| e.to_string())
+    }
+
+    /// What is wrong in `value` according to this schema; empty if nothing is.
+    pub fn problems_of(&self, value: &Value) -> Vec<ValidationError> {
+        let mut problems = Vec::new();
+        SchemaValidator::validate_property(value, self, "$", &mut problems);
+        problems
+    }
+
     /// Create a string property
     pub fn string() -> Self {
         Self {
@@ -419,10 +452,17 @@ impl SchemaValidator {
                         });
                     }
                 }
-                // Check pattern (simple validation - patterns stored for schema export only)
-                if let Some(ref _pattern) = prop.pattern {
-                    // Pattern validation requires regex crate - skipping for now
-                    // Patterns are still exported for schema consumers to validate
+                // Check pattern, which as in JSON Schema may match anywhere in the text
+                if let Some(ref pattern) = prop.pattern {
+                    let problem = match regex::Regex::new(pattern) {
+                        Ok(pattern) if pattern.is_match(s) => None,
+                        Ok(_) => Some(format!("Value '{s}' does not match '{pattern}'")),
+                        Err(e) => Some(format!("The pattern '{pattern}' cannot be read: {e}")),
+                    };
+                    errors.extend(problem.map(|message| ValidationError {
+                        path: path.to_string(),
+                        message,
+                    }));
                 }
             }
             Value::Number(n) => {
@@ -2824,5 +2864,42 @@ mod tests {
         assert!(extracted.is_some());
         let parsed: serde_json::Value = serde_json::from_str(extracted.unwrap()).unwrap();
         assert_eq!(parsed["key"], "val");
+    }
+
+    #[test]
+    fn a_pattern_is_checked() {
+        let code = SchemaProperty::string().with_pattern("^[A-Z]{2}[0-9]+$");
+        assert!(code.problems_of(&"AB12".into()).is_empty());
+        let wrong = code.problems_of(&"ab12".into());
+        assert!(wrong[0].message.contains("does not match"), "{wrong:?}");
+        let unreadable = SchemaProperty::string().with_pattern("(");
+        let wrong = unreadable.problems_of(&"(".into());
+        assert!(wrong[0].message.contains("cannot be read"), "{wrong:?}");
+    }
+
+    #[test]
+    fn a_keyword_that_is_not_checked_is_an_error() {
+        let read = SchemaProperty::from_json(&serde_json::json!({
+            "type": "object",
+            "title": "Reading",
+            "properties": {"battery": {"type": "number", "minimum": 0, "maximum": 100}},
+            "required": ["battery"],
+        }))
+        .unwrap();
+        assert!(read
+            .problems_of(&serde_json::json!({"battery": 50}))
+            .is_empty());
+        for wrong in [serde_json::json!({"battery": 101}), serde_json::json!({})] {
+            assert_eq!(read.problems_of(&wrong).len(), 1, "{wrong}");
+        }
+        let error = SchemaProperty::from_json(&serde_json::json!({
+            "type": "object",
+            "properties": {"battery": {"type": "number", "exclusiveMinimum": 0}},
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("$.battery") && error.contains("exclusiveMinimum"),
+            "{error}"
+        );
     }
 }

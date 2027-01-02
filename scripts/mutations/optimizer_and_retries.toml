@@ -19,12 +19,10 @@ bin = "ai_optimize"
 id = "M2"
 file = "src/bin/ai_optimize.rs"
 invariant = "un modelo que no esta es un error"
-before = '''            return Err(e);
-        }
-        each('''
-after = '''            let _ = e;
-        }
-        each('''
+before = '''        let result = optimizer.run_round(&benchmark)?;'''
+after = '''        let Ok(result) = optimizer.run_round(&benchmark) else {
+            continue;
+        };'''
 occurrences = 1
 filter = "a_model_that_is_not"
 bin = "ai_optimize"

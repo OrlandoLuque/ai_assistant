@@ -21,13 +21,12 @@
 pub struct AutoPersistenceConfig {
     /// Base directory for persistence files.
     pub base_dir: std::path::PathBuf,
-    /// How often you want to save, in seconds. This type has no clock: your program
-    /// reads it and calls [`save_compressed`](Self::save_compressed).
+    /// How often [`keep_saving`](Self::keep_saving) saves, in seconds. With 0, only at
+    /// the end.
     pub save_interval_secs: u64,
     /// Maximum number of snapshot files to keep (older ones are rotated out).
     pub max_snapshots: usize,
-    /// Whether you want to save at the end. Nothing here has the data to do it: your
-    /// program reads it and saves.
+    /// Whether [`keep_saving`](Self::keep_saving) saves once more at the end.
     pub save_on_drop: bool,
 }
 
@@ -100,6 +99,58 @@ impl AutoPersistenceConfig {
             }
             snapshots.remove(0);
         }
+    }
+
+    /// Saves what `data` gives every `save_interval_secs`, and at the end if
+    /// `save_on_drop`, until the [`AutoSaver`] is closed or dropped. Each time it deletes
+    /// the oldest beyond `max_snapshots`, and what has not changed is not saved again.
+    ///
+    /// `data` runs in another thread: a store that your program goes on using is given
+    /// behind an `Arc<Mutex<_>>`.
+    pub fn keep_saving(
+        self,
+        store_name: impl Into<String>,
+        data: impl Fn() -> Result<Vec<u8>, String> + Send + 'static,
+    ) -> Result<AutoSaver, String> {
+        use std::sync::mpsc::RecvTimeoutError;
+        std::fs::create_dir_all(&self.base_dir)
+            .map_err(|e| format!("{}: {e}", self.base_dir.display()))?;
+        let store = store_name.into();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let every = std::time::Duration::from_secs(self.save_interval_secs);
+        let thread = std::thread::Builder::new()
+            .name(format!("save-{store}"))
+            .spawn(move || {
+                let mut saved = None;
+                let mut save = || -> Result<(), String> {
+                    let data = data()?;
+                    let sum = Self::compute_checksum(&data);
+                    if saved != Some(sum) {
+                        self.save_compressed(&store, &data)?;
+                        self.rotate_snapshots(&store);
+                        saved = Some(sum);
+                    }
+                    Ok(())
+                };
+                loop {
+                    let wait = if every.is_zero() {
+                        stopped.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    } else {
+                        stopped.recv_timeout(every)
+                    };
+                    if wait != Err(RecvTimeoutError::Timeout) {
+                        return if self.save_on_drop { save() } else { Ok(()) };
+                    }
+                    if let Err(e) = save() {
+                        log::error!("{store} was not saved: {e}");
+                    }
+                }
+            })
+            .map_err(|e| format!("nothing is being saved: {e}"))?;
+        Ok(AutoSaver {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
     }
 
     // ============================================================
@@ -194,6 +245,102 @@ impl AutoPersistenceConfig {
             ));
         }
         Ok(data)
+    }
+}
+
+/// It is saving while it lives. See [`AutoPersistenceConfig::keep_saving`].
+#[must_use = "it stops saving when it is dropped"]
+pub struct AutoSaver {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+impl AutoSaver {
+    /// Stops, and says how the save at the end went. Dropping it also stops, and then an
+    /// error only reaches the log.
+    pub fn close(mut self) -> Result<(), String> {
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.stop.take();
+        match self.thread.take().map(|thread| thread.join()) {
+            Some(Ok(saved)) => saved,
+            Some(Err(_)) => Err("the function that gives the data panicked".to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AutoSaver {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            log::error!("the last save: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod saver_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn saving(config: &AutoPersistenceConfig, data: &Arc<Mutex<&'static str>>) -> AutoSaver {
+        let data = data.clone();
+        let data = move || Ok(data.lock().unwrap().as_bytes().to_vec());
+        config.clone().keep_saving("episodic", data).unwrap()
+    }
+
+    fn last(config: &AutoPersistenceConfig) -> Option<String> {
+        let path = config.list_snapshots("episodic").pop()?;
+        let data = AutoPersistenceConfig::load_compressed(&path).unwrap();
+        Some(String::from_utf8(data).unwrap())
+    }
+
+    #[test]
+    fn it_saves_at_the_end_if_it_says_so() {
+        for (save_on_drop, expected) in [(true, Some("two")), (false, None)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut config = AutoPersistenceConfig::new(dir.path().join("not there yet"));
+            (config.save_interval_secs, config.save_on_drop) = (0, save_on_drop);
+            let data = Arc::new(Mutex::new("one"));
+            let saver = saving(&config, &data);
+            *data.lock().unwrap() = "two";
+            drop(saver);
+            assert_eq!(last(&config).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn it_saves_every_so_often_and_keeps_the_last_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["episodic_1000000001.json.gz", "episodic_1000000002.json.gz"] {
+            std::fs::write(dir.path().join(name), b"x").expect("write");
+        }
+        let mut config = AutoPersistenceConfig::new(dir.path());
+        (config.save_interval_secs, config.max_snapshots) = (1, 2);
+        config.save_on_drop = false;
+        let saver = saving(&config, &Arc::new(Mutex::new("one")));
+        // The one it writes sorts last, and the oldest of the three goes
+        let first = dir.path().join("episodic_1000000001.json.gz");
+        for _ in 0..200 {
+            if !first.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        saver.close().unwrap();
+        assert!(!first.exists());
+        assert_eq!(config.list_snapshots("episodic").len(), 2);
+        assert_eq!(last(&config).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn what_could_not_be_saved_is_said() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = AutoPersistenceConfig::new(dir.path());
+        let saver = config.keep_saving("episodic", || Err("no data".to_string()));
+        assert_eq!(saver.unwrap().close(), Err("no data".to_string()));
     }
 }
 

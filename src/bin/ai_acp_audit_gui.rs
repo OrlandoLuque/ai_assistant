@@ -18,10 +18,6 @@ mod json_lines;
 #[path = "common/window.rs"]
 mod window;
 
-const SLO_HANDSHAKE_MS: u64 = 200;
-const SLO_FIRST_CHUNK_MS: u64 = 1000;
-const SLO_MIN_CHUNKS_PER_SEC: f64 = 30.0;
-
 fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ai_acp_audit_gui",
@@ -151,19 +147,19 @@ impl AuditApp {
             match r.kind.as_str() {
                 "handshake" => {
                     handshakes += 1;
-                    if r.elapsed_ms > SLO_HANDSHAKE_MS {
+                    if r.missed() {
                         h_breach += 1;
                     }
                 }
                 "prompt" => {
                     prompts += 1;
-                    if r.chunks > 0 && r.chunks_per_sec < SLO_MIN_CHUNKS_PER_SEC {
+                    if r.missed() {
                         p_breach += 1;
                     }
                 }
                 "first_chunk" => {
                     first_chunks += 1;
-                    if r.elapsed_ms > SLO_FIRST_CHUNK_MS {
+                    if r.missed() {
                         fc_breach += 1;
                     }
                 }
@@ -173,22 +169,13 @@ impl AuditApp {
         ui.heading("SLO summary");
         egui::Grid::new("summary").striped(true).show(ui, |ui| {
             ui.label("Handshakes");
-            ui.label(format!(
-                "{} (>{}ms breach: {})",
-                handshakes, SLO_HANDSHAKE_MS, h_breach
-            ));
+            ui.label(format!("{} (target missed: {})", handshakes, h_breach));
             ui.end_row();
             ui.label("Prompts");
-            ui.label(format!(
-                "{} (<{:.0} chunks/s breach: {})",
-                prompts, SLO_MIN_CHUNKS_PER_SEC, p_breach
-            ));
+            ui.label(format!("{} (target missed: {})", prompts, p_breach));
             ui.end_row();
             ui.label("First-chunk records");
-            ui.label(format!(
-                "{} (>{}ms breach: {})",
-                first_chunks, SLO_FIRST_CHUNK_MS, fc_breach
-            ));
+            ui.label(format!("{} (target missed: {})", first_chunks, fc_breach));
             ui.end_row();
             let any_breach = h_breach > 0 || p_breach > 0 || fc_breach > 0;
             ui.label("Status");
@@ -214,12 +201,7 @@ impl AuditApp {
                 ui.strong("chunks/s");
                 ui.end_row();
                 for r in &self.records {
-                    let breach = match r.kind.as_str() {
-                        "handshake" => r.elapsed_ms > SLO_HANDSHAKE_MS,
-                        "first_chunk" => r.elapsed_ms > SLO_FIRST_CHUNK_MS,
-                        "prompt" => r.chunks > 0 && r.chunks_per_sec < SLO_MIN_CHUNKS_PER_SEC,
-                        _ => false,
-                    };
+                    let breach = r.missed();
                     let color = if breach {
                         window::bad(ui)
                     } else {

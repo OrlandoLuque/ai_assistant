@@ -100,7 +100,7 @@ pub fn probe_vllm_with(client: &dyn HttpClient, base_url: &str) -> Result<VLlmCa
     // `/v1/models` is the authoritative check — if this fails, the server is
     // either down or not OpenAI-compatible.
     let models_url = format!("{}/v1/models", base);
-    let models_body: serde_json::Value = retry_with_config(RetryConfig::fast(), || {
+    let models_body: serde_json::Value = retry_with_config(RetryConfig::fast(), |_| {
         let resp = client
             .send(&HttpRequest::get(&models_url).timeout(std::time::Duration::from_secs(5)))?;
         // `error_for_status` conserva el comportamiento de `.call()`, que ante

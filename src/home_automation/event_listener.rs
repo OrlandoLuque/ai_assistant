@@ -335,6 +335,7 @@ impl HomeEventListenerManager {
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, http, changes) = (cancel.clone(), self.http.clone(), self.changes.clone());
         let id = device.entity_id.clone();
+        let schema = device.attributes_schema.clone();
         std::thread::Builder::new()
             .name(format!("device-{id}"))
             .spawn(move || {
@@ -342,11 +343,20 @@ impl HomeEventListenerManager {
                 while !stop.load(Ordering::SeqCst) {
                     match read_state(&*http, &url) {
                         Ok((new, attributes)) if new != old => {
+                            let problems: Vec<String> = schema
+                                .iter()
+                                .flat_map(|schema| schema.problems_of(&attributes))
+                                .map(|problem| problem.to_string())
+                                .collect();
+                            if !problems.is_empty() {
+                                log::warn!("{id}: {}", problems.join("; "));
+                            }
                             let change = DeviceStateChange {
                                 entity_id: id.clone(),
                                 old_state: std::mem::replace(&mut old, new.clone()),
                                 new_state: new,
                                 attributes,
+                                problems,
                             };
                             changes.add(change);
                         }
@@ -499,6 +509,7 @@ fn read_mqtt(
                 old_state: old.unwrap_or_else(|| "unknown".to_string()),
                 new_state,
                 attributes,
+                problems: Vec::new(),
             });
         }
         if pinged.elapsed() > Duration::from_secs(30) {
@@ -581,6 +592,7 @@ pub fn parse_ha_state_changed(sse_data: &str) -> Option<DeviceStateChange> {
         old_state,
         new_state,
         attributes,
+        problems: Vec::new(),
     })
 }
 
@@ -630,6 +642,7 @@ pub fn parse_openhab_state_changed(sse_data: &str) -> Option<DeviceStateChange> 
         old_state,
         new_state,
         attributes: serde_json::json!({}),
+        problems: Vec::new(),
     })
 }
 
@@ -641,6 +654,10 @@ pub struct DeviceStateChange {
     pub old_state: String,
     pub new_state: String,
     pub attributes: serde_json::Value,
+    /// What is not as the `attributes_schema` of the device says. Empty if it is, or if
+    /// it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
 }
 
 // ============================================================================
@@ -786,13 +803,22 @@ mod tests {
         }
         manager = manager.with_http(Arc::new(To(server.url())));
         let polled = source.clone();
-        let device = CustomDeviceDefinition::new("Greenhouse", "sensor.temp", "sensor", source);
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "unit": { "type": "string", "enum": ["F", "K"] } },
+        });
+        let schema = crate::structured::SchemaProperty::from_json(&schema).expect("a schema");
+        let device = CustomDeviceDefinition::new("Greenhouse", "sensor.temp", "sensor", source)
+            .with_attributes_schema(Some(schema));
         manager.register_device(device.clone()).expect("registered");
         let change = first_change(&manager).expect("a change");
         assert_eq!(
             (change.entity_id.as_str(), change.new_state.as_str()),
             ("sensor.temp", "21.5")
         );
+        // It is told all the same, and what is not as it should is said
+        assert_eq!(change.problems.len(), 1, "{:?}", change.problems);
+        assert!(change.problems[0].contains("unit"), "{:?}", change.problems);
         assert_eq!(manager.devices().count(), 1);
         for refused in [
             device

@@ -21,9 +21,6 @@ mod json_lines;
 use json_lines::Log;
 
 const DEFAULT_DIR: &str = ".ai_assistant/acp_logs";
-const SLO_HANDSHAKE_MS: u64 = 200;
-const SLO_FIRST_CHUNK_MS: u64 = 1000;
-const SLO_MIN_CHUNKS_PER_SEC: f64 = 30.0;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -152,38 +149,26 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     let handshakes: Vec<&SloRecord> = all.iter().filter(|r| r.kind == "handshake").collect();
     let prompts: Vec<&SloRecord> = all.iter().filter(|r| r.kind == "prompt").collect();
     let first_chunks: Vec<&SloRecord> = all.iter().filter(|r| r.kind == "first_chunk").collect();
-    let h_breach: Vec<_> = handshakes
-        .iter()
-        .filter(|r| r.elapsed_ms > SLO_HANDSHAKE_MS)
-        .collect();
-    let f_breach: Vec<_> = first_chunks
-        .iter()
-        .filter(|r| r.elapsed_ms > SLO_FIRST_CHUNK_MS)
-        .collect();
-    let p_breach: Vec<_> = prompts
-        .iter()
-        .filter(|r| r.chunks > 0 && r.chunks_per_sec < SLO_MIN_CHUNKS_PER_SEC)
-        .collect();
+    let h_breach: Vec<_> = handshakes.iter().filter(|r| r.missed()).collect();
+    let f_breach: Vec<_> = first_chunks.iter().filter(|r| r.missed()).collect();
+    let p_breach: Vec<_> = prompts.iter().filter(|r| r.missed()).collect();
 
     println!("ACP audit ({})", dir);
     println!("  Files:                     {files}");
     println!("  Records:                   {}", total);
     println!(
-        "  Handshakes:                {} (breach >{}ms: {})",
+        "  Handshakes:                {} (target missed: {})",
         handshakes.len(),
-        SLO_HANDSHAKE_MS,
         h_breach.len()
     );
     println!(
-        "  Prompts:                   {} (breach <{:.0} chunks/s: {})",
+        "  Prompts:                   {} (target missed: {})",
         prompts.len(),
-        SLO_MIN_CHUNKS_PER_SEC,
         p_breach.len()
     );
     println!(
-        "  First-chunk records:       {} (breach >{}ms: {})",
+        "  First-chunk records:       {} (target missed: {})",
         first_chunks.len(),
-        SLO_FIRST_CHUNK_MS,
         f_breach.len()
     );
 

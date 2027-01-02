@@ -35,9 +35,13 @@ pub struct AcpServerConfig {
     pub session_idle: Duration,
     /// Generation timeout per `session/prompt`.
     pub prompt_timeout: Duration,
-    /// SLO targets — informational; surfaced via `SloRecord`.
+    /// The handshake should not take longer. Each [`SloRecord`] has its target and says
+    /// whether it was [`missed`](SloRecord::missed), and a missed one is a warning in the
+    /// log; nothing is cut because of it.
     pub slo_handshake: Duration,
+    /// The first piece of an answer should not take longer.
     pub slo_first_chunk: Duration,
+    /// From its first piece on, an answer should have at least these a second.
     pub slo_min_chunks_per_sec: f64,
 }
 
@@ -393,8 +397,34 @@ pub struct SloRecord {
     pub method: Option<String>,
     pub elapsed_ms: u64,
     pub chunks: u64,
+    /// From the first chunk to the last, without the wait for the first one. 0 with
+    /// fewer than two, which have no speed.
     pub chunks_per_sec: f64,
     pub timestamp_ms: u128,
+    /// What was asked of it: milliseconds at most, or chunks a second at least for a
+    /// `prompt`. Files from before it was written do not have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<f64>,
+}
+
+impl SloRecord {
+    /// Whether it did not reach its target. One without it is compared with the default
+    /// of [`AcpServerConfig`], which is what those files were always compared with.
+    pub fn missed(&self) -> bool {
+        let usual = AcpServerConfig::default();
+        let at_most = |usual: Duration| {
+            self.elapsed_ms as f64 > self.target.unwrap_or(usual.as_millis() as f64)
+        };
+        match self.kind.as_str() {
+            "handshake" => at_most(usual.slo_handshake),
+            "first_chunk" => at_most(usual.slo_first_chunk),
+            "prompt" => {
+                let at_least = self.target.unwrap_or(usual.slo_min_chunks_per_sec);
+                self.chunks > 1 && self.chunks_per_sec < at_least
+            }
+            _ => false,
+        }
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -517,6 +547,15 @@ impl AcpServer {
     }
 
     fn record_slo(&self, rec: SloRecord) {
+        if rec.missed() {
+            log::warn!(
+                "ACP {}: {} ms, {:.1} chunks/s, and the target is {}",
+                rec.kind,
+                rec.elapsed_ms,
+                rec.chunks_per_sec,
+                rec.target.unwrap_or_default()
+            );
+        }
         if let Some(sink) = &self.slo_sink {
             sink(&rec);
         }
@@ -568,6 +607,7 @@ fn handle_initialize(server: &AcpServer, params: Option<Value>) -> Result<Value,
         chunks: 0,
         chunks_per_sec: 0.0,
         timestamp_ms: ts_now_ms(),
+        target: Some(server.config.slo_handshake.as_millis() as f64),
     });
     Ok(serde_json::to_value(resp).expect("serialize initialize response"))
 }
@@ -662,6 +702,7 @@ fn handle_session_prompt(
 
     let started = Instant::now();
     let mut first_chunk: Option<Instant> = None;
+    let mut last_chunk = started;
     let mut chunks: u64 = 0;
     let timeout = server.config.prompt_timeout;
     let session_id = req.session_id.clone();
@@ -679,9 +720,8 @@ fn handle_session_prompt(
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(AcpChunk::Delta(text)) => {
-                if first_chunk.is_none() {
-                    first_chunk = Some(Instant::now());
-                }
+                last_chunk = Instant::now();
+                first_chunk.get_or_insert(last_chunk);
                 chunks += 1;
                 let upd = SessionUpdate::AgentMessageChunk {
                     content: ContentBlock::text(text),
@@ -717,10 +757,15 @@ fn handle_session_prompt(
     }
 
     let elapsed = started.elapsed();
-    let cps = if elapsed.as_secs_f64() > 0.0 {
-        chunks as f64 / elapsed.as_secs_f64()
-    } else {
-        0.0
+    let cps = match first_chunk {
+        Some(first) if chunks > 1 => {
+            // Two may come in the same tick of the clock
+            let between = last_chunk
+                .duration_since(first)
+                .max(Duration::from_micros(1));
+            (chunks - 1) as f64 / between.as_secs_f64()
+        }
+        _ => 0.0,
     };
     server.record_slo(SloRecord {
         kind: "prompt".into(),
@@ -730,6 +775,7 @@ fn handle_session_prompt(
         chunks,
         chunks_per_sec: cps,
         timestamp_ms: ts_now_ms(),
+        target: Some(server.config.slo_min_chunks_per_sec),
     });
     if let Some(fc) = first_chunk {
         server.record_slo(SloRecord {
@@ -740,6 +786,7 @@ fn handle_session_prompt(
             chunks: 1,
             chunks_per_sec: 0.0,
             timestamp_ms: ts_now_ms(),
+            target: Some(server.config.slo_first_chunk.as_millis() as f64),
         });
     }
 
@@ -1225,6 +1272,61 @@ mod tests {
             "handshake exceeded SLO: {}ms",
             h.elapsed_ms
         );
+    }
+
+    #[test]
+    fn a_record_says_whether_it_missed_the_target_of_the_server() {
+        // A long wait, and then quick: only the wait is late
+        fn late_llm(_p: String, _cancel: CancelToken, tx: ChunkSender) {
+            std::thread::sleep(Duration::from_millis(60));
+            for _ in 0..3 {
+                let _ = tx.send(AcpChunk::Delta("c".into()));
+            }
+            let _ = tx.send(AcpChunk::Done);
+        }
+        let missed = |config: AcpServerConfig| {
+            let server = AcpServer::new(config).with_llm(late_llm);
+            let cwd = if cfg!(windows) { "C:\\\\tmp" } else { "/tmp" };
+            let input = [
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}"#.to_string(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{"cwd":"{cwd}","mcpServers":[]}}}}"#),
+                r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_1","prompt":[{"type":"text","text":"go"}]}}"#.to_string(),
+                String::new(),
+            ]
+            .join("\n");
+            let (_, server) = drive(server, &input);
+            let records = server.slo_records();
+            assert_eq!(records.len(), 3, "{records:?}");
+            let missed = records.iter().filter(|r| r.missed());
+            missed.map(|r| r.kind.clone()).collect::<Vec<_>>()
+        };
+        let config = AcpServerConfig::default();
+        assert!(missed(config.clone()).is_empty());
+        let hurry = config
+            .clone()
+            .with_slo_first_chunk(Duration::from_millis(20));
+        assert_eq!(missed(hurry), ["first_chunk"]);
+        assert_eq!(
+            missed(config.with_slo_min_chunks_per_sec(f64::MAX)),
+            ["prompt"]
+        );
+    }
+
+    #[test]
+    fn a_record_without_its_target_is_compared_with_the_usual_one() {
+        let old = |kind: &str, elapsed_ms: u64, chunks: u64, chunks_per_sec: f64| {
+            serde_json::from_value::<SloRecord>(json!({
+                "kind": kind, "session_id": null, "method": null, "elapsed_ms": elapsed_ms,
+                "chunks": chunks, "chunks_per_sec": chunks_per_sec, "timestamp_ms": 1,
+            }))
+            .unwrap()
+            .missed()
+        };
+        assert!(old("handshake", 201, 0, 0.0) && !old("handshake", 200, 0, 0.0));
+        assert!(old("first_chunk", 1001, 1, 0.0) && !old("first_chunk", 1000, 1, 0.0));
+        assert!(old("prompt", 9, 2, 29.0) && !old("prompt", 9, 2, 30.0));
+        // One chunk has no speed
+        assert!(!old("prompt", 9, 1, 0.0));
     }
 
     #[test]

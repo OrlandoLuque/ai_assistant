@@ -1,0 +1,30 @@
+# El plazo de un intento llega a la peticion.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/an_attempt_has_its_limit.toml
+
+features = "full"
+filter = "attempt"
+
+[[mutation]]
+id = "L1"
+file = "src/retry.rs"
+invariant = "el plazo es el mas corto"
+before = '''attempt.time_limit.into_iter().chain(learnt_limit).min()'''
+after = '''attempt.time_limit.into_iter().chain(learnt_limit).max()'''
+occurrences = 1
+
+[[mutation]]
+id = "L2"
+file = "src/retry.rs"
+invariant = "el plazo dicho se usa"
+before = '''self.time_limit.unwrap_or(usual)'''
+after = '''usual'''
+occurrences = 1
+
+[[mutation]]
+id = "L3"
+file = "src/providers.rs"
+invariant = "en un texto por partes es para conectar"
+before = '''attempt.time_limit.or(request.connect_timeout)'''
+after = '''request.connect_timeout'''
+occurrences = 1

@@ -26,18 +26,22 @@
 //! let mut optimizer = ConfigOptimizer::new(config);
 //!
 //! // Define a mock benchmark function
-//! let benchmark = |point: &ConfigPoint| -> f64 {
+//! let benchmark = |point: &ConfigPoint, budget: &RoundBudget| -> Result<f64, String> {
+//!     // Before each question to the model: it says how long there is for it
+//!     let _time_left = budget.call()?;
 //!     // Return a quality score for this configuration
-//!     0.85
+//!     Ok(0.85)
 //! };
 //!
 //! // Run one optimization round
-//! let result = optimizer.run_round(&benchmark);
+//! let result = optimizer.run_round(&benchmark)?;
 //! assert!(result.quality_score >= 0.0);
+//! # Ok::<(), String>(())
 //! ```
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -108,11 +112,11 @@ pub struct OptimizerConfig {
     pub decay_factor: f64,
     /// Maximum total evaluations before stopping.
     pub max_evaluations: usize,
-    /// The most LLM calls that you want in a round. The optimizer does not see the
-    /// calls of your `benchmark_fn`: it is for that function to read, as the one
-    /// below, which nothing here can apply either because it cannot be stopped.
+    /// The most LLM calls in a round, counted by the [`RoundBudget`] that the benchmark
+    /// gets. A round measures one or two configurations. 0 is no limit.
     pub max_llm_calls_per_round: usize,
-    /// How long a benchmark may take, in seconds.
+    /// How long measuring one configuration may take, in seconds: what is left is what
+    /// [`RoundBudget::call`] gives for each question. 0 is no limit.
     pub benchmark_timeout_secs: u64,
     /// Sliding window size for recent observations.
     pub sliding_window_size: usize,
@@ -150,6 +154,62 @@ impl Default for OptimizerConfig {
         }
     }
 }
+
+/// What a round may spend, for the function that measures a configuration.
+///
+/// The optimizer does not see the calls of that function, so the function says each
+/// one with [`call`](Self::call).
+#[derive(Debug)]
+pub struct RoundBudget {
+    calls_left: Option<std::cell::Cell<usize>>,
+    time: Option<Duration>,
+    until: std::cell::Cell<Option<Instant>>,
+}
+
+impl RoundBudget {
+    fn of_a_round(config: &OptimizerConfig) -> Self {
+        let (calls, secs) = (
+            config.max_llm_calls_per_round,
+            config.benchmark_timeout_secs,
+        );
+        Self {
+            calls_left: (calls > 0).then(|| std::cell::Cell::new(calls)),
+            time: (secs > 0).then(|| Duration::from_secs(secs)),
+            until: std::cell::Cell::new(None),
+        }
+    }
+
+    /// Another configuration is measured: its time starts.
+    fn start(&self) {
+        self.until.set(self.time.map(|time| Instant::now() + time));
+    }
+
+    /// Before a question to the model. It says how long there is for it (`None`: no
+    /// limit), for the request; or that it cannot be asked, which is for the function to
+    /// give back: a configuration that could not be measured has no score.
+    pub fn call(&self) -> Result<Option<Duration>, String> {
+        let left = self
+            .until
+            .get()
+            .map(|until| until.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            return Err("measuring the configuration took longer than \
+                 benchmark_timeout_secs"
+                .to_string());
+        }
+        if let Some(calls) = &self.calls_left {
+            let more = calls
+                .get()
+                .checked_sub(1)
+                .ok_or("the round needs more calls to the model than max_llm_calls_per_round")?;
+            calls.set(more);
+        }
+        Ok(left)
+    }
+}
+
+/// Measures a configuration: its score, or why it could not be measured.
+pub type Benchmark<'a> = dyn Fn(&ConfigPoint, &RoundBudget) -> Result<f64, String> + 'a;
 
 /// Result of a single configuration evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,7 +565,12 @@ impl ConfigOptimizer {
 
     /// The score of `point`: measured, or the mean of its samples if there are
     /// enough.
-    fn score_of(&mut self, point: &ConfigPoint, measure: &dyn Fn(&ConfigPoint) -> f64) -> f64 {
+    fn score_of(
+        &mut self,
+        point: &ConfigPoint,
+        measure: &Benchmark,
+        budget: &RoundBudget,
+    ) -> Result<f64, String> {
         let at = self.samples.iter().position(|(known, _)| known == point);
         let at = at.unwrap_or_else(|| {
             self.samples.push((point.clone(), Vec::new()));
@@ -513,11 +578,12 @@ impl ConfigOptimizer {
         });
         let scores = &mut self.samples[at].1;
         if scores.is_empty() || scores.len() < self.config.samples_before_cache {
-            let score = measure(point);
+            budget.start();
+            let score = measure(point, budget)?;
             scores.push(score);
-            return score;
+            return Ok(score);
         }
-        scores.iter().sum::<f64>() / scores.len() as f64
+        Ok(scores.iter().sum::<f64>() / scores.len() as f64)
     }
 
     /// Look only at these parameters, given with their usual value: the ones
@@ -561,6 +627,11 @@ impl ConfigOptimizer {
         ]
     }
 
+    /// The configuration of the search, to change it: what was measured stays.
+    pub fn config_mut(&mut self) -> &mut OptimizerConfig {
+        &mut self.config
+    }
+
     /// Current optimization phase.
     pub fn phase(&self) -> OptimizationPhase {
         self.phase
@@ -580,10 +651,12 @@ impl ConfigOptimizer {
         &mut self,
         baseline: &ConfigPoint,
         feature: &str,
-        benchmark_fn: &dyn Fn(&ConfigPoint) -> f64,
-    ) -> AblationResult {
+        benchmark_fn: &Benchmark,
+    ) -> Result<AblationResult, String> {
+        let budget = RoundBudget::of_a_round(&self.config);
+
         // Evaluate baseline
-        let baseline_score = self.score_of(baseline, benchmark_fn);
+        let baseline_score = self.score_of(baseline, benchmark_fn, &budget)?;
 
         // Create a modified config with the feature disabled
         let mut disabled = baseline.clone();
@@ -597,7 +670,7 @@ impl ConfigOptimizer {
             disabled.insert(feature.to_string(), disabled_val);
         }
 
-        let disabled_score = self.score_of(&disabled, benchmark_fn);
+        let disabled_score = self.score_of(&disabled, benchmark_fn, &budget)?;
         let impact = baseline_score - disabled_score;
 
         let rank = self.ablation_results.len() + 1;
@@ -640,7 +713,7 @@ impl ConfigOptimizer {
         self.evaluations.push(eval);
         self.total_rounds += 1;
 
-        result
+        Ok(result)
     }
 
     /// Finalize the ablation phase: sort by impact, select top-K features,
@@ -679,8 +752,8 @@ impl ConfigOptimizer {
     /// surrogate model, evaluate it, and update the model.
     pub fn run_bayesian_round(
         &mut self,
-        benchmark_fn: &dyn Fn(&ConfigPoint) -> f64,
-    ) -> EvaluationResult {
+        benchmark_fn: &Benchmark,
+    ) -> Result<EvaluationResult, String> {
         // Ensure we have features to optimize
         if self.important_features.is_empty() {
             self.important_features = self.features.iter().map(|(n, _)| n.clone()).collect();
@@ -692,7 +765,8 @@ impl ConfigOptimizer {
             .suggest_next(&self.important_features, self.best_score);
 
         // Evaluate
-        let score = self.score_of(&candidate, benchmark_fn);
+        let budget = RoundBudget::of_a_round(&self.config);
+        let score = self.score_of(&candidate, benchmark_fn, &budget)?;
 
         // Record in surrogate
         self.surrogate.add_observation(candidate.clone(), score);
@@ -742,7 +816,7 @@ impl ConfigOptimizer {
             self.phase = OptimizationPhase::FineTuning;
         }
 
-        eval
+        Ok(eval)
     }
 
     // -----------------------------------------------------------------------
@@ -752,8 +826,8 @@ impl ConfigOptimizer {
     /// Fine-tune continuous parameters around the current best configuration.
     pub fn run_fine_tuning_round(
         &mut self,
-        benchmark_fn: &dyn Fn(&ConfigPoint) -> f64,
-    ) -> EvaluationResult {
+        benchmark_fn: &Benchmark,
+    ) -> Result<EvaluationResult, String> {
         let base = self.best_config.clone().unwrap_or_default();
 
         // Perturb continuous parameters slightly
@@ -785,7 +859,8 @@ impl ConfigOptimizer {
             }
         }
 
-        let score = self.score_of(&candidate, benchmark_fn);
+        let budget = RoundBudget::of_a_round(&self.config);
+        let score = self.score_of(&candidate, benchmark_fn, &budget)?;
 
         // Update best
         if score > self.best_score {
@@ -817,7 +892,7 @@ impl ConfigOptimizer {
             self.phase = OptimizationPhase::Done;
         }
 
-        eval
+        Ok(eval)
     }
 
     // -----------------------------------------------------------------------
@@ -825,7 +900,10 @@ impl ConfigOptimizer {
     // -----------------------------------------------------------------------
 
     /// Automatically select the appropriate phase and run one round.
-    pub fn run_round(&mut self, benchmark_fn: &dyn Fn(&ConfigPoint) -> f64) -> EvaluationResult {
+    ///
+    /// If `benchmark_fn` could not measure, that is the error and the round does not
+    /// count: nothing is learnt from it.
+    pub fn run_round(&mut self, benchmark_fn: &Benchmark) -> Result<EvaluationResult, String> {
         // Auto-run ablation if not done yet
         if self.phase == OptimizationPhase::Ablation {
             let features = self.features.clone();
@@ -842,14 +920,14 @@ impl ConfigOptimizer {
 
             if let Some((name, _)) = next_feature {
                 let name = name.clone();
-                let result = self.run_ablation_round(&baseline, &name, benchmark_fn);
+                let result = self.run_ablation_round(&baseline, &name, benchmark_fn)?;
 
                 // Check if all features have been ablated
                 if self.ablation_results.len() >= features.len() {
                     self.finalize_ablation();
                 }
 
-                return EvaluationResult {
+                return Ok(EvaluationResult {
                     config_point: ConfigPoint::new(),
                     quality_score: result.disabled_score,
                     latency_ms: None,
@@ -860,7 +938,7 @@ impl ConfigOptimizer {
                     phase: OptimizationPhase::Ablation,
                     mode: "quality".to_string(),
                     benchmark_name: format!("ablation_{}", result.feature_name),
-                };
+                });
             }
 
             // All features done, finalize
@@ -876,7 +954,8 @@ impl ConfigOptimizer {
         }
 
         // Done phase — return last result or a no-op
-        self.evaluations
+        Ok(self
+            .evaluations
             .last()
             .cloned()
             .unwrap_or(EvaluationResult {
@@ -890,7 +969,7 @@ impl ConfigOptimizer {
                 phase: OptimizationPhase::Done,
                 mode: "quality".to_string(),
                 benchmark_name: "done".to_string(),
-            })
+            }))
     }
 
     // -----------------------------------------------------------------------
@@ -1502,7 +1581,7 @@ mod tests {
         baseline.insert("temperature".to_string(), ConfigValue::Float(0.7));
         baseline.insert("use_cache".to_string(), ConfigValue::Bool(true));
 
-        let benchmark = |point: &ConfigPoint| -> f64 {
+        let benchmark = |point: &ConfigPoint, _: &RoundBudget| -> Result<f64, String> {
             let temp = match point.get("temperature") {
                 Some(ConfigValue::Float(f)) => *f,
                 _ => 0.5,
@@ -1511,10 +1590,12 @@ mod tests {
                 Some(ConfigValue::Bool(b)) => *b,
                 _ => false,
             };
-            temp * 0.5 + if cache { 0.3 } else { 0.0 }
+            Ok(temp * 0.5 + if cache { 0.3 } else { 0.0 })
         };
 
-        let result = optimizer.run_ablation_round(&baseline, "use_cache", &benchmark);
+        let result = optimizer
+            .run_ablation_round(&baseline, "use_cache", &benchmark)
+            .unwrap();
         assert_eq!(result.feature_name, "use_cache");
         assert!(result.impact > 0.0, "Cache should have positive impact");
         assert_eq!(optimizer.ablation_results.len(), 1);
@@ -1526,9 +1607,9 @@ mod tests {
         optimizer.phase = OptimizationPhase::BayesianSearch;
         optimizer.important_features = vec!["temperature".to_string()];
 
-        let benchmark = |_point: &ConfigPoint| -> f64 { 0.75 };
+        let benchmark = |_: &ConfigPoint, _: &RoundBudget| Ok(0.75);
 
-        let result = optimizer.run_bayesian_round(&benchmark);
+        let result = optimizer.run_bayesian_round(&benchmark).unwrap();
         assert!((result.quality_score - 0.75).abs() < 1e-10);
         assert_eq!(result.phase, OptimizationPhase::BayesianSearch);
         assert_eq!(optimizer.arms.len(), 1);
@@ -1538,12 +1619,54 @@ mod tests {
     fn test_run_round_auto_phase() {
         let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default());
 
-        let benchmark = |_point: &ConfigPoint| -> f64 { 0.8 };
+        let benchmark = |_: &ConfigPoint, _: &RoundBudget| Ok(0.8);
 
         // First round should be ablation
-        let result = optimizer.run_round(&benchmark);
+        let result = optimizer.run_round(&benchmark).unwrap();
         assert_eq!(result.phase, OptimizationPhase::Ablation);
         assert!(result.quality_score > 0.0);
+    }
+
+    #[test]
+    fn a_round_spends_what_it_says_and_no_more() {
+        let asked = std::cell::Cell::new(0);
+        // Three questions for each configuration, and an ablation round measures two
+        let three = |_: &ConfigPoint, budget: &RoundBudget| {
+            for _ in 0..3 {
+                budget.call()?;
+                asked.set(asked.get() + 1);
+            }
+            Ok(0.5)
+        };
+        for (most, fits) in [(5, false), (6, true), (0, true)] {
+            asked.set(0);
+            let config = OptimizerConfig::default().with_max_llm_calls_per_round(most);
+            let mut optimizer = ConfigOptimizer::new(config);
+            let round = optimizer.run_round(&three);
+            assert_eq!(round.is_ok(), fits, "{most}: {round:?}");
+            assert_eq!(asked.get(), if fits { 6 } else { most });
+            // A round without its score does not count
+            assert_eq!(optimizer.total_rounds(), usize::from(fits));
+            assert_eq!(optimizer.best_config().is_some(), fits);
+        }
+    }
+
+    #[test]
+    fn the_time_is_of_each_configuration() {
+        let config = OptimizerConfig::default().with_benchmark_timeout_secs(60);
+        let budget = RoundBudget::of_a_round(&config);
+        budget.start();
+        let left = budget.call().unwrap().expect("there is a limit");
+        assert!(left <= Duration::from_secs(60) && left > Duration::from_secs(50));
+        budget.until.set(Some(Instant::now()));
+        let late = budget.call().unwrap_err();
+        assert!(late.contains("benchmark_timeout_secs"), "{late}");
+        budget.start();
+        assert!(budget.call().is_ok());
+
+        let free = RoundBudget::of_a_round(&config.with_benchmark_timeout_secs(0));
+        free.start();
+        assert_eq!(free.call(), Ok(None));
     }
 
     #[test]
@@ -1551,10 +1674,11 @@ mod tests {
         let own = vec![("temperature".to_string(), ConfigValue::Float(0.7))];
         let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default()).with_features(own);
         for _ in 0..4 {
-            optimizer.run_round(&|point: &ConfigPoint| {
+            let half = |point: &ConfigPoint, _: &RoundBudget| {
                 assert!(point.keys().eq(["temperature"]), "{point:?}");
-                0.5
-            });
+                Ok(0.5)
+            };
+            optimizer.run_round(&half).unwrap();
         }
         assert_eq!(optimizer.phase(), OptimizationPhase::BayesianSearch);
     }
@@ -1655,8 +1779,12 @@ mod tests {
     fn what_the_first_phase_measures_can_be_the_best() {
         let mut optimizer = ConfigOptimizer::new(OptimizerConfig::default());
         let baseline: ConfigPoint = [("temperature".to_string(), ConfigValue::Float(0.7))].into();
-        let cold = |point: &ConfigPoint| f64::from(point["temperature"].as_f64() < 0.1);
-        optimizer.run_ablation_round(&baseline, "temperature", &cold);
+        let cold = |point: &ConfigPoint, _: &RoundBudget| {
+            Ok(f64::from(point["temperature"].as_f64() < 0.1))
+        };
+        optimizer
+            .run_ablation_round(&baseline, "temperature", &cold)
+            .unwrap();
         let (best, score) = optimizer.best_config().unwrap();
         assert_eq!((best["temperature"].as_f64(), score), (0.0, 1.0));
         assert_eq!(optimizer.surrogate.observation_count(), 2);
@@ -1832,12 +1960,12 @@ mod tests {
         config.max_evaluations = 30; // smaller for testing
         let mut optimizer = ConfigOptimizer::new(config);
 
-        let benchmark = |_point: &ConfigPoint| -> f64 { 0.7 };
+        let benchmark = |_: &ConfigPoint, _: &RoundBudget| Ok(0.7);
 
         // Run enough rounds to get through ablation
         let features_count = ConfigOptimizer::discover_features().len();
         for _ in 0..features_count {
-            optimizer.run_round(&benchmark);
+            optimizer.run_round(&benchmark).unwrap();
         }
 
         // Should have transitioned past ablation
@@ -1865,11 +1993,11 @@ mod tests {
         optimizer.phase = OptimizationPhase::BayesianSearch;
         optimizer.important_features = vec!["temperature".to_string()];
 
-        let benchmark = |_point: &ConfigPoint| -> f64 { 0.6 };
+        let benchmark = |_: &ConfigPoint, _: &RoundBudget| Ok(0.6);
 
         // Run 10 rounds
         for _ in 0..10 {
-            optimizer.run_bayesian_round(&benchmark);
+            optimizer.run_bayesian_round(&benchmark).unwrap();
         }
 
         // All evaluations are stored internally
@@ -1885,14 +2013,15 @@ mod tests {
             let config = OptimizerConfig::default().with_samples_before_cache(samples_before_cache);
             let mut optimizer = ConfigOptimizer::new(config);
             let calls = std::cell::Cell::new(0.0);
-            let measure = |_: &ConfigPoint| {
+            let measure = |_: &ConfigPoint, _: &RoundBudget| {
                 calls.set(calls.get() + 1.0);
-                calls.get()
+                Ok(calls.get())
             };
+            let budget = RoundBudget::of_a_round(&optimizer.config);
             let point = ConfigPoint::new();
-            let scores = [0; 4].map(|_| optimizer.score_of(&point, &measure));
+            let scores = [0; 4].map(|_| optimizer.score_of(&point, &measure, &budget).unwrap());
             let other = [("a".to_string(), ConfigValue::Bool(true))].into();
-            optimizer.score_of(&other, &measure);
+            optimizer.score_of(&other, &measure, &budget).unwrap();
             optimizer.code_version = "another".to_string();
             optimizer.check_version_change();
             assert!(optimizer.samples.is_empty());

@@ -411,6 +411,7 @@ pub fn register_home_management_tools(
             .with_property("state_source_type", "string", "State source: rest_poll (required)", true)
             .with_property("state_source_value", "string", "REST URL (required)", true)
             .with_property("poll_interval", "integer", "Seconds between reads (default: 60, at least 10)", false)
+            .with_property("attributes_schema", "object", "JSON Schema of the attributes. A change that is not like that has what is wrong in its 'problems'", false)
             .with_annotations(McpToolAnnotation {
                 title: Some("Register IoT Device".into()),
                 read_only_hint: Some(false),
@@ -455,7 +456,11 @@ pub fn register_home_management_tools(
                     device_type: device_type.into(),
                     state_source,
                     command_target,
-                    attributes_schema: None,
+                    attributes_schema: args
+                        .get("attributes_schema")
+                        .map(crate::structured::SchemaProperty::from_json)
+                        .transpose()
+                        .map_err(|e| format!("attributes_schema: {e}"))?,
                     alerts: Vec::new(),
                 };
 

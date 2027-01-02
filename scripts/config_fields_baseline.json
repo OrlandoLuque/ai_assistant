@@ -1,7 +1,4 @@
 {
- "AcpServerConfig.slo_first_chunk": "informative: it describes and changes nothing (SLO targets)",
- "AcpServerConfig.slo_handshake": "informative: it describes and changes nothing (SLO targets)",
- "AcpServerConfig.slo_min_chunks_per_sec": "informative: it describes and changes nothing (SLO targets)",
  "AgentConfig.chat_config": "for the WASM hooks' caller: read outside the crate",
  "AgentResourceLimits.max_disk_mb": "a deployment profile is a description: nothing in the crate deploys it",
  "EventListenerConfig.auto_start": "for the program to read: nothing here applies it, and its documentation says so",
@@ -19,10 +16,6 @@
  "IceConfig.gather_relay": "the part that would use it (real network or media) is not implemented",
  "IceConfig.turn_servers": "the part that would use it (real network or media) is not implemented",
  "LayeredConfig.trace": "a result, not a setting: for the caller to read",
- "OptimizerConfig.benchmark_timeout_secs": "for the program to read: nothing here applies it, and its documentation says so",
- "OptimizerConfig.max_llm_calls_per_round": "for the program to read: nothing here applies it, and its documentation says so",
- "P2PConfig.enable_mdns": "the part that would use it (real network or media) is not implemented",
- "P2PConfig.store_peer_data_locally": "the part that would use it (real network or media) is not implemented",
  "P2PConfig.turn_servers": "the part that would use it (real network or media) is not implemented",
  "PgVectorConfig.connection_string": "the crate brings no PostgreSQL client: the caller connects and passes the client",
  "RtpStreamConfig.clock_rate": "the part that would use it (real network or media) is not implemented",

@@ -1492,7 +1492,7 @@ let mut executor = ResilientExecutor::new(
     Duration::from_secs(30),     // recovery timeout
 );
 
-let result = executor.execute(|| Ok(api_call()?))?;
+let result = executor.execute(|_| Ok(api_call()?))?;
 ```
 
 ### Model Profiles

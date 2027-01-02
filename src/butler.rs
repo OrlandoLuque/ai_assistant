@@ -2405,8 +2405,8 @@ impl<'a> ButlerAdvisor<'a> {
             description: "Memory persistence saves conversation history, learned facts, and \
                 routing state across restarts. Essential for production deployments."
                 .into(),
-            action: "Configure `AutoPersistenceConfig` with a storage path for your \
-                `AdvancedMemory` store."
+            action: "Call `AutoPersistenceConfig::keep_saving` with a storage path and your \
+                memory store: it saves every so often and at the end."
                 .into(),
             feature_flag: Some("advanced-memory".into()),
             already_enabled: self.is_enabled(|c| c.memory_persistence_enabled),
