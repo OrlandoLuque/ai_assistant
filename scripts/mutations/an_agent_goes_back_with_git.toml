@@ -1,0 +1,58 @@
+# Lo que cambia un agente en un repositorio tiene vuelta atras.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/an_agent_goes_back_with_git.toml
+
+features = "full"
+filter = "git_checkpoints"
+
+[[mutation]]
+id = "G1"
+file = "src/git_checkpoints.rs"
+invariant = "los cambios de la persona no acaban en los del agente"
+before = '''} else if !this.git(&["status", "--porcelain"])?.is_empty() {'''
+after = '''} else if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "G2"
+file = "src/git_checkpoints.rs"
+invariant = "si sale mal la carpeta vuelve"
+before = '''        self.restore(&self.start)?;
+        if'''
+after = '''        if'''
+occurrences = 1
+
+[[mutation]]
+id = "G3"
+file = "src/git_checkpoints.rs"
+invariant = "el commit de otro no se mueve"
+before = '''        if now == commit {'''
+after = '''        if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "G4"
+file = "src/git_checkpoints.rs"
+invariant = "lo que hizo el agente se guarda al volver"
+before = '''        self.stash(&tree, "what the agent left")?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "G5"
+file = "src/git_checkpoints.rs"
+invariant = "el limite de puntos se cumple"
+before = '''if most > 0 && self.points.len() > most {'''
+after = '''if most > 0 && self.points.len() > most + 1 {'''
+occurrences = 1
+
+[[mutation]]
+id = "G6"
+file = "src/git_checkpoints.rs"
+invariant = "el indice de la persona no se toca"
+before = '''        run(&self.root, &["add", "--all"], Some(&index.0))?;
+        run(&self.root, &["write-tree"], Some(&index.0))'''
+after = '''        run(&self.root, &["add", "--all"], None)?;
+        run(&self.root, &["write-tree"], None)'''
+occurrences = 1

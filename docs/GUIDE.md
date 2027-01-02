@@ -12657,6 +12657,21 @@ let profile = ToolSafetyProfile::long_running();
 // interruptible=true, heartbeat_interval_ms=5000
 ```
 
+### Git Rollback — the whole repository
+
+An agent with `git_rollback` notes how the repository is before it starts and after each iteration. If the task ends well, its changes are one commit in your branch; if not (an error, a limit, somebody stops it), the folder is as it was and what it did stays in a branch `ai-agent/…`:
+
+```rust
+use ai_assistant::{make_response_generator, AutonomousAgent, GitRollbackConfig};
+
+let generator = make_response_generator(|_messages, _sampling| "Done.".to_string());
+let agent = AutonomousAgent::builder("fixer", generator)
+    .git_rollback(".", GitRollbackConfig::default())
+    .build();
+```
+
+`mode` says where each iteration is noted: `Branch` (the default), `Commit`, `Tag` or `Stash`. All but `Stash` need a folder without changes outside a commit, and say so if it has any. What git ignores, and what is outside the repository, does not go back. `GitCheckpoints` does the same without an agent, and can go back to any iteration.
+
 ### Snapshot Store — LIFO Rollback
 
 `SnapshotStore` captures the state before destructive operations and can reverse them, the last one first (Saga pattern). It keeps 100 by default (`with_max_snapshots`): past that the oldest can no longer be undone, and a file it kept for a deletion is deleted for good. What cannot be undone is an error:

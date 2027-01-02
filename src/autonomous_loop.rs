@@ -41,8 +41,10 @@ pub trait KnowledgeProvider: Send + Sync {
 }
 use crate::agent_sandbox::SandboxValidator;
 use crate::agentic_loop::{LoopMessage, LoopRole};
+use crate::git_checkpoints::GitCheckpoints;
 use crate::mode_manager::OperationMode;
 use crate::task_board::{BoardCommand, TaskBoard};
+use crate::tool_safety::GitRollbackConfig;
 use crate::unified_tools::{ToolBuilder, ToolCall, ToolRegistry};
 use crate::user_interaction::{InteractionManager, NotifyLevel, UserQuery, UserResponse};
 use std::collections::HashMap;
@@ -569,6 +571,10 @@ pub struct AutonomousAgent {
     /// Empty by default. The first `Block` verdict aborts the iteration;
     /// `Warn` verdicts surface as tool messages in the conversation.
     inspectors: Vec<Arc<dyn crate::inspector::Inspector>>,
+    /// Where and how its changes go back if it does not end well.
+    git_rollback: Option<(std::path::PathBuf, GitRollbackConfig)>,
+    /// The ones of the task in course.
+    checkpoints: Option<GitCheckpoints>,
 }
 
 impl AutonomousAgent {
@@ -595,11 +601,37 @@ impl AutonomousAgent {
     ///    f. Update the task board if configured.
     ///    g. Check the iteration limit.
     /// 4. Return an `AgentResult`.
+    ///
+    /// With [`git_rollback`](AutonomousAgentBuilder::git_rollback), the folder is noted
+    /// before and after each iteration, and here it goes back if the task did not end
+    /// well. That it could not is an error, whatever the task said.
     pub fn run(&mut self, task: &str) -> Result<AgentResult, String> {
         // Cannot run if paused — caller must resume first
         if self.state == AgentState::Paused {
             return Err("Agent is paused".into());
         }
+        let Some((dir, config)) = self.git_rollback.clone() else {
+            return self.run_task(task);
+        };
+        self.checkpoints = Some(GitCheckpoints::start(dir, config, task)?);
+        let result = self.run_task(task);
+        let Some(checkpoints) = self.checkpoints.take() else {
+            return result;
+        };
+        let good = result.is_ok() && matches!(self.state, AgentState::Completed(_));
+        match checkpoints.finish(good) {
+            Ok(said) => log::info!("{}: {said}", self.config.name),
+            Err(e) => {
+                let task = result.map_or_else(|e| e, |done| done.output);
+                let e = format!("the way back with git failed: {e}. The task: {task}");
+                self.state = AgentState::Failed(e.clone());
+                return Err(e);
+            }
+        }
+        result
+    }
+
+    fn run_task(&mut self, task: &str) -> Result<AgentResult, String> {
         self.state = AgentState::Running;
         self.current_task = task.to_string();
         self.iteration = 0;
@@ -775,6 +807,13 @@ impl AutonomousAgent {
             }
 
             let outcome = self.run_iteration();
+            if let Some(checkpoints) = &mut self.checkpoints {
+                let what = format!("iteration {}", self.iteration);
+                if let Err(e) = checkpoints.checkpoint(&what) {
+                    self.state = AgentState::Failed(e.clone());
+                    return Err(e);
+                }
+            }
             if let Some(hook) = &self.iteration_hook {
                 hook(self, &outcome);
             }
@@ -2337,6 +2376,7 @@ pub struct AutonomousAgentBuilder {
     #[cfg(feature = "self-correction")]
     critique_refiner: Option<Arc<dyn crate::stuck_detector::CritiqueRefiner + Send + Sync>>,
     inspectors: Vec<Arc<dyn crate::inspector::Inspector>>,
+    git_rollback: Option<(std::path::PathBuf, GitRollbackConfig)>,
 }
 
 impl AutonomousAgentBuilder {
@@ -2372,6 +2412,7 @@ impl AutonomousAgentBuilder {
             #[cfg(feature = "self-correction")]
             critique_refiner: None,
             inspectors: Vec::new(),
+            git_rollback: None,
         }
     }
 
@@ -2532,6 +2573,18 @@ impl AutonomousAgentBuilder {
         self
     }
 
+    /// The repository of `dir` is as it was if the task does not end well, and if it does
+    /// its changes stay as `config` says. See [`GitCheckpoints`]. What the agent does
+    /// outside the repository, or in what git ignores, does not go back.
+    pub fn git_rollback(
+        mut self,
+        dir: impl Into<std::path::PathBuf>,
+        config: GitRollbackConfig,
+    ) -> Self {
+        self.git_rollback = Some((dir.into(), config));
+        self
+    }
+
     /// Set a mailbox receiver for inter-agent messages.
     pub fn mailbox(mut self, rx: std::sync::mpsc::Receiver<InterAgentMessage>) -> Self {
         self.mailbox = Some(rx);
@@ -2620,6 +2673,8 @@ impl AutonomousAgentBuilder {
             #[cfg(feature = "self-correction")]
             last_stuck_signals: Vec::new(),
             inspectors: self.inspectors,
+            git_rollback: self.git_rollback,
+            checkpoints: None,
         }
     }
 }
@@ -5223,5 +5278,50 @@ mod string_state_tests {
             "thinking",
         ];
         assert_eq!(*told.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn a_task_that_does_not_end_well_leaves_the_repository_as_it_was() {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let output = crate::os_tools::git_command()
+                .current_dir(dir)
+                .args(["-c", "user.name=x", "-c", "user.email=x@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        for (ends_well, commits) in [(true, "2"), (false, "1")] {
+            let dir = tempfile::tempdir().unwrap();
+            git(dir.path(), &["init", "-q"]);
+            git(
+                dir.path(),
+                &["commit", "-q", "--allow-empty", "-m", "first"],
+            );
+            let made = dir.path().join("made.txt");
+            let file = made.clone();
+            // What a tool would do; and with the token, somebody stops it
+            let stop = Arc::new(AtomicBool::new(false));
+            let token = stop.clone();
+            let generator = crate::agent_wiring::make_response_generator(move |_, _| {
+                std::fs::write(&file, "by the agent").unwrap();
+                token.store(!ends_well, Ordering::SeqCst);
+                if ends_well {
+                    return "done".to_string();
+                }
+                r#"<tool_call>{"name": "nothing", "arguments": {"a": "b"}}</tool_call>"#.to_string()
+            });
+            let mut agent = AutonomousAgent::builder("a", generator)
+                .max_iterations(3)
+                .cancellation_token(stop)
+                .git_rollback(dir.path(), GitRollbackConfig::default())
+                .build();
+            let _ = agent.run("make a file");
+            assert_eq!(matches!(agent.state(), AgentState::Completed(_)), ends_well);
+            assert_eq!(made.exists(), ends_well);
+            assert_eq!(git(dir.path(), &["rev-list", "--count", "HEAD"]), commits);
+            assert_eq!(git(dir.path(), &["status", "--porcelain"]), "");
+        }
     }
 }

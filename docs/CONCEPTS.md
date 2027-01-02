@@ -4239,7 +4239,9 @@ Before running a tool it helps to know if it can be stopped, if it changes somet
 
 To undo what an agent did, keep a copy before each change and go back through them in reverse order (the Saga pattern). `SnapshotStore` does it with files, in a folder of its own: `snapshot_write`, `snapshot_delete` and `snapshot_rename`.
 
-**In this crate**: your program calls it before each change. The tools of the agent do not take snapshots on their own.
+In a git repository, `GitCheckpoints` notes the whole folder after each iteration, in commits of a temporary branch, in the current one, in tags or in the stash. If the task does not end well, the folder goes back to how it was and the last state of the agent is kept apart.
+
+**In this crate**: your program calls `SnapshotStore` before each change, the tools of the agent do not. The git one the agent does on its own, with `git_rollback` in its builder or in `AgentCreateOptions`.
 
 ## 208. Knowledge Auto-Reindexing
 

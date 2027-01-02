@@ -747,6 +747,8 @@ pub use storage_context::{
     DirtyFlags, StorageConfig, StorageContext, Subsystem as StorageSubsystem,
 };
 
+#[cfg(feature = "autonomous")]
+pub use git_checkpoints::GitCheckpoints;
 pub use tool_safety::{
     FileOperation, FileSnapshot, GitRollbackConfig, GitRollbackMode, RollbackStrategy,
     SnapshotStore, ToolCallRecord, ToolSafetyProfile,
@@ -1042,6 +1044,8 @@ pub mod container_backend;
 pub mod container_tools;
 #[cfg(feature = "distributed-agents")]
 pub mod distributed_agents;
+#[cfg(feature = "autonomous")]
+pub mod git_checkpoints;
 #[cfg(feature = "autonomous")]
 pub mod interactive_commands;
 #[cfg(feature = "autonomous")]

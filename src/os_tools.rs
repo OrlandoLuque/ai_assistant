@@ -446,6 +446,19 @@ const GIT_NEEDS: [&str; 14] = [
     "LANG",
 ];
 
+/// A git that gets what it needs to find itself and its configuration, and not the keys
+/// that are in the environment: a repository can make it run a program (a filter, a
+/// hook, `fsmonitor`).
+pub(crate) fn git_command() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.env_clear();
+    command.envs(std::env::vars_os().filter(|(name, _)| {
+        let name = name.to_string_lossy().to_uppercase();
+        GIT_NEEDS.contains(&name.as_str())
+    }));
+    command
+}
+
 fn run_git(args: &[&str], sandbox: &Arc<RwLock<SandboxValidator>>) -> Result<String, ToolError> {
     let cmd = format!("git {}", args.join(" "));
     sandbox
@@ -454,15 +467,8 @@ fn run_git(args: &[&str], sandbox: &Arc<RwLock<SandboxValidator>>) -> Result<Str
         .validate_command(&cmd)
         .map_err(|e| ToolError::ExecutionFailed(e.message))?;
 
-    let mut command = std::process::Command::new("git");
-    // A repository can make git run a program (a filter, a hook, `fsmonitor`): it
-    // gets what git needs to find itself and its configuration, not the keys that
-    // are in the environment
-    command.args(args).env_clear();
-    command.envs(std::env::vars_os().filter(|(name, _)| {
-        let name = name.to_string_lossy().to_uppercase();
-        GIT_NEEDS.contains(&name.as_str())
-    }));
+    let mut command = git_command();
+    command.args(args);
     in_policy_environment(sandbox, &mut command)?;
     let output = command
         .output()

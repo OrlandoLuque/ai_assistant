@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v704 (2027-01-01) - V820: el retroceso con git de un agente se configuraba y no existia (0.2.787)
+
+`GitRollbackConfig` prometia puntos de retorno, ramas temporales y limpieza. Ahora `AutonomousAgentBuilder::git_rollback` los hace con `GitCheckpoints`.
+
+### Que cambia
+
+- El repositorio se anota antes de empezar y despues de cada iteracion. Si la tarea no acaba bien, vuelve a como estaba.
+- Usa un indice propio: el que tiene el autor preparado no se toca.
+- Hace falta un arbol limpio, salvo con `Stash`. El modo `Worktree` es un error: no esta hecho.
+- Lo que el agente hace fuera del repositorio, o en lo que git ignora, no vuelve.
+
+**Verificacion:** 8 pruebas del modulo, una del agente, y mutaciones de `an_agent_goes_back_with_git.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v703 (2027-01-01) - V819: `max_observe_subscriptions` de CoAP limitaba unas suscripciones que no existian (0.2.786)
 
 `CoapBackend::observe` pide al dispositivo que avise de sus cambios (RFC 7641), y los entrega hasta que se suelta la observacion.

@@ -18,6 +18,7 @@ use crate::autonomous_loop::{
 use crate::inspector::InspectorVerdict;
 use crate::mode_manager::OperationMode;
 use crate::multi_agent::{Agent, AgentRole};
+use crate::tool_safety::GitRollbackConfig;
 use crate::unified_tools::{ToolCall, ToolError, ToolHandler, ToolRegistry};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -530,6 +531,9 @@ pub struct AgentCreateOptions {
     pub iteration_hook: Option<IterationHook>,
     /// Called with what happens inside each iteration.
     pub event_hook: Option<EventHook>,
+    /// A repository that is as it was if the task does not end well, and how:
+    /// [`AutonomousAgentBuilder::git_rollback`].
+    pub git_rollback: Option<(std::path::PathBuf, GitRollbackConfig)>,
 }
 
 with_setters!(AgentCreateOptions {
@@ -540,6 +544,7 @@ with_setters!(AgentCreateOptions {
     with_approval_handler -> approval_handler: Option<Arc<dyn crate::agent_policy::ApprovalHandler>>,
     with_iteration_hook -> iteration_hook: Option<IterationHook>,
     with_event_hook -> event_hook: Option<EventHook>,
+    with_git_rollback -> git_rollback: Option<(std::path::PathBuf, GitRollbackConfig)>,
 });
 
 /// Create an AutonomousAgent from an AgentDefinition.
@@ -678,6 +683,9 @@ pub fn create_agent_from_definition_with_options(
     }
     if let Some(hook) = options.event_hook {
         builder = builder.event_hook(hook);
+    }
+    if let Some((dir, config)) = options.git_rollback {
+        builder = builder.git_rollback(dir, config);
     }
     if let Some(mailbox) = options.mailbox {
         builder = builder.mailbox(mailbox);
@@ -1428,6 +1436,7 @@ impl AgentPool {
                     approval_handler: None,
                     iteration_hook: Some(hook),
                     event_hook: None,
+                    git_rollback: None,
                 };
                 match create_agent_from_definition_with_options(&def, gen, &tools, options) {
                     Ok(mut agent) => agent.run(&prompt),
@@ -3572,6 +3581,7 @@ mod tests {
             approval_handler: None,
             iteration_hook: None,
             event_hook: None,
+            git_rollback: None,
         };
 
         let result = create_agent_from_definition_with_options(&def, gen, &registry, options);

@@ -177,14 +177,15 @@ pub struct FileSnapshot {
 
 /// How to handle rollback of file operations.
 ///
-/// Nothing in this crate reads it: what goes back is what a [`SnapshotStore`]
-/// kept, and choosing [`Git`](Self::Git) here does not make a commit nor a branch.
+/// Nothing in this crate reads it, it is for your program to choose: with a
+/// [`SnapshotStore`] it keeps each file before changing it, and with
+/// [`Git`](Self::Git) it gives that configuration to the agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum RollbackStrategy {
     /// Internal snapshot store (default, cross-platform, no git dependency).
     Snapshot,
-    /// Git-based rollback (opt-in).
+    /// Git-based rollback: the agent takes its configuration.
     Git(GitRollbackConfig),
     /// No rollback tracking.
     None,
@@ -196,21 +197,23 @@ impl Default for RollbackStrategy {
     }
 }
 
-/// Git-based rollback configuration, for a program that does it itself: nothing
-/// in this crate runs git to go back.
+/// How what an agent changes in a git repository goes back. The agent gets it with
+/// `AutonomousAgentBuilder::git_rollback`, and `GitCheckpoints` is what applies it
+/// (feature `autonomous`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitRollbackConfig {
     /// Git rollback mode.
     pub mode: GitRollbackMode,
-    /// Auto-squash commits on successful task completion.
+    /// When the task ends well, its commits are joined in one.
     pub auto_squash_on_success: bool,
-    /// Auto-cleanup temporary branches on completion.
+    /// When the task ends well, the branch, the tags or the stash it used are deleted.
     pub auto_cleanup_branch: bool,
     /// Prefix for automatic commits.
     pub commit_prefix: String,
-    /// Prefix for temporary branches.
+    /// Prefix for temporary branches, and for the tags.
     pub branch_prefix: String,
-    /// Maximum auto-commits before forced squash.
+    /// With more checkpoints than these, commits are joined in one and of tags the
+    /// oldest goes. 0 is no limit.
     pub max_auto_commits: usize,
 }
 
@@ -231,15 +234,17 @@ impl Default for GitRollbackConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum GitRollbackMode {
-    /// Commit on current branch. Rollback = reset.
+    /// A commit in the current branch after each iteration.
     Commit,
-    /// Git stash. Single level.
+    /// The stash, with the folder as it was at the start and no more levels. The only
+    /// one that takes a folder with changes that are not in a commit.
     Stash,
-    /// Temporary branch. Clean main history.
+    /// Commits in a temporary branch: the current one only gets the result.
     Branch,
-    /// Isolated worktree. Maximum isolation.
+    /// Another folder for the agent. It is an error: its tools work in the one they are
+    /// given.
     Worktree,
-    /// Lightweight tags. Multi-level, cheap.
+    /// A tag for each iteration. The result stays in the folder, without a commit.
     Tag,
 }
 
