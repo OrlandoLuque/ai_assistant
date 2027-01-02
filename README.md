@@ -8,7 +8,7 @@ A Rust library for LLM integration — local and cloud. 19 named providers and a
 
 ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
-![Tests](https://img.shields.io/badge/tests-10050-brightgreen)
+![Tests](https://img.shields.io/badge/tests-10051-brightgreen)
 ![LOC](https://img.shields.io/badge/LOC-625K-blue)
 ![Gates](https://img.shields.io/badge/CI%20gates-20-blue)
 
@@ -18,7 +18,7 @@ A Rust library for LLM integration — local and cloud. 19 named providers and a
 > unproven in the field. What it does have is **verification you can check yourself**, because
 > the honest answer to "is this any good?" is a measurement and not an adjective:
 >
-> - **10,050 tests** (`cargo test --features "$FEATURES_STD" --lib` — the set
+> - **10,051 tests** (`cargo test --features "$FEATURES_STD" --lib` — the set
 >   [`ci.yml`](.github/workflows/ci.yml) defines and runs), and **20 automated gates** in CI —
 >   not just compile-and-test. They enforce that the documentation does not lie: every
 >   `ai_cli` command shown in the docs is accepted by the binary, every `use` in a Markdown
@@ -230,7 +230,7 @@ surface by surface, and names the test behind each one.
 - **egui widgets**: Pre-built chat UI components
 
 ### Code Quality
-- **10,050 tests** under the feature set CI runs. `--features full` on its own builds 8,083 of
+- **10,051 tests** under the feature set CI runs. `--features full` on its own builds 8,084 of
   them and the eight-feature minimum 5,802, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
 - **601 source files**, 625K lines. This line used to claim the whole tree was complete, with
@@ -266,7 +266,7 @@ cargo build --features "full,autonomous,scheduler,butler,browser,distributed-age
 
 # Run tests -- this is the set CI runs (FEATURES_STD in .github/workflows/ci.yml).
 # A narrower set compiles fewer tests, so it reports a different number: `--features
-# full` alone builds 8,083 of the 10,050, and the eight-feature minimum 5,802.
+# full` alone builds 8,084 of the 10,051, and the eight-feature minimum 5,802.
 cargo test --features "full,autonomous,scheduler,butler,browser,distributed-agents,containers,audio,workflows,prompt-signatures,a2a,voice-agent,media-generation,distillation,constrained-decoding,hitl,webrtc,devtools,eval-suite,chaos-testing,local-inference,ffi,tabular,test-utils" --lib
 ```
 

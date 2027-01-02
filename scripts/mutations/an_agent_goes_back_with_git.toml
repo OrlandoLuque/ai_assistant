@@ -56,3 +56,11 @@ before = '''        run(&self.root, &["add", "--all"], Some(&index.0))?;
 after = '''        run(&self.root, &["add", "--all"], None)?;
         run(&self.root, &["write-tree"], None)'''
 occurrences = 1
+
+[[mutation]]
+id = "G7"
+file = "src/git_checkpoints.rs"
+invariant = "un cambio en el mismo segundo no se pierde"
+before = '''copy.set_modified(date)'''
+after = '''copy.set_modified(date + std::time::Duration::from_secs(9))'''
+occurrences = 1

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v709 (2027-01-02) - V825: al volver atras con git se podia perder un cambio hecho en el mismo segundo (0.2.792)
+
+`GitCheckpoints` trabaja con una copia del indice del repositorio. En Linux la copia llevaba la hora de ahora, y git usa esa hora para saber que ficheros tiene que volver a mirar. Un fichero que cambiaba en el mismo segundo y con el mismo tamano se daba por igual: no se anotaba, y al volver atras se podia quedar con el cambio.
+
+### Que cambia
+
+- La copia conserva la hora del indice.
+- `docs/TESTING.md` dice que las 702 pruebas del arnes son con Ollama en marcha: sin el se saltan las 15 en vivo y quedan 687.
+
+Lo encontro el CI: `there_are_never_more_than_it_says` fallo en una de las combinaciones de features y paso en las demas. En Windows no pasaba, porque copiar un fichero conserva su hora.
+
+**Verificacion:** Una prueba que repite el caso sin depender del reloj, y 7 mutaciones de `an_agent_goes_back_with_git.toml`. Bateria completa, con Ollama parado.
+
 ## [Unreleased] - v708 (2027-01-02) - V824: las dos piezas nuevas no compilaban sin `vision` (0.2.791)
 
 La bateria completa de V817 a V823 salio en rojo por tres cosas, y las tres se arreglan aqui.

@@ -254,6 +254,10 @@ impl GitCheckpoints {
 
     /// An index that begins as the one of the repository, which spares reading again
     /// every file that has not changed.
+    ///
+    /// It keeps its date. Git reads again a file that is as new as the index, because it
+    /// may have changed just after; with the date of the copy it would take it for known,
+    /// and a change of the same size in the same second would be lost.
     fn index(&self) -> Result<OwnIndex, String> {
         let at = |name: &str| -> Result<PathBuf, String> {
             let path = self.git(&["rev-parse", "--git-path", name])?;
@@ -261,10 +265,18 @@ impl GitCheckpoints {
         };
         let tag = crate::unique_name::tag_at(crate::unique_name::now_nanos());
         let own = OwnIndex(at(&format!("ai-checkpoint-{tag}"))?);
-        match std::fs::copy(at("index")?, &own.0) {
-            Ok(_) => Ok(own),
+        let index = at("index")?;
+        let copied = std::fs::metadata(&index)
+            .and_then(|known| known.modified())
+            .and_then(|date| {
+                std::fs::write(&own.0, std::fs::read(&index)?)?;
+                let copy = std::fs::File::options().write(true).open(&own.0)?;
+                copy.set_modified(date)
+            });
+        match copied {
+            Ok(()) => Ok(own),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(own),
-            Err(e) => Err(format!("the index of the repository cannot be read: {e}")),
+            Err(e) => Err(format!("the index of the repository cannot be copied: {e}")),
         }
     }
 
@@ -590,6 +602,31 @@ mod tests {
             let nothing = mode == GitRollbackMode::Tag || said == "nothing has changed";
             assert!(nothing, "{mode:?}: {said}");
         }
+    }
+
+    /// The file changes with the same size and the same date that git knows.
+    #[test]
+    fn a_change_in_the_same_second_is_seen_and_undone() {
+        let dir = repository();
+        git(dir.path(), &["config", "core.trustctime", "false"]);
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let date = |name: &str| {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))
+                .unwrap();
+            file.set_modified(then).unwrap();
+        };
+        date("a.txt");
+        git(dir.path(), &["add", "a.txt"]);
+        let config = with(GitRollbackMode::Branch);
+        let mut points = GitCheckpoints::start(dir.path(), config, "a task").unwrap();
+        date(".git/index");
+        write(&dir, "a.txt", "two\n");
+        date("a.txt");
+        assert!(points.checkpoint("the same size").unwrap());
+        points.go_back(0).unwrap();
+        assert_eq!(read(&dir, "a.txt").as_deref(), Some("one\n"));
     }
 
     #[test]
