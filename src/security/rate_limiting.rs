@@ -103,7 +103,7 @@ impl RateLimiter {
             self.trigger_cooldown();
             return RateLimitResult::Denied {
                 reason: RateLimitReason::TooManyRequests,
-                retry_after_ms: self.config.cooldown_seconds.saturating_mul(1000),
+                retry_after_ms: self.back_in(self.request_times.front().copied(), now),
             };
         }
 
@@ -113,7 +113,7 @@ impl RateLimiter {
             self.trigger_cooldown();
             return RateLimitResult::Denied {
                 reason: RateLimitReason::TooManyTokens,
-                retry_after_ms: self.config.cooldown_seconds.saturating_mul(1000),
+                retry_after_ms: self.back_in(self.token_counts.front().map(|(t, _)| *t), now),
             };
         }
 
@@ -121,6 +121,15 @@ impl RateLimiter {
             requests_remaining: self.config.requests_per_minute - self.request_times.len(),
             tokens_remaining: self.config.tokens_per_minute.saturating_sub(total_tokens),
         }
+    }
+
+    /// How long until there is room, in milliseconds: when `oldest` is a minute old,
+    /// and not before the cooldown ends.
+    fn back_in(&self, oldest: Option<Instant>, now: Instant) -> u64 {
+        let minute = Duration::from_secs(60);
+        let oldest = oldest.map_or(minute, |t| minute.saturating_sub(now.duration_since(t)));
+        let wait = oldest.max(Duration::from_secs(self.config.cooldown_seconds));
+        u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Record a request start

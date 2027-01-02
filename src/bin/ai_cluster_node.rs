@@ -376,15 +376,14 @@ fn resolve(host_and_port: &str) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("'{host_and_port}' has no address"))
 }
 
-/// The assistant of `--assistant-config`: the provider, its addresses, the model
-/// and the settings of generation. Without the flag, Ollama on this machine.
+/// The assistant of `--assistant-config`, with all that the file says. Without the
+/// flag, Ollama on this machine.
 fn build_assistant(path: Option<&str>) -> Result<AiAssistant, String> {
-    let mut assistant = AiAssistant::new();
-    if let Some(path) = path {
-        assistant.config = ai_assistant::load_config(Path::new(path))
-            .map_err(|e| format!("Failed to load assistant config '{path}': {e}"))?;
-    }
-    Ok(assistant)
+    let Some(path) = path else {
+        return Ok(AiAssistant::new());
+    };
+    AiAssistant::from_config_file(Path::new(path))
+        .map_err(|e| format!("Failed to load assistant config '{path}': {e}"))
 }
 
 fn build_config(cli: &CliArgs) -> Result<ServerConfig, String> {

@@ -543,12 +543,15 @@ impl AiAssistant {
             to_send.push_str(&format!("\nroot ::= {}\n", parsed.root_rule));
         }
 
-        let conversation = vec![crate::messages::ChatMessage::user(prompt)];
+        let prompt = self.take_in(prompt.to_string());
+        let conversation = vec![crate::messages::ChatMessage::user(&prompt)];
         let system_prompt = build_system_prompt(&self.system_prompt_base, &self.preferences, "");
         self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
+        let response =
+            self.resolve_provider()
+                .generate_with_grammar(&conversation, &system_prompt, &to_send);
         let response = self
-            .resolve_provider()
-            .generate_with_grammar(&conversation, &system_prompt, &to_send)
+            .or_written_down(response)
             .map_err(|e| AiError::Other(format!("LLM generation failed: {e:#}")))?;
         self.settle_cost(&response);
 
@@ -630,6 +633,7 @@ impl AiAssistant {
     ) -> Result<String, crate::error::AiError> {
         use crate::hitl::{ApprovalDecision, ApprovalRequest, ImpactLevel};
 
+        let message: &str = &self.take_in(message.to_string());
         // 1. Send the message to the LLM synchronously with context budget allocation
         let hitl_intent = self.classify_intent_for_budget(message);
         let allocated_context = self.build_allocated_context(
@@ -654,11 +658,15 @@ impl AiAssistant {
         );
         // Through the port (F5): honours an injected provider, else config-dispatch.
         self.hold_to_budget(&self.config.clone(), &conversation, &system_prompt)?;
+        let config = self.config.clone();
         let response = self
-            .resolve_provider()
-            .generate(&conversation, &system_prompt)
+            .provider_to_answer(&config, message, &effective_knowledge)
+            .generate(&conversation, &system_prompt);
+        let response = self
+            .or_written_down(response)
             .map_err(|e| crate::error::AiError::Other(format!("LLM generation failed: {}", e)))?;
         self.settle_cost(&response);
+        self.settle_own_calls();
 
         // 2. Ask, before anything is recorded
         let request = ApprovalRequest::new(

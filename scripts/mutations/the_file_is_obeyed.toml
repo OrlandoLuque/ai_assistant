@@ -1,0 +1,87 @@
+# Lo que dice el fichero de configuracion se hace.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/the_file_is_obeyed.toml
+
+features = "full"
+filter = "assistant::"
+
+[[mutation]]
+id = "F1"
+file = "src/assistant/door.rs"
+invariant = "lo bloqueado no sale"
+before = '''self.door.refused = Some(reason);'''
+after = '''let _ = reason;'''
+occurrences = 1
+
+[[mutation]]
+id = "F2"
+file = "src/assistant/door.rs"
+invariant = "lo que falla deja su sitio"
+before = '''limiter.cancel_request();'''
+after = '''let _ = limiter;'''
+occurrences = 1
+
+[[mutation]]
+id = "F3"
+file = "src/security/audit.rs"
+invariant = "el texto solo si se pide"
+before = '''if self.config.log_message_content && '''
+after = '''if '''
+occurrences = 1
+
+[[mutation]]
+id = "F4"
+file = "src/security/audit.rs"
+invariant = "lo dicho se borra con su persona"
+before = '''if let Some(text) = ev.details.get_mut("content")'''
+after = '''if let Some(text) = ev.details.get_mut("none")'''
+occurrences = 1
+filter = "audit"
+
+[[mutation]]
+id = "F5"
+file = "src/assistant/answer_check.rs"
+invariant = "las dos comprobaciones comparten el tope"
+before = '''with_max_llm_calls(most - calls)'''
+after = '''with_max_llm_calls(most + 9)'''
+occurrences = 1
+
+[[mutation]]
+id = "F6"
+file = "src/assistant/answer_check.rs"
+invariant = "sin llamadas no se pregunta"
+before = '''if calls < most {'''
+after = '''if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "F8"
+file = "src/assistant/answer_check.rs"
+invariant = "una puerta que falla para la respuesta"
+before = '''if !gates.passed {'''
+after = '''if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "F9"
+file = "src/assistant/answer_check.rs"
+invariant = "apagado no cambia el texto"
+before = '''None => answer.to_string(),'''
+after = '''None => found.processed_text.clone(),'''
+occurrences = 1
+
+[[mutation]]
+id = "F10"
+file = "src/assistant/from_file.rs"
+invariant = "la ruta es desde la carpeta del fichero"
+before = '''folder.unwrap_or(Path::new(""))'''
+after = '''Path::new("")'''
+occurrences = 1
+
+[[mutation]]
+id = "F11"
+file = "src/security/rate_limiting.rs"
+invariant = "dice cuando hay sitio"
+before = '''let wait = oldest.max('''
+after = '''let wait = Duration::ZERO.max('''
+occurrences = 1

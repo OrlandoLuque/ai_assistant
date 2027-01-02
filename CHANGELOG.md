@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v701 (2027-01-01) - V817: siete opciones del fichero de configuracion se leian y no las aplicaba nadie (0.2.784)
+
+Estaban en `sections_nobody_applies`, que solo avisaba. Ahora el asistente, `ai_assistant_server` y `ai_cluster_node` hacen lo que dice el fichero, y lo que no se puede aplicar es un error al arrancar.
+
+### Que cambia
+
+- `security`: `audit_logging` escribe en el registro, `rate_limit_enabled` rechaza y `sanitize_input` limpia el mensaje antes de mandarlo.
+- `rag`: `database_path` abre la base y `append_only` impide borrar.
+- `anti_hallucination.max_verification_calls` limita las llamadas, y la cadena de verificacion y los umbrales de calidad se aplican a cada respuesta. Lo que encuentran esta en `AnswerCheck`.
+- `AuditConfig.log_message_content` se aplica.
+- **Equivalencia**: poner `anti_hallucination_config` o `quality_gate_runner` en el asistente cambia ahora las respuestas: antes se guardaban y nada mas.
+- **Equivalencia**: una `anti_hallucination.strategy` que no existe es un error. Antes se usaba otra.
+- **Equivalencia**: `sections_nobody_applies` devuelve menos nombres. En `/verify/config`, «configured» quiere decir que esta encendido.
+
+**Verificacion:** Pruebas del modulo y mutaciones de `the_file_is_obeyed.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v700 (2027-01-01) - V816: seis proveedores de imagen y video decian que si y no llamaban a nadie (0.2.783)
 
 Flux, el servidor local, la edicion de imagenes (OpenAI y Stability AI) y el video (Runway y Replicate) comprobaban la peticion y devolvian `ProviderUnavailable`. Ahora llaman a su servicio, segun la documentacion oficial de cada uno.

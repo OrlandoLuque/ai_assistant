@@ -24,7 +24,7 @@ ai_assistant_server --port 8090 --api-key mysecret
 ai_assistant_server --config server.json --assistant-config assistant.toml
 ```
 
-`--config` is a JSON with the settings of the server and `--assistant-config` a TOML or JSON with the provider and the model ([both](../DEPLOYMENT.md#configuration)). Without the second, it is Ollama on this machine and whoever asks says the model.
+`--config` is a JSON with the settings of the server and `--assistant-config` a TOML or JSON with the provider, the model and the other settings of an assistant ([both](../DEPLOYMENT.md#configuration)). Without the second, it is Ollama on this machine and whoever asks says the model.
 
 ## Endpoints
 

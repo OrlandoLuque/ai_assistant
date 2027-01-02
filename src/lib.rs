@@ -421,6 +421,8 @@ pub mod wasm;
 pub mod wasm_hooks;
 
 // Core re-exports
+#[cfg(feature = "eval")]
+pub use assistant::AnswerCheck;
 pub use assistant::{
     AiAssistant, ContextBudgetStatus, ContextMode, FreshContextEffectiveness, FreshContextStatus,
     FreshContextWarning, SummaryResult,

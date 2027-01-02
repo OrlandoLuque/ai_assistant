@@ -133,7 +133,7 @@ They share a volume with the CA of the cluster, which the first node makes: a no
 
 ## Configuration
 
-`ai_assistant_server` and `ai_cluster_node` take two files: `--config`, a JSON with the settings of the server (address, keys, TLS, limits), and `--assistant-config`, a TOML or JSON with the assistant, which is the one below. Of this one the servers use `[provider]`, `[urls]` and `[generation]`. A key that does not exist is an error and they do not start.
+`ai_assistant_server` and `ai_cluster_node` take two files: `--config`, a JSON with the settings of the server (address, keys, TLS, limits), and `--assistant-config`, a TOML or JSON with the assistant, which is the one below. The servers do all that it says except `[cache]`, `[logging]`, `[containers]` and `[rag.hybrid]`, which are for your own program: they warn in the log and go on. A key that does not exist, or a section whose feature is not in the program, is an error and they do not start.
 
 ### TOML Format (recommended)
 
@@ -154,7 +154,30 @@ max_history = 20
 enabled = true
 knowledge_tokens = 2000
 conversation_tokens = 1500
+append_only = true            # documents can be added and not removed
+database_path = "knowledge.db" # from the folder of this file
+
+[security]
+rate_limit_enabled = true     # for the whole assistant, whoever asks
+requests_per_minute = 60
+sanitize_input = true         # takes out control characters and invisible ones
+audit_logging = true          # lines of the log, target ai_assistant::audit, without the texts
+
+[anti_hallucination]
+enabled = true
+strategy = "verify-mark"      # asks the model about what nothing supports
+max_verification_calls = 5    # at most, for each answer
+
+[[quality_gates]]
+name = "supported"
+metric = "grounding_ratio"
+threshold = 0.5
+action = "warn"               # "fail" makes the answer an error
 ```
+
+The check of an answer is of the whole text, at the end. Whoever reads a stream has seen the words before: if that matters, ask for the answer without streaming.
+
+In your program, `AiAssistant::from_config_file(path)` does the same.
 
 ### JSON Format
 
@@ -461,8 +484,25 @@ snapshots.max_snapshots = 10;
 snapshots.rotate_snapshots("episodic");
 ```
 
-`AutoPersistenceConfig` also has `save_interval_secs` and `save_on_drop`. They are for your
-application to read: the library starts no timer and saves nothing when the value is dropped.
+`keep_saving` does it by itself every `save_interval_secs` (300 by default) and, with
+`save_on_drop`, once more at the end. What has not changed is not saved again:
+
+```rust
+use ai_assistant::advanced_memory::EpisodicStore;
+use ai_assistant::AutoPersistenceConfig;
+use std::sync::{Arc, Mutex};
+
+let store = Arc::new(Mutex::new(EpisodicStore::new(1000, 0.95)));
+let watched = store.clone();
+let saver = AutoPersistenceConfig::new("/app/data/memory").keep_saving("episodic", move || {
+    let store = watched.lock().map_err(|e| e.to_string())?;
+    Ok(store.to_json().map_err(|e| e.to_string())?.into_bytes())
+})?;
+
+// Your program goes on using `store`. At the end, `close` says if the last save went
+// well; dropping it also saves, and then an error only reaches the log
+saver.close()?;
+```
 
 ---
 

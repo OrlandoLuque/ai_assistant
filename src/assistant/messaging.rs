@@ -78,6 +78,26 @@ impl AiAssistant {
         self.who_answers().provider(base)
     }
 
+    /// Without the checks of the feature `eval`.
+    #[cfg(not(feature = "eval"))]
+    pub(super) fn provider_to_answer(
+        &self,
+        config: &AiConfig,
+        _question: &str,
+        _knowledge: &str,
+    ) -> std::sync::Arc<dyn crate::llm_provider::LlmProvider> {
+        self.resolve_provider_for(config)
+    }
+
+    /// The answer. If there is none, it is written down.
+    pub(super) fn or_written_down(&mut self, answer: anyhow::Result<String>) -> AiResult<String> {
+        #[cfg(feature = "security")]
+        if let Err(why) = &answer {
+            self.not_answered(&format!("{why:#}"));
+        }
+        Ok(answer?)
+    }
+
     fn who_answers(&self) -> crate::engine_provider::WhoAnswers {
         crate::engine_provider::WhoAnswers {
             engines: self.engines.clone(),
@@ -150,10 +170,34 @@ impl AiAssistant {
 
     // === Budget ===
 
-    /// Hold a request to the budget before sending it. An error means it must
-    /// not be sent. Any provider of the fallback chain may be the one that
+    /// Hold a request to the budget and to what is asked of each message before
+    /// sending it. An error means it must not be sent. Any provider of the fallback chain may be the one that
     /// answers, so all of them have to fit.
     pub(super) fn hold_to_budget(
+        &mut self,
+        config: &AiConfig,
+        conversation: &[ChatMessage],
+        system_prompt: &str,
+    ) -> AiResult<()> {
+        self.within_budget(config, conversation, system_prompt)?;
+        #[cfg(feature = "security")]
+        {
+            let message = conversation.last().map_or("", |m| m.content.as_str());
+            if let Err(why) = self.let_through(message) {
+                self.pending_cost = None;
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// As it is, without somebody who looks at what comes in.
+    #[cfg(not(feature = "security"))]
+    pub(super) fn take_in(&mut self, message: String) -> String {
+        message
+    }
+
+    fn within_budget(
         &mut self,
         config: &AiConfig,
         conversation: &[ChatMessage],
@@ -224,6 +268,8 @@ impl AiAssistant {
     /// Record what the request held by [`hold_to_budget`](Self::hold_to_budget)
     /// cost, at the price of the provider that answered.
     pub(super) fn settle_cost(&mut self, answer: &str) {
+        #[cfg(feature = "security")]
+        self.answered(answer);
         let (Some(pending), Some(dashboard)) =
             (self.pending_cost.take(), self.cost_dashboard.as_mut())
         else {
@@ -267,6 +313,7 @@ impl AiAssistant {
             "[assistant] send_message: mode={:?}, conversation_len={}, knowledge_context_len={} chars",
             self.context_mode, self.conversation.len(), knowledge_context.len()
         );
+        let user_message = self.take_in(user_message);
         self.conversation.push(ChatMessage::user(&user_message));
         self.turn_counter += 1;
         let conversation = match self.context_mode {
@@ -370,7 +417,7 @@ impl AiAssistant {
         // Hexagonal port (F5): the resolved provider is either the injected custom
         // one or the default config-dispatch fallback chain (which records the
         // winning provider through `ProviderFallback::record_winner`).
-        let provider = self.resolve_provider_for(&config);
+        let provider = self.provider_to_answer(&config, &user_message, knowledge_ref);
 
         thread::spawn(move || {
             if let Err(e) = provider.generate_streaming(&conversation, &system_prompt, &tx) {
@@ -433,6 +480,7 @@ impl AiAssistant {
         images: Vec<crate::vision::ImageInput>,
         knowledge_context: &str,
     ) {
+        let user_message = self.take_in(user_message);
         self.conversation
             .push(ChatMessage::user(&user_message).with_images(images));
         self.turn_counter += 1;
@@ -479,15 +527,30 @@ impl AiAssistant {
         // generation, exactly as it was when the thread received a `Vec`, while
         // the `Arc` inside keeps the winner indicator shared with the facade.
         let fallback = self.fallback.clone();
+        #[cfg(feature = "eval")]
+        let checks = self.checks(&config, knowledge_ref);
 
         thread::spawn(move || {
-            try_generate_vision_with_fallback(
-                &config,
-                &conversation,
-                &system_prompt,
-                &tx,
-                &fallback,
-            );
+            let generate = |tx: &Sender<AiResponse>| {
+                try_generate_vision_with_fallback(
+                    &config,
+                    &conversation,
+                    &system_prompt,
+                    tx,
+                    &fallback,
+                );
+                Ok(())
+            };
+            #[cfg(feature = "eval")]
+            let ended = match checks {
+                Some(checks) => checks.streamed(&tx, generate),
+                None => generate(&tx),
+            };
+            #[cfg(not(feature = "eval"))]
+            let ended: anyhow::Result<()> = generate(&tx);
+            if let Err(e) = ended {
+                let _ = tx.send(AiResponse::Error(e.to_string()));
+            }
         });
     }
 
@@ -522,6 +585,7 @@ impl AiAssistant {
         images: Vec<crate::vision::ImageInput>,
         knowledge_context: &str,
     ) -> AiResult<String> {
+        let user_message = self.take_in(user_message);
         self.conversation
             .push(ChatMessage::user(&user_message).with_images(images));
 
@@ -572,7 +636,7 @@ impl AiAssistant {
             }
             Err(primary_err) => {
                 if !self.fallback.is_active() {
-                    return Err(primary_err.into());
+                    return self.or_written_down(Err(primary_err));
                 }
                 let mut last_err = primary_err;
                 let mut found = None;
@@ -596,10 +660,15 @@ impl AiAssistant {
                         Err(e) => last_err = e,
                     }
                 }
-                found.ok_or(last_err)?
+                self.or_written_down(found.ok_or(last_err))?
             }
         };
         self.settle_cost(&response);
+        #[cfg(feature = "eval")]
+        let response = match self.checks(&self.config, knowledge_ref) {
+            Some(checks) => checks.check(&response)?,
+            None => response,
+        };
 
         self.conversation.push(ChatMessage::assistant(&response));
         self.extract_preferences_from_response(&response);
@@ -664,6 +733,7 @@ impl AiAssistant {
             "[assistant] send_message_with_notes: mode={:?}, conversation_len={}, knowledge={} chars, session_notes={} chars",
             self.context_mode, self.conversation.len(), knowledge_context.len(), session_notes.len()
         );
+        let user_message = self.take_in(user_message);
         self.conversation.push(ChatMessage::user(&user_message));
         let conversation = match self.context_mode {
             ContextMode::Conversation => {
@@ -713,7 +783,7 @@ impl AiAssistant {
 
         // Hexagonal port (F5): resolve through the port using the adaptive-thinking
         // config as the base (an injected provider still wins when present).
-        let provider = self.resolve_provider_for(&config);
+        let provider = self.provider_to_answer(&config, &user_message, knowledge_ref);
 
         thread::spawn(move || {
             if let Err(e) = provider.generate_streaming(&conversation, &system_prompt, &tx) {
@@ -737,6 +807,7 @@ impl AiAssistant {
             self.conversation.len(),
             knowledge_context.len()
         );
+        let user_message = self.take_in(user_message);
         self.conversation.push(ChatMessage::user(&user_message));
 
         // Build context using the adaptive budget allocator
@@ -775,10 +846,11 @@ impl AiAssistant {
         // Route generation through the resolved provider (F5): an injected custom
         // provider if present, otherwise the config-dispatch fallback chain, which
         // records the winning provider's display name through `ProviderFallback`.
-        let response = self
-            .resolve_provider_for(&config)
-            .generate(&conversation, &system_prompt)?;
+        let provider = self.provider_to_answer(&config, &user_message, knowledge_ref);
+        let response = provider.generate(&conversation, &system_prompt);
+        let response = self.or_written_down(response)?;
         self.settle_cost(&response);
+        self.settle_own_calls();
         let response = match self.thinking_parser.take() {
             Some(_) => {
                 let parsed = self.without_thinking(&response);
@@ -805,6 +877,7 @@ impl AiAssistant {
         user_message: String,
         knowledge_context: &str,
     ) -> CancellationToken {
+        let user_message = self.take_in(user_message);
         let message = ChatMessage::user(&user_message);
         self.start_cancellable(message, &user_message, knowledge_context)
     }
@@ -836,6 +909,7 @@ impl AiAssistant {
             return None;
         }
         self.turn_counter += 1;
+        let user_message = self.take_in(user_message);
         let message = ChatMessage::user(&user_message).with_images(images);
         Some(self.start_cancellable(message, &user_message, knowledge_context))
     }
@@ -924,7 +998,7 @@ impl AiAssistant {
         let token = cancel_token.clone();
         // Hexagonal port (F5): the resolved provider (injected or the default
         // config-dispatch fallback chain) drives cancellable streaming.
-        let provider = self.resolve_provider_for(&config);
+        let provider = self.provider_to_answer(&config, user_message, knowledge_ref);
 
         thread::spawn(move || {
             if let Err(e) =
@@ -984,6 +1058,7 @@ impl AiAssistant {
             has_knowledge: !knowledge_context.is_empty(),
         });
 
+        let user_message = self.take_in(user_message);
         let msg = ChatMessage::user(&user_message);
         self.conversation.push(msg.clone());
 
@@ -1054,7 +1129,7 @@ impl AiAssistant {
         let token = cancel_token.clone();
         // Hexagonal port (F5): resolve through the port using the adaptive config
         // (an injected provider still wins) for cancellable streaming.
-        let provider = self.resolve_provider_for(&config);
+        let provider = self.provider_to_answer(&config, &user_message, knowledge_ref);
 
         thread::spawn(move || {
             if let Err(e) =
@@ -1228,6 +1303,9 @@ impl AiAssistant {
                             }
                         }
                         AiResponse::Error(e) => {
+                            #[cfg(feature = "security")]
+                            self.not_answered(&e);
+                            self.settle_own_calls();
                             self.is_generating = false;
                             self.rx_response = None;
                             self.cancel_token = None;

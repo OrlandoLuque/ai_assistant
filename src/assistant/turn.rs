@@ -36,6 +36,8 @@ pub(crate) struct Turn {
     last_thinking_result: Option<ThinkingParseResult>,
     last_thinking_strategy: Option<ThinkingStrategy>,
     pending_cost: Option<messaging::PendingCost>,
+    #[cfg(feature = "eval")]
+    last_check: answer_check::LastCheck,
 }
 
 impl AiAssistant {
@@ -60,6 +62,8 @@ impl AiAssistant {
             last_thinking_result: None,
             last_thinking_strategy: None,
             pending_cost: None,
+            #[cfg(feature = "eval")]
+            last_check: Default::default(),
         }
     }
 
@@ -89,6 +93,8 @@ impl AiAssistant {
             &mut turn.last_thinking_strategy,
         );
         swap(&mut self.pending_cost, &mut turn.pending_cost);
+        #[cfg(feature = "eval")]
+        swap(&mut self.last_check, &mut turn.last_check);
     }
 
     /// Run `ask` with the assistant in `turn`, which keeps what it changes.

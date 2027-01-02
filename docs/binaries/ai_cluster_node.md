@@ -30,7 +30,19 @@ ai_cluster_node --node-id node2 --host 0.0.0.0 --port 8092 --quic-port 9002 \
 
 - `--host` is where HTTP and QUIC listen, `127.0.0.1` by default.
 - Two nodes accept each other if the same CA signed their certificates. Without `--ca-dir` each one makes its own and stays alone. Whoever has `ca_key.der` can add nodes: keep it as a password.
-- `--assistant-config` is a TOML or JSON file with the provider and the model ([format](../DEPLOYMENT.md#configuration)).
+- `--assistant-config` is a TOML or JSON file with the provider, the model and the other settings of an assistant ([format](../DEPLOYMENT.md#configuration)).
+- `--agents` (feature `distributed-agents`) is a JSON file with the agents it runs for other nodes. Nobody may ask for anything that is not there:
+
+```json
+{
+  "agents": ["reader.json"],
+  "folder": "work",
+  "max_at_once": 1,
+  "allow": { "<identity of the node that asks>": ["reader"] }
+}
+```
+
+Each node prints its identity when it starts. An agent works inside `folder`, without network, and what would need somebody's approval is refused. Who hands the tasks out is a program of yours, with `DistributedAgentManager::run_over`.
 
 ## See also
 

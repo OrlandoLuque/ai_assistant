@@ -512,39 +512,26 @@ pub struct AiAssistant {
     /// Only active when `context_budget_config.enable_strategy_learning` is true.
     pub strategy_bandit: Option<crate::context_budget::StrategyBandit>,
 
-    /// Anti-hallucination pipeline configuration, **stored and not applied**.
-    ///
-    /// This used to say "when enabled, LLM outputs are post-processed to detect
-    /// and handle ungrounded claims", and that is not what happens. Measured at
-    /// V464: of the 52 fields on this struct, this is **the only one the struct
-    /// never reads** — there is no `self.anti_hallucination_config` anywhere.
-    /// Setting it changes no generation path.
-    ///
-    /// The pipeline itself is real and works: `crate::anti_hallucination`'s
-    /// `AntiHallucinationPipeline` is driven by `ai_cli` (with
-    /// `AntiHallucinationConfig::production()`) and by the test harness (with
-    /// `::default()`), each building its own config and never consulting this
-    /// field. The single reader of this field is
-    /// `server_axum::verify_config_handler`, which reports `is_some()` as
-    /// `anti_hallucination_enabled` — a flag that means "somebody stored a
-    /// config here", not "outputs are being checked".
-    ///
-    /// Wiring it into generation, or removing it in favour of passing a config
-    /// where the pipeline is actually built, is a design decision for the
-    /// author; both change public API. Until then this comment is the honest
-    /// version. Contrast `quality_gate_runner` below, which **is** applied.
+    /// How each answer is checked against what the model was given, before it is
+    /// given. In a stream the words go out as they come, and what is checked is the
+    /// whole answer at the end. Agents and answers held to a grammar are not checked.
+    /// What the check found is in `answer_check()`.
     #[cfg(feature = "eval")]
     pub anti_hallucination_config: Option<crate::anti_hallucination::AntiHallucinationConfig>,
 
-    /// Quality gate runner for output validation.
-    /// Checks faithfulness, confidence, grounding ratio against thresholds.
-    ///
-    /// Unlike `anti_hallucination_config` above, this one is **read and run**:
-    /// `server_axum`'s quality-gate handler calls `runner.run(&scores)` with it.
-    /// The two sit next to each other and are reported by the same endpoint, so
-    /// the difference is worth stating where someone will see it.
+    /// The least that is asked of each answer: of its confidence, of the part of it
+    /// that something supports, and of its faithfulness if that is measured. With
+    /// `Fail`, one that does not get there is an error.
     #[cfg(feature = "eval")]
     pub quality_gate_runner: Option<crate::quality_gates::QualityGateRunner>,
+
+    /// What the check of the last answer found.
+    #[cfg(feature = "eval")]
+    last_check: answer_check::LastCheck,
+
+    /// What is done with each message on its way in.
+    #[cfg(feature = "security")]
+    door: door::Door,
 }
 
 impl Default for AiAssistant {
@@ -634,11 +621,18 @@ fn try_generate_vision_with_fallback(
     }
 }
 
+#[cfg(feature = "eval")]
+mod answer_check;
+#[cfg(feature = "eval")]
+pub use answer_check::AnswerCheck;
 mod context;
 mod context_size_cache;
 mod conversation;
+#[cfg(feature = "security")]
+mod door;
 #[cfg(any(feature = "containers", feature = "audio"))]
 mod execution;
+mod from_file;
 mod integrations;
 #[cfg(feature = "rag")]
 mod knowledge_store;
@@ -760,6 +754,10 @@ impl AiAssistant {
             anti_hallucination_config: None,
             #[cfg(feature = "eval")]
             quality_gate_runner: None,
+            #[cfg(feature = "eval")]
+            last_check: Default::default(),
+            #[cfg(feature = "security")]
+            door: Default::default(),
         }
     }
 

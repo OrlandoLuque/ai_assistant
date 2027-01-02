@@ -1232,13 +1232,13 @@ println!("Issues: {:?}", score.issues);
 ## 11. Security Features
 
 ### Rate Limiting
-Prevents too many requests in a short time. It counts the requests of the last 60 seconds (a sliding window).
+Prevents too many requests in a short time. It counts the requests of the last 60 seconds (a sliding window). The assistant refuses what does not fit the one you give it with `set_rate_limiter`.
 
 ### Input Sanitization
-Removes potential prompt injection attacks where malicious text tries to override the system prompt. The assistant does not call it: pass the text through it before sending.
+Takes out control and invisible characters, cuts what is too long and, only with `block_prompt_injection`, refuses a text with one of thirteen known phrases that try to override the system prompt. The assistant passes each message through the one you give it with `set_sanitizer`.
 
 ### Audit Logging
-`AuditLogger` records the events you give it, for accountability and debugging. The assistant does not write to it by itself.
+`AuditLogger` records the events you give it, for accountability and debugging. The assistant writes to the one you give it with `set_audit`: each message, answer, error and refusal. The texts only go with `log_message_content`, and are then in the lines of your log too, which `redact_user` does not reach.
 
 ### Hook System
 Pre/post processing hooks for LLM calls. The assistant does not run them: you do, around the call:

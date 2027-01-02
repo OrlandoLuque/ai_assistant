@@ -128,7 +128,9 @@ pub struct AuditConfig {
     pub enabled: bool,
     /// Maximum events to keep in memory
     pub max_events: usize,
-    /// Log message content (privacy consideration)
+    /// Keep the texts of the messages and of the answers too, in the detail
+    /// `content`. Without it only how long they are. See
+    /// [`AuditLogger::log_text`].
     pub log_message_content: bool,
     /// Event types to log (empty = all)
     pub event_filter: Vec<AuditEventType>,
@@ -186,6 +188,22 @@ impl AuditLogger {
         while self.events.len() > self.config.max_events {
             self.events.pop_front();
         }
+    }
+
+    /// Log an event about `text`: how long it is and, only if the configuration says
+    /// so, the text. Returns the event as a line of JSON if it was logged.
+    pub fn log_text(&mut self, event: AuditEvent, text: &str) -> Option<String> {
+        let mut event = event.with_detail("content_length", &text.len().to_string());
+        if self.config.log_message_content && !text.is_empty() {
+            event = event.with_detail("content", text);
+        }
+        let filter = &self.config.event_filter;
+        if !self.config.enabled || !(filter.is_empty() || filter.contains(&event.event_type)) {
+            return None;
+        }
+        let line = serde_json::to_string(&event).ok();
+        self.log(event);
+        line
     }
 
     /// Log a simple event
@@ -254,6 +272,7 @@ impl AuditLogger {
     ///
     /// Each affected event:
     ///   - `user_id` field is set to `Some("[ERASED]")`.
+    ///   - its `content`, if the texts are kept, is overwritten too.
     ///   - any `details` entry whose value equals the user_id is
     ///     overwritten with `"[ERASED]"`.
     ///   - any `details` entry under a key matching `email`, `username`,
@@ -270,6 +289,10 @@ impl AuditLogger {
             let mut hit = false;
             if ev.user_id.as_deref() == Some(user_id) {
                 ev.user_id = Some("[ERASED]".to_string());
+                // What was said is of whoever said it
+                if let Some(text) = ev.details.get_mut("content") {
+                    *text = "[ERASED]".to_string();
+                }
                 hit = true;
             }
             for (k, v) in ev.details.iter_mut() {
@@ -328,6 +351,25 @@ pub struct AuditStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_goes_only_if_it_is_asked_and_is_erased_with_its_person() {
+        for asked in [false, true] {
+            let config = AuditConfig::default().with_log_message_content(asked);
+            let mut logger = AuditLogger::new(config);
+            let event = AuditEvent::new(AuditEventType::MessageSent).with_user("ana");
+            let line = logger.log_text(event, "a secret").unwrap();
+            assert_eq!(line.contains("a secret"), asked);
+            assert!(line.contains(r#""content_length":"8""#), "{line}");
+            assert_eq!(logger.export_json().contains("a secret"), asked);
+            assert_eq!(logger.redact_user("ana"), 1);
+            assert!(!logger.export_json().contains("a secret"));
+        }
+        let only = vec![AuditEventType::Error];
+        let mut logger = AuditLogger::new(AuditConfig::default().with_event_filter(only));
+        let event = AuditEvent::new(AuditEventType::MessageSent);
+        assert!(logger.log_text(event, "x").is_none() && logger.get_events().is_empty());
+    }
 
     #[test]
     fn test_audit_logger() {

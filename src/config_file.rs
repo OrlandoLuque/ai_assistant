@@ -47,10 +47,12 @@ use std::path::Path;
 
 /// Complete configuration file structure.
 ///
-/// [`to_ai_config`](Self::to_ai_config) takes `provider`, `urls` and `generation`, and
-/// `ai_cli research` takes `research`. The other sections are data for your program:
-/// nothing here applies them, and
-/// [`sections_nobody_applies`](Self::sections_nobody_applies) says which ones a file has.
+/// [`AiAssistant::use_config_file`](crate::AiAssistant::use_config_file) does what it
+/// says. [`to_ai_config`](Self::to_ai_config) takes only `provider`, `urls` and
+/// `generation`, and `ai_cli research` takes `research`. `cache`, `logging`,
+/// `containers` and `rag.hybrid` are data for your program: nothing here applies them,
+/// and [`sections_nobody_applies`](Self::sections_nobody_applies) says which ones a
+/// file has.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -622,9 +624,31 @@ pub struct AntiHallucinationFileConfig {
     #[serde(default)]
     pub faithfulness_scoring: bool,
 
-    /// Maximum extra LLM calls for verification (default: 5).
+    /// Most calls to the model to verify an answer, with the strategies
+    /// `verify-mark` and `verify-omit` and the chain of verification together
+    /// (default: 5).
     #[serde(default = "default_ah_max_calls")]
     pub max_verification_calls: usize,
+}
+
+#[cfg(feature = "eval")]
+impl AntiHallucinationFileConfig {
+    fn known_strategy(&self) -> Option<crate::anti_hallucination::UngroundedClaimStrategy> {
+        crate::anti_hallucination::UngroundedClaimStrategy::from_str(&self.strategy)
+    }
+
+    /// How to check the answers, if they have to be.
+    pub fn to_config(&self) -> Option<crate::anti_hallucination::AntiHallucinationConfig> {
+        self.enabled.then(|| {
+            crate::anti_hallucination::AntiHallucinationConfig::default()
+                .with_enabled(true)
+                .with_ungrounded_strategy(self.known_strategy().unwrap_or_default())
+                .with_min_confidence_for_output(self.min_confidence)
+                .with_chain_of_verification(self.chain_of_verification)
+                .with_faithfulness_scoring(self.faithfulness_scoring)
+                .with_max_extra_llm_calls(self.max_verification_calls)
+        })
+    }
 }
 
 fn default_ah_strategy() -> String {
@@ -665,6 +689,13 @@ pub struct QualityGateFileConfig {
     /// Action on failure: "fail", "warn", "log" (default: "warn")
     #[serde(default = "default_gate_action")]
     pub action: String,
+}
+
+#[cfg(feature = "eval")]
+impl QualityGateFileConfig {
+    fn read(&self) -> serde_json::Result<crate::quality_gates::QualityGate> {
+        serde_json::to_value(self).and_then(serde_json::from_value)
+    }
 }
 
 fn default_gate_action() -> String {
@@ -906,21 +937,56 @@ impl ConfigFile {
     /// The sections that say something other than their defaults and that nothing in
     /// this crate applies: writing them changes nothing unless your program reads them.
     pub fn sections_nobody_applies(&self) -> Vec<&'static str> {
-        fn changed<T: Serialize + Default>(section: &T) -> bool {
-            serde_json::to_value(section).ok() != serde_json::to_value(T::default()).ok()
-        }
         [
-            ("rag", changed(&self.rag)),
-            ("security", changed(&self.security)),
+            ("rag.hybrid", self.rag.hybrid.is_some()),
             ("cache", changed(&self.cache)),
             ("logging", changed(&self.logging)),
             ("containers", changed(&self.containers)),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
+    }
+
+    /// The sections that say something and that only
+    /// [`AiAssistant::use_config_file`](crate::AiAssistant::use_config_file) applies:
+    /// [`to_ai_config`](Self::to_ai_config) has no place for them.
+    pub fn sections_for_an_assistant(&self) -> Vec<&'static str> {
+        let rag = RagFileConfig {
+            hybrid: None,
+            ..self.rag.clone()
+        };
+        [
+            ("rag", changed(&rag)),
+            ("security", changed(&self.security)),
             ("anti_hallucination", changed(&self.anti_hallucination)),
             ("quality_gates", !self.quality_gates.is_empty()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
         .collect()
+    }
+
+    /// The first section that says something and needs a feature that is not here, with
+    /// the feature.
+    pub(crate) fn section_without_its_feature(&self) -> Option<(&'static str, &'static str)> {
+        let needs = |section: &str| match section {
+            "rag" => ("rag", cfg!(feature = "rag")),
+            "security" => ("security", cfg!(feature = "security")),
+            _ => ("eval", cfg!(feature = "eval")),
+        };
+        let mut set = self.sections_for_an_assistant().into_iter();
+        set.find_map(|section| {
+            let (feature, here) = needs(section);
+            (!here).then_some((section, feature))
+        })
+    }
+
+    /// The gates of `quality_gates`. [`validate`](Self::validate) says which one is wrong.
+    #[cfg(feature = "eval")]
+    pub(crate) fn gates(&self) -> Vec<crate::quality_gates::QualityGate> {
+        let gates = self.quality_gates.iter();
+        gates.filter_map(|gate| gate.read().ok()).collect()
     }
 
     /// Convert to AiConfig.
@@ -1108,10 +1174,18 @@ impl ConfigFile {
         }
 
         #[cfg(feature = "eval")]
+        if self.anti_hallucination.known_strategy().is_none() {
+            return Err(ConfigError::InvalidValue {
+                field: "anti_hallucination.strategy".to_string(),
+                value: self.anti_hallucination.strategy.clone(),
+                expected: "mark, omit, warn, footnote, verify-mark, verify-omit or ask".to_string(),
+            }
+            .into());
+        }
+
+        #[cfg(feature = "eval")]
         for gate in &self.quality_gates {
-            use crate::quality_gates::QualityGate;
-            let read = serde_json::to_value(gate).and_then(serde_json::from_value::<QualityGate>);
-            if let Err(e) = read {
+            if let Err(e) = gate.read() {
                 return Err(ConfigError::InvalidValue {
                     field: format!("quality_gates.{}", gate.name),
                     value: format!("{} {} {}", gate.metric, gate.threshold, gate.action),
@@ -1163,6 +1237,11 @@ impl ConfigFile {
     }
 }
 
+/// Whether a section says something other than its defaults.
+fn changed<T: Serialize + Default>(section: &T) -> bool {
+    serde_json::to_value(section).ok() != serde_json::to_value(T::default()).ok()
+}
+
 /// Takes the section `name` out of `sections`. Its default if it is not there.
 fn section<T: serde::de::DeserializeOwned + Default>(
     sections: &mut serde_json::Map<String, serde_json::Value>,
@@ -1207,14 +1286,16 @@ fn numbers_out_of_quotes(mut value: serde_json::Value) -> serde_json::Value {
     value
 }
 
-/// Convenience function to load config from a path
+/// The provider, its addresses and how it generates, from the file in `path`. For all
+/// that a file can say, [`AiAssistant::from_config_file`](crate::AiAssistant::from_config_file).
 pub fn load_config(path: &Path) -> Result<AiConfig, AiError> {
     let config_file = ConfigFile::load(path)?;
     config_file.validate()?;
-    let idle = config_file.sections_nobody_applies();
+    let mut idle = config_file.sections_for_an_assistant();
+    idle.extend(config_file.sections_nobody_applies());
     if !idle.is_empty() {
         log::warn!(
-            "{}: nothing applies these sections, only a program that reads them: {}",
+            "{}: these sections have no place in an `AiConfig` and are left out: {}",
             path.display(),
             idle.join(", ")
         );
@@ -1871,8 +1952,12 @@ mod tests {
         assert!(ConfigFile::default().sections_nobody_applies().is_empty());
         let used = read("[generation]\ntemperature = 0.1\n");
         assert!(used.sections_nobody_applies().is_empty());
-        let idle = read("[rag]\nknowledge_tokens = 77\n[provider]\ntype = \"ollama\"\n");
-        assert_eq!(idle.sections_nobody_applies(), ["rag"]);
+        let said = read("[rag]\nknowledge_tokens = 77\n[provider]\ntype = \"ollama\"\n");
+        assert!(said.sections_nobody_applies().is_empty());
+        assert_eq!(said.sections_for_an_assistant(), ["rag"]);
+        let idle = read("[rag.hybrid]\nsemantic_enabled = true\n[cache]\nenabled = true\n");
+        assert_eq!(idle.sections_nobody_applies(), ["rag.hybrid", "cache"]);
+        assert!(idle.sections_for_an_assistant().is_empty());
     }
 
     #[test]

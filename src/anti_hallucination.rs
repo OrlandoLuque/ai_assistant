@@ -203,6 +203,15 @@ pub struct AntiHallucinationConfig {
 
     /// Custom abstention message. If None, a default message is used.
     pub abstention_message: Option<String>,
+
+    /// Look for each claim of the answer in what the model was given, and mark what
+    /// that contradicts. It asks a model, within `max_extra_llm_calls`. Not in
+    /// [`AntiHallucinationPipeline`]: for [`AiAssistant`](crate::AiAssistant).
+    pub chain_of_verification: bool,
+
+    /// Measure how faithful the answer is to what the model was given. Also for
+    /// [`AiAssistant`](crate::AiAssistant), which says it in its `answer_check`.
+    pub faithfulness_scoring: bool,
 }
 
 with_setters!(AntiHallucinationConfig {
@@ -217,6 +226,8 @@ with_setters!(AntiHallucinationConfig {
     with_min_confidence_for_output -> min_confidence_for_output: f64,
     with_max_extra_llm_calls -> max_extra_llm_calls: usize,
     with_abstention_message -> abstention_message: Option<String>,
+    with_chain_of_verification -> chain_of_verification: bool,
+    with_faithfulness_scoring -> faithfulness_scoring: bool,
 });
 
 impl Default for AntiHallucinationConfig {
@@ -233,6 +244,8 @@ impl Default for AntiHallucinationConfig {
             min_confidence_for_output: 0.3,
             max_extra_llm_calls: 5,
             abstention_message: None,
+            chain_of_verification: false,
+            faithfulness_scoring: false,
         }
     }
 }
