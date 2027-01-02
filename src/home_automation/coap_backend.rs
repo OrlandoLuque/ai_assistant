@@ -8,9 +8,11 @@
 //! retransmission, and optional observation for subscriptions.
 
 use super::backend::{validate_entity_id, DeviceState, HomeBackend};
+use super::event_listener::DeviceStateChange;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,9 +28,9 @@ pub struct CoapConfig {
     pub default_timeout_ms: u64,
     /// Max retransmissions per request (default: 4, per CoAP spec).
     pub max_retransmissions: u32,
-    /// Enable OBSERVE for real-time value changes.
+    /// Whether [`CoapBackend::observe`] may be used. Off, it is an error.
     pub observe_enabled: bool,
-    /// Max concurrent OBSERVE subscriptions (#25).
+    /// How many devices can be observed at once (#25). One more is an error.
     pub max_observe_subscriptions: usize,
     /// Rate limit: max outbound requests per second (#24).
     pub max_requests_per_second: u32,
@@ -133,6 +135,21 @@ impl CoapMessage {
         self
     }
 
+    fn with_option(mut self, number: u16, value: Vec<u8>) -> Self {
+        self.options.push((number, value));
+        self
+    }
+
+    /// The number in an option: its bytes, the most significant first. Nothing is 0.
+    fn number_in(&self, option: u16) -> Option<u32> {
+        let (_, value) = self.options.iter().find(|(number, _)| *number == option)?;
+        (value.len() <= 4).then(|| value.iter().fold(0, |n, byte| n << 8 | u32::from(*byte)))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.payload).to_string()
+    }
+
     fn with_payload(mut self, payload: Vec<u8>) -> Self {
         self.payload = payload;
         self
@@ -213,17 +230,9 @@ impl CoapMessage {
             Vec::new()
         };
 
-        // Find payload marker (0xFF). Use `get` so a truncated datagram whose
-        // declared token length (tkl, 0-15) exceeds the actual length does not
-        // panic on the slice.
-        let payload_start = data
-            .get(4 + tkl..)
-            .and_then(|rest| rest.iter().position(|&b| b == 0xFF))
-            .map(|pos| 4 + tkl + pos + 1);
-
-        let payload = payload_start
-            .map(|start| data[start..].to_vec())
-            .unwrap_or_default();
+        // `get`, because a truncated datagram may declare a token (tkl, 0-15) that is
+        // longer than what it brings
+        let (options, payload) = read_options(data.get(4 + tkl..).unwrap_or_default());
 
         let coap_code = match code {
             1 => CoapCode::Get,
@@ -239,10 +248,51 @@ impl CoapMessage {
             code: coap_code,
             message_id,
             token,
-            options: Vec::new(), // Options parsing omitted for simplicity
+            options,
             payload,
         })
     }
+}
+
+/// The options and the payload of a message (RFC 7252, section 3.1). What cannot be
+/// read ends the options, and then there is no payload.
+fn read_options(mut rest: &[u8]) -> (Vec<(u16, Vec<u8>)>, Vec<u8>) {
+    /// A number of four bits, which may go on in one or two bytes more.
+    fn number(nibble: u8, rest: &mut &[u8]) -> Option<u16> {
+        let more = match nibble {
+            0..=12 => return Some(nibble.into()),
+            13 => 1,
+            14 => 2,
+            _ => return None,
+        };
+        let (bytes, after) = (rest.get(..more)?, rest.get(more..)?);
+        *rest = after;
+        match bytes {
+            [one] => Some(u16::from(*one) + 13),
+            [high, low] => u16::from_be_bytes([*high, *low]).checked_add(269),
+            _ => None,
+        }
+    }
+    let mut options = Vec::new();
+    let mut option = 0u16;
+    while let Some((&first, after)) = rest.split_first() {
+        rest = after;
+        if first == 0xFF {
+            return (options, rest.to_vec());
+        }
+        let Some(delta) = number(first >> 4, &mut rest) else {
+            break;
+        };
+        let Some(length) = number(first & 0x0F, &mut rest).map(usize::from) else {
+            break;
+        };
+        let (Some(next), Some(value)) = (option.checked_add(delta), rest.get(..length)) else {
+            break;
+        };
+        options.push((next, value.to_vec()));
+        (option, rest) = (next, &rest[length..]);
+    }
+    (options, Vec::new())
 }
 
 // ============================================================================
@@ -256,6 +306,8 @@ pub struct CoapBackend {
     message_counter: Arc<Mutex<u16>>,
     /// Rate limiter: timestamps of recent requests.
     request_times: Arc<Mutex<Vec<u64>>>,
+    /// How many devices are being observed.
+    observing: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for CoapBackend {
@@ -273,6 +325,7 @@ impl CoapBackend {
             devices: Arc::new(Mutex::new(HashMap::new())),
             message_counter: Arc::new(Mutex::new(0)),
             request_times: Arc::new(Mutex::new(Vec::new())),
+            observing: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -333,19 +386,28 @@ impl CoapBackend {
             .with_token(generate_token())
     }
 
-    /// Send a request, again if nobody answers, and wait for its answer: it comes
-    /// from the device and carries the token of the request. Anything else that
-    /// arrives is not looked at.
-    fn ask(&self, addr: &str, port: u16, request: &CoapMessage) -> Result<String, String> {
-        self.check_rate_limit()?;
+    /// A socket for a device: from here on the system only hands over what it sends.
+    fn socket_to(addr: &str, port: u16) -> Result<UdpSocket, String> {
         let target: SocketAddr = format!("{}:{}", addr, port)
             .parse()
             .map_err(|e| format!("Address parse error: {}", e))?;
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind error: {}", e))?;
-        // From here on the system only hands over what the device sends
         socket
             .connect(target)
             .map_err(|e| format!("UDP connect error: {}", e))?;
+        Ok(socket)
+    }
+
+    fn ask(&self, addr: &str, port: u16, request: &CoapMessage) -> Result<String, String> {
+        let socket = Self::socket_to(addr, port)?;
+        Ok(self.exchange(&socket, request)?.text())
+    }
+
+    /// Send a request, again if nobody answers, and wait for its answer: it comes
+    /// from the device and carries the token of the request. Anything else that
+    /// arrives is not looked at.
+    fn exchange(&self, socket: &UdpSocket, request: &CoapMessage) -> Result<CoapMessage, String> {
+        self.check_rate_limit()?;
         let data = request.encode();
         let mut wait = Duration::from_millis(self.config.default_timeout_ms);
         for _ in 0..=self.config.max_retransmissions {
@@ -366,12 +428,7 @@ impl CoapBackend {
                     Ok(len) => {
                         let answer = &buf[..len];
                         if let Some(result) = answer_to(request, answer) {
-                            if CoapMessage::decode(answer)
-                                .is_some_and(|m| m.msg_type == CoapType::Confirmable)
-                            {
-                                // An empty acknowledgement, so it is not sent again
-                                let _ = socket.send(&[0x60, 0, answer[2], answer[3]]);
-                            }
+                            acknowledge(socket, answer);
                             return result;
                         }
                     }
@@ -390,10 +447,213 @@ impl CoapBackend {
         }
         Err("CoAP request timed out after retransmissions".into())
     }
+
+    /// Asks a device to tell its changes (RFC 7641) and calls `on_change` with each one,
+    /// in another thread, until the [`CoapObservation`] is dropped. The value it has now
+    /// is the first one. [`list_devices`](HomeBackend::list_devices) has the last one.
+    ///
+    /// It is an error if `observe_enabled` is off, if `max_observe_subscriptions` are
+    /// already open, or if the device answers but does not say that it will go on telling.
+    pub fn observe(
+        &self,
+        entity_id: &str,
+        on_change: impl Fn(DeviceStateChange) + Send + 'static,
+    ) -> Result<CoapObservation, String> {
+        if !self.config.observe_enabled {
+            return Err("observe_enabled is off in the CoAP configuration".to_string());
+        }
+        let device = {
+            let devices = self.devices.lock().map_err(|e| format!("Lock: {e}"))?;
+            devices
+                .get(entity_id)
+                .cloned()
+                .ok_or_else(|| format!("CoAP device not found: {entity_id}"))?
+        };
+        let place = Place::take(&self.observing, self.config.max_observe_subscriptions)?;
+
+        let socket = Self::socket_to(&device.address, device.port)?;
+        let asking = self
+            .request(CoapCode::Get)
+            .with_uri_path(&device.resource_path)
+            .with_option(OBSERVE, Vec::new());
+        let first = self.exchange(&socket, &asking)?;
+        if first.number_in(OBSERVE).is_none() {
+            return Err(format!(
+                "{entity_id} answers, but it does not tell its changes"
+            ));
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let (devices, ids) = (self.devices.clone(), self.message_counter.clone());
+        let id = entity_id.to_string();
+        let thread = std::thread::Builder::new()
+            .name(format!("coap-{id}"))
+            .spawn(move || {
+                let _place = place;
+                let mut old = "unknown".to_string();
+                let tell = |new: String| {
+                    if let Some(device) = devices
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&id)
+                    {
+                        device.last_value = Some(new.clone());
+                        device.last_read = now_epoch();
+                    }
+                    if new != old {
+                        on_change(DeviceStateChange {
+                            entity_id: id.clone(),
+                            old_state: std::mem::replace(&mut old, new.clone()),
+                            new_state: new,
+                            attributes: serde_json::json!({}),
+                            problems: Vec::new(),
+                        });
+                    }
+                };
+                watch(&socket, asking, first, &ids, &stop, tell)
+                    .unwrap_or_else(|e| log::warn!("{id} is no longer observed: {e}"));
+            })
+            .map_err(|e| format!("the device is not being observed: {e}"))?;
+        Ok(CoapObservation {
+            cancel,
+            thread: Some(thread),
+        })
+    }
+}
+
+/// Number of the option with which a change is asked for and told (RFC 7641).
+const OBSERVE: u16 = 6;
+/// Number of the option that says for how many seconds a value is good.
+const MAX_AGE: u16 = 14;
+
+/// One of the observations that there can be at once.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(taken: &Arc<AtomicUsize>, most: usize) -> Result<Self, String> {
+        let one_more = |n: usize| (n < most).then_some(n + 1);
+        match taken.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_more) {
+            Ok(_) => Ok(Self(taken.clone())),
+            Err(n) => Err(format!(
+                "{n} devices are observed already (max_observe_subscriptions: {most})"
+            )),
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A device is telling its changes while this lives. See [`CoapBackend::observe`].
+#[must_use = "it stops observing when it is dropped"]
+pub struct CoapObservation {
+    cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CoapObservation {
+    /// Whether the device goes on telling. It may have said that it will not.
+    pub fn is_active(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
+    }
+}
+
+impl Drop for CoapObservation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            // `on_change` may be what drops it, and a thread cannot wait for itself
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+/// Reads what the device goes on telling, until `stop`. The changes carry the token of
+/// the request. They may arrive out of order, and then the old one does not count.
+fn watch(
+    socket: &UdpSocket,
+    mut asking: CoapMessage,
+    first: CoapMessage,
+    ids: &Mutex<u16>,
+    stop: &AtomicBool,
+    mut tell: impl FnMut(String),
+) -> Result<(), String> {
+    let next_id = || {
+        let mut id = ids.lock().unwrap_or_else(|e| e.into_inner());
+        *id = id.wrapping_add(1);
+        *id
+    };
+    let good_for = |m: &CoapMessage| Duration::from_secs(m.number_in(MAX_AGE).unwrap_or(60).into());
+    let mut last = (first.number_in(OBSERVE).unwrap_or(0), Instant::now());
+    let mut lasts = good_for(&first);
+    tell(first.text());
+
+    socket
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .map_err(|e| e.to_string())?;
+    let mut asked_again = 0;
+    let mut buf = [0u8; 1500];
+    while !stop.load(Ordering::SeqCst) {
+        // Past its time and a margin, the device may have forgotten: it is asked again
+        // with the same token, which is not one more observation
+        if last.1.elapsed() > lasts + Duration::from_secs(10) * (asked_again + 1) {
+            if asked_again == 4 {
+                return Err("the device has stopped answering".to_string());
+            }
+            asked_again += 1;
+            asking.message_id = next_id();
+            let _ = socket.send(&asking.encode());
+        }
+        let Ok(len) = socket.recv(&mut buf) else {
+            continue;
+        };
+        let datagram = &buf[..len];
+        let Some(told) = answer_to(&asking, datagram) else {
+            continue;
+        };
+        acknowledge(socket, datagram);
+        let told = told?;
+        let Some(number) = told.number_in(OBSERVE) else {
+            tell(told.text());
+            return Err("the device will not tell more changes".to_string());
+        };
+        if is_newer(number, last.0, last.1.elapsed()) {
+            last = (number, Instant::now());
+            lasts = good_for(&told);
+            asked_again = 0;
+            tell(told.text());
+        }
+    }
+    asking.message_id = next_id();
+    asking.options.retain(|(number, _)| *number != OBSERVE);
+    let _ = socket.send(&asking.with_option(OBSERVE, vec![1]).encode());
+    Ok(())
+}
+
+/// Whether a change is later than the last one (RFC 7641, section 3.4): the number has
+/// 24 bits and starts again.
+fn is_newer(number: u32, last: u32, since: Duration) -> bool {
+    const HALF: u32 = 1 << 23;
+    (last < number && number - last < HALF)
+        || (last > number && last - number > HALF)
+        || since > Duration::from_secs(128)
+}
+
+/// An empty acknowledgement, if it asks for one: so it is not sent again.
+fn acknowledge(socket: &UdpSocket, datagram: &[u8]) {
+    if CoapMessage::decode(datagram).is_some_and(|m| m.msg_type == CoapType::Confirmable) {
+        let _ = socket.send(&[0x60, 0, datagram[2], datagram[3]]);
+    }
 }
 
 /// What a datagram answers to a request, or `None` if it is not its answer.
-fn answer_to(request: &CoapMessage, datagram: &[u8]) -> Option<Result<String, String>> {
+fn answer_to(request: &CoapMessage, datagram: &[u8]) -> Option<Result<CoapMessage, String>> {
     let message = CoapMessage::decode(datagram)?;
     if message.msg_type == CoapType::Reset && message.message_id == request.message_id {
         return Some(Err("The device refused the CoAP request".into()));
@@ -403,12 +663,13 @@ fn answer_to(request: &CoapMessage, datagram: &[u8]) -> Option<Result<String, St
     if message.token != request.token || class < 2 {
         return None;
     }
-    let text = String::from_utf8_lossy(&message.payload).to_string();
     Some(match class {
-        2 => Ok(text),
-        _ => Err(format!("The device answered {class}.{detail:02} {text}")
-            .trim_end()
-            .to_string()),
+        2 => Ok(message),
+        _ => Err(
+            format!("The device answered {class}.{detail:02} {}", message.text())
+                .trim_end()
+                .to_string(),
+        ),
     })
 }
 
@@ -692,5 +953,145 @@ mod tests {
         let read = || backend.coap_get("127.0.0.1", port, "/temperature");
         assert_eq!(read().unwrap(), "21.5");
         assert!(read().unwrap_err().contains("4.04"));
+    }
+
+    #[test]
+    fn the_options_are_read_as_they_are_written() {
+        // Numbers and lengths that take one byte, and a 0xFF that is not the end
+        let options = vec![
+            (6u16, vec![0xFF, 2]),
+            (11, b"a name of more than twelve".to_vec()),
+            (60, Vec::new()),
+        ];
+        let mut message = CoapMessage::new(CoapType::Confirmable, CoapCode::Content, 7)
+            .with_token(vec![1, 2])
+            .with_payload(b"21.5".to_vec());
+        message.options = options.clone();
+        let read = CoapMessage::decode(&message.encode()).unwrap();
+        assert_eq!(
+            (read.options.clone(), read.text()),
+            (options, "21.5".into())
+        );
+        assert_eq!(read.number_in(6), Some(0xFF02));
+        assert_eq!((read.number_in(60), read.number_in(14)), (Some(0), None));
+        // And the two-byte number: option 300 = 269 + 31
+        let (options, payload) = read_options(&[0xE0, 0, 31, 0xFF, b'x']);
+        assert_eq!((options, payload), (vec![(300, vec![])], vec![b'x']));
+    }
+
+    #[test]
+    fn the_last_change_is_the_one_with_the_later_number() {
+        let soon = Duration::from_secs(1);
+        assert!(is_newer(6, 5, soon) && !is_newer(5, 5, soon) && !is_newer(4, 5, soon));
+        assert!(is_newer(1, (1 << 24) - 1, soon));
+        assert!(!is_newer((1 << 24) - 1, 1, soon));
+        assert!(is_newer(4, 5, Duration::from_secs(129)));
+    }
+
+    fn observable(port: u16, most: usize, enabled: bool) -> CoapBackend {
+        let backend = CoapBackend::new(CoapConfig {
+            default_timeout_ms: 2000,
+            observe_enabled: enabled,
+            max_observe_subscriptions: most,
+            ..Default::default()
+        });
+        backend
+            .register_device(CoapDeviceEntry {
+                entity_id: "sensor.t".into(),
+                address: "127.0.0.1".into(),
+                port,
+                resource_path: "/t".into(),
+                name: "T".into(),
+                domain: "sensor".into(),
+                last_value: None,
+                last_read: 0,
+            })
+            .unwrap();
+        backend
+    }
+
+    /// The socket of a device, that does not wait for ever.
+    fn a_device() -> UdpSocket {
+        let device = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let wait = Some(Duration::from_secs(10));
+        device.set_read_timeout(wait).unwrap();
+        device
+    }
+
+    /// Takes a request and answers each `(number, text)`: a `None` is an answer that
+    /// does not say that more will come.
+    fn tell(device: &UdpSocket, all: &[(Option<u8>, &str)]) -> SocketAddr {
+        let mut buf = [0u8; 1500];
+        let (len, from) = device.recv_from(&mut buf).unwrap();
+        let asked = CoapMessage::decode(&buf[..len]).unwrap();
+        assert_eq!(asked.number_in(OBSERVE), Some(0));
+        for (number, text) in all {
+            let mut told =
+                CoapMessage::new(CoapType::Confirmable, CoapCode::Content, asked.message_id)
+                    .with_token(asked.token.clone())
+                    .with_payload(text.as_bytes().to_vec());
+            told.options = number.iter().map(|n| (OBSERVE, vec![*n])).collect();
+            device.send_to(&told.encode(), from).unwrap();
+            // It is acknowledged, or the device would send it again
+            let (len, _) = device.recv_from(&mut buf).unwrap();
+            assert_eq!((len, buf[0], buf[1]), (4, 0x60, 0));
+        }
+        from
+    }
+
+    #[test]
+    fn a_device_tells_its_changes_until_it_is_dropped() {
+        let device = a_device();
+        let backend = observable(device.local_addr().unwrap().port(), 1, true);
+        let (changed, changes) = std::sync::mpsc::channel();
+        let telling = std::thread::spawn(move || {
+            // The third one is late: it was sent before the second
+            let all = [
+                (Some(5), "20"),
+                (Some(7), "21"),
+                (Some(6), "20.5"),
+                (Some(8), "22"),
+            ];
+            tell(&device, &all);
+            device
+        });
+        let observation = backend
+            .observe("sensor.t", move |change| {
+                let _ = changed.send((change.old_state, change.new_state));
+            })
+            .unwrap();
+        let seen: Vec<_> = (0..3)
+            .map(|_| changes.recv_timeout(Duration::from_secs(10)).unwrap().1)
+            .collect();
+        assert_eq!(seen, ["20", "21", "22"]);
+        let now = &backend.list_devices(None).unwrap()[0];
+        assert_eq!(now.state, "22");
+
+        // Nobody else fits, until this one ends
+        let full = backend.observe("sensor.t", |_| {}).err().unwrap();
+        assert!(full.contains("max_observe_subscriptions"), "{full}");
+        let device = telling.join().unwrap();
+        assert!(observation.is_active());
+        drop(observation);
+        assert_eq!(backend.observing.load(Ordering::SeqCst), 0);
+        let mut buf = [0u8; 1500];
+        let (len, _) = device.recv_from(&mut buf).unwrap();
+        let bye = CoapMessage::decode(&buf[..len]).unwrap();
+        assert_eq!(bye.number_in(OBSERVE), Some(1));
+    }
+
+    #[test]
+    fn what_will_not_be_told_is_an_error() {
+        let device = a_device();
+        let port = device.local_addr().unwrap().port();
+        let off = observable(port, 1, false).observe("sensor.t", |_| {});
+        assert!(off.err().unwrap().contains("observe_enabled"));
+
+        let backend = observable(port, 1, true);
+        let telling = std::thread::spawn(move || tell(&device, &[(None, "20")]));
+        let error = backend.observe("sensor.t", |_| {}).err().unwrap();
+        assert!(error.contains("does not tell its changes"), "{error}");
+        telling.join().unwrap();
+        assert_eq!(backend.observing.load(Ordering::SeqCst), 0);
     }
 }

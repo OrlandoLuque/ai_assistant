@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v703 (2027-01-01) - V819: `max_observe_subscriptions` de CoAP limitaba unas suscripciones que no existian (0.2.786)
+
+`CoapBackend::observe` pide al dispositivo que avise de sus cambios (RFC 7641), y los entrega hasta que se suelta la observacion.
+
+### Que cambia
+
+- Los avisos viejos que llegan tarde se descartan, y se renueva la peticion cuando caduca.
+- Con `observe_enabled` apagado, o con `max_observe_subscriptions` ya abiertas, `observe` es un error.
+
+### Lo que NO es
+
+No se ha probado con un dispositivo de verdad: las pruebas usan un servidor CoAP simulado.
+
+**Verificacion:** Pruebas del modulo y mutaciones de `coap_answers.toml`. Bateria completa con V823.
+
 ## [Unreleased] - v702 (2027-01-01) - V818: nueve opciones de limites, objetivos y guardado no hacian nada (0.2.785)
 
 Cada una tenia su documentacion y ninguna la leia nadie.

@@ -2932,7 +2932,7 @@ pub use mcp_home_tools::{register_home_management_tools, register_home_tools};
 #[cfg(feature = "home-automation")]
 pub use home_automation::{
     discover_services, parse_ha_state_changed, parse_openhab_state_changed, validate_custom_device,
-    AlertCondition, CoapBackend, CoapConfig, CoapDeviceEntry, CommandTarget,
+    AlertCondition, CoapBackend, CoapConfig, CoapDeviceEntry, CoapObservation, CommandTarget,
     CustomDeviceDefinition, DeviceRegistry, DeviceState as HomeDeviceState, DeviceStateChange,
     DiscoveredService, DiscoveredServiceType, EventListenerConfig, HomeAssistantBackend,
     HomeBackend, HomeConfig, HomeEventListenerManager, ListenerSource, ListenerStatus, MqttConfig,

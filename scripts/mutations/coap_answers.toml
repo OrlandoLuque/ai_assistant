@@ -18,7 +18,34 @@ filter = "only_the_answer_of"
 id = "M2"
 file = "src/home_automation/coap_backend.rs"
 invariant = "un error es un error"
-before = '''        2 => Ok(text),'''
-after = '''        2 | 4 => Ok(text),'''
+before = '''        2 => Ok(message),'''
+after = '''        2 | 4 => Ok(message),'''
 occurrences = 1
 filter = "only_the_answer_of"
+
+[[mutation]]
+id = "M3"
+file = "src/home_automation/coap_backend.rs"
+invariant = "un cambio viejo que llega tarde no cuenta"
+before = '''        if is_newer(number, last.0, last.1.elapsed()) {'''
+after = '''        if true || is_newer(number, last.0, last.1.elapsed()) {'''
+occurrences = 1
+filter = "a_device_tells"
+
+[[mutation]]
+id = "M4"
+file = "src/home_automation/coap_backend.rs"
+invariant = "no hay mas observaciones que las que se dicen"
+before = '''        let one_more = |n: usize| (n < most).then_some(n + 1);'''
+after = '''        let one_more = |n: usize| (n < most.max(99)).then_some(n + 1);'''
+occurrences = 1
+filter = "coap_backend"
+
+[[mutation]]
+id = "M5"
+file = "src/home_automation/coap_backend.rs"
+invariant = "al soltarla se le dice al aparato"
+before = '''    let _ = socket.send(&asking.with_option(OBSERVE, vec![1]).encode());'''
+after = '''    let _ = asking.with_option(OBSERVE, vec![1]);'''
+occurrences = 1
+filter = "a_device_tells"

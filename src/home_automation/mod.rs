@@ -18,7 +18,7 @@ pub use backend::{
     extract_domain, validate_backend_url, validate_domain, validate_entity_id,
     validate_service_name, DeviceState, HomeBackend, HomeConfig,
 };
-pub use coap_backend::{CoapBackend, CoapConfig, CoapDeviceEntry};
+pub use coap_backend::{CoapBackend, CoapConfig, CoapDeviceEntry, CoapObservation};
 pub use custom_device::{
     validate_custom_device, AlertCondition, CommandTarget, CustomDeviceDefinition, StateSource,
     ThresholdAlert,

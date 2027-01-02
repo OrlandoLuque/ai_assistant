@@ -4369,7 +4369,7 @@ Many devices at home talk through a message broker (MQTT). `MqttHomeBackend` kno
 
 ## 230. CoAP Backend (Industrial IoT)
 
-CoAP is like HTTP for tiny devices, over UDP. The client does GET, repeating it with a longer wait each time if there is no answer, and PUT, which is sent once. Subscribing to a sensor (OBSERVE) is not implemented. It comes with the `home-automation` feature.
+CoAP is like HTTP for tiny devices, over UDP. The client does GET, repeating it with a longer wait each time if there is no answer, and PUT, which is sent once. With `observe_enabled`, `observe` asks a sensor to tell its changes by itself (RFC 7641), for as many at once as `max_observe_subscriptions` says. It comes with the `home-automation` feature.
 
 ## 231. Custom IoT Device Registry
 

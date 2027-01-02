@@ -13363,6 +13363,12 @@ backend.register_device(CoapDeviceEntry {
 // last known value, or "unavailable"
 let state = backend.get_device("sensor.factory_temp")?;
 println!("Temperature: {}", state.state);
+
+// Or it tells its changes by itself (RFC 7641), until `observation` is dropped
+// (it needs `observe_enabled` in the configuration)
+let observation = backend.observe("sensor.factory_temp", |change| {
+    println!("{} -> {}", change.old_state, change.new_state);
+})?;
 ```
 
 ---
