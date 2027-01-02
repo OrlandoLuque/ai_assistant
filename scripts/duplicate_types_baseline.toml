@@ -75,7 +75,6 @@ StepType = "cot_parsing's classifies a REASONING step in text (Understanding, De
 #   LogLevel           events.rs's three are a strict subset of distributed_log's five.
 #   MemoryType         both classify a memory; share Fact/Preference.
 #   ParameterType      5 of 7 shared; tool_calling says `Float` where tools says `Number`. This is part of the tool-registry triplication (N135) and should be resolved there, not here.
-#   ProviderStatus     zero literal overlap, but widgets' is the GUI showing provider health while fallback's IS provider health. The GUI should probably render the real one instead of its own.
 #   QueueError         FOUR declarations across four queues. Individually defensible, collectively a smell: `Full` and `PriorityFull` and `QueueFull` are the same error.
 #   ResponseStyle      both describe the style of a generated answer; share Technical.
 #   RiskLevel          4 of 6 shared; the only difference is `Safe` against `None` for the bottom of the scale.
@@ -103,7 +102,6 @@ names = [
   "ExportFormat",
   "MemoryType",
   "ParameterType",
-  "ProviderStatus",
   "QueueError",
   "ResponseStyle",
   "RiskLevel",

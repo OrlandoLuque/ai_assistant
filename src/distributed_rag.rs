@@ -1,7 +1,8 @@
 //! Distributed RAG — the types for knowledge shared across cluster nodes.
 //!
-//! What is private, what is shared and how long it lasts. Sending the chunks,
-//! renewing them and merging the results of other nodes is not written.
+//! What is private, what is shared and how long it lasts. `SharedRag` (features `rag` and
+//! `distributed-network`) is what sends the chunks, renews them and searches in the other
+//! nodes.
 
 use serde::{Deserialize, Serialize};
 
@@ -71,22 +72,23 @@ impl SharedChunkMeta {
     }
 }
 
-/// Configuration for distributed RAG, for a program that puts it together
-/// itself: nothing in this crate reads it, nor asks other nodes for chunks.
+/// What is shared with the cluster and how it is searched. `SharedRag::start` takes it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DistributedRagConfig {
-    /// Whether distributed RAG is enabled.
+    /// Whether distributed RAG is enabled. `SharedRag` does not start without it.
     pub enabled: bool,
     /// Default scope for new documents.
     pub default_scope: DocumentScope,
-    /// TTL for shared chunks in seconds (default: 24 hours).
+    /// How long a chunk lasts in the cluster if nobody renews it, in seconds: what is
+    /// shared by a node that does not come back goes away. 0 is for ever. Default: 24 hours.
     pub shared_chunk_ttl_secs: u64,
-    /// How often to refresh TTL of owned shared chunks (seconds).
+    /// How often a node renews what it shares, in seconds. 0 is never.
     pub refresh_interval_secs: u64,
     /// Maximum number of distributed chunks to include per query.
     pub max_distributed_chunks: usize,
-    /// Whether to encrypt shared chunks in the DHT.
+    /// Whether to encrypt the shared chunks (AES-256-GCM): only the nodes with the key
+    /// read them. Without a key it is an error.
     pub encrypt_shared: bool,
     /// Timeout per distributed query in seconds. If a peer doesn't respond
     /// within this time, its results are skipped. Default: 5 seconds.
@@ -95,6 +97,17 @@ pub struct DistributedRagConfig {
     /// checks a cancellation flag between peer responses and stops early.
     pub cancellable: bool,
 }
+
+with_setters!(DistributedRagConfig {
+    with_enabled -> enabled: bool,
+    with_default_scope -> default_scope: DocumentScope,
+    with_shared_chunk_ttl_secs -> shared_chunk_ttl_secs: u64,
+    with_refresh_interval_secs -> refresh_interval_secs: u64,
+    with_max_distributed_chunks -> max_distributed_chunks: usize,
+    with_encrypt_shared -> encrypt_shared: bool,
+    with_query_timeout_secs -> query_timeout_secs: u64,
+    with_cancellable -> cancellable: bool,
+});
 
 impl Default for DistributedRagConfig {
     fn default() -> Self {

@@ -59,6 +59,9 @@ pub(crate) struct KnowledgeStore {
     pub(crate) cache: Option<crate::metrics::SearchCache<Vec<crate::rag::KnowledgeChunk>>>,
     /// History of knowledge usage per message (most recent first).
     pub(crate) usage_history: Vec<KnowledgeUsage>,
+    /// What is shared with the other nodes of a cluster.
+    #[cfg(feature = "distributed-network")]
+    pub(crate) shared: Option<std::sync::Arc<crate::shared_rag::SharedRag>>,
 }
 
 impl Default for KnowledgeStore {
@@ -88,6 +91,8 @@ impl KnowledgeStore {
             rx_indexing: None,
             cache: Some(crate::metrics::SearchCache::new(50, 300)),
             usage_history: Vec::new(),
+            #[cfg(feature = "distributed-network")]
+            shared: None,
         }
     }
 
@@ -134,6 +139,19 @@ impl KnowledgeStore {
     pub(crate) fn changed(&mut self) {
         if let Some(cache) = &mut self.cache {
             cache.clear();
+        }
+        #[cfg(feature = "distributed-network")]
+        if let Err(e) = self.share() {
+            log::warn!("[AI RAG] The cluster does not have what there is now: {e}");
+        }
+    }
+
+    /// The cluster has what there is now of the documents that are shared.
+    #[cfg(feature = "distributed-network")]
+    pub(crate) fn share(&self) -> Result<usize, String> {
+        match (&self.shared, &self.db) {
+            (Some(shared), Some(db)) => shared.sync(db),
+            _ => Ok(0),
         }
     }
 

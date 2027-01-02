@@ -2267,6 +2267,84 @@ assert_eq!(output, "The login endpoint is written.");
     Ok(())
 }
 
+/// docs/GUIDE.md, block `52. Distributed Networking #12`.
+#[test]
+#[rustfmt::skip]
+fn the_guides_52_distributed_networking_12_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+use ai_assistant::{AiAssistant, DistributedRagConfig, DocumentScope, SharedRag};
+use std::sync::Arc;
+
+let identity_dir = std::env::temp_dir().join(format!("guide_shared_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = Arc::new(NetworkNode::new(config)?);
+
+let config = DistributedRagConfig::default().with_enabled(true);
+let shared = SharedRag::start(network_node, config, None)?;
+shared.set_scope("pump-manual", DocumentScope::Shared);
+
+let mut assistant = AiAssistant::new();
+let db = std::env::temp_dir().join(format!("guide_shared_{}.db", std::process::id()));
+assistant.set_rag_path(&db);
+assistant.index_knowledge_document("pump-manual", "# Pump\n\nIt needs oil every ninety days.\n")?;
+let changed = assistant.share_knowledge(shared)?;
+assert_eq!(changed, 1); // the one chunk of the manual is now in the cluster
+// From here on, build_rag_context has also what the others share
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// docs/GUIDE.md, block `53. Autonomous Agents #10`.
+#[test]
+#[rustfmt::skip]
+fn the_guides_53_autonomous_agents_10_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::agent_definition::AgentDefinitionLoader;
+use ai_assistant::distributed::NodeId;
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+use ai_assistant::unified_tools::ToolRegistry;
+use ai_assistant::{AgentHost, AgentHostLimits, AgentPool, AiAssistant};
+
+let identity_dir = std::env::temp_dir().join(format!("guide_host_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = NetworkNode::new(config)?;
+
+let assistant = AiAssistant::new(); // the model that the agents use
+let mut pool = AgentPool::new(2, assistant.agent_generators(), ToolRegistry::new()); // two at once
+pool.register_definition(AgentDefinitionLoader::from_json(
+    r#"{"agent": {"name": "reader", "role": "Analyst"}}"#,
+)?);
+let host = AgentHost::new(pool, AgentHostLimits::default())
+    .allow(NodeId::random(), ["reader"])? // the identity of who may ask
+    .serve(&network_node); // until `host` is dropped
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+/// docs/GUIDE.md, block `53. Autonomous Agents #11`.
+#[test]
+#[rustfmt::skip]
+fn the_guides_53_autonomous_agents_11_example_runs() -> Result<(), Box<dyn std::error::Error>> {
+use ai_assistant::distributed_agents::{DistributedAgentManager, SharePlan};
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+
+let identity_dir = std::env::temp_dir().join(format!("guide_hands_out_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = NetworkNode::new(config)?;
+// (the others are joined with `network_node.connect`, or find each other)
+
+let mut manager = DistributedAgentManager::new(network_node.node_id());
+let task_id = manager.submit_task("Summarize chapter 3", "reader", 5);
+if let Err(why) = manager.run_over(&network_node, &SharePlan::default()) {
+    println!("{why}"); // here, that there are no other nodes: the task is still pending
+}
+println!("{:?}", manager.get_task(&task_id).map(|task| &task.status));
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 /// docs/GUIDE.md, block `54. Knowledge Graphs #1`.
 #[test]
 #[rustfmt::skip]
@@ -5522,44 +5600,12 @@ match verdict {
 #[test]
 #[rustfmt::skip]
 fn the_guides_166_tool_safety_profiles_snapshot_rollback_2_example_runs() -> Result<(), Box<dyn std::error::Error>> {
-use ai_assistant::SnapshotStore;
+use ai_assistant::{make_response_generator, AutonomousAgent, GitRollbackConfig};
 
-// A folder of our own, with three files to work on
-let dir = std::env::temp_dir().join(format!("guide_snapshot_store_{}", std::process::id()));
-std::fs::create_dir_all(&dir)?;
-let (config, old_data) = (dir.join("config.json"), dir.join("old_data.csv"));
-let (from, to) = (dir.join("a.txt"), dir.join("b.txt"));
-for path in [&config, &old_data, &from] {
-    std::fs::write(path, "original")?;
-}
-
-let mut store = SnapshotStore::new(dir.join("snapshots"));
-
-// Before writing a file — store the original
-store.snapshot_write(&config, "tool-call-1", "iteration-5")?;
-std::fs::write(&config, "changed")?;
-
-// To delete — this call takes the file away itself, by moving it to the store
-store.snapshot_delete(&old_data, "tool-call-2", "iteration-5")?;
-assert!(!old_data.exists());
-
-// Before renaming
-let renamed = store.snapshot_rename(&from, &to, "tool-call-3", "iteration-5")?;
-std::fs::rename(&from, &to)?;
-
-// Rollback a single operation
-store.rollback(&renamed)?;
-assert!(from.exists() && !to.exists());
-
-// Rollback an entire iteration
-store.rollback_iteration("iteration-5")?;
-assert_eq!(std::fs::read_to_string(&config)?, "original");
-assert!(old_data.exists());
-assert_eq!(store.active_count(), 0);
-
-// Cleanup expired snapshots (older than the TTL, one hour by default)
-store.cleanup_expired();
-std::fs::remove_dir_all(&dir)?;
+let generator = make_response_generator(|_messages, _sampling| "Done.".to_string());
+let agent = AutonomousAgent::builder("fixer", generator)
+    .git_rollback(".", GitRollbackConfig::default())
+    .build();
     #[allow(unreachable_code)]
     Ok(())
 }

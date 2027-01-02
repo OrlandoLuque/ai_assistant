@@ -4,12 +4,12 @@
 
 # ai_assistant
 
-A Rust library for LLM integration — local and cloud. 19 named providers and any OpenAI-compatible one, retrieval over your documents, agents and tools, guardrails, checks against sources, academic search, and an MCP server and client. Single crate, no Python or Node needed, 616K lines across 594 source files.
+A Rust library for LLM integration — local and cloud. 19 named providers and any OpenAI-compatible one, retrieval over your documents, agents and tools, guardrails, checks against sources, academic search, and an MCP server and client. Single crate, no Python or Node needed, 625K lines across 601 source files.
 
 ![Rust](https://img.shields.io/badge/Rust-Edition%202021-orange)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-blue)
 ![Tests](https://img.shields.io/badge/tests-10023-brightgreen)
-![LOC](https://img.shields.io/badge/LOC-616K-blue)
+![LOC](https://img.shields.io/badge/LOC-625K-blue)
 ![Gates](https://img.shields.io/badge/CI%20gates-20-blue)
 
 > **Status: not production-validated. Single author. Use at your own risk.**
@@ -233,7 +233,7 @@ surface by surface, and names the test behind each one.
 - **10,023 tests** under the feature set CI runs. `--features full` on its own builds 8,081 of
   them and the eight-feature minimum 5,779, which is why a single number needs the command
   next to it. `clippy --all-targets -- -D warnings` clean across two feature sets
-- **594 source files**, 616K lines. This line used to claim the whole tree was complete, with
+- **601 source files**, 625K lines. This line used to claim the whole tree was complete, with
   nothing half-finished in it, and that was false — capability built and never connected is the
   recurring defect class here. The honest version is that it gets hunted in documented sweeps
   and then gated: `docs/CAPABILITIES.md` marks what is `hecho` / `parcial` / `no`, and

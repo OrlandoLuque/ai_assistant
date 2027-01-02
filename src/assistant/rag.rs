@@ -1,5 +1,36 @@
 use super::*;
 
+/// The chunks of this machine and the ones that the others share, the best of each in turn,
+/// while there is room. The notes of one and another search cannot be compared.
+#[cfg(all(feature = "rag", feature = "distributed-network"))]
+fn with_what_others_share(
+    ours: Vec<crate::rag::KnowledgeChunk>,
+    theirs: Vec<crate::distributed_rag::SharedChunkMeta>,
+    max_tokens: usize,
+) -> Vec<crate::rag::KnowledgeChunk> {
+    let theirs = theirs.into_iter().map(|meta| crate::rag::KnowledgeChunk {
+        id: 0,
+        token_count: crate::estimate_tokens(&meta.content),
+        source: meta.source,
+        section: meta.section,
+        content: meta.content,
+    });
+    let (mut ours, mut theirs) = (ours.into_iter(), theirs);
+    let (mut all, mut tokens) = (Vec::new(), 0);
+    loop {
+        let pair = [ours.next(), theirs.next()];
+        if pair.iter().all(Option::is_none) {
+            return all;
+        }
+        for chunk in pair.into_iter().flatten() {
+            if tokens + chunk.token_count <= max_tokens {
+                tokens += chunk.token_count;
+                all.push(chunk);
+            }
+        }
+    }
+}
+
 impl AiAssistant {
     // === RAG Support (optional feature) ===
 
@@ -570,6 +601,22 @@ impl AiAssistant {
         Ok(chunks)
     }
 
+    #[cfg(all(feature = "rag", feature = "distributed-network"))]
+    /// Shares the knowledge with the cluster of `shared`, and answers also with what the
+    /// other nodes share. Which documents are shared is up to `shared`; what changes from now
+    /// on in the ones that are, changes in the cluster too.
+    ///
+    /// What the others share goes to the model with yours, each from its source: it was
+    /// written by whoever has a node in the cluster.
+    pub fn share_knowledge(
+        &mut self,
+        shared: std::sync::Arc<crate::shared_rag::SharedRag>,
+    ) -> AiResult<usize> {
+        self.knowledge.open()?;
+        self.knowledge.shared = Some(shared);
+        self.knowledge.share().map_err(crate::error::AiError::Other)
+    }
+
     #[cfg(feature = "rag")]
     /// Clear all knowledge: what is in the database and what was registered.
     ///
@@ -694,6 +741,15 @@ impl AiAssistant {
                         chunk.token_count
                     );
                 }
+
+                #[cfg(feature = "distributed-network")]
+                let chunks = match &self.knowledge.shared {
+                    Some(shared) => {
+                        let (theirs, _) = shared.search(query, &chunks, None);
+                        with_what_others_share(chunks, theirs, effective_max_knowledge_tokens)
+                    }
+                    None => chunks,
+                };
 
                 // Record source access for metrics
                 for chunk in &chunks {
@@ -1779,5 +1835,74 @@ mod tests {
         );
         assert_eq!(other.get_all_knowledge_sources(), ["tea"]);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(feature = "distributed-network")]
+    #[test]
+    fn an_answer_has_what_another_machine_shares() {
+        use crate::distributed_network::tests::{a_cluster, eventually};
+        use crate::{DistributedRagConfig, DocumentScope, SharedRag};
+        let (nodes, _dirs) = a_cluster([|c| c, |c| c]);
+        let [a, b] = nodes.map(std::sync::Arc::new);
+        a.connect(b.local_addr()).unwrap();
+        eventually("each has the other", || b.peer_count() == 1);
+        let start = |node, scope| {
+            let config = DistributedRagConfig::default()
+                .with_enabled(true)
+                .with_default_scope(scope);
+            SharedRag::start(node, config, None).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let assistant = |name: &str| {
+            let mut ai = AiAssistant::new();
+            ai.set_rag_path(&dir.path().join(name));
+            ai.rag_config_mut().knowledge_rag_enabled = true;
+            ai
+        };
+        let (mut ours, mut theirs) = (assistant("a.db"), assistant("b.db"));
+        theirs
+            .share_knowledge(start(b, DocumentScope::Shared))
+            .unwrap();
+        // After sharing: what is added is shared too
+        let text = "# Pump\n\nThe pump needs oil every ninety days.\n";
+        theirs.index_knowledge_document("manual", text).unwrap();
+        ours.index_knowledge_document("mine", "# Mine\n\nMy pump is green.\n")
+            .unwrap();
+        ours.share_knowledge(start(a, DocumentScope::Private))
+            .unwrap();
+        let (context, _) = ours.build_rag_context("pump oil green");
+        assert!(context.contains("ninety days"), "{context}");
+        assert!(context.contains("My pump is green"), "{context}");
+        // And what is private stays at home
+        let (context, _) = theirs.build_rag_context("pump oil green");
+        assert!(!context.contains("green"), "{context}");
+    }
+
+    #[cfg(feature = "distributed-network")]
+    #[test]
+    fn what_others_share_takes_turns_and_has_no_more_room() {
+        let ours = |n: i64| crate::rag::KnowledgeChunk {
+            id: n,
+            source: "ours".to_string(),
+            section: String::new(),
+            content: format!("o{n}"),
+            token_count: 4,
+        };
+        let theirs = |n: usize| crate::distributed_rag::SharedChunkMeta {
+            chunk_hash: n.to_string(),
+            source: "theirs".to_string(),
+            document_id: String::new(),
+            owner_node: String::new(),
+            content: format!("t{n}"),
+            section: String::new(),
+            base_score: 0.0,
+            tokens: 1_000_000,
+            ttl_secs: 0,
+            created_at: 0,
+        };
+        let one = crate::estimate_tokens("t1");
+        let all = with_what_others_share(vec![ours(1), ours(2), ours(3)], vec![theirs(1)], 8 + one);
+        let texts: Vec<&str> = all.iter().map(|c| c.content.as_str()).collect();
+        assert_eq!(texts, ["o1", "t1", "o2"]);
     }
 }

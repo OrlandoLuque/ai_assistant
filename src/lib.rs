@@ -261,6 +261,10 @@ pub mod debug;
 pub mod diff;
 #[cfg(feature = "distributed")]
 pub mod distributed_rag;
+#[cfg(all(feature = "rag", feature = "distributed-network"))]
+pub mod shared_rag;
+#[cfg(all(feature = "rag", feature = "distributed-network"))]
+pub use shared_rag::SharedRag;
 pub mod drive_manifest;
 pub mod engine_provider;
 pub mod engines;

@@ -3712,6 +3712,35 @@ let db = Arc::downgrade(&distributed_db); // it has the node inside: an `Arc` wo
 network_node.add_answers(move |_peer, question| db.upgrade()?.answer(question));
 ```
 
+### Knowledge Shared Between Nodes
+
+The documents of one machine can answer the questions of another (features `rag` and `distributed-network`). Everything is private until you say otherwise:
+
+```rust
+use ai_assistant::distributed_network::{NetworkConfig, NetworkNode};
+use ai_assistant::{AiAssistant, DistributedRagConfig, DocumentScope, SharedRag};
+use std::sync::Arc;
+
+let identity_dir = std::env::temp_dir().join(format!("guide_shared_{}", std::process::id()));
+let mut config = NetworkConfig::default().with_identity_dir(identity_dir);
+config.discovery.enable_broadcast = false; // this example stays on this machine
+let network_node = Arc::new(NetworkNode::new(config)?);
+
+let config = DistributedRagConfig::default().with_enabled(true);
+let shared = SharedRag::start(network_node, config, None)?;
+shared.set_scope("pump-manual", DocumentScope::Shared);
+
+let mut assistant = AiAssistant::new();
+let db = std::env::temp_dir().join(format!("guide_shared_{}.db", std::process::id()));
+assistant.set_rag_path(&db);
+assistant.index_knowledge_document("pump-manual", "# Pump\n\nIt needs oil every ninety days.\n")?;
+let changed = assistant.share_knowledge(shared)?;
+assert_eq!(changed, 1); // the one chunk of the manual is now in the cluster
+// From here on, build_rag_context has also what the others share
+```
+
+The chunks go to the store of the cluster, which keeps copies in several nodes: they answer although their owner is off, until `shared_chunk_ttl_secs` go by without it renewing them. Every node of the cluster can read what is shared. With `encrypt_shared` and a key of AES-256-GCM only the ones that have it can, and the nodes that are asked see the question in any case.
+
 ---
 
 ## Architecture Summary

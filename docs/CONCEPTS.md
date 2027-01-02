@@ -4295,7 +4295,7 @@ If the same thing arrives three times, it takes the place of something else. `Se
 
 The documents of one machine can answer the questions of another, if their owner shares them.
 
-**In this crate**: `distributed_rag` has the types (what is private, what is shared, how long it lasts). Sending, renewing and joining the results is not written.
+**In this crate**: `SharedRag` puts the chunks of the shared documents in the store of the cluster, which keeps copies, and asks all the nodes. Everything is private unless you say otherwise. What is shared can be read by every node, or only by the ones with the key if it is encrypted, and it expires if its owner stops renewing it. `AiAssistant::share_knowledge` adds to an answer what the others share.
 
 ## 217. ICE NAT Traversal
 

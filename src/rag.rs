@@ -378,6 +378,56 @@ impl RagDb {
         Ok(db)
     }
 
+    /// One that is in memory and is lost with this.
+    pub fn in_memory() -> Result<Self> {
+        let db = Self {
+            conn: rusqlite::Connection::open_in_memory()?,
+            embedder: None,
+            hybrid_config: HybridRagConfig::default(),
+        };
+        db.init_tables()?;
+        db.run_migrations()?;
+        Ok(db)
+    }
+
+    /// Adds these chunks with the `id` they have, whatever document they are of.
+    #[cfg(feature = "distributed-network")]
+    pub(crate) fn add_chunks(&self, chunks: impl Iterator<Item = KnowledgeChunk>) -> Result<()> {
+        let all = self.conn.unchecked_transaction()?;
+        for chunk in chunks {
+            all.execute(
+                "INSERT INTO knowledge_chunks (id, source, section, content, token_count, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '')",
+                rusqlite::params![
+                    chunk.id,
+                    chunk.source,
+                    chunk.section,
+                    chunk.content,
+                    chunk.token_count as i64
+                ],
+            )?;
+        }
+        Ok(all.commit()?)
+    }
+
+    /// The chunks of a document, in their order.
+    pub fn chunks_of(&self, source: &str) -> Result<Vec<KnowledgeChunk>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source, section, content, token_count FROM knowledge_chunks
+             WHERE source = ?1 ORDER BY id",
+        )?;
+        let chunks = stmt.query_map([source], |row| {
+            Ok(KnowledgeChunk {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                section: row.get(2)?,
+                content: row.get(3)?,
+                token_count: row.get::<_, i64>(4)? as usize,
+            })
+        })?;
+        Ok(chunks.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Open with hybrid search enabled
     pub fn open_with_hybrid(db_path: &Path, hybrid_config: HybridRagConfig) -> Result<Self> {
         if let Some(parent) = db_path.parent() {

@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v707 (2027-01-01) - V823: lo que un nodo sabia no podia contestar a otro (0.2.790)
+
+`DistributedRagConfig` tenia seis opciones y nadie las leia. `SharedRag` las aplica: pone los trozos de los documentos compartidos en el almacen del cluster, que guarda copias, y pregunta a todos los nodos.
+
+### Que cambia
+
+- Todo es privado mientras no se diga otra cosa. `AiAssistant::share_knowledge` lo conecta, y lo que se indexa despues se comparte solo.
+- `shared_chunk_ttl_secs` y `refresh_interval_secs`: lo compartido caduca si su dueno deja de renovarlo.
+- `encrypt_shared` cifra con AES-256-GCM. Sin clave, o con un cifrado que no protege, es un error.
+- `query_timeout_secs` y `max_distributed_chunks` limitan la espera y lo que llega.
+- Las notas de dos busquedas distintas no se comparan: lo de aqui y lo de fuera se alternan mientras quepa.
+
+### Lo que NO es
+
+Los nodos a los que se pregunta ven la pregunta, tambien con cifrado. Lo compartido lo escribe quien tenga un nodo en el cluster, y llega al modelo con su fuente.
+
+**Verificacion:** 6 pruebas del modulo y 2 del asistente, y mutaciones de `knowledge_of_the_cluster.toml`. Bateria completa.
+
 ## [Unreleased] - v706 (2027-01-01) - V822: los agentes distribuidos eran una libreta y no salian de la maquina (0.2.789)
 
 `DistributedAgentManager` apuntaba que nodo tenia que tarea y no mandaba nada. `run_over` reparte ahora las tareas entre los nodos del cluster y recoge lo que contestan.

@@ -1,0 +1,56 @@
+# Lo que un nodo comparte con los demas y lo que encuentra de ellos.
+#
+# Run: python scripts/mutate.py --spec scripts/mutations/knowledge_of_the_cluster.toml
+
+features = "full,distributed-network"
+filter = "shared_rag"
+
+[[mutation]]
+id = "K1"
+file = "src/shared_rag.rs"
+invariant = "el privado no sale"
+before = '''if self.scope_of(&source) == DocumentScope::Shared {'''
+after = '''if true {'''
+occurrences = 1
+
+[[mutation]]
+id = "K2"
+file = "src/shared_rag.rs"
+invariant = "lo viejo se quita"
+before = '''            self.node.delete(key)?;
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "K3"
+file = "src/shared_rag.rs"
+invariant = "lo cifrado sale cifrado"
+before = '''Some(cipher) if self.config.encrypt_shared =>'''
+after = '''Some(cipher) if false && self.config.encrypt_shared =>'''
+occurrences = 1
+
+[[mutation]]
+id = "K4"
+file = "src/shared_rag.rs"
+invariant = "no se espera mas"
+before = '''            if left.is_zero() {'''
+after = '''            if false {'''
+occurrences = 1
+
+[[mutation]]
+id = "K5"
+file = "src/shared_rag.rs"
+invariant = "se renueva"
+before = '''                            this.renew();
+'''
+after = ''''''
+occurrences = 1
+
+[[mutation]]
+id = "K6"
+file = "src/shared_rag.rs"
+invariant = "no se repite lo de aqui"
+before = '''                if !known && seen'''
+after = '''                if seen'''
+occurrences = 1
