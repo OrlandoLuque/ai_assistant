@@ -13,6 +13,7 @@ use crate::faithfulness::{FaithfulnessConfig, FaithfulnessScorer};
 use crate::llm_enhance::{prompt_wrap, LlmEnhancer};
 use crate::llm_provider::LlmProvider;
 use crate::quality_gates::{QualityGate, QualityGateRunner, QualityScores};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// What the check of an answer found.

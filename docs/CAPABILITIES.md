@@ -290,8 +290,8 @@ Counts, which are facts and are regenerable:
 |---|---|
 | features declared in `Cargo.toml` | 99 |
 | `[[bin]]` entries | 42 |
-| `pub mod` in `lib.rs` | 346 |
-| of those, behind a `#[cfg(feature)]` | 197 |
+| `pub mod` in `lib.rs` | 350 |
+| of those, behind a `#[cfg(feature)]` | 201 |
 
 Checked against the code by the gate since 2026-12-31. Before that nobody compared
 them, and they had drifted on three of four by 2026-10-26, and on three again.

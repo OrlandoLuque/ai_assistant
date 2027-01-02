@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - v708 (2027-01-02) - V824: las dos piezas nuevas no compilaban sin `vision` (0.2.791)
+
+La bateria completa de V817 a V823 salio en rojo por tres cosas, y las tres se arreglan aqui.
+
+### Que cambia
+
+- `door.rs` y `answer_check.rs` usaban `Sender` a traves de `mod.rs`, que solo lo importa con `vision`. Ahora lo importa cada uno. Entre V817 y V823, `eval` sin `vision` no compila, y las pruebas del conjunto minimo tampoco.
+- `ConfigFile` y `GitRollbackConfig` tienen un setter por campo. A `ConfigFile`, que es `#[non_exhaustive]`, no se le podia dar valores encadenados desde otro crate.
+- `docs/CAPABILITIES.md` cuenta 350 modulos publicos, 201 de ellos detras de una feature.
+- `resolve_provider` se compilaba con `hitl`, que ya no lo usa, y daba un aviso.
+- Cifras del README y de `docs/TESTING.md` medidas de nuevo: 10.050 pruebas con las features de CI, 8.083 con `full` y 5.802 con el minimo.
+
+### Por que no se vio antes
+
+Cada commit se habia comprobado solo con `full` y otras features encima, y `full` trae `vision`.
+
+**Verificacion:** Bateria completa y la matriz de features de CI, que senalo lo de `hitl`. Despues de ese ultimo arreglo, clippy de los dos conjuntos grandes y de `hitl`.
+
 ## [Unreleased] - v707 (2027-01-01) - V823: lo que un nodo sabia no podia contestar a otro (0.2.790)
 
 `DistributedRagConfig` tenia seis opciones y nadie las leia. `SharedRag` las aplica: pone los trozos de los documentos compartidos en el almacen del cluster, que guarda copias, y pregunta a todos los nodos.

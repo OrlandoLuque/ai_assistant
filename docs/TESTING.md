@@ -6,17 +6,17 @@ The project has two testing layers:
 
 | Layer | Tests | Run Command |
 |-------|-------|-------------|
-| Unit tests, the set CI runs (`FEATURES_STD`) | 10,023 | `cargo test --features "$FEATURES_STD" --lib` (the list is in `.github/workflows/ci.yml`) |
-| Unit tests, `full` alone | 8,081 | `cargo test --features full --lib` |
-| Unit tests, the other CI set (`FEATURES_NETWORK`) | 8,583 | `cargo test --features "full,distributed-network,p2p,gpu-sharing,server-axum,server-cluster" --lib` |
-| Unit tests, the eight-feature minimum | 5,779 | `cargo test --no-default-features --features "$FEATURES_MIN" --lib` |
+| Unit tests, the set CI runs (`FEATURES_STD`) | 10,050 | `cargo test --features "$FEATURES_STD" --lib` (the list is in `.github/workflows/ci.yml`) |
+| Unit tests, `full` alone | 8,083 | `cargo test --features full --lib` |
+| Unit tests, the other CI set (`FEATURES_NETWORK`) | 8,603 | `cargo test --features "full,distributed-network,p2p,gpu-sharing,server-axum,server-cluster" --lib` |
+| Unit tests, the eight-feature minimum | 5,802 | `cargo test --no-default-features --features "$FEATURES_MIN" --lib` |
 | Integration tests | 173 | `cargo test --features full --test '*'` (twelve files, five of them empty without features that `full` does not bring; `tests/rag_tier_tests.rs` alone is 109) |
-| Test harness (CLI, regression gate) | 694 in 135 categories | `cargo run --bin ai_test_harness --features "full,browser" -- --all` |
-| Distributed networking | 210 beyond `full` | `cargo test --features "full,distributed-network" --lib` (8,291 in all) |
-| P2P tests | 44 | `cargo test --features "full,p2p" --lib -- p2p::` |
+| Test harness (CLI, regression gate) | 702 in 136 categories | `cargo run --bin ai_test_harness --features "full,browser" -- --all` |
+| Distributed networking | 218 beyond `full` | `cargo test --features "full,distributed-network" --lib` (8,301 in all) |
+| P2P tests | 46 | `cargo test --features "full,p2p" --lib -- p2p::` |
 | Benchmarks | 44 | `cargo bench --bench core_benchmarks --features full` (`bench_function` calls in that file) |
 
-Measured on 2027-01-01 at 0.2.764, each row with the command beside it. The sets overlap ---
+Measured on 2027-01-02 at 0.2.791, each row with the command beside it. The sets overlap ---
 `FEATURES_STD` and `FEATURES_NETWORK` both contain `full` --- so the rows are **not additive** and
 no total is given. `autonomous` has no row of its own: `full` already brings it, through `butler`.
 

@@ -102,6 +102,20 @@ pub struct ConfigFile {
     pub research: ResearchFileConfig,
 }
 
+with_setters!(ConfigFile {
+    with_provider -> provider: ProviderConfig,
+    with_urls -> urls: UrlConfig,
+    with_generation -> generation: GenerationConfig,
+    with_rag -> rag: RagFileConfig,
+    with_security -> security: SecurityConfig,
+    with_cache -> cache: CacheConfig,
+    with_logging -> logging: LoggingConfig,
+    with_containers -> containers: ContainersConfig,
+    with_anti_hallucination -> anti_hallucination: AntiHallucinationFileConfig,
+    with_quality_gates -> quality_gates: Vec<QualityGateFileConfig>,
+    with_research -> research: ResearchFileConfig,
+});
+
 /// Whether there is a key, for printing a section that has one.
 fn hidden(key: &Option<String>) -> Option<&str> {
     key.as_ref().map(|_| "<set>")

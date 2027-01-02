@@ -54,7 +54,7 @@ impl AiAssistant {
     /// one place.
     ///
     /// [`build_default_provider`]: Self::build_default_provider
-    #[cfg(any(feature = "constrained-decoding", feature = "hitl"))]
+    #[cfg(feature = "constrained-decoding")]
     pub(crate) fn resolve_provider(&self) -> std::sync::Arc<dyn crate::llm_provider::LlmProvider> {
         self.resolve_provider_for(&self.config)
     }

@@ -147,6 +147,7 @@ mod tests {
     use super::*;
     use crate::llm_provider::LlmProvider;
     use crate::security::{AuditConfig, RateLimitConfig, SanitizationConfig};
+    use std::sync::mpsc::Sender;
     use std::sync::{Arc, Mutex};
 
     /// Keeps what it is told, and answers «yes» or fails.

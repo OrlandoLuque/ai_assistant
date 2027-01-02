@@ -217,6 +217,15 @@ pub struct GitRollbackConfig {
     pub max_auto_commits: usize,
 }
 
+with_setters!(GitRollbackConfig {
+    with_mode -> mode: GitRollbackMode,
+    with_auto_squash_on_success -> auto_squash_on_success: bool,
+    with_auto_cleanup_branch -> auto_cleanup_branch: bool,
+    with_commit_prefix -> commit_prefix: String,
+    with_branch_prefix -> branch_prefix: String,
+    with_max_auto_commits -> max_auto_commits: usize,
+});
+
 impl Default for GitRollbackConfig {
     fn default() -> Self {
         Self {
